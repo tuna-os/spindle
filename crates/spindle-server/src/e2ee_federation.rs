@@ -250,11 +250,19 @@ async fn user_is_of_interest(state: &AppState, content: &Value) -> bool {
 }
 
 /// Whether a to-device message may be queued for `device_id` of the local
-/// `user_id`: the device exists, or an application service claims the
-/// user exclusively. A bridge's ghost has no device row, yet its mail is
-/// pushed to the service (MSC2409).
-fn device_takes_mail(state: &AppState, user_id: &str, device_id: &str) -> bool {
-    if state.appservices.exclusively_claims(user_id) {
+/// `user_id`: the device exists, or it is the user's dehydrated device, or
+/// an application service claims the user exclusively. A bridge's ghost
+/// has no device row, yet its mail is pushed to the service (MSC2409). A
+/// dehydrated device has none either, and its queue is what it is for
+/// (MSC3814): the room keys sent while every real device is gone.
+///
+/// Both senders ask: another server's EDU and a local `/sendToDevice`.
+/// Nothing reads the queue of a device that does not exist, so a row
+/// queued for one would stay for good.
+pub(crate) fn device_takes_mail(state: &AppState, user_id: &str, device_id: &str) -> bool {
+    if state.appservices.exclusively_claims(user_id)
+        || crate::dehydrated::is_parked(state, user_id, device_id)
+    {
         return true;
     }
     let Some(localpart) = user_id
