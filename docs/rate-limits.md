@@ -212,3 +212,11 @@ can grep for it, and the `[limits]`, `[delayed_events]`, `[media]` and
 to `spindle.example.toml` by `scripts/config-drift.py`. A cap that lands
 without a row here is not documented; a row here without a cap behind it
 is a lie. Keep both columns honest.
+
+`contrib/limits/ledger.toml` holds the same inventory in a form that a
+check reads. Its `state` table has a row for each keyspace and for each
+collection that the server keeps behind a lock. A row names the cap or
+the sweep and the test that proves it, or it says `none` and gives a
+reason. `python3 scripts/limits-ledger.py --check` fails when a store has
+no row, and when a row names a cap or a test that the source does not
+have.
