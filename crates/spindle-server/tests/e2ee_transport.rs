@@ -428,6 +428,80 @@ async fn to_device_messages_deliver_and_since_acknowledges() {
     assert!(events.is_empty(), "acknowledged messages are gone");
 }
 
+/// Every to-device row the store holds, whoever it is for.
+fn queued_rows(harness: &Harness) -> usize {
+    use spindle_core::keys::{KEY_SCHEMA_VERSION, Keyspace};
+    spindle_store::ReadView::scan_prefix(
+        harness.store.as_ref(),
+        &[KEY_SCHEMA_VERSION, Keyspace::ToDevice as u8],
+    )
+    .unwrap()
+    .len()
+}
+
+/// Only a device's own sync deletes its to-device rows. A row for a device
+/// ID that nobody has is read by no sync, so it would stay for good, and
+/// any account could add them without end.
+#[tokio::test]
+async fn a_message_for_a_device_that_does_not_exist_is_not_queued() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/_matrix/client/v3/sendToDevice/m.room.encrypted/txn1",
+            &alice.token,
+            &json!({
+                "messages": {
+                    "@bob:example.org": {
+                        bob.device_id.clone(): { "ciphertext": "kept" },
+                        "NOBODY": { "ciphertext": "dropped" },
+                    },
+                    "@nobody:example.org": { "NOBODY": { "ciphertext": "dropped" } },
+                },
+            }),
+        )
+        .await;
+    // Not an error: the sender cannot know which devices are gone.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(queued_rows(&harness), 1, "only bob's real device has mail");
+    let (events, _) = harness.sync_to_device(&bob, None).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["content"]["ciphertext"], json!("kept"));
+}
+
+/// A device that signs out never syncs again, so what is still queued for
+/// it goes with it.
+#[tokio::test]
+async fn a_removed_device_leaves_no_queue_behind() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            "/_matrix/client/v3/sendToDevice/m.room.encrypted/txn1",
+            &alice.token,
+            &json!({
+                "messages": {
+                    "@bob:example.org": { bob.device_id.clone(): { "ciphertext": "..." } },
+                },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(queued_rows(&harness), 1);
+
+    let (status, body) = harness
+        .send("POST", "/_matrix/client/v3/logout", &bob.token, &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(queued_rows(&harness), 0, "the queue outlived its device");
+}
+
 #[tokio::test]
 async fn wildcard_fans_out_to_devices_that_uploaded_keys() {
     let harness = Harness::new();
