@@ -35,6 +35,27 @@ the right size.
 The route list is `coverage-dashboard.py`'s, so the two cannot disagree
 about what the router serves. Like that page, it leaves out the fallback
 and the routes of a build behind a Cargo feature.
+
+The `state` table is the other half (#961): what a request can make the
+server hold. It has one row for each keyspace of `spindle_core::keys` and
+one for each collection the server crate keeps behind a lock. A row names
+the caps that bound the store, or the function that sweeps it, and the
+test that proves the bound; or it says `none` and gives a reason. --check
+fails when:
+  * a keyspace or a locked collection has no row, or a row names one that
+    is gone;
+  * a row names a cap that is no constant of the crates and no setting of
+    the configuration, a sweep that is no function, or a test that is no
+    test;
+  * a bounded row names no test and does not say `untested`;
+  * a `none` row gives a reason that `[state-reasons]` does not define.
+
+The collections are found by their type: a field or a static whose type
+has a lock around a collection, and the collection fields of a struct
+that is itself kept in a lock. Test modules and `*tests.rs` files are
+left out. The check holds a row to names that exist. It does not prove
+that the cap is on the path of every write, and it cannot see a store
+that hides behind a type alias; a reviewer reads those.
 """
 
 from __future__ import annotations
@@ -51,7 +72,9 @@ sys.path.insert(0, str(REPO / "scripts"))
 dashboard = importlib.import_module("coverage-dashboard")
 
 LEDGER = REPO / "contrib" / "limits" / "ledger.toml"
-SOURCE = REPO / "crates" / "spindle-server" / "src"
+CRATES = REPO / "crates"
+SOURCE = CRATES / "spindle-server" / "src"
+KEYS = CRATES / "spindle-core" / "src" / "keys.rs"
 # These two define the limits and so name every one of them. Their text
 # is no evidence that a handler spends anything.
 DEFINERS = ("ratelimit.rs", "config.rs")
@@ -367,17 +390,191 @@ def problems_in(ledger: dict, handlers: dict[str, tuple[pathlib.Path, str]], cra
     return problems
 
 
+LOCK = re.compile(r"\b(?:Mutex|RwLock|OnceLock|LazyLock|DashMap|DashSet)\b")
+COLLECTION = re.compile(
+    r"\b(?:HashMap|BTreeMap|HashSet|BTreeSet|Vec|VecDeque|BinaryHeap|DashMap|DashSet|IndexMap|LruCache)\b"
+)
+TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*\{")
+TEST = re.compile(
+    r"#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?fn\s+(\w+)"
+)
+
+
+def block_end(text: str, opening: int) -> int:
+    """The offset of the brace that closes the one at `opening`."""
+    depth = 0
+    for index in range(opening, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return index
+    return len(text) - 1
+
+
+def without_tests(text: str) -> str:
+    """Stripped `text` with every `#[cfg(test)] mod` block blanked."""
+    while found := TEST_MODULE.search(text):
+        end = block_end(text, found.end() - 1)
+        text = text[: found.start()] + re.sub(r"[^\n]", " ", text[found.start() : end + 1]) + text[end + 1 :]
+    return text
+
+
+def keyspaces(text: str) -> list[str]:
+    """`Keyspace::Variant` for every variant of the enum in keys.rs."""
+    start = text.index("pub enum Keyspace")
+    body = text[text.index("{", start) : block_end(text, text.index("{", start))]
+    return [f"Keyspace::{name}" for name in re.findall(r"^\s*([A-Z]\w*)\s*=", strip(body), re.MULTILINE)]
+
+
+def fields(body: str) -> list[tuple[str, str]]:
+    """(name, type) of every field in the body of a struct."""
+    found, depth, item = [], 0, ""
+    for char in body + ",":
+        if char == "," and depth == 0:
+            field = re.match(
+                r"\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*(.+)$",
+                re.sub(r"#\[[^\]]*\]", "", item),
+                re.DOTALL,
+            )
+            if field:
+                found.append((field.group(1), " ".join(field.group(2).split())))
+            item = ""
+            continue
+        depth += {"<": 1, "(": 1, "[": 1, ">": -1, ")": -1, "]": -1}.get(char, 0)
+        item += char
+    return found
+
+
+def collections(sources: dict[pathlib.Path, str]) -> set[str]:
+    """Every collection the server crate keeps behind a lock.
+
+    `file Struct.field` for a field whose type has a lock around a
+    collection, `file NAME` for such a static, and `file Struct.field`
+    for each collection field of a struct that some field keeps whole
+    in a `Mutex` or an `RwLock`. That struct is the one of its name in
+    the file of the field, or else each one of its name in the crate.
+    """
+    found, structs, locked = set(), {}, set()
+    for path, text in sources.items():
+        if path.stem.endswith("tests"):
+            continue
+        text = without_tests(strip(text))
+        file = path.relative_to(SOURCE).as_posix()
+        for match in re.finditer(r"\bstruct\s+(\w+)(?:<[^>{;]*>)?\s*\{", text):
+            structs[(file, match.group(1))] = fields(text[match.end() : block_end(text, match.end() - 1)])
+        for match in re.finditer(r"\bstatic\s+(?:mut\s+)?(\w+)\s*:\s*([^=;]+)[=;]", text):
+            if LOCK.search(match.group(2)) and COLLECTION.search(match.group(2)):
+                found.add(f"{file} {match.group(1)}")
+    for (file, name), members in structs.items():
+        for field, kind in members:
+            if LOCK.search(kind) and COLLECTION.search(kind):
+                found.add(f"{file} {name}.{field}")
+            for inner in re.findall(r"\b(?:Mutex|RwLock)<\s*(?:Option<\s*)?(?:\w+::)*([A-Z]\w*)", kind):
+                locked.add((file, inner) if (file, inner) in structs else (None, inner))
+    for (file, name), members in structs.items():
+        if (file, name) in locked or (None, name) in locked:
+            found.update(f"{file} {name}.{field}" for field, kind in members if COLLECTION.search(kind))
+    return found
+
+
+def settings(config: str) -> set[str]:
+    """`[section] field` for every setting of a section of the configuration."""
+    structs = {}
+    for match in re.finditer(r"\bpub struct (\w+)\s*\{", config):
+        structs[match.group(1)] = fields(config[match.end() : block_end(config, match.end() - 1)])
+    found = set()
+    for section, kind in structs.get("Config", []):
+        inner = re.sub(r"^Option<\s*(.+?)\s*>$", r"\1", kind)
+        found.update(f"[{section}] {field}" for field, _ in structs.get(inner, []))
+    return found
+
+
+class Defined:
+    """The names a `state` row may give: caps, sweeps and tests."""
+
+    def __init__(self, sources: dict[pathlib.Path, str], tests: dict[pathlib.Path, str]) -> None:
+        code = {path: without_tests(strip(text)) for path, text in sources.items()}
+        self.constants = {
+            name for text in code.values() for name in re.findall(r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:", text)
+        }
+        config = next((text for path, text in code.items() if path == SOURCE / "config.rs"), "")
+        self.settings = settings(config)
+        self.functions = {name for text in code.values() for name, _ in functions(text)}
+        self.tests = {name for text in list(sources.values()) + list(tests.values()) for name in TEST.findall(text)}
+
+    @classmethod
+    def read(cls) -> Defined:
+        sources = {path: path.read_text() for path in sorted(CRATES.glob("*/src/**/*.rs"))}
+        tests = {path: path.read_text() for path in sorted(CRATES.glob("*/tests/**/*.rs"))}
+        return cls(sources, tests)
+
+
+def state_problems(ledger: dict, stores: set[str], defined: Defined) -> list[str]:
+    rows = ledger.get("state", {})
+    reasons = ledger.get("state-reasons", {})
+    problems = []
+
+    for store in sorted(stores - set(rows)):
+        problems.append(f"the source has the store `{store}` and the ledger has no `state` row for it")
+    for store in sorted(set(rows) - stores):
+        problems.append(f"the ledger has a `state` row for `{store}`, which the source does not have")
+
+    for store in sorted(set(rows) & stores):
+        row = rows[store]
+        bound = sorted(set(row) & {"caps", "sweep", "none"})
+        if len(bound) != 1 or set(row) - {"caps", "sweep", "none", "test", "untested"}:
+            problems.append(f"`{store}` must have `caps`, `sweep` or `none`, and only one of them")
+            continue
+        if "none" in row:
+            if len(row) != 1:
+                problems.append(f"`{store}` says `none`, so it can name no test")
+            elif row["none"] not in reasons:
+                problems.append(f"`{store}` gives the reason {row['none']!r}, which `[state-reasons]` does not define")
+            continue
+        if "caps" in row and not row["caps"]:
+            problems.append(f"`{store}` has an empty list of caps; write `none` and a reason")
+        for cap in row.get("caps", []):
+            if cap not in defined.constants and cap not in defined.settings:
+                problems.append(f"`{store}` names the cap {cap}, which is no constant of the crates and no setting")
+        if "sweep" in row and row["sweep"] not in defined.functions:
+            problems.append(f"`{store}` names the sweep {row['sweep']}, which is no function of the crates")
+        if ("test" in row) == (row.get("untested") is True):
+            problems.append(f"`{store}` must name the `test` that proves its bound, or say `untested = true`")
+        elif "test" in row and row["test"] not in defined.tests:
+            problems.append(f"`{store}` names the test {row['test']}, which is no test of the crates")
+
+    used = {row.get("none") for row in rows.values()}
+    for name, reason in sorted(reasons.items()):
+        if not reason.get("text", "").strip():
+            problems.append(f"the state reason {name!r} has no `text`")
+        if name not in used:
+            problems.append(f"no `state` row gives the reason {name!r}; remove it")
+    return problems
+
+
+def stores_in_source() -> set[str]:
+    sources = {path: path.read_text() for path in sorted(SOURCE.rglob("*.rs"))}
+    return set(keyspaces(KEYS.read_text())) | collections(sources)
+
+
 def check() -> int:
     with LEDGER.open("rb") as handle:
         ledger = tomllib.load(handle)
     handlers = routed_handlers()
-    problems = problems_in(ledger, handlers, Crate.read())
+    stores = stores_in_source()
+    problems = problems_in(ledger, handlers, Crate.read()) + state_problems(ledger, stores, Defined.read())
     for problem in problems:
         print(f"limits-ledger: {problem}", file=sys.stderr)
     if problems:
         return 1
     limited = sum(1 for row in ledger["routes"].values() if "spends" in row)
     print(f"limits-ledger: {len(handlers)} routes in the ledger, {limited} spend a limit, every row backed")
+    state = ledger["state"].values()
+    bounded = sum(1 for row in state if "none" not in row)
+    untested = sum(1 for row in state if row.get("untested"))
+    print(
+        f"limits-ledger: {len(stores)} stores in the ledger, {bounded} have a cap or a sweep "
+        f"({untested} of them with no test), {len(stores) - bounded} have none"
+    )
     return 0
 
 
