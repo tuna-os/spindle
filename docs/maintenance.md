@@ -135,7 +135,9 @@ served, added in v1.N`. For each group:
    run. The route also needs a row in `contrib/limits/ledger.toml`. The
    row names the rate limits that the handler spends, or it says `none`
    and gives a reason. `python3 scripts/limits-ledger.py --check` tells
-   you which row is missing and which limits the handler reaches.
+   you which row is missing and which limits the handler reaches. A new
+   keyspace, or a new collection behind a lock, needs a row in the
+   `state` table of the same file. The row names its cap and the test.
 3. **Claim it.** `crates/spindle-server/src/surface.rs` lists the spec
    versions `/versions` advertises, each with the routes that make the claim
    honest; `tests/surface.rs` fails if one is missing. Advertising v1.N is

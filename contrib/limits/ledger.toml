@@ -473,3 +473,253 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /ready" = { none = "fixed" }
 "GET /upstream/authorize/{id}" = { none = "open" }
 "GET /upstream/callback/{id}" = { spends = ["FAILED_LOGIN_PER_SOURCE"] }
+
+# Every store that a request can add to, and what bounds it -- or `none`,
+# and why (#961). A store is a keyspace of `spindle_core::keys` or a
+# collection that the server crate keeps behind a lock. `--check` holds
+# this table to the code too: a keyspace or a collection with no row
+# fails, a row for one that is gone fails, and so does a row that names a
+# cap, a sweep or a test that the source does not have.
+#
+# A row is `"store" = { caps = [...], test = "..." }`, or
+# `{ sweep = "...", test = "..." }`, or `{ none = "reason" }`.
+#
+# caps:     each limit on how much the store holds, as the source writes
+#           it: a constant, or a setting as `[section] field`. A cap can
+#           be for each device, room or gap and not for the whole store.
+# sweep:    the function that removes entries when the store has no
+#           count to refuse at: the expired ones, or the oldest past a
+#           limit that has no name. It bounds the store in time only.
+# test:     the test that fills the store past the bound, or sees the
+#           sweep remove an entry. `untested = true` says that no test
+#           does; it is a gap, written down.
+# none:     the name of an entry in `[state-reasons]`. The reason says
+#           who adds to the store or what it follows. It does not say
+#           that no bound is right.
+#
+# A collection is named `file Struct.field`, or `file NAME` for a static.
+#
+# What the check cannot see: whether the cap is on the path of every
+# write, whether it is the right size, and a store behind a type alias.
+
+[state-reasons.fixed]
+text = "It holds one row, or a fixed set of rows."
+
+[state-reasons.unwritten]
+text = "No code writes it."
+
+[state-reasons.one-per]
+text = "It holds at most a fixed number of rows for each account, device, room or known user, and a write goes over them in place. It grows only as those do."
+
+[state-reasons.history]
+text = "It holds the events of a room, or what the server derives from each one. The history of a room is the product. The write budgets and the limits of a federation transaction bound how fast it grows."
+
+[state-reasons.follows]
+text = "It is an index or a cache of another store of this table. An entry is there only while the row or the entry that it follows is there."
+
+[state-reasons.in-flight]
+text = "It holds work that is in progress. An entry goes when its work ends."
+
+[state-reasons.operator]
+text = "Only the operator adds to it: the configuration, a command, an importer or a test rig."
+
+[state-reasons.admin]
+text = "Only a server admin adds to it."
+
+[state-reasons.account]
+text = "A signed-in account adds to it, and nothing bounds how much. docs/rate-limits.md lists the growth that an account drives."
+
+[state-reasons.peer]
+text = "Another server adds to it, with requests that have its signature."
+
+[state-reasons.stranger]
+text = "A request with no account adds to it."
+
+[state]
+"Keyspace::Log" = { none = "history" }
+"Keyspace::EventIndex" = { none = "history" }
+"Keyspace::StateNode" = { none = "history" }
+"Keyspace::StateRoot" = { none = "unwritten" }
+"Keyspace::RoomMeta" = { none = "one-per" }
+"Keyspace::Account" = { none = "stranger" }
+"Keyspace::Device" = { none = "account" }
+"Keyspace::AccessToken" = { none = "account" }
+"Keyspace::RefreshToken" = { none = "account" }
+"Keyspace::ServerKey" = { none = "fixed" }
+"Keyspace::Stream" = { none = "history" }
+"Keyspace::Receipt" = { none = "peer" }
+"Keyspace::Relation" = { none = "history" }
+"Keyspace::Membership" = { none = "peer" }
+"Keyspace::Forgotten" = { none = "one-per" }
+"Keyspace::AccountData" = { none = "account" }
+"Keyspace::Alias" = { none = "account" }
+"Keyspace::Filter" = { caps = ["[limits] filters_per_user"], test = "the_filter_store_is_capped_per_user" }
+"Keyspace::Media" = { none = "account" }
+"Keyspace::Transaction" = { none = "peer" }
+"Keyspace::DeviceKeys" = { none = "peer" }
+"Keyspace::OneTimeKeys" = { caps = ["[limits] one_time_keys_per_device"], test = "one_time_keys_are_capped_per_device" }
+"Keyspace::ToDevice" = { none = "peer" }
+"Keyspace::FallbackKeys" = { none = "account" }
+"Keyspace::DeviceListChange" = { none = "one-per" }
+"Keyspace::KeyBackup" = { none = "account" }
+"Keyspace::KeyBackupData" = { none = "account" }
+"Keyspace::CrossSigning" = { none = "one-per" }
+"Keyspace::UrlPreview" = { caps = ["[media] preview_cache_max_bytes"], test = "the_preview_cache_stays_under_its_cap_and_evicts_the_oldest_first" }
+"Keyspace::ServerKeys" = { none = "stranger" }
+"Keyspace::FederationTxn" = { sweep = "sweep_origin", test = "rows_do_not_pile_up_while_one_origin_keeps_sending" }
+"Keyspace::FederationOutbox" = { caps = ["MAX_QUEUED_PER_DESTINATION"], test = "a_full_queue_drops_the_oldest_and_counts_them" }
+"Keyspace::EventRoom" = { none = "history" }
+"Keyspace::PendingInvite" = { none = "peer" }
+"Keyspace::Profile" = { none = "one-per" }
+"Keyspace::AppserviceCursor" = { none = "one-per" }
+"Keyspace::AuditLog" = { none = "account" }
+"Keyspace::OidcClient" = { none = "stranger" }
+"Keyspace::PurgeWatermark" = { none = "one-per" }
+"Keyspace::RoomBlock" = { none = "admin" }
+"Keyspace::PublishedRoom" = { none = "one-per" }
+"Keyspace::RoomStream" = { none = "history" }
+"Keyspace::DelayedEvent" = { caps = ["[delayed_events] max_per_room", "[delayed_events] max_per_user"], test = "one_sender_cannot_hold_unbounded_delays_in_one_room" }
+"Keyspace::DelayedEventById" = { caps = ["[delayed_events] max_per_room", "[delayed_events] max_per_user"], test = "one_sender_cannot_hold_unbounded_delays_in_one_room" }
+"Keyspace::FinalisedDelay" = { caps = ["DEFAULT_MAX_FINALISED_PER_USER"], untested = true }
+"Keyspace::Presence" = { none = "one-per" }
+"Keyspace::Pusher" = { caps = ["[limits] pushers_per_user"], test = "the_cap_is_the_one_the_operator_set_and_a_replacement_is_free" }
+"Keyspace::MemberHistory" = { none = "history" }
+"Keyspace::PushCursor" = { none = "fixed" }
+"Keyspace::PendingKnock" = { none = "account" }
+"Keyspace::OpenIdToken" = { sweep = "evict_expired", test = "minting_sweeps_what_has_expired_and_keeps_what_has_not" }
+"Keyspace::Sticky" = { sweep = "sticky_events", untested = true }
+"Keyspace::EventReport" = { none = "account" }
+"Keyspace::DehydratedDevice" = { none = "one-per" }
+"Keyspace::TransactionEcho" = { none = "history" }
+"Keyspace::MediaReservation" = { caps = ["MAX_PENDING_UPLOADS"], untested = true }
+"Keyspace::LoginToken" = { none = "account" }
+"Keyspace::RegistrationToken" = { none = "admin" }
+"Keyspace::ServerNoticeRoom" = { none = "one-per" }
+"Keyspace::AccountDataStream" = { none = "account" }
+"Keyspace::Sidelined" = { none = "peer" }
+"Keyspace::HistoricalRejection" = { none = "history" }
+"Keyspace::ImportedAuthOnly" = { none = "history" }
+"Keyspace::ImportNotificationFence" = { none = "fixed" }
+"Keyspace::FederationGap" = { none = "history" }
+"Keyspace::StateKeyIntern" = { none = "history" }
+"Keyspace::StreamCheckpoint" = { none = "fixed" }
+"Keyspace::EduOutbox" = { none = "account" }
+"Keyspace::PushPending" = { caps = ["QUEUE_CAP"], untested = true }
+"Keyspace::PresenceStream" = { none = "one-per" }
+"Keyspace::PartialStateRoom" = { none = "one-per" }
+"Keyspace::PartialStateResynced" = { none = "one-per" }
+"Keyspace::RevokedDevice" = { none = "account" }
+"Keyspace::CurrentState" = { none = "one-per" }
+"Keyspace::DestinationRetry" = { none = "peer" }
+"Keyspace::RoomStateDelta" = { none = "history" }
+"Keyspace::FederationGapEvent" = { caps = ["[federation] gap_backfill_max_events"], untested = true }
+"Keyspace::FederationGapPosition" = { caps = ["[federation] gap_backfill_max_events"], untested = true }
+"Keyspace::FederationGapSpan" = { none = "one-per" }
+"Keyspace::PendingRedaction" = { none = "history" }
+"Keyspace::UpstreamLink" = { none = "one-per" }
+"Keyspace::OwedEvent" = { caps = ["MAX_OWED_PER_ROOM"], untested = true }
+"Keyspace::SlidingConnection" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
+"Keyspace::SlidingConnectionUsed" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
+"Keyspace::SynapsePosition" = { none = "history" }
+"Keyspace::SynapseTopologicalPosition" = { none = "history" }
+"Keyspace::ErasurePolicy" = { none = "fixed" }
+"Keyspace::BrowserSession" = { sweep = "start_browser_session", untested = true }
+"Keyspace::EmailToken" = { sweep = "drop_tokens", untested = true }
+"Keyspace::UserEmail" = { none = "account" }
+"Keyspace::EmailOwner" = { none = "account" }
+"Keyspace::RecoveryCodes" = { none = "one-per" }
+"Keyspace::AdminTask" = { none = "admin" }
+"Keyspace::FinalisedDelayById" = { caps = ["DEFAULT_MAX_FINALISED_PER_USER"], untested = true }
+"Keyspace::DelayEcho" = { none = "history" }
+"Keyspace::DeviceListOutbound" = { none = "one-per" }
+"Keyspace::DeviceListInbound" = { none = "one-per" }
+"Keyspace::HubAttestation" = { none = "peer" }
+"Keyspace::HubEquivocation" = { none = "peer" }
+"Keyspace::HubCheckpoint" = { none = "peer" }
+"Keyspace::ChainCheckpoint" = { none = "one-per" }
+"Keyspace::SearchPosting" = { none = "history" }
+"Keyspace::SearchVocab" = { none = "history" }
+"Keyspace::SearchMarker" = { none = "one-per" }
+"delayed.rs Counts.per_room" = { none = "follows" }
+"delayed.rs Counts.per_user" = { none = "follows" }
+"delayed.rs Delayed.restarts" = { none = "follows" }
+"delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true }
+"delegated.rs Delegated.verdicts" = { none = "account" }
+"devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true }
+"email.rs MemoryMailer.sent" = { none = "operator" }
+"federation.rs Discovery.destinations" = { sweep = "destination", untested = true }
+"federation.rs Federation.delivery" = { none = "peer" }
+"federation.rs Federation.delivery_resets" = { sweep = "take_delivery_resets", untested = true }
+"federation.rs Federation.destinations" = { sweep = "destination", untested = true }
+"federation.rs Federation.edu_queue" = { sweep = "take_edus", untested = true }
+"federation.rs Federation.fetched" = { caps = ["MAX_KEY_FETCH_ORIGINS"], untested = true }
+"federation.rs Federation.hierarchy_cache" = { caps = ["HIERARCHY_CACHE_MAX"], untested = true }
+"federation.rs Federation.negative" = { caps = ["MAX_KEY_FETCH_ORIGINS"], test = "saturated_origin_cache_and_fetch_slots_refuse_before_network_io" }
+"federation.rs Federation.notary_asked" = { sweep = "notary_turn", untested = true }
+"federation.rs Federation.receipt_queue" = { sweep = "take_edus", untested = true }
+"federation/edu_outbox.rs EduOutbox.queues" = { none = "peer" }
+"federation/outbox.rs State.queues" = { none = "follows" }
+"federation/outbox.rs State.shedding" = { none = "follows" }
+"hub/mod.rs Hub.anchored" = { none = "one-per" }
+"hub/mod.rs Hub.attested" = { none = "one-per" }
+"hub/mod.rs Hub.capable" = { none = "peer" }
+"hub/mod.rs Hub.cosigned" = { none = "peer" }
+"hub/mod.rs Hub.highest" = { none = "one-per" }
+"hub/mod.rs Hub.unreachable" = { none = "in-flight" }
+"inbound/backfill.rs GapBackfill.asked" = { sweep = "note", untested = true }
+"inbound/backfill.rs GapBackfill.stuck" = { sweep = "keep_stuck", untested = true }
+"inbound/backfill.rs GapBackfill.wanted" = { sweep = "next_due", untested = true }
+"inbound/recovery.rs RecoveryGate.cooldowns" = { sweep = "cool", untested = true }
+"inbound/recovery.rs RecoveryGate.failed" = { caps = ["MAX_FAILED_DEPENDENCIES"], test = "the_cache_is_bounded_and_drops_the_oldest_entry" }
+"inbound/recovery.rs RecoveryGate.gap_admissions" = { caps = ["[federation] gap_acceptances_per_room"], test = "gap_acceptances_are_capped_per_room_and_per_origin" }
+"inbound/recovery.rs RecoveryGate.inflight" = { caps = ["MAX_ROOM_RECOVERIES"], test = "a_room_holds_two_recoveries_and_a_retry_joins_its_own" }
+"inbound/recovery.rs RecoveryGate.rooms" = { sweep = "enter", untested = true }
+"livekit.rs Minter.unreachable" = { caps = ["MAX_UNREACHABLE"], untested = true }
+"media.rs Media.decode_failures" = { caps = ["DECODE_FAILURE_CAP"], untested = true }
+"media.rs Media.usage" = { none = "one-per" }
+"metrics.rs Metrics.federation_queue" = { caps = ["DESTINATION_CAP"], test = "the_federation_queue_gauge_caps_its_label_set" }
+"metrics.rs Metrics.http_requests" = { none = "stranger" }
+"oidc.rs BuiltinOidc.codes" = { caps = ["MAX_CODES_PER_ACCOUNT"], test = "an_account_keeps_only_its_newest_codes" }
+"passwords.rs PoolState.idle" = { caps = ["[limits] password_hashes_at_once"], test = "concurrent_hashes_never_exceed_the_pool" }
+"policy.rs TransactionLocks.locks" = { sweep = "enter", untested = true }
+"presence.rs Presence.live" = { sweep = "sweep", untested = true }
+"presence.rs Presence.syncing" = { none = "one-per" }
+"push_rules.rs CACHE" = { caps = ["DEFAULTS_CACHE_CAP"], untested = true }
+"ratelimit.rs RateLimiter.buckets" = { caps = ["MAX_TRACKED_KEYS"], test = "bucket_flood_cannot_reset_live_budgets" }
+"ratelimit.rs RateLimiter.windows" = { caps = ["MAX_TRACKED_KEYS"], test = "identifier_flood_cannot_allocate_or_reset_live_budgets" }
+"remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true }
+"rendezvous.rs Rendezvous.sessions" = { caps = ["CAPACITY"], test = "limits_refuse_bad_messages_and_evict_the_oldest_mailbox" }
+"rooms/extremities.rs Tracker.attempts" = { sweep = "claim", test = "expired_claims_are_forgotten" }
+"rooms/extremities.rs Tracker.forked" = { sweep = "take_forked", test = "forked_rooms_are_taken_once" }
+"rooms/mod.rs Rooms.auth_graphs" = { none = "follows" }
+"rooms/mod.rs Rooms.bump_stamps" = { none = "follows" }
+"rooms/mod.rs Rooms.departures" = { none = "one-per" }
+"rooms/mod.rs Rooms.destinations" = { none = "follows" }
+"rooms/mod.rs Rooms.highlights" = { none = "follows" }
+"rooms/mod.rs Rooms.last_activity" = { none = "follows" }
+"rooms/mod.rs Rooms.loading" = { none = "in-flight" }
+"rooms/mod.rs Rooms.member_ids" = { none = "follows" }
+"rooms/mod.rs Rooms.open" = { caps = ["[storage] max_resident_rooms"], test = "resident_rooms_stay_within_the_budget_and_each_reloads_exactly" }
+"rooms/mod.rs Rooms.participants" = { none = "follows" }
+"rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
+"rooms/mod.rs Rooms.room_versions" = { none = "follows" }
+"rooms/mod.rs Rooms.state_heads" = { none = "follows" }
+"rooms/mod.rs Rooms.state_render" = { none = "follows" }
+"rooms/mod.rs Rooms.unread_index" = { none = "follows" }
+"rooms/partial.rs PartialRooms.resynced" = { none = "one-per" }
+"rooms/partial.rs PartialRooms.rooms" = { none = "in-flight" }
+"shared_secret_registration.rs RegistrationNonces.live" = { sweep = "issue", untested = true }
+"sliding.rs Connections.stored" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
+"sliding.rs Table.connections" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_holds_a_bounded_number_of_connections" }
+"sliding.rs Table.dirty" = { none = "follows" }
+"sliding.rs Table.gone" = { none = "follows" }
+"state_res.rs AuthGraph.index" = { none = "follows" }
+"state_res.rs AuthGraph.missing" = { none = "follows" }
+"state_res.rs AuthGraph.nodes" = { none = "follows" }
+"state_res.rs CacheEntries.map" = { caps = ["RESOLUTION_CACHE_CAPACITY"], test = "a_resolution_in_use_survives_a_full_cache" }
+"stream.rs Inner.ahead" = { none = "in-flight" }
+"threepid.rs Sessions.by_sid" = { sweep = "request_token", untested = true }
+"txn_replay.rs LAST" = { caps = ["TRACKED_ORIGINS"], untested = true }
+"typing.rs Typing.active" = { none = "one-per" }
+"upstream.rs Provider.keys" = { none = "fixed" }
+"upstream.rs Upstream.spent" = { caps = ["MAX_SPENT"], untested = true }

@@ -522,6 +522,13 @@ pub(crate) fn remove_device(
         .devices
         .remove_device_material(&accounts.user_id(localpart), device_id)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    // Its queue too. Only the device's own sync deletes a to-device
+    // message, so what is still queued now would stay for good. Naming
+    // the newest position acknowledges every row.
+    state
+        .devices
+        .take_pending(&accounts.user_id(localpart), device_id, Some(u64::MAX))
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
     // Every cached verdict for the device goes now, not when the
     // introspection cache would have expired it (#615). When the provider
     // ended the session (its logout, compatibility layer included, ends in
