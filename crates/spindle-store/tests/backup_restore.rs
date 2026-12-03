@@ -526,6 +526,25 @@ fn a_backup_file_is_complete_when_it_has_its_name() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
+/// A backup holds every row of the store, the server's signing key among
+/// them, so only the account that wrote it may read it, whatever the umask.
+#[cfg(unix)]
+#[test]
+fn a_backup_file_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let source_dir = TempDir::new().unwrap();
+    let source = FjallStore::open(source_dir.path()).unwrap();
+    seed(&source, 5);
+    let out = TempDir::new().unwrap();
+    let path = out.path().join("backup.bin");
+
+    write_backup_file(&source, &path).expect("the backup is written");
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
 #[test]
 fn a_failed_backup_leaves_no_file_to_block_the_retry() {
     let source_dir = TempDir::new().unwrap();
