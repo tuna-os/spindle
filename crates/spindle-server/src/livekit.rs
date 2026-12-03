@@ -1466,13 +1466,13 @@ impl SfuSupervisor {
     /// As [`Self::generate_config`].
     pub fn generate_config_for(config: &crate::Config) -> Result<PathBuf, String> {
         let (path, rendered) = render_config(config)?;
-        write_rendered(&path, rendered)?;
+        write_rendered(&path, &rendered)?;
         Ok(path)
     }
 
     fn write_config(&self) -> Result<(), String> {
         let (path, rendered) = render_config(&self.config)?;
-        write_rendered(&path, rendered)
+        write_rendered(&path, &rendered)
     }
 
     /// The supervised half of status: wanted, running, whose binary, which
@@ -1570,15 +1570,38 @@ fn render_config(config: &crate::Config) -> Result<(PathBuf, String), String> {
 
 /// Write rendered sidecar bytes, making the parent directory. The
 /// generated path only — never an operator file.
-fn write_rendered(path: &PathBuf, rendered: String) -> Result<(), String> {
+///
+/// The bytes hold the SFU's API secret, so the file is the writer's alone
+/// to read. The umask does not decide that: the systemd unit sets a strict
+/// one, but `spindle sfu on` runs from an operator's shell and the
+/// container image keeps the usual one, and `sidecar_config_path` can
+/// name a directory that others can list. A file an older build left
+/// readable is narrowed before the secret goes into it again.
+fn write_rendered(path: &PathBuf, rendered: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let cannot_write = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-    std::fs::write(path, rendered)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(cannot_write)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(cannot_write)?;
+    }
+    file.write_all(rendered.as_bytes()).map_err(cannot_write)?;
     Ok(())
 }
 
