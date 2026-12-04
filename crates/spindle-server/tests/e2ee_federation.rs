@@ -301,6 +301,77 @@ async fn to_device_messages_cross_in_both_directions() {
     );
 }
 
+/// A dehydrated device has keys and a queue and no account device row.
+/// Its queue is what it is for: the room keys sent while every real
+/// device is gone. Mail for it from another server must be queued like
+/// mail for any device, and mail for a device nobody has must not.
+#[tokio::test]
+async fn a_dehydrated_device_takes_mail_from_another_server() {
+    const DEHYDRATED: &str = "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device";
+    let a = Instance::start().await;
+    let b = Instance::start().await;
+    let alice = a.register("alice").await;
+    let bob = b.register("bob").await;
+    let (status, body) = b
+        .request(
+            reqwest::Method::PUT,
+            DEHYDRATED,
+            Some(&bob.token),
+            Some(&json!({
+                "device_id": "PARKED",
+                "device_data": { "algorithm": "org.matrix.msc3814.v2", "account": "opaque" },
+                "device_keys": {
+                    "user_id": bob.user_id.clone(),
+                    "device_id": "PARKED",
+                    "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                    "keys": { "curve25519:PARKED": "identity" },
+                },
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // One EDU, so the two arrive together: to the parked device, and to a
+    // device ID that nobody has.
+    let (status, body) = a
+        .request(
+            reqwest::Method::PUT,
+            "/_matrix/client/v3/sendToDevice/m.room_key/t1",
+            Some(&alice.token),
+            Some(&json!({ "messages": { bob.user_id.clone(): {
+                "PARKED": { "session": "kept" },
+                "NOBODY": { "session": "dropped" },
+            } } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        eventually(async || {
+            let (status, body) = b
+                .request(
+                    reqwest::Method::POST,
+                    &format!("{DEHYDRATED}/PARKED/events"),
+                    Some(&bob.token),
+                    Some(&json!({})),
+                )
+                .await;
+            status == 200
+                && body["events"].as_array().is_some_and(|events| {
+                    events
+                        .iter()
+                        .any(|event| event["content"]["session"] == json!("kept"))
+                })
+        })
+        .await,
+        "alice's to-device message never reached bob's dehydrated device"
+    );
+    let queued = b.state.devices.pending_to_device_in(0, u64::MAX).unwrap();
+    assert!(
+        queued.iter().all(|message| message.device_id == "PARKED"),
+        "a message was queued for a device that does not exist"
+    );
+}
+
 #[tokio::test]
 async fn a_device_change_is_announced_to_the_server_sharing_a_room() {
     let a = Instance::start().await;
