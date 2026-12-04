@@ -48,19 +48,14 @@ pub fn routes() -> Router<AppState> {
                 &format!("{prefix}/federation/destinations/{{destination}}/reset_connection"),
                 post(reset_connection),
             )
-            // Spindle's own; Synapse has no server-wide deny list.
+            // Spindle's own (Synapse has no server-wide deny list), but
+            // served under both prefixes like the rest of the admin API.
             .route(
                 &format!("{prefix}/federation/deny"),
                 get(get_deny).put(put_deny),
             )
     };
-    // Spindle's own: Synapse has no server-wide deny list to copy.
-    let own = Router::new().route(
-        "/_spindle/admin/v1/federation/deny",
-        get(get_deny).put(put_deny),
-    );
-    own.merge(group("/_synapse/admin/v1"))
-        .merge(group("/_spindle/admin/v1"))
+    group("/_synapse/admin/v1").merge(group("/_spindle/admin/v1"))
 }
 
 /// Every remote server this server shares a room with, and the rooms.
