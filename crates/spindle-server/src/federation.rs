@@ -768,7 +768,7 @@ impl Federation {
                     *self
                         .added_deny
                         .get_mut()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = list
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
                 }
                 Err(error) => tracing::error!(%error, "stored federation deny list is unreadable"),
             },
