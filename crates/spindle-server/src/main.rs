@@ -990,7 +990,7 @@ fn import_synapse_rehearsal(
 }
 
 /// Open the configured store, logging why when it will not open.
-fn open_store(config: &Config) -> Option<Arc<FjallStore>> {
+fn open_serve_store(config: &Config) -> Option<Arc<FjallStore>> {
     match FjallStore::open(&config.storage.path) {
         Ok(store) => Some(Arc::new(store)),
         Err(error) => {
@@ -1034,7 +1034,7 @@ async fn serve() -> ExitCode {
     // Storage opens before the listener. A server that binds first and then
     // discovers it cannot read its own database has already accepted
     // connections it cannot answer.
-    let Some(store) = open_store(&config) else {
+    let Some(store) = open_serve_store(&config) else {
         return ExitCode::FAILURE;
     };
     let periodic_sync = apply_durability(&store, &config.storage);
