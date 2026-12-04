@@ -123,7 +123,7 @@ every state root. Run it after a crash, a restore or a disk fault. It names
 each room that fails and exits non-zero. A read error is reported as an
 error, not as a missing node. The server must be stopped.
 
-## Measuring the store
+## Store size
 
 ```
 spindle stats <config>
