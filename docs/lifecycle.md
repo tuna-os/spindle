@@ -143,6 +143,7 @@ spindle prune-snapshots <config> [--keep N] [--dry-run]
 Before an upgrade, an operator copies the store to `<store>.pre-<version>`.
 Nothing else removes these copies, and each one is as large as the store.
 This command keeps the newest N copies (1 by default) and removes the rest.
+
 It reads only the directories beside the store path whose names start with
 the store name and `.pre-`. It does not follow symlinks. Order is by
 modification time. Use `--dry-run` to list what it would remove.
