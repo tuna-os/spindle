@@ -158,7 +158,7 @@ jobs:
       # The SBOM is read from the tree, so it names every crate Cargo.lock
       # pinned for this build, not just what a scanner can see in a binary.
       - name: Write the SBOM
-        uses: anchore/sbom-action@v0.24.3
+        uses: anchore/sbom-action@v0.24.4
         with:
           path: .
           format: spdx-json

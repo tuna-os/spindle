@@ -72,6 +72,16 @@ fn none() -> MatrixError {
     MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", "no dehydrated device")
 }
 
+/// Whether `device_id` is the device `user_id` has parked here. It has
+/// keys and a queue and no account device row, so a check of that row
+/// alone takes it for a device that does not exist.
+pub(crate) fn is_parked(state: &AppState, user_id: &str, device_id: &str) -> bool {
+    read_record(state, user_id)
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.device_id == device_id)
+}
+
 /// Forget a dehydrated device entirely: its keys, its queued messages, and
 /// the record. The device list moves so that peers stop encrypting to it.
 fn discard(state: &AppState, user_id: &str, device_id: &str) -> Result<(), MatrixError> {

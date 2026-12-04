@@ -12,6 +12,13 @@ to the two mistakes that would make those checks meaningless -- joining
 handlers through a name they only happen to share, and counting a limit
 that is named in a comment or in the file that defines it.
 
+The `state` table is held the same way: a store with no row, a row that
+outlived its store, a cap, a sweep or a test that does not exist, and a
+bounded row that names no test without saying so. The reader of the
+stores is held to what it must find (a locked collection, a static, a
+collection inside a locked struct) and to what it must leave alone (a
+field with no lock, a comment, a test module).
+
 Usage: python3 scripts/limits-ledger-test.py
 """
 
@@ -255,8 +262,257 @@ def test_use_trees() -> None:
     assert ledger.file_uses("use a::b;\nmod tests {\n    use super::*;\n}\nuse c::{d, e};\n") == ["a::b", "c::{d, e}"]
 
 
+# The state half: an enum of keyspaces, and a crate with one collection of
+# each kind the reader must find and one of each kind it must leave alone.
+KEYSPACES = """
+/// Every keyspace. `Gone = 0x7f` in a comment is no variant.
+#[repr(u8)]
+pub enum Keyspace {
+    /// `(room_id, li)` -> log entry.
+    Log = 0x01,
+    /// A stored filter.
+    Filter = 0x12,
+}
+
+pub fn filter(user: &str) -> Vec<u8> {
+    vec![Keyspace::Filter as u8]
+}
+"""
+STORES = """
+pub struct Federation {
+    /// `seen: Mutex<HashMap<String, u8>>` in a comment is no field.
+    negative: std::sync::Mutex<HashMap<String, Instant>>,
+    slots: tokio::sync::Semaphore,
+    names: Vec<String>,
+    table: Mutex<Table>,
+    #[allow(dead_code)]
+    pub(crate) codes: Arc<RwLock<BTreeMap<(String, u64), Value>>>,
+}
+
+struct Table {
+    connections: HashMap<String, u64>,
+    swept: Instant,
+}
+
+static CACHE: Mutex<Option<HashMap<String, Arc<Value>>>> = Mutex::new(None);
+const MAX_ORIGINS: usize = 8;
+
+fn sweep_expired(table: &mut Table) {
+    table.connections.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    struct Fake {
+        seen: Mutex<Vec<String>>,
+    }
+    const ONLY_IN_TESTS: usize = 1;
+
+    #[test]
+    fn the_negative_cache_is_bounded() {}
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)]
+    async fn an_expired_connection_goes() {}
+
+    fn a_helper_is_no_test() {}
+}
+"""
+# A struct named `Table` that nothing locks in its own file, and that the
+# lock in stores.rs does not mean.
+ELSEWHERE = """
+struct Table {
+    rows: Vec<String>,
+}
+struct Holder {
+    state: Mutex<State>,
+}
+"""
+STATE_CONFIG = """
+pub struct Config {
+    pub limits: LimitsConfig,
+    pub email: Option<EmailConfig>,
+    pub name: String,
+}
+pub struct LimitsConfig {
+    /// Filters one user may hold.
+    #[serde(default = "default_filters")]
+    pub filters_per_user: usize,
+}
+pub struct EmailConfig {
+    pub tokens_per_hour: u32,
+}
+"""
+STATE_SOURCES = {
+    SOURCE / "stores.rs": STORES,
+    SOURCE / "elsewhere.rs": ELSEWHERE,
+    SOURCE / "config.rs": STATE_CONFIG,
+    SOURCE / "stores_tests.rs": "struct Rig { asked: Mutex<Vec<String>> }\n",
+}
+STATE_TESTS = {
+    ledger.CRATES / "spindle-server" / "tests" / "filters.rs": "#[tokio::test]\nasync fn the_filter_cap_refuses() {}\n"
+}
+STORES_FOUND = {
+    "Keyspace::Log",
+    "Keyspace::Filter",
+    "stores.rs Federation.negative",
+    "stores.rs Federation.codes",
+    "stores.rs Table.connections",
+    "stores.rs CACHE",
+}
+GOOD_STATE = {
+    "state-reasons": {
+        "history": {"text": "It holds the events of a room."},
+        "follows": {"text": "It has one entry for each row of another store."},
+    },
+    "state": {
+        "Keyspace::Log": {"none": "history"},
+        "Keyspace::Filter": {
+            "caps": ["[limits] filters_per_user"],
+            "test": "the_filter_cap_refuses",
+        },
+        "stores.rs Federation.negative": {
+            "caps": ["MAX_ORIGINS"],
+            "test": "the_negative_cache_is_bounded",
+        },
+        "stores.rs Federation.codes": {"none": "follows"},
+        "stores.rs Table.connections": {
+            "sweep": "sweep_expired",
+            "test": "an_expired_connection_goes",
+        },
+        "stores.rs CACHE": {"caps": ["MAX_ORIGINS"], "untested": True},
+    },
+}
+
+
+def state_problems(change) -> list[str]:
+    book = copy.deepcopy(GOOD_STATE)
+    change(book)
+    return ledger.state_problems(book, STORES_FOUND, ledger.Defined(STATE_SOURCES, STATE_TESTS))
+
+
+def test_the_stores_are_read_from_the_source() -> None:
+    assert ledger.keyspaces(KEYSPACES) == ["Keyspace::Log", "Keyspace::Filter"]
+    # A lock around a collection, a static, and the collection of a struct
+    # that a field keeps in a lock. Not: a field with no lock, a field with
+    # no collection, a comment, a test module, a `*tests.rs` file, or the
+    # struct of the same name in a file that does not lock it.
+    assert ledger.collections(STATE_SOURCES) == {store for store in STORES_FOUND if not store.startswith("Keyspace::")}
+    # With no struct of that name in the locking file, each one in the
+    # crate is meant: the reader cannot tell them apart, so it asks for both.
+    apart = {
+        SOURCE / "a.rs": "struct A { table: RwLock<Table> }\n",
+        SOURCE / "b.rs": "struct Table { rows: Vec<u8> }\n",
+    }
+    assert ledger.collections(apart) == {"b.rs Table.rows"}
+
+
+def test_the_names_a_state_row_may_give_are_read_from_the_source() -> None:
+    defined = ledger.Defined(STATE_SOURCES, STATE_TESTS)
+    assert defined.constants == {"MAX_ORIGINS"}, defined.constants
+    assert defined.settings == {
+        "[limits] filters_per_user",
+        "[email] tokens_per_hour",
+    }, defined.settings
+    assert defined.functions == {"sweep_expired"}, defined.functions
+    assert defined.tests == {
+        "the_negative_cache_is_bounded",
+        "an_expired_connection_goes",
+        "the_filter_cap_refuses",
+    }, defined.tests
+
+
+def test_a_state_table_that_matches_the_code_passes() -> None:
+    assert state_problems(lambda book: None) == []
+
+
+def test_a_store_with_no_row_and_a_row_with_no_store_fail() -> None:
+    found = state_problems(lambda book: book["state"].pop("Keyspace::Filter"))
+    assert found == ["the source has the store `Keyspace::Filter` and the ledger has no `state` row for it"], found
+    found = state_problems(lambda book: book["state"].pop("stores.rs Table.connections"))
+    assert found == [
+        "the source has the store `stores.rs Table.connections` and the ledger has no `state` row for it"
+    ], found
+    found = state_problems(lambda book: book["state"].update({"Keyspace::Gone": {"none": "history"}}))
+    assert found == ["the ledger has a `state` row for `Keyspace::Gone`, which the source does not have"], found
+
+
+def test_a_cap_a_sweep_or_a_test_that_does_not_exist_fails() -> None:
+    row = "stores.rs Federation.negative"
+    found = state_problems(lambda book: book["state"][row].update({"caps": ["MAX_ORIGINS", "MAX_NOTHING"]}))
+    assert found == [f"`{row}` names the cap MAX_NOTHING, which is no constant of the crates and no setting"], found
+    # A constant that only a test module defines bounds nothing.
+    found = state_problems(lambda book: book["state"][row].update({"caps": ["ONLY_IN_TESTS"]}))
+    assert len(found) == 1 and "names the cap ONLY_IN_TESTS" in found[0], found
+    found = state_problems(lambda book: book["state"]["Keyspace::Filter"].update({"caps": ["[limits] filters"]}))
+    assert len(found) == 1 and "names the cap [limits] filters," in found[0], found
+    row = "stores.rs Table.connections"
+    found = state_problems(lambda book: book["state"][row].update({"sweep": "sweep_nothing"}))
+    assert found == [f"`{row}` names the sweep sweep_nothing, which is no function of the crates"], found
+    # A function that is not under a test attribute proves nothing.
+    found = state_problems(lambda book: book["state"][row].update({"test": "a_helper_is_no_test"}))
+    assert found == [f"`{row}` names the test a_helper_is_no_test, which is no test of the crates"], found
+
+
+def test_a_bounded_row_names_its_test_or_says_it_has_none() -> None:
+    row = "stores.rs Federation.negative"
+    wanted = [f"`{row}` must name the `test` that proves its bound, or say `untested = true`"]
+    found = state_problems(lambda book: book["state"][row].pop("test"))
+    assert found == wanted, found
+    found = state_problems(lambda book: book["state"][row].update({"untested": True}))
+    assert found == wanted, found
+    found = state_problems(lambda book: book["state"]["stores.rs CACHE"].update({"untested": False}))
+    assert found == ["`stores.rs CACHE` must name the `test` that proves its bound, or say `untested = true`"], found
+
+
+def test_a_state_row_says_one_thing() -> None:
+    row = "Keyspace::Filter"
+    one = [f"`{row}` must have `caps`, `sweep` or `none`, and only one of them"]
+    found = state_problems(lambda book: book["state"][row].update({"sweep": "sweep_expired"}))
+    assert found == one, found
+    found = state_problems(lambda book: book["state"].update({row: {"test": "the_filter_cap_refuses"}}))
+    assert found == one, found
+    found = state_problems(lambda book: book["state"][row].update({"cap": "MAX_ORIGINS"}))
+    assert found == one, found
+    found = state_problems(lambda book: book["state"][row].update({"caps": []}))
+    assert found == [f"`{row}` has an empty list of caps; write `none` and a reason"], found
+    found = state_problems(lambda book: book["state"]["Keyspace::Log"].update({"test": "the_filter_cap_refuses"}))
+    assert found == ["`Keyspace::Log` says `none`, so it can name no test"], found
+
+
+def test_a_state_reason_is_defined_cited_and_has_text() -> None:
+    found = state_problems(lambda book: book["state"].update({"Keyspace::Log": {"none": "because"}}))
+    assert found[0] == "`Keyspace::Log` gives the reason 'because', which `[state-reasons]` does not define", found
+    assert found[1:] == ["no `state` row gives the reason 'history'; remove it"], found
+    found = state_problems(lambda book: book["state-reasons"]["follows"].update({"text": ""}))
+    assert found == ["the state reason 'follows' has no `text`"], found
+
+
 def test_the_repository_passes() -> None:
     assert ledger.check() == 0
+
+
+def test_the_repository_state_table_is_held_to_the_real_source() -> None:
+    with ledger.LEDGER.open("rb") as handle:
+        real = tomllib.load(handle)
+    stores = ledger.stores_in_source()
+    defined = ledger.Defined.read()
+
+    def with_change(change) -> list[str]:
+        book = copy.deepcopy(real)
+        change(book)
+        return ledger.state_problems(book, stores, defined)
+
+    negative = "federation.rs Federation.negative"
+    assert real["state"][negative]["caps"] == ["MAX_KEY_FETCH_ORIGINS"], real["state"][negative]
+    found = with_change(lambda book: book["state"].pop(negative))
+    assert found == [f"the source has the store `{negative}` and the ledger has no `state` row for it"], found
+    found = with_change(lambda book: book["state"].pop("Keyspace::ToDevice"))
+    assert found == ["the source has the store `Keyspace::ToDevice` and the ledger has no `state` row for it"], found
+    found = with_change(lambda book: book["state"][negative].update({"caps": ["MAX_KEY_FETCH_ORIGIN"]}))
+    assert len(found) == 1 and "names the cap MAX_KEY_FETCH_ORIGIN," in found[0], found
+    found = with_change(lambda book: book["state"][negative].update({"test": "no_such_test"}))
+    assert len(found) == 1 and "names the test no_such_test" in found[0], found
 
 
 def test_the_repository_ledger_is_held_to_the_real_router() -> None:

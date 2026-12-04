@@ -933,6 +933,12 @@ async fn send_to_device(
             } else {
                 vec![target_device.clone()]
             };
+            // A device that does not exist has no reader, so its rows
+            // would never be deleted. Dropped, as the same message from
+            // another server is.
+            let devices = devices.into_iter().filter(|device_id| {
+                crate::e2ee_federation::device_takes_mail(&state, target_user, device_id)
+            });
             for device_id in devices {
                 batch_write.get_or_insert_with(|| state.rooms.reserve_stream_id());
                 let stream_write = state.rooms.reserve_stream_id();
