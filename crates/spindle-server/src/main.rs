@@ -989,6 +989,20 @@ fn import_synapse_rehearsal(
     ExitCode::SUCCESS
 }
 
+/// Open the configured store, logging why when it will not open.
+fn open_serve_store(config: &Config) -> Option<Arc<FjallStore>> {
+    match FjallStore::open(&config.storage.path) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            tracing::error!(
+                "cannot open storage at {}: {error}",
+                config.storage.path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Run the server itself, which is what every argument form above declines
 /// to do.
 async fn serve() -> ExitCode {
@@ -1020,18 +1034,12 @@ async fn serve() -> ExitCode {
     // Storage opens before the listener. A server that binds first and then
     // discovers it cannot read its own database has already accepted
     // connections it cannot answer.
-    let store = match FjallStore::open(&config.storage.path) {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            tracing::error!(
-                "cannot open storage at {}: {error}",
-                config.storage.path.display()
-            );
-            return ExitCode::FAILURE;
-        }
+    let Some(store) = open_serve_store(&config) else {
+        return ExitCode::FAILURE;
     };
     let periodic_sync = apply_durability(&store, &config.storage);
 
+    let exit_on_write_refused_secs = config.storage.exit_on_write_refused_secs;
     let bind = config.server.bind.clone();
     let name = config.server.name.clone();
     let metrics_bind = config.metrics.bind.clone();
@@ -1097,12 +1105,14 @@ async fn serve() -> ExitCode {
     // same and joined below, so that when the store closes no task still
     // holds a copy of the router.
     let federation_handle = federation.as_ref().map(|listener| listener.handle.clone());
-    let stop = async move {
-        stop.await;
-        if let Some(handle) = federation_handle {
-            handle.graceful_shutdown(Some(Duration::from_secs(30)));
-        }
-    };
+    let wedged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stop_on_signal_or_wedge(
+        stop,
+        Arc::clone(&store),
+        exit_on_write_refused_secs,
+        Arc::clone(&wedged),
+        federation_handle,
+    );
     let served = axum::serve(listener, service)
         .with_graceful_shutdown(stop)
         .await;
@@ -1117,6 +1127,9 @@ async fn serve() -> ExitCode {
     drop(periodic_sync);
     close_store(store).await;
     flush_traces(tracer_provider);
+    if wedged.load(std::sync::atomic::Ordering::Acquire) {
+        return ExitCode::FAILURE;
+    }
     match served {
         Ok(()) => {
             tracing::info!("shut down cleanly");
@@ -1125,6 +1138,37 @@ async fn serve() -> ExitCode {
         Err(error) => {
             tracing::error!("server stopped: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// The graceful-shutdown future: resolves on a signal, or when the store has
+/// refused writes for good (#892), since only a restart reopens it. The wedge
+/// case sets `wedged` so the process exits non-zero and is restarted.
+fn stop_on_signal_or_wedge(
+    stop: impl Future<Output = ()>,
+    store: Arc<FjallStore>,
+    exit_on_write_refused_secs: u64,
+    wedged: Arc<std::sync::atomic::AtomicBool>,
+    federation_handle: Option<axum_server::Handle<std::net::SocketAddr>>,
+) -> impl Future<Output = ()> {
+    let write_refused = spindle_server::write_watchdog::write_refused_for(
+        store,
+        Duration::from_secs(exit_on_write_refused_secs),
+        Duration::from_secs(1),
+    );
+    async move {
+        tokio::select! {
+            () = stop => {}
+            () = write_refused => {
+                tracing::error!(
+                    "the store has refused writes for {exit_on_write_refused_secs}s and only a restart reopens it; exiting"
+                );
+                wedged.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if let Some(handle) = federation_handle {
+            handle.graceful_shutdown(Some(Duration::from_secs(30)));
         }
     }
 }
