@@ -131,8 +131,8 @@ spindle stats <config>
 
 This command prints the rows and bytes of each keyspace, largest first. Use
 it to see what fills the store: state nodes, the log, the media index or an
-outbox. The byte counts are keys and values before compression. The server
-must be stopped.
+outbox. The byte counts are keys and values before compression. Stop the
+server before you run it.
 
 ## Truncating a room's history
 
