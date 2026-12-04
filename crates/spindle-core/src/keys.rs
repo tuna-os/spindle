@@ -717,7 +717,7 @@ pub enum Keyspace {
 impl Keyspace {
     /// Every keyspace, in declaration order. `spindle stats` walks it to name
     /// the rows it counts; a test holds it to the enum above.
-    pub const ALL: [Self; 105] = [
+    pub const ALL: [Self; 104] = [
         Self::Log,
         Self::EventIndex,
         Self::StateNode,
