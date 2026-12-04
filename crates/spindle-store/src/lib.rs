@@ -26,6 +26,7 @@ pub mod backup;
 pub mod codec;
 pub mod gc;
 pub mod migrate;
+pub mod snapshots;
 pub mod stats;
 pub mod verify;
 

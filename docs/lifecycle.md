@@ -134,6 +134,24 @@ it to see what fills the store: state nodes, the log, the media index or an
 outbox. The byte counts are keys and values before compression. Stop the
 server before you run it.
 
+## Upgrade copies
+
+```
+spindle prune-snapshots <config> [--keep N] [--dry-run]
+```
+
+Before an upgrade, an operator copies the store to `<store>.pre-<version>`.
+Nothing else removes these copies, and each one is as large as the store.
+This command keeps the newest N copies (1 by default) and removes the rest.
+It reads only the directories beside the store path whose names start with
+the store name and `.pre-`. It does not follow symlinks. Order is by
+modification time. Use `--dry-run` to list what it would remove.
+
+The policy: run it after the new version has started cleanly, so the
+newest copy is the one you can roll back to. It does not open the store, so
+it works while the server runs. Scheduled gc and compaction are
+still open in #891.
+
 ## Truncating a room's history
 
 A truncation removes the log of a room below a position (#817). It removes
