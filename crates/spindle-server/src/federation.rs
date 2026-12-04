@@ -764,7 +764,12 @@ impl Federation {
         // and say so.
         match ReadView::get(self.store.as_ref(), &keys::federation_deny_list()) {
             Ok(Some(bytes)) => match serde_json::from_slice::<Vec<String>>(&bytes) {
-                Ok(list) => *self.added_deny.get_mut().unwrap_or_else(|e| e.into_inner()) = list,
+                Ok(list) => {
+                    *self
+                        .added_deny
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = list
+                }
                 Err(error) => tracing::error!(%error, "stored federation deny list is unreadable"),
             },
             Ok(None) => {}
@@ -778,7 +783,7 @@ impl Federation {
     pub fn added_deny(&self) -> Vec<String> {
         self.added_deny
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -788,10 +793,16 @@ impl Federation {
     ///
     /// # Errors
     /// The store refused the write.
+    ///
+    /// # Panics
+    /// Never in practice: a list of strings always serialises.
     pub fn set_added_deny(&self, list: Vec<String>) -> Result<(), spindle_store::StoreError> {
         let bytes = serde_json::to_vec(&list).expect("a list of strings serialises");
         Store::put(self.store.as_ref(), &keys::federation_deny_list(), &bytes)?;
-        *self.added_deny.write().unwrap_or_else(|e| e.into_inner()) = list;
+        *self
+            .added_deny
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
         Ok(())
     }
 
@@ -808,7 +819,10 @@ impl Federation {
         use crate::server_acl::matches_any;
         !matches_any(&self.deny, name)
             && !matches_any(
-                &self.added_deny.read().unwrap_or_else(|e| e.into_inner()),
+                &self
+                    .added_deny
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 name,
             )
             && (self.allow.is_empty() || matches_any(&self.allow, name))
