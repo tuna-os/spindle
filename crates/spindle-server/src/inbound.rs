@@ -362,6 +362,60 @@ async fn receive_pdus(
     results
 }
 
+/// The membership event this server asked a resident server to draft.
+///
+/// The resident writes the template and this server signs it. The signature
+/// is what makes the event one of this server's users' own, in the eyes of
+/// every other server. So the template must be the event that was asked
+/// for: a template of another type, for another sender or for another room
+/// would come back signed as an event the resident wrote in a local user's
+/// name.
+pub(crate) struct MembershipAsked<'a> {
+    room_id: &'a str,
+    user_id: &'a str,
+    membership: &'a str,
+}
+
+impl<'a> MembershipAsked<'a> {
+    /// `membership` is `join`, `knock` or `leave`.
+    pub(crate) fn new(room_id: &'a str, user_id: &'a str, membership: &'a str) -> Self {
+        Self {
+            room_id,
+            user_id,
+            membership,
+        }
+    }
+
+    /// Whether `template` is the event that was asked for.
+    ///
+    /// # Errors
+    ///
+    /// Names the first field that differs. The text goes to the log and to
+    /// the client that asked, so it names the field and not its value.
+    pub(crate) fn admits(&self, template: &Value) -> Result<(), String> {
+        let fields = [
+            ("type", &template["type"], "m.room.member"),
+            ("room_id", &template["room_id"], self.room_id),
+            ("sender", &template["sender"], self.user_id),
+            ("state_key", &template["state_key"], self.user_id),
+            (
+                "content.membership",
+                &template["content"]["membership"],
+                self.membership,
+            ),
+        ];
+        for (name, found, wanted) in fields {
+            if found.as_str() != Some(wanted) {
+                return Err(format!(
+                    "the template's `{name}` is not the {} that was asked for",
+                    self.membership
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Finish a membership template: stamp a timestamp if the resident server
 /// left it out, content-hash and sign it as ours, and name it by its
 /// reference hash — exactly what the resident's `send_join`/`send_leave`
@@ -372,11 +426,16 @@ async fn receive_pdus(
 /// when the room happens to be the default version, and the hash the
 /// resident checks is computed under the room's rules, so signing under
 /// ours would produce an event nobody could name.
+///
+/// `asked` is what this server asked the resident for. A template that is
+/// anything else is refused before the key touches it.
 pub(crate) fn sign_membership_template(
     state: &AppState,
     template: &Value,
     version: &ruma::RoomVersionId,
+    asked: &MembershipAsked<'_>,
 ) -> Result<(String, Value), String> {
+    asked.admits(template)?;
     let Ok(ruma::CanonicalJsonValue::Object(mut canonical)) =
         ruma::CanonicalJsonValue::try_from(template.clone())
     else {
