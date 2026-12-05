@@ -4,7 +4,9 @@
 use crate::AppState;
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
-use crate::inbound::{join_candidates, merge_returned_signatures, sign_membership_template};
+use crate::inbound::{
+    MembershipAsked, join_candidates, merge_returned_signatures, sign_membership_template,
+};
 use crate::ratelimit::{Budget, limit_write, limit_write_on};
 use crate::remote_space::{RemoteRoom, fetch_level, via_of};
 use crate::routes::{
@@ -662,6 +664,14 @@ async fn knock_remote(
             }
         };
 
+        let asked = MembershipAsked::new(room_id, user_id, "knock");
+        // Asked before the template is written to: only a template with
+        // an object for its content can take the fields below.
+        if let Err(error) = asked.admits(&template) {
+            last_refusal = format!("{server}: {error}");
+            continue;
+        }
+
         // The reason and the profile are the knocker's, so they go on after
         // the template. A resident server has no way to know either, and a
         // template that came back already carrying a reason would be the
@@ -673,7 +683,7 @@ async fn knock_remote(
             template["content"]["reason"] = json!(reason);
         }
 
-        let (knock_id, knock) = match sign_membership_template(state, &template, &version) {
+        let (knock_id, knock) = match sign_membership_template(state, &template, &version, &asked) {
             Ok(signed) => signed,
             Err(error) => {
                 last_refusal = format!("{server}: {error}");
@@ -1026,7 +1036,8 @@ async fn join_remote(
 
         // Finish the template: timestamp, content hash, our signature —
         // exactly what a resident server's send_join will verify.
-        let (join_id, join) = match sign_membership_template(state, &template, &version) {
+        let asked = MembershipAsked::new(room_id, user_id, "join");
+        let (join_id, join) = match sign_membership_template(state, &template, &version, &asked) {
             Ok(signed) => signed,
             Err(error) => {
                 last_refusal = format!("{server}: {error}");
@@ -1300,7 +1311,8 @@ async fn leave_remote(state: &AppState, user_id: &str, room_id: &str, origin: Op
                 continue;
             }
         };
-        let (event_id, leave) = match sign_membership_template(state, &template, &version) {
+        let asked = MembershipAsked::new(room_id, user_id, "leave");
+        let (event_id, leave) = match sign_membership_template(state, &template, &version, &asked) {
             Ok(signed) => signed,
             Err(error) => {
                 tracing::debug!("leave template via {server}: {error}");

@@ -848,6 +848,24 @@ async fn ask_peers(
     answers
 }
 
+/// The part of a peer's answer that it may give: the entries for the users
+/// it was asked about. Those are its own users ([`by_remote_server`] sorts
+/// them by server), and a server speaks for no other. Without this an
+/// answer that named a user of this server, or of a third one, replaced
+/// that user's keys in the client's response and in the stored copy.
+fn about_asked(
+    section: &Value,
+    asked: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    section
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(user_id, _)| asked.contains_key(user_id.as_str()))
+        .map(|(user_id, entry)| (user_id.clone(), entry.clone()))
+        .collect()
+}
+
 /// Ask each remote server for its users' device keys, merging the answers
 /// into the client's response. A server that does not answer by
 /// `deadline` is listed under `failures`, and its users' keys come from
@@ -868,21 +886,21 @@ pub(crate) async fn query_remote_keys(
         match answer {
             Ok(answer) => {
                 for section in ["device_keys", "master_keys", "self_signing_keys"] {
-                    if let Some(theirs) = answer[section].as_object() {
-                        let ours = response
-                            .entry(section)
-                            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                        if let Some(ours) = ours.as_object_mut() {
-                            ours.extend(theirs.clone());
-                        }
+                    let theirs = about_asked(&answer[section], &users);
+                    if theirs.is_empty() {
+                        continue;
+                    }
+                    let ours = response
+                        .entry(section)
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(ours) = ours.as_object_mut() {
+                        ours.extend(theirs);
                     }
                 }
                 // What the peer said is now this server's copy.
-                if let Some(device_keys) = answer["device_keys"].as_object() {
-                    for (user_id, devices) in device_keys {
-                        for (device_id, keys) in devices.as_object().into_iter().flatten() {
-                            let _ = state.devices.upload_device_keys(user_id, device_id, keys);
-                        }
+                for (user_id, devices) in about_asked(&answer["device_keys"], &users) {
+                    for (device_id, keys) in devices.as_object().into_iter().flatten() {
+                        let _ = state.devices.upload_device_keys(&user_id, device_id, keys);
                     }
                 }
             }
@@ -921,14 +939,15 @@ pub(crate) async fn claim_remote_keys(
     failures: &mut serde_json::Map<String, Value>,
 ) {
     let by_server = by_remote_server(state, requested);
-    for PeerAnswer { server, answer, .. } in
-        ask_peers(state, KeysRequest::Claim, by_server, deadline).await
+    for PeerAnswer {
+        server,
+        users,
+        answer,
+    } in ask_peers(state, KeysRequest::Claim, by_server, deadline).await
     {
         match answer {
             Ok(answer) => {
-                if let Some(theirs) = answer["one_time_keys"].as_object() {
-                    claimed.extend(theirs.clone());
-                }
+                claimed.extend(about_asked(&answer["one_time_keys"], &users));
             }
             Err(error) => {
                 tracing::debug!(error, server, "keys/claim: peer did not answer");
