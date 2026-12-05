@@ -798,6 +798,38 @@ fn sidecar_config_defaults_under_storage() {
     );
 }
 
+/// The generated sidecar config holds the SFU's API secret, so only the
+/// account that wrote it may read it — whatever the umask of the process,
+/// and also when an older build left the file readable by everyone.
+#[cfg(unix)]
+#[test]
+fn sidecar_config_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().unwrap();
+    let config = spindle_server::Config::parse(&format!(
+        "[server]\nname = \"example.org\"\n[storage]\npath = \"{}\"\n\
+         [rtc.livekit]\nurl = \"wss://127.0.0.1:7880\"\nkey = \"APIkey\"\nsecret = \"not-the-signing-key\"\n\
+         binary = \"/bin/true\"\n",
+        dir.path().display(),
+    ))
+    .unwrap();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    let path = spindle_server::livekit::SfuSupervisor::generate_config_for(&config).unwrap();
+    assert_eq!(mode(&path), 0o600, "a new file");
+
+    // What a build before this one left behind under the usual umask.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(&path, "stale").unwrap();
+    spindle_server::livekit::SfuSupervisor::generate_config_for(&config).unwrap();
+    assert_eq!(mode(&path), 0o600, "a file that was already there");
+    let rendered = std::fs::read_to_string(&path).unwrap();
+    assert!(rendered.contains("not-the-signing-key"), "{rendered}");
+    assert!(!rendered.contains("stale"), "{rendered}");
+}
+
 /// A secret read from `secret_file` is the one the generated sidecar
 /// config gives the SFU: the minter and the SFU hold the same key (#803).
 #[test]
