@@ -362,6 +362,39 @@ async fn the_whole_flow_ends_in_a_native_session() {
     assert_eq!(status, 401, "revoked means gone");
 }
 
+/// A native app registers its loopback redirect with no port, as the
+/// Matrix spec's redirect URI validation requires, and signs in on the port
+/// the kernel gave its listener (RFC 8252 §7.3). GNOME Online Accounts'
+/// Matrix provider (tuna-os/gnome-online-accounts) does exactly this.
+#[tokio::test]
+async fn a_loopback_client_signs_in_on_any_port() {
+    let server = Instance::start(true).await;
+    server.register_user("alice").await;
+
+    let client_id = server.register_client("http://127.0.0.1/callback").await;
+    let with_port = "http://127.0.0.1:41787/callback";
+    let verifier = "a-code-verifier-of-sufficient-length-for-rfc7636";
+    let code = server
+        .login_for_code(&client_id, with_port, STABLE_SCOPE, &pkce(verifier))
+        .await;
+    let (status, body) = server
+        .exchange(&client_id, with_port, &code, verifier)
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // The port is free; the path is not.
+    let wrong_path = format!(
+        "http://{}/oauth2/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state=s&code_challenge_method=S256&code_challenge={}",
+        server.name,
+        client_id,
+        urlencode("http://127.0.0.1:41787/elsewhere"),
+        urlencode(STABLE_SCOPE),
+        pkce(verifier),
+    );
+    let page = server.client.get(&wrong_path).send().await.unwrap();
+    assert_eq!(page.status().as_u16(), 400);
+}
+
 #[tokio::test]
 async fn the_legacy_scope_spelling_still_works() {
     let server = Instance::start(true).await;

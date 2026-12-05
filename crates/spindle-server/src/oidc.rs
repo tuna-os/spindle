@@ -391,6 +391,44 @@ fn redirect_scheme_allowed(uri: &str) -> bool {
     }
 }
 
+/// Whether an authorization request's `redirect_uri` is one the client
+/// registered.
+///
+/// Exact string equality, with one exception: a loopback `http` redirect
+/// matches whatever port the request names. A native app listens on a port
+/// the kernel picks at sign-in time, so RFC 8252 §7.3 says the server "MUST
+/// allow any port to be specified at the time of the request for loopback IP
+/// redirect URIs", and the Matrix spec (client-server API, "Redirect URI
+/// validation") has clients register them with no port at all
+/// (`http://127.0.0.1/callback`). Scheme, host, path and query must still
+/// match, so a loopback registration never admits another host.
+fn redirect_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Ok(registered), Ok(requested)) = (
+        reqwest::Url::parse(registered),
+        reqwest::Url::parse(requested),
+    ) else {
+        return false;
+    };
+    let loopback = |url: &reqwest::Url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+    };
+    loopback(&registered)
+        && loopback(&requested)
+        && registered.host_str() == requested.host_str()
+        && registered.path() == requested.path()
+        && registered.query() == requested.query()
+        && registered.fragment().is_none()
+        && requested.fragment().is_none()
+        && registered.username().is_empty()
+        && requested.username().is_empty()
+        && registered.password().is_none()
+        && requested.password().is_none()
+}
+
 /// Whether a redirect has a user name or a password before its host.
 ///
 /// `https://client.example@other.example/` goes to `other.example`. No
@@ -494,7 +532,7 @@ fn check_authorize(state: &AppState, params: &AuthorizeParams) -> Result<(), OAu
     if !client
         .redirect_uris
         .iter()
-        .any(|registered| registered == &params.redirect_uri)
+        .any(|registered| redirect_matches(registered, &params.redirect_uri))
     {
         return Err(oauth_error(
             StatusCode::BAD_REQUEST,
@@ -1160,6 +1198,57 @@ mod tests {
         assert!(codes.contains_key(&newest));
         assert!(codes.contains_key("bobs-code"), "bob lost a code");
         assert_eq!(codes.len(), MAX_CODES_PER_ACCOUNT + 1);
+    }
+
+    #[test]
+    fn a_loopback_redirect_matches_any_port_and_nothing_else() {
+        // RFC 8252 §7.3; the Matrix spec registers loopback with no port.
+        assert!(redirect_matches(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41787/callback"
+        ));
+        assert!(redirect_matches(
+            "http://127.0.0.1:1/callback",
+            "http://127.0.0.1:41787/callback"
+        ));
+        assert!(redirect_matches(
+            "http://[::1]/callback",
+            "http://[::1]:5000/callback"
+        ));
+        assert!(redirect_matches(
+            "http://localhost/cb",
+            "http://localhost:8080/cb"
+        ));
+        // Everything but the port still has to be the same.
+        assert!(!redirect_matches(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41787/other"
+        ));
+        assert!(!redirect_matches(
+            "http://127.0.0.1/callback",
+            "http://localhost:41787/callback"
+        ));
+        assert!(!redirect_matches(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41787/callback?x=1"
+        ));
+        assert!(!redirect_matches(
+            "http://127.0.0.1/callback",
+            "http://evil.example:41787/callback"
+        ));
+        assert!(!redirect_matches(
+            "http://127.0.0.1/callback",
+            "https://127.0.0.1:41787/callback"
+        ));
+        // Not loopback: exact match only, ports included.
+        assert!(redirect_matches(
+            "https://element.example/callback",
+            "https://element.example/callback"
+        ));
+        assert!(!redirect_matches(
+            "https://element.example/callback",
+            "https://element.example:8443/callback"
+        ));
     }
 
     #[test]
