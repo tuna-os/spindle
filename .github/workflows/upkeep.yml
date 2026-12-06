@@ -42,8 +42,11 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v7.0.1  # zizmor: ignore[artipacked] a later step writes the upkeep issue with gh
+      # From a file that names every package with its hashes: this job can
+      # write issues, so pip must refuse a download that is not the pinned
+      # release. The comment in the file says how to move a version.
       - name: Python dependencies
-        run: pip install --quiet pyyaml==6.0.3 jsonschema==4.26.0
+        run: pip install --quiet --require-hashes -r scripts/requirements-upkeep.txt
       - name: The pins, against upstream
         run: |
           mkdir -p tmp/upkeep
