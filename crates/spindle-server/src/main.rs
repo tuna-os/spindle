@@ -188,6 +188,13 @@ fn store_maintenance_command() -> Option<ExitCode> {
             };
             Some(stats(&config_path))
         }
+        // `spindle prune-snapshots <config> [--keep N] [--dry-run]` -- remove
+        // old `<store>.pre-*` upgrade copies (#891). It never opens the
+        // store, so it needs no lock.
+        "prune-snapshots" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            Some(prune_snapshots(&args))
+        }
         // `spindle reindex-search <config>` -- rebuild the `/search` word
         // index from the log (#830). Offline like `verify`.
         "reindex-search" => {
@@ -198,6 +205,76 @@ fn store_maintenance_command() -> Option<ExitCode> {
             Some(reindex_search(&config_path))
         }
         _ => None,
+    }
+}
+
+const PRUNE_USAGE: &str = "usage: spindle prune-snapshots <config> [--keep N] [--dry-run]";
+
+/// Remove all but the newest N pre-upgrade copies of the store.
+fn prune_snapshots(args: &[String]) -> ExitCode {
+    let mut config_path = None;
+    let mut keep = 1usize;
+    let mut dry_run = false;
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
+        match argument.as_str() {
+            "--dry-run" => dry_run = true,
+            "--keep" => {
+                if let Some(value) = iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                    keep = value;
+                } else {
+                    eprintln!("{PRUNE_USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other if !other.starts_with('-') && config_path.is_none() => {
+                config_path = Some(other.to_owned());
+            }
+            _ => {
+                eprintln!("{PRUNE_USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(config_path) = config_path else {
+        eprintln!("{PRUNE_USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let config = match Config::load(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("spindle: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match spindle_store::snapshots::prune(&config.storage.path, keep, dry_run) {
+        Ok(report) => {
+            for snapshot in &report.kept {
+                println!(
+                    "keep    {} ({} bytes)",
+                    snapshot.path.display(),
+                    snapshot.bytes
+                );
+            }
+            let verb = if dry_run { "would remove" } else { "removed" };
+            for snapshot in &report.removed {
+                println!(
+                    "{verb} {} ({} bytes)",
+                    snapshot.path.display(),
+                    snapshot.bytes
+                );
+            }
+            println!(
+                "prune-snapshots: {verb} {} copies, {} bytes",
+                report.removed.len(),
+                report.freed_bytes()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("prune-snapshots: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
