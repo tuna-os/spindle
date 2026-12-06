@@ -1280,3 +1280,246 @@ async fn a_third_server_receives_a_restricted_join_with_both_required_signatures
         assert!(signatures.contains_key(&resident.name) && signatures.contains_key(&joining.name));
     }
 }
+
+// ---- a resident that drafts what it likes -----------------------------------
+
+/// Gives the template for a handshake (`join`, `knock`, `leave`), the room
+/// and the user of the request.
+type Draft = fn(&str, &str, &str) -> Value;
+
+/// A server that answers `make_join`, `make_knock` and `make_leave` with a
+/// template of its own choosing, and keeps each event that comes back to it
+/// signed. It stands for any server a user can be led to: the one in a room
+/// ID, the one a `server_name` names, the one that sent an invite.
+struct Drafter {
+    name: String,
+    signed: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Drafter {
+    /// `draft` gives the template that each `make_*` request is answered with.
+    async fn start(draft: Draft) -> Drafter {
+        use axum::extract::{Path, State};
+        use axum::routing::{get, put};
+
+        type Signed = Arc<std::sync::Mutex<Vec<Value>>>;
+        fn make(kind: &str, room: &str, user: &str, draft: Draft) -> axum::Json<Value> {
+            axum::Json(json!({ "room_version": "11", "event": draft(kind, room, user) }))
+        }
+        fn keep(signed: &Signed, event: Value, answer: (u16, Value)) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            signed.lock().unwrap().push(event);
+            (
+                axum::http::StatusCode::from_u16(answer.0).unwrap(),
+                axum::Json(answer.1),
+            )
+                .into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let signed = Signed::default();
+        let app = axum::Router::new()
+            .route(
+                "/_matrix/federation/v1/make_join/{room}/{user}",
+                get(move |Path((room, user)): Path<(String, String)>| async move {
+                    make("join", &room, &user, draft)
+                }),
+            )
+            .route(
+                "/_matrix/federation/v1/make_knock/{room}/{user}",
+                get(move |Path((room, user)): Path<(String, String)>| async move {
+                    make("knock", &room, &user, draft)
+                }),
+            )
+            .route(
+                "/_matrix/federation/v1/make_leave/{room}/{user}",
+                get(move |Path((room, user)): Path<(String, String)>| async move {
+                    make("leave", &room, &user, draft)
+                }),
+            )
+            // The join is refused after it is kept, so nothing is seeded
+            // and the next case starts from the same place.
+            .route(
+                "/_matrix/federation/v2/send_join/{room}/{event}",
+                put(|State(signed): State<Signed>, axum::Json(event): axum::Json<Value>| async move {
+                    let refusal = json!({ "errcode": "M_FORBIDDEN", "error": "kept" });
+                    keep(&signed, event, (403, refusal))
+                }),
+            )
+            .route(
+                "/_matrix/federation/v1/send_knock/{room}/{event}",
+                put(|State(signed): State<Signed>, axum::Json(event): axum::Json<Value>| async move {
+                    keep(&signed, event, (200, json!({ "knock_room_state": [] })))
+                }),
+            )
+            .route(
+                "/_matrix/federation/v2/send_leave/{room}/{event}",
+                put(|State(signed): State<Signed>, axum::Json(event): axum::Json<Value>| async move {
+                    keep(&signed, event, (200, json!({})))
+                }),
+            )
+            .with_state(Arc::clone(&signed));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Drafter { name, signed }
+    }
+
+    /// The events this server was sent since the last call.
+    fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.signed.lock().unwrap())
+    }
+}
+
+/// The template an honest resident drafts.
+fn honest(kind: &str, room: &str, user: &str) -> Value {
+    json!({
+        "type": "m.room.member",
+        "room_id": room,
+        "sender": user,
+        "state_key": user,
+        "content": { "membership": kind },
+        "prev_events": [],
+        "auth_events": [],
+        "depth": 1,
+    })
+}
+
+/// The local user a hostile template names in place of the one who asked.
+fn someone_else(user: &str) -> String {
+    let server = user.split_once(':').unwrap().1;
+    format!("@admin:{server}")
+}
+
+/// Honest for a knock, so that there is a knock to withdraw. For a join or
+/// a leave: another user of the asking server gives a stranger power in a
+/// room that the request never named.
+fn another_event(kind: &str, room: &str, user: &str) -> Value {
+    if kind == "knock" {
+        return honest(kind, room, user);
+    }
+    json!({
+        "type": "m.room.power_levels",
+        "room_id": "!boardroom:elsewhere.example",
+        "sender": someone_else(user),
+        "state_key": "",
+        "content": { "users": { "@mallory:elsewhere.example": 100 } },
+        "prev_events": [],
+        "auth_events": [],
+        "depth": 1,
+    })
+}
+
+fn another_type(kind: &str, room: &str, user: &str) -> Value {
+    let mut template = honest(kind, room, user);
+    template["type"] = json!("m.room.message");
+    template
+}
+
+fn another_room(kind: &str, room: &str, user: &str) -> Value {
+    let mut template = honest(kind, room, user);
+    template["room_id"] = json!("!boardroom:elsewhere.example");
+    template
+}
+
+fn another_sender(kind: &str, room: &str, user: &str) -> Value {
+    let mut template = honest(kind, room, user);
+    template["sender"] = json!(someone_else(user));
+    template
+}
+
+fn another_target(kind: &str, room: &str, user: &str) -> Value {
+    let mut template = honest(kind, room, user);
+    template["state_key"] = json!(someone_else(user));
+    template
+}
+
+fn another_membership(kind: &str, room: &str, user: &str) -> Value {
+    let mut template = honest(kind, room, user);
+    template["content"]["membership"] = json!("ban");
+    template
+}
+
+fn not_an_event(_kind: &str, _room: &str, _user: &str) -> Value {
+    json!("m.room.member")
+}
+
+/// This server signs the template a resident drafts, and its signature is
+/// what makes the event a local user's own to every other server. So it
+/// signs the membership it asked for and nothing else: not another type,
+/// room, sender, target or membership. Each case is one field away from an
+/// honest template, and an honest one is still signed and sent.
+#[tokio::test]
+async fn a_resident_gets_a_signature_only_for_the_membership_it_was_asked_for() {
+    let local = Instance::start().await;
+    let alice = local.register("alice").await;
+    let alice_id = format!("@alice:{}", local.name);
+
+    // The control: an honest template comes back signed by this server.
+    let resident = Drafter::start(honest).await;
+    let room = format!("!room:{}", resident.name);
+    let (status, body) = local.join_via(&room, &alice, &resident.name).await;
+    assert_eq!(status, 403, "the resident's refusal is relayed: {body}");
+    let kept = resident.take();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["sender"], alice_id.as_str());
+    assert!(kept[0]["signatures"][&local.name].is_object(), "{kept:?}");
+
+    let hostile: [(&str, Draft); 7] = [
+        ("another event", another_event),
+        ("another type", another_type),
+        ("another room", another_room),
+        ("another sender", another_sender),
+        ("another target", another_target),
+        ("another membership", another_membership),
+        ("not an event", not_an_event),
+    ];
+    for (case, draft) in hostile {
+        let resident = Drafter::start(draft).await;
+        let room = format!("!room:{}", resident.name);
+
+        let (status, body) = local.join_via(&room, &alice, &resident.name).await;
+        let kept = resident.take();
+        assert!(kept.is_empty(), "{case}: a join was signed: {kept:?}");
+        assert_eq!(status, 502, "{case}: {body}");
+
+        let (status, body) = local
+            .request(
+                reqwest::Method::POST,
+                &format!(
+                    "/_matrix/client/v3/knock/{room}?server_name={}",
+                    resident.name
+                ),
+                Some(&alice),
+                Some(&json!({ "reason": "let me in" })),
+            )
+            .await;
+        if case == "another event" {
+            // The knock is the honest one, and withdrawing it is what asks
+            // this resident for a leave.
+            assert_eq!(status, 200, "{case}: {body}");
+            let kept = resident.take();
+            assert_eq!(kept.len(), 1, "{case}: {kept:?}");
+            assert_eq!(kept[0]["content"]["membership"], "knock");
+            let (status, body) = local
+                .request(
+                    reqwest::Method::POST,
+                    &format!("/_matrix/client/v3/rooms/{room}/leave"),
+                    Some(&alice),
+                    Some(&json!({})),
+                )
+                .await;
+            assert_eq!(
+                status, 200,
+                "the knock is withdrawn here all the same: {body}"
+            );
+            let kept = resident.take();
+            assert!(kept.is_empty(), "{case}: a leave was signed: {kept:?}");
+        } else {
+            assert_eq!(status, 502, "{case}: {body}");
+            let kept = resident.take();
+            assert!(kept.is_empty(), "{case}: a knock was signed: {kept:?}");
+        }
+    }
+}
