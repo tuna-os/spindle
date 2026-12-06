@@ -25,6 +25,7 @@
 pub mod backup;
 pub mod codec;
 pub mod gc;
+pub mod maintain;
 pub mod migrate;
 pub mod stats;
 pub mod verify;
@@ -884,6 +885,42 @@ impl FjallStore {
             (Durability::Group, Durability::Strict) => Durability::Strict,
             _ => requested,
         }
+    }
+
+    /// Bytes the store's files hold on disk: the segments of every
+    /// keyspace and the journals.
+    ///
+    /// The number an operator watches. It falls only when a compaction
+    /// rewrites the segments a delete left tombstones in, which is why
+    /// [`crate::maintain`] reads it before and after.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the engine cannot total its files.
+    pub fn disk_space(&self) -> Result<u64, StoreError> {
+        self.db.disk_space().map_err(StoreError::from)
+    }
+
+    /// Merge every segment into as few as the engine makes them,
+    /// dropping the tombstones deletes left behind, so the bytes they
+    /// held return to the filesystem in this call.
+    ///
+    /// fjall marks `major_compact` `#[doc(hidden)]`. Depending on it is
+    /// not the risk [`Self::open_unchecked`] refuses in
+    /// `Database::create_or_recover`: that one would change how the
+    /// server runs if a patch release altered it, silently, while a
+    /// compaction entry point that changed would fail this build before
+    /// it could change a store. It blocks until the merge is done. A
+    /// serving path may not wait for that, so this is for the offline
+    /// commands, and [`crate::maintain`] is the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the compaction fails.
+    pub fn compact(&self) -> Result<(), StoreError> {
+        self.injected(false)?;
+        self.latch(self.partition.major_compact().map_err(StoreError::from))?;
+        Ok(())
     }
 
     /// Journal a finished batch of `rows` operations without syncing it.

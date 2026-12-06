@@ -1,0 +1,66 @@
+# Install:
+#   install -m 0644 spindle-maintain.service spindle-maintain.timer \
+#     /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now spindle-maintain.timer
+# The companion unit to spindle.service: same user, same state
+# directory, same credential, so the run opens the store as the server
+# would. See docs/lifecycle.md, "Scheduled maintenance".
+#
+# The run is offline, so this unit stops the server for its length:
+# Conflicts puts spindle.service down when the run starts, and the
+# OnSuccess/OnFailure lines bring it back up when the run ends --
+# on a failure too, because a refused collection leaves the store
+# untouched and a stopped server is the worse outcome.
+[Unit]
+Description=Spindle store maintenance (collect unreachable state, compact)
+Documentation=https://github.com/tuna-os/spindle/blob/main/docs/lifecycle.md
+ConditionPathExists=/etc/spindle/spindle.toml
+Conflicts=spindle.service
+Before=spindle.service
+OnSuccess=spindle.service
+OnFailure=spindle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spindle maintain ${CREDENTIALS_DIRECTORY}/spindle.toml
+LoadCredential=spindle.toml:/etc/spindle/spindle.toml
+# A collection walks every record the store holds. On a large store
+# that is not a 90-second job, and a timeout here would kill the run
+# halfway through a compaction.
+TimeoutStartSec=infinity
+
+# The server unit's user and state directory, under the same names:
+# systemd gives a dynamic user of one name the same uid in every unit
+# that asks for it, and the state directory keeps that uid.
+User=spindle
+DynamicUser=yes
+StateDirectory=spindle
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/spindle
+
+# Hardening, the server unit's list: the run needs the disk and
+# nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077

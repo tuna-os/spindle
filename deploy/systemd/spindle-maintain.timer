@@ -1,0 +1,15 @@
+# The schedule for spindle-maintain.service. Weekly, early on Sunday,
+# with the start spread over half an hour so a fleet of servers does
+# not all stop at once. Persistent: a machine that was off at the
+# scheduled time runs the maintenance when it next boots, rather than
+# skipping a week. See docs/lifecycle.md, "Scheduled maintenance".
+[Unit]
+Description=Weekly Spindle store maintenance
+
+[Timer]
+OnCalendar=Sun 04:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
