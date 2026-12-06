@@ -219,13 +219,14 @@ fn prune_snapshots(args: &[String]) -> ExitCode {
     while let Some(argument) = iter.next() {
         match argument.as_str() {
             "--dry-run" => dry_run = true,
-            "--keep" => match iter.next().and_then(|value| value.parse::<usize>().ok()) {
-                Some(value) => keep = value,
-                None => {
+            "--keep" => {
+                if let Some(value) = iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                    keep = value;
+                } else {
                     eprintln!("{PRUNE_USAGE}");
                     return ExitCode::FAILURE;
                 }
-            },
+            }
             other if !other.starts_with('-') && config_path.is_none() => {
                 config_path = Some(other.to_owned());
             }
