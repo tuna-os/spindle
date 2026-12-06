@@ -131,6 +131,7 @@ def main():
         repeated = rollback.command(candidate, 'migrate')
         assert b'already at this binary' in repeated.stdout
         rollback.command(candidate, 'verify-media')
+        rollback.command(candidate, 'verify')
         verify(rollback, candidate)
         rollback.command(old, 'backup', root / 'must-refuse.backup', succeeds=False)
         upgraded = root / 'after.backup'
@@ -138,6 +139,7 @@ def main():
         restored.command(candidate, 'restore', upgraded)
         shutil.copytree(rollback.data / 'media', restored.data / 'media', dirs_exist_ok=True)
         restored.command(candidate, 'verify-media')
+        restored.command(candidate, 'verify')
         verify(restored, candidate)
         # Drain a real mailbox, restart with push disabled, then resume from
         # the acknowledged token. Consumed rows must not reset the counter.
@@ -166,7 +168,7 @@ def main():
               'migration': 'content_digest 2 -> 3', 'result': 'passed',
               'checks': ['old backup/restore', 'dry-run preserves old readability',
                          'real migration and idempotence', 'old binary refuses new schema',
-                         'new backup/restore', 'media and state survive', 'drained mailbox restart', 'old backup rollback'],
+                         'new backup/restore', 'whole-store verify after migrate and restore', 'media and state survive', 'drained mailbox restart', 'old backup rollback'],
               'media_sha256': hashlib.sha256(payload).hexdigest()}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + '\n')
