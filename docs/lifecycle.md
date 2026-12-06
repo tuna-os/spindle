@@ -123,6 +123,17 @@ every state root. Run it after a crash, a restore or a disk fault. It names
 each room that fails and exits non-zero. A read error is reported as an
 error, not as a missing node. The server must be stopped.
 
+## Store size
+
+```
+spindle stats <config>
+```
+
+This command prints the rows and bytes of each keyspace, largest first. Use
+it to see what fills the store: state nodes, the log, the media index or an
+outbox. The byte counts are keys and values before compression. Stop the
+server before you run it.
+
 ## Truncating a room's history
 
 A truncation removes the log of a room below a position (#817). It removes
@@ -339,8 +350,11 @@ What the probes say:
 
 - `/ready` answers 503 from the first refused write. A load balancer then
   sends no clients to a server that cannot write.
-- `/health` stays at 200. The process is good and the disk is not. A restart
-  onto the same full disk only adds a crash loop.
+- `/health` stays at 200. The process is good and the disk is not.
+- After `[storage] exit_on_write_refused_secs` (60 by default; 0 turns it off)
+  of refused writes, the server drains and exits non-zero. More space does
+  not help the process that is up, so the exit lets a restart policy reopen the
+  store. A restart onto a disk that is still full fails at open and backs off.
 - Reads continue. `/sync` and `/messages` serve the history up to the last
   acknowledged event.
 
