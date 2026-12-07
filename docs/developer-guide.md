@@ -38,8 +38,8 @@ A normal client or federation request follows this shape:
 1. `crates/spindle-server/src/main.rs` loads configuration, opens the
    `spindle-store` backend and builds the application state.
 2. `crates/spindle-server/src/routes.rs` mounts the Axum route table. The
-   `MOUNTED` table is also used by the surface checks; it must not drift from
-   the router.
+   surface checks also use the `MOUNTED` table. The coverage gate compares
+   the table with the router, so the two cannot drift apart.
 3. A handler in `crates/spindle-server/src/` authenticates the caller, applies
    the route's access checks and delegates room/event work to the server
    services.
@@ -63,7 +63,8 @@ protocol edge.
 Start in `crates/spindle-server/src/routes.rs` and the handler module that owns
 the API family. Then check all of these boundaries:
 
-- `routes.rs`: mount the route and keep `MOUNTED` accurate.
+- `routes.rs`: mount the route and add it to `MOUNTED`. The coverage gate
+  fails if the router serves a path that the table does not name.
 - `auth.rs`: use `Authenticated` or another explicit extractor when the route
   needs an identity. A handler that should authenticate must not parse a bearer
   token in an ad hoc way.
