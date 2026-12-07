@@ -249,6 +249,7 @@ async fn outbound_requests_to_a_denied_destination_open_no_socket() {
         .unwrap()
         .with_peers(&peers)
         .with_server_lists(&[], deny)
+        .unwrap()
     };
 
     let _ = federation(&[]).peer_keys("peer.example").await;
@@ -294,6 +295,7 @@ async fn the_admin_deny_list_applies_at_once_and_survives_a_restart() {
         )
         .unwrap()
         .with_server_lists(&[], &["file.example".to_owned()])
+        .unwrap()
     };
 
     let running = federation();
@@ -313,4 +315,33 @@ async fn the_admin_deny_list_applies_at_once_and_survives_a_restart() {
     running.set_added_deny(Vec::new()).unwrap();
     assert!(running.server_permitted("bad.example"));
     assert!(federation().server_permitted("bad.example"));
+}
+
+#[tokio::test]
+async fn an_unreadable_stored_deny_list_stops_the_build() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    // A row that is not the JSON list `set_added_deny` writes: a torn or
+    // foreign write. Building with it must fail; starting anyway would
+    // run with the admin deny list silently empty.
+    spindle_store::Store::put(
+        store.as_ref(),
+        &spindle_core::keys::federation_deny_list(),
+        b"not a json list",
+    )
+    .unwrap();
+    let key = Arc::new(spindle_server::signing::ServerKey::load_or_create(store.as_ref()).unwrap());
+    let built = spindle_server::federation::Federation::new(
+        Arc::clone(&store),
+        "example.org",
+        Arc::clone(&key),
+        false,
+        &[],
+    )
+    .unwrap()
+    .with_server_lists(&[], &[]);
+    assert!(
+        built.is_err(),
+        "an unreadable deny list must not open the gate"
+    );
 }

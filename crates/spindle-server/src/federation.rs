@@ -755,13 +755,23 @@ impl Federation {
     }
 
     /// Restrict federation to `allow` (when not empty) and never `deny`
-    /// (`[federation] allow`, `deny`).
-    #[must_use]
-    pub fn with_server_lists(mut self, allow: &[String], deny: &[String]) -> Self {
+    /// (`[federation] allow`, `deny`), and load the deny list the admin
+    /// API saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FederationError::Storage`] if the stored admin deny list
+    /// cannot be read or parsed. The stored list is part of the gate, so
+    /// a row that cannot be read leaves the gate's state unknown; the
+    /// build refuses rather than start with the admin list silently
+    /// empty and permit what the operator denied.
+    pub fn with_server_lists(
+        mut self,
+        allow: &[String],
+        deny: &[String],
+    ) -> Result<Self, FederationError> {
         self.allow = allow.to_vec();
         self.deny = deny.to_vec();
-        // An unreadable row must not open the gate: keep the file's lists
-        // and say so.
         match ReadView::get(self.store.as_ref(), &keys::federation_deny_list()) {
             Ok(Some(bytes)) => match serde_json::from_slice::<Vec<String>>(&bytes) {
                 Ok(list) => {
@@ -770,12 +780,20 @@ impl Federation {
                         .get_mut()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
                 }
-                Err(error) => tracing::error!(%error, "stored federation deny list is unreadable"),
+                Err(error) => {
+                    return Err(FederationError::Storage(format!(
+                        "stored federation deny list is unreadable: {error}"
+                    )));
+                }
             },
             Ok(None) => {}
-            Err(error) => tracing::error!(%error, "could not read the stored federation deny list"),
+            Err(error) => {
+                return Err(FederationError::Storage(format!(
+                    "could not read the stored federation deny list: {error}"
+                )));
+            }
         }
-        self
+        Ok(self)
     }
 
     /// The deny list set through the admin API.
