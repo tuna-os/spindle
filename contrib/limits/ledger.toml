@@ -708,7 +708,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.unread_index" = { none = "follows" }
 "rooms/partial.rs PartialRooms.resynced" = { none = "one-per" }
 "rooms/partial.rs PartialRooms.rooms" = { none = "in-flight" }
-"shared_secret_registration.rs RegistrationNonces.live" = { sweep = "issue", untested = true }
+"shared_secret_registration.rs RegistrationNonces.live" = { caps = ["MAX_NONCES"], test = "outstanding_nonces_are_capped" }
 "sliding.rs Connections.stored" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
 "sliding.rs Table.connections" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_holds_a_bounded_number_of_connections" }
 "sliding.rs Table.dirty" = { none = "follows" }
@@ -718,7 +718,7 @@ text = "A request with no account adds to it."
 "state_res.rs AuthGraph.nodes" = { none = "follows" }
 "state_res.rs CacheEntries.map" = { caps = ["RESOLUTION_CACHE_CAPACITY"], test = "a_resolution_in_use_survives_a_full_cache" }
 "stream.rs Inner.ahead" = { none = "in-flight" }
-"threepid.rs Sessions.by_sid" = { sweep = "request_token", untested = true }
+"threepid.rs Sessions.by_sid" = { caps = ["MAX_SESSIONS"], untested = true }
 "txn_replay.rs LAST" = { caps = ["TRACKED_ORIGINS"], untested = true }
 "typing.rs Typing.active" = { none = "one-per" }
 "upstream.rs Provider.keys" = { none = "fixed" }
