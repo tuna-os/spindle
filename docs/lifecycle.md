@@ -123,6 +123,36 @@ every state root. Run it after a crash, a restore or a disk fault. It names
 each room that fails and exits non-zero. A read error is reported as an
 error, not as a missing node. The server must be stopped.
 
+## Store size
+
+```
+spindle stats <config>
+```
+
+This command prints the rows and bytes of each keyspace, largest first. Use
+it to see what fills the store: state nodes, the log, the media index or an
+outbox. The byte counts are keys and values before compression. Stop the
+server before you run it.
+
+## Upgrade copies
+
+```
+spindle prune-snapshots <config> [--keep N] [--dry-run]
+```
+
+Before an upgrade, an operator copies the store to `<store>.pre-<version>`.
+Nothing else removes these copies, and each one is as large as the store.
+This command keeps the newest N copies (1 by default) and removes the rest.
+
+It reads only the directories beside the store path whose names start with
+the store name and `.pre-`. It does not follow symlinks. Order is by
+modification time. Use `--dry-run` to list what it would remove.
+
+The policy: run it after the new version has started cleanly, so the
+newest copy is the one you can roll back to. It does not open the store, so
+it works while the server runs. Scheduled gc and compaction are
+still open in #891.
+
 ## Truncating a room's history
 
 A truncation removes the log of a room below a position (#817). It removes
@@ -262,6 +292,48 @@ that the sweep can delete. The two writes look the same.
 Thus a sweep that runs during an append can delete a node that the append
 needs. A snapshot does not help, because the snapshot already holds that
 row. Make a backup first if you want a way back.
+
+## Scheduled maintenance
+
+```
+spindle maintain <config> [--dry-run] [--max-marks N]
+```
+
+This command runs the collection of `spindle gc` and then compacts
+the store, in one run. A collection frees rows, but the bytes of a
+freed row stay in the file that held it. A compaction rewrites the
+file without the row, and only then is the disk smaller. The server
+engine compacts on its own schedule while it runs. A collection on a
+stopped server does not compact, so the store keeps the freed bytes.
+The command prints the size of the store files before and after,
+next to the report of the collection.
+
+`--dry-run` prints the report of the collection and stops there. It
+deletes nothing and compacts nothing. `--max-marks N` is the bound of
+`gc`, with the same meaning. The scratch directory is the same one,
+next to the store.
+
+**Offline only**, like `gc`, and for the same reason. The run opens
+the store, and the lock of the store refuses the run while a server
+is up. Make a backup first if you want a way back.
+
+A pair of units in `deploy/systemd/` runs this command each week:
+`spindle-maintain.timer` sets the time, and
+`spindle-maintain.service` does the run. Install both next to
+`spindle.service` and enable the timer:
+
+```
+systemctl enable --now spindle-maintain.timer
+```
+
+The service stops the server when the run starts and starts the
+server when the run ends. It starts the server after a failed run
+too. A refused collection leaves the store as it was, and a stopped
+server is the worse result. The window is as long as the run takes.
+A collection reads every record the store holds, so on a large store
+the window is minutes or more, not seconds. The service runs as the
+user of the server and opens the same store, so it needs no new
+access and no new credential.
 
 ## Importing password hashes
 

@@ -253,10 +253,18 @@ pub fn write_backup_file(view: &dyn ReadView, path: &Path) -> Result<u64, Backup
         }
         // A leftover from an earlier run is replaced: it is never a backup.
         let _ = std::fs::remove_file(&partial);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)?;
+        // The file holds every row, the server's signing key among them,
+        // so it is the writer's alone to read whatever the umask says: the
+        // command runs from an operator's shell, and `backup_dir` can be a
+        // directory that other accounts can list. The rename keeps the mode.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&partial)?;
         let mut out = std::io::BufWriter::new(file);
         let rows = write_backup(view, &mut out)?;
         out.into_inner()

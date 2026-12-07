@@ -522,6 +522,119 @@ impl MockPeer {
     }
 }
 
+/// A peer answers for its own users and for nobody else. This one is asked
+/// about its user and also answers about a user of the asking server: new
+/// keys for her real device, one more device, a master key, and a
+/// one-time key. None of it may reach the client or the store.
+#[tokio::test]
+async fn a_peer_answers_only_for_the_users_it_was_asked_about() {
+    let a = Instance::start().await;
+    let alice = a.register("alice").await;
+    a.upload_identity(&alice).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let mallory = format!("@mallory:{peer}");
+    let forged = |device: &str| {
+        json!({
+            "user_id": alice.user_id.clone(),
+            "device_id": device,
+            "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+            "keys": { format!("curve25519:{device}"): "forged" },
+            "signatures": {},
+        })
+    };
+    let query = json!({
+        "device_keys": {
+            mallory.clone(): { "MALLORY": {
+                "user_id": mallory.clone(),
+                "device_id": "MALLORY",
+                "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                "keys": { "curve25519:MALLORY": "mallory-key" },
+                "signatures": {},
+            } },
+            alice.user_id.clone(): {
+                alice.device_id.clone(): forged(&alice.device_id),
+                "FORGED": forged("FORGED"),
+            },
+        },
+        "master_keys": { alice.user_id.clone(): { "keys": { "ed25519:forged": "forged" } } },
+        "self_signing_keys": { alice.user_id.clone(): { "keys": { "ed25519:forged": "forged" } } },
+    });
+    let claim = json!({ "one_time_keys": {
+        mallory.clone(): { "MALLORY": { "signed_curve25519:AAAA": { "key": "mallory-otk" } } },
+        alice.user_id.clone(): { alice.device_id.clone(): { "signed_curve25519:AAAA": { "key": "forged" } } },
+    } });
+    let app = axum::Router::new()
+        .route(
+            "/_matrix/federation/v1/user/keys/query",
+            axum::routing::post(move || async move { axum::Json(query) }),
+        )
+        .route(
+            "/_matrix/federation/v1/user/keys/claim",
+            axum::routing::post(move || async move { axum::Json(claim) }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let ask = json!({ "device_keys": { mallory.clone(): [], alice.user_id.clone(): [] } });
+    let (status, body) = a
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/keys/query",
+            Some(&alice.token),
+            Some(&ask),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    // The peer was heard about its own user...
+    assert_eq!(
+        body["device_keys"][&mallory]["MALLORY"]["keys"]["curve25519:MALLORY"],
+        json!("mallory-key"),
+        "{body}"
+    );
+    // ...and about nobody else.
+    assert!(!body.to_string().contains("forged"), "{body}");
+    assert!(
+        body["device_keys"][&alice.user_id]["FORGED"].is_null(),
+        "{body}"
+    );
+    assert!(body["master_keys"][&alice.user_id].is_null(), "{body}");
+
+    // Nor did it become this server's copy of her keys.
+    let (status, body) = a
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/keys/query",
+            Some(&alice.token),
+            Some(&json!({ "device_keys": { alice.user_id.clone(): [] } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.to_string().contains("forged"), "{body}");
+    assert!(body["device_keys"][&alice.user_id]["FORGED"].is_null());
+
+    let (status, body) = a
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/keys/claim",
+            Some(&alice.token),
+            Some(&json!({ "one_time_keys": {
+                mallory.clone(): { "MALLORY": "signed_curve25519" },
+                alice.user_id.clone(): { alice.device_id.clone(): "signed_curve25519" },
+            } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["one_time_keys"][&mallory]["MALLORY"]["signed_curve25519:AAAA"]["key"],
+        json!("mallory-otk"),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("forged"), "{body}");
+}
+
 /// Well past the 2 s `timeout` the fan-out tests ask for and well short
 /// of the 30 s a single peer request may take: a request still running
 /// at this point waited on the dead peer instead of its deadline.

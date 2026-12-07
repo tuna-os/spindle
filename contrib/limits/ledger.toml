@@ -295,6 +295,8 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_spindle/admin/v1/event_reports" = { none = "admin" }
 "DELETE /_spindle/admin/v1/event_reports/{report_id}" = { none = "admin" }
 "GET /_spindle/admin/v1/event_reports/{report_id}" = { none = "admin" }
+"GET /_spindle/admin/v1/federation/deny" = { none = "admin" }
+"PUT /_spindle/admin/v1/federation/deny" = { none = "admin" }
 "GET /_spindle/admin/v1/federation/destinations" = { none = "admin" }
 "GET /_spindle/admin/v1/federation/destinations/{destination}" = { none = "admin" }
 "POST /_spindle/admin/v1/federation/destinations/{destination}/reset_connection" = { none = "admin" }
@@ -358,6 +360,8 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_synapse/admin/v1/event_reports" = { none = "admin" }
 "DELETE /_synapse/admin/v1/event_reports/{report_id}" = { none = "admin" }
 "GET /_synapse/admin/v1/event_reports/{report_id}" = { none = "admin" }
+"GET /_synapse/admin/v1/federation/deny" = { none = "admin" }
+"PUT /_synapse/admin/v1/federation/deny" = { none = "admin" }
 "GET /_synapse/admin/v1/federation/destinations" = { none = "admin" }
 "GET /_synapse/admin/v1/federation/destinations/{destination}" = { none = "admin" }
 "POST /_synapse/admin/v1/federation/destinations/{destination}/reset_connection" = { none = "admin" }
@@ -636,6 +640,7 @@ text = "A request with no account adds to it."
 "Keyspace::HubAttestation" = { none = "peer" }
 "Keyspace::HubEquivocation" = { none = "peer" }
 "Keyspace::HubCheckpoint" = { none = "peer" }
+"Keyspace::FederationDenyList" = { none = "fixed" }
 "Keyspace::ChainCheckpoint" = { none = "one-per" }
 "Keyspace::SearchPosting" = { none = "history" }
 "Keyspace::SearchVocab" = { none = "history" }
@@ -648,6 +653,7 @@ text = "A request with no account adds to it."
 "devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true }
 "email.rs MemoryMailer.sent" = { none = "operator" }
 "federation.rs Discovery.destinations" = { sweep = "destination", untested = true }
+"federation.rs Federation.added_deny" = { none = "follows" }
 "federation.rs Federation.delivery" = { none = "peer" }
 "federation.rs Federation.delivery_resets" = { sweep = "take_delivery_resets", untested = true }
 "federation.rs Federation.destinations" = { sweep = "destination", untested = true }

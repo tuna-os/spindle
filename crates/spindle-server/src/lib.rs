@@ -422,11 +422,13 @@ fn federation_client(
     )
     .and_then(|client| client.with_trusted_key_servers(&config.federation.trusted_key_servers()))
     .map_err(|error| AppError::FederationConfig(error.to_string()))?;
+    let client = client
+        .with_server_lists(&config.federation.allow, &config.federation.deny)
+        .map_err(|error| AppError::FederationConfig(error.to_string()))?;
     Ok(Arc::new(
         client
             .with_peers(&config.federation.peers)
             .with_enabled(config.federation.enabled)
-            .with_server_lists(&config.federation.allow, &config.federation.deny)
             .with_metrics(Arc::clone(metrics))
             .with_key_fetch_budget(config.ratelimit.key_fetches, config.ratelimit.enabled),
     ))
