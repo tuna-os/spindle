@@ -227,6 +227,9 @@ pub struct Federation {
     /// beside `enabled`, so one place covers every outbound request.
     allow: Vec<String>,
     deny: Vec<String>,
+    /// The deny list an operator edits through the admin API (#827). Kept
+    /// apart from `deny` so the file's list stays the floor; both apply.
+    added_deny: std::sync::RwLock<Vec<String>>,
     /// What each server name's `.well-known/matrix/server` said; shared
     /// with every [`Discovery`] handed out, so one fetch serves them all.
     delegations: Arc<Delegations>,
@@ -653,6 +656,7 @@ impl Federation {
             enabled: true,
             allow: Vec::new(),
             deny: Vec::new(),
+            added_deny: std::sync::RwLock::new(Vec::new()),
             delegations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             well_known_port: 443,
             destinations: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -751,12 +755,89 @@ impl Federation {
     }
 
     /// Restrict federation to `allow` (when not empty) and never `deny`
-    /// (`[federation] allow`, `deny`).
-    #[must_use]
-    pub fn with_server_lists(mut self, allow: &[String], deny: &[String]) -> Self {
+    /// (`[federation] allow`, `deny`), and load the deny list the admin
+    /// API saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FederationError::Storage`] if the stored admin deny list
+    /// cannot be read or parsed. The stored list is part of the gate, so
+    /// a row that cannot be read leaves the gate's state unknown; the
+    /// build refuses rather than start with the admin list silently
+    /// empty and permit what the operator denied.
+    pub fn with_server_lists(
+        mut self,
+        allow: &[String],
+        deny: &[String],
+    ) -> Result<Self, FederationError> {
         self.allow = allow.to_vec();
         self.deny = deny.to_vec();
-        self
+        match ReadView::get(self.store.as_ref(), &keys::federation_deny_list()) {
+            Ok(Some(bytes)) => match serde_json::from_slice::<Vec<String>>(&bytes) {
+                Ok(list) => {
+                    *self
+                        .added_deny
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
+                }
+                Err(error) => {
+                    return Err(FederationError::Storage(format!(
+                        "stored federation deny list is unreadable: {error}"
+                    )));
+                }
+            },
+            Ok(None) => {}
+            Err(error) => {
+                return Err(FederationError::Storage(format!(
+                    "could not read the stored federation deny list: {error}"
+                )));
+            }
+        }
+        Ok(self)
+    }
+
+    /// The deny list set through the admin API.
+    #[must_use]
+    pub fn added_deny(&self) -> Vec<String> {
+        self.added_deny
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the admin API's deny list, returning the list it replaced.
+    /// Takes effect for the next request, with no restart.
+    ///
+    /// The write guard is held across the save, and the replaced list is
+    /// read under it: two replaces cannot interleave so that the store
+    /// holds one list and the running list another, and a caller's diff
+    /// against the replaced list is exact. A failed save leaves the
+    /// running list as it was.
+    ///
+    /// # Errors
+    /// The store refused the write.
+    ///
+    /// # Panics
+    /// Never in practice: a list of strings always serialises.
+    pub fn set_added_deny(
+        &self,
+        list: Vec<String>,
+    ) -> Result<Vec<String>, spindle_store::StoreError> {
+        let bytes = serde_json::to_vec(&list).expect("a list of strings serialises");
+        let mut running = self
+            .added_deny
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let replaced = running.clone();
+        Store::put(self.store.as_ref(), &keys::federation_deny_list(), &bytes)?;
+        *running = list;
+        Ok(replaced)
+    }
+
+    /// The `[federation] deny` globs from the file.
+    #[must_use]
+    pub fn configured_deny(&self) -> &[String] {
+        &self.deny
     }
 
     /// Whether the server-wide lists let this server talk to `name`. The
@@ -764,7 +845,15 @@ impl Federation {
     #[must_use]
     pub fn server_permitted(&self, name: &str) -> bool {
         use crate::server_acl::matches_any;
-        !matches_any(&self.deny, name) && (self.allow.is_empty() || matches_any(&self.allow, name))
+        !matches_any(&self.deny, name)
+            && !matches_any(
+                &self
+                    .added_deny
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                name,
+            )
+            && (self.allow.is_empty() || matches_any(&self.allow, name))
     }
 
     /// The origin an `X-Matrix` header names, if the lists refuse it. A
