@@ -918,17 +918,27 @@ async fn join(
         .unwrap_or(false);
     // Either record counts: the pending index feeds `/sync`, while the
     // room's own member event is what authorization reads, and the two
-    // can disagree mid-flight.
-    let invited = state
+    // can disagree mid-flight. One disagreement is not mid-flight but
+    // standing: a room this server holds, whose own state does not
+    // invite the user, with a record that arrived out of band. There
+    // the record is the inviter's claim against this server's
+    // authoritative state — a user it still shows as banned would be
+    // refused by the local path on the strength of a grant the state
+    // never gave. The resident who sent the invite holds the state
+    // that honors it, so that join goes remote and is judged there.
+    let invited_by_state = state
         .rooms
-        .pending_invite(user_id, room_id)
-        .map(|invite| invite.is_some())
-        .unwrap_or(false)
-        || state
-            .rooms
-            .state_event_full(room_id, "m.room.member", user_id)
-            .map(|event| event["content"]["membership"] == "invite")
-            .unwrap_or(false);
+        .state_event_full(room_id, "m.room.member", user_id)
+        .map(|event| event["content"]["membership"] == "invite")
+        .unwrap_or(false);
+    let held = state.rooms.summary(room_id).is_ok();
+    let invited = invited_by_state
+        || (!held
+            && state
+                .rooms
+                .pending_invite(user_id, room_id)
+                .map(|invite| invite.is_some())
+                .unwrap_or(false));
     let blocked = state
         .rooms
         .room_block(room_id)
@@ -1062,34 +1072,10 @@ async fn join_remote(
             }
         };
 
-        let mut join = join;
-        merge_returned_signatures(&mut join, &response["event"]);
-
-        // #342: the room may already be held here with a stale copy, which
-        // is exactly how an unresident join reaches this path. The seeder
-        // below only takes fresh rooms, while the resident has already
-        // made the decision, so a held room records through the local
-        // path instead.
-        if let Some(answer) = record_held_join(state, user_id, room_id).await {
-            return answer;
-        }
-
-        let (seed_state, seed_rest) = join_seeds(&response);
-        let partial = partial_join(server, room_id, &join_id, &version, &response);
-        state
-            .rooms
-            .join_remote(
-                room_id,
-                &seed_state,
-                &seed_rest,
-                &join,
-                &join_id,
-                partial.as_ref(),
-            )
-            .map_err(room_error)?;
-        record_join_history(state, room_id, &join, &join_id, server);
-        state.rooms.wake_sync_waiters();
-        return Ok(Json(json!({ "room_id": room_id })));
+        return finish_join(
+            state, server, room_id, user_id, &version, &response, join, &join_id,
+        )
+        .await;
     }
 
     Err(answered.unwrap_or_else(|| {
@@ -1099,6 +1085,50 @@ async fn join_remote(
             format!("no server admitted the join: {last_refusal}"),
         )
     }))
+}
+
+/// Finish a join the resident accepted: record it into a room this
+/// server already holds, or seed a fresh room from the answer.
+///
+/// #342: the room may already be held here with a stale copy, which is
+/// exactly how an unresident join reaches this path. The seeder only
+/// takes fresh rooms, while the resident has already made the decision,
+/// so a held room records the resident's own event on the state the
+/// resident answered with instead.
+#[allow(clippy::too_many_arguments, reason = "one hand-off, named at the call")]
+async fn finish_join(
+    state: &AppState,
+    server: &str,
+    room_id: &str,
+    user_id: &str,
+    version: &ruma::RoomVersionId,
+    response: &Value,
+    join: Value,
+    join_id: &str,
+) -> Result<Json<Value>, MatrixError> {
+    let mut join = join;
+    merge_returned_signatures(&mut join, &response["event"]);
+    if let Some(answer) =
+        record_held_join(state, user_id, room_id, server, response, &join, join_id).await
+    {
+        return answer;
+    }
+    let (seed_state, seed_rest) = join_seeds(response);
+    let partial = partial_join(server, room_id, join_id, version, response);
+    state
+        .rooms
+        .join_remote(
+            room_id,
+            &seed_state,
+            &seed_rest,
+            &join,
+            join_id,
+            partial.as_ref(),
+        )
+        .map_err(room_error)?;
+    record_join_history(state, room_id, &join, join_id, server);
+    state.rooms.wake_sync_waiters();
+    Ok(Json(json!({ "room_id": room_id })))
 }
 
 /// The events a `send_join` answer seeds the room from: what becomes its
@@ -1171,18 +1201,40 @@ fn record_join_history(state: &AppState, room_id: &str, join: &Value, join_id: &
     }
 }
 
-/// #342: record a resident-accepted remote join through the local path
-/// when this server already holds the room. The outcomes equal today's
-/// local answer wherever the resident admits, while a refusal already
-/// returned to the caller above. `None` means the room is not held here
-/// and the caller should seed it fresh from the resident's answer.
+/// #342: record a resident-accepted remote join when this server
+/// already holds the room. The resident judged the join event itself,
+/// so the event is recorded on the state the resident answered with
+/// ([`Rooms::record_resident_join`]): re-judging a fresh local join
+/// against this server's copy refuses the join wherever the copy is
+/// stale, which is the very case that brought the join here. Where the
+/// resident's answer cannot be recorded that way (a state-DAG room, an
+/// answer with no state), the local path below is the fallback, and its
+/// answer stands. `None` means the room is not held here and the
+/// caller should seed it fresh from the resident's answer.
 async fn record_held_join(
     state: &AppState,
     user_id: &str,
     room_id: &str,
+    server: &str,
+    response: &Value,
+    join: &Value,
+    join_id: &str,
 ) -> Option<Result<Json<Value>, MatrixError>> {
     if state.rooms.joined_member_ids(room_id).is_err() {
         return None;
+    }
+    let state_events = response["state"].as_array().cloned().unwrap_or_default();
+    let auth_events = response["auth_chain"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if state
+        .rooms
+        .record_resident_join(room_id, join_id, join, &state_events, &auth_events, server)
+        .is_ok()
+    {
+        state.rooms.wake_sync_waiters();
+        return Some(Ok(Json(json!({ "room_id": room_id }))));
     }
     Some(
         match state
@@ -1215,6 +1267,28 @@ async fn leave_room(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, MatrixError> {
     let request: SelfMembershipRequest = optional_body(&body)?;
+    // Whether what stands for the caller is only an out-of-band invite:
+    // a pending record, no invite in the room's own state, and no join.
+    // The reads are of the caller's own rows, keyed by their own ID, and
+    // they gate clearing the caller's own record; nothing of the room
+    // is read for anyone else, and nothing is shown to anyone.
+    let has_pending_invite = state
+        .rooms
+        .pending_invite(&identity.user_id, &room_id)
+        .ok()
+        .flatten()
+        .is_some();
+    // nosemgrep: room-read-without-authorization
+    let invited_by_room_state = state
+        .rooms
+        .room_state_invites(&room_id, &identity.user_id)
+        .unwrap_or(false);
+    let already_joined = state
+        .rooms
+        .is_joined(&identity.user_id, &room_id)
+        .unwrap_or(true);
+    let only_an_out_of_band_invite =
+        has_pending_invite && !invited_by_room_state && !already_joined;
     match state
         .rooms
         .set_membership_checked(
@@ -1271,6 +1345,24 @@ async fn leave_room(
             state
                 .rooms
                 .clear_pending_knock(&identity.user_id, &room_id)
+                .map_err(room_error)?;
+            Ok(Json(json!({})))
+        }
+        // The room is held here and its rules refuse the leave, but what
+        // stands for the user is an out-of-band invite the room's own
+        // state never held. Leaving is how the invitee declines it, and
+        // it clears the record as the unknown-room path above does.
+        Err(_) if only_an_out_of_band_invite => {
+            leave_remote(
+                &state,
+                &identity.user_id,
+                &room_id,
+                invite_origin(&state, &identity.user_id, &room_id).as_deref(),
+            )
+            .await;
+            state
+                .rooms
+                .clear_pending_invite(&identity.user_id, &room_id)
                 .map_err(room_error)?;
             Ok(Json(json!({})))
         }

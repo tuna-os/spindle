@@ -1452,6 +1452,19 @@ impl Rooms {
             }
             Err(error) => return Err(error),
         };
+        // A pending record stands for an invite that never entered this
+        // room: the inviter's word, not the room's. What the invitee is
+        // shown is the state the inviter sent with it, as for a room this
+        // server is not in — the room's own name, topic and the rest are
+        // for an invite the room itself holds.
+        if !self.room_state_invites(room_id, user_id)?
+            && let Some(record) = self.pending_invite(user_id, room_id)?
+        {
+            return Ok(record["invite_state"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default());
+        }
         let mut stripped = Vec::with_capacity(ids.len() + 1);
         let mut inviter: Option<String> = None;
         for (event_type, state_key, id) in ids {
@@ -1791,6 +1804,96 @@ impl Rooms {
         open.insert(room_id.to_owned(), self.slot(Arc::new(RwLock::new(log))));
         drop(open);
         self.enforce_resident_budget();
+        Ok(())
+    }
+
+    /// Record a join a resident has already accepted into a room this
+    /// server already holds, on the state the resident answered with.
+    ///
+    /// The held copy can be stale in exactly the way that matters here:
+    /// it still shows the joiner banned, because the unban and the invite
+    /// that followed it have not arrived yet, while a record of the
+    /// invite has. Judging a fresh local join against that copy refuses a
+    /// join the room itself allowed. The resident has judged the real
+    /// event already, so this takes its answer the way a PDU arriving
+    /// across a gap is taken: the state it answered with is retained as
+    /// auth, and the event itself is accepted across the gap its
+    /// predecessors leave ([`Self::accept_across_gap`]), which resolves
+    /// the resident's state together with this copy rather than letting
+    /// either one simply win. The bodies are trusted as far as
+    /// [`Self::join_remote`] trusts a seeding answer: every ID is
+    /// recomputed from its content before anything is retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] when the answer names no create event, the
+    /// room is a state-DAG room (whose joins the local path records), a
+    /// body does not hash to its place in the answer, the retained state
+    /// fails its own auth rules, or the join fails the receipt checks
+    /// against the resident's state resolved with this room's.
+    pub fn record_resident_join(
+        &self,
+        room_id: &str,
+        join_id: &str,
+        join: &Value,
+        state: &[Value],
+        auth_chain: &[Value],
+        state_from: &str,
+    ) -> Result<(), RoomError> {
+        let create = state
+            .iter()
+            .chain(auth_chain)
+            .find(|event| event["type"] == "m.room.create" && event["state_key"] == "")
+            .ok_or_else(|| RoomError::Append("the response has no create event".to_owned()))?;
+        let version = version_in(&create["content"])?;
+        if spindle_core::is_state_dag(&version) {
+            return Err(RoomError::Append(
+                "a state-DAG room's join is recorded by the local path".to_owned(),
+            ));
+        }
+        let identify = |event: &Value| -> Result<(String, Value), RoomError> {
+            let ruma::CanonicalJsonValue::Object(canonical) =
+                ruma::CanonicalJsonValue::try_from(event.clone())
+                    .map_err(|error| RoomError::Append(error.to_string()))?
+            else {
+                return Err(RoomError::Append("event is not an object".to_owned()));
+            };
+            let pdu = Pdu::from_remote(version.clone(), canonical)
+                .map_err(|error| RoomError::Append(format!("answered event refused: {error:?}")))?;
+            Ok((pdu.event_id().as_str().to_owned(), event.clone()))
+        };
+        let mut state_before: Vec<String> = Vec::with_capacity(state.len());
+        let mut bodies: Vec<(String, Value)> = Vec::new();
+        let mut named: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut represented: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for event in state {
+            let (id, body) = identify(event)?;
+            state_before.push(id.clone());
+            if let (Some(kind), Some(key)) = (body["type"].as_str(), body["state_key"].as_str()) {
+                represented.insert((kind.to_owned(), key.to_owned()));
+            }
+            if named.insert(id.clone()) {
+                bodies.push((id, body));
+            }
+        }
+        for event in auth_chain {
+            let (id, body) = identify(event)?;
+            // A partial answer leaves member events out of its state,
+            // but the join's own auth chain still names the membership it
+            // replaces; that event is part of the state before the join
+            // whether the answer listed it there or not.
+            if let (Some(kind), Some(key)) = (body["type"].as_str(), body["state_key"].as_str())
+                && !represented.contains(&(kind.to_owned(), key.to_owned()))
+            {
+                state_before.push(id.clone());
+            }
+            if named.insert(id.clone()) {
+                bodies.push((id, body));
+            }
+        }
+        self.retain_remote_auth(room_id, &bodies)?;
+        self.accept_across_gap(room_id, join_id, join, &state_before, state_from)?;
         Ok(())
     }
 

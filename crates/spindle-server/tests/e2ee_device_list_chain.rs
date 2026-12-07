@@ -242,6 +242,11 @@ impl Node {
     }
 }
 
+/// Rooms whose federation transactions the proxy forwards a beat late,
+/// at a test's asking: the window in which the receiving server's view
+/// of the room is still behind the sending one's.
+static DELAYED_ROOMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Record each request, then forward it to `direct`. A device-list fetch is
 /// answered a beat late, so updates that arrive behind a gap reach the
 /// receiver while its refetch is still in flight -- the window in which an
@@ -266,6 +271,23 @@ async fn record_and_forward(proxy: tokio::net::TcpListener, direct: String, seen
             ));
             if path.contains("/user/devices/") {
                 tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if path.contains("/_matrix/federation/v1/send/")
+                && parse(&bytes)["pdus"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|pdu| {
+                        pdu["room_id"].as_str().is_some_and(|room| {
+                            DELAYED_ROOMS
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|held| held == room)
+                        })
+                    })
+            {
+                tokio::time::sleep(Duration::from_millis(700)).await;
             }
             let mut forward = client.request(
                 reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap(),
@@ -642,4 +664,84 @@ async fn a_fetched_device_list_is_kept_to_the_configured_count() {
         "b keeps two of the three devices a serves: {:?}",
         b.state.devices.all_device_keys(&alice).unwrap().keys()
     );
+}
+
+/// The Complement sequence (`TestUnbanViaInvite`) in the state that
+/// breaks it: the resident unbanned the guest and invited them again,
+/// the invite reached this server out of band and stands as a record,
+/// but the transactions carrying the unban and the invite are still in
+/// flight, so this server's own copy of the room still shows the ban.
+/// The join is the resident's to judge: it accepted the join event its
+/// `send_join` was offered, and the join here is recorded from that
+/// answer, not re-judged against the stale copy.
+#[tokio::test]
+async fn an_unbanned_user_with_only_a_pending_invite_joins_through_the_resident() {
+    let hs2 = Node::start().await;
+    let hs1 = Node::start().await;
+    let (owner_token, _owner) = hs2.register("owner").await;
+    let (guest_token, guest) = hs1.register("guest").await;
+    let room = hs2
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/createRoom",
+            Some(&owner_token),
+            Some(&json!({ "preset": "public_chat" })),
+        )
+        .await["room_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    DELAYED_ROOMS.lock().unwrap().push(room.clone());
+    hs1.request(
+        reqwest::Method::POST,
+        &format!("/_matrix/client/v3/join/{room}?server_name={}", hs2.name),
+        Some(&guest_token),
+        Some(&json!({})),
+    )
+    .await;
+    for verb in ["ban", "unban", "invite"] {
+        hs2.request(
+            reqwest::Method::POST,
+            &format!("/_matrix/client/v3/rooms/{room}/{verb}"),
+            Some(&owner_token),
+            Some(&json!({ "user_id": guest })),
+        )
+        .await;
+        if verb == "ban" {
+            // The ban's transaction is forwarded a beat late like the
+            // rest; give it time to land, so the state this test wants
+            // on hs1 -- banned, with the unban still in flight -- is
+            // the state it has.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+    let membership = hs1
+        .state
+        .rooms
+        .state_event_full(&room, "m.room.member", &guest)
+        .map(|event| event["content"]["membership"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(membership.as_deref(), Some("ban"));
+    assert!(
+        hs1.state
+            .rooms
+            .pending_invite(&guest, &room)
+            .unwrap()
+            .is_some(),
+        "the invite stands as a record"
+    );
+    let joined = hs1
+        .request(
+            reqwest::Method::POST,
+            &format!("/_matrix/client/v3/join/{room}?server_name={}", hs2.name),
+            Some(&guest_token),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(joined["room_id"], json!(room));
+    assert!(
+        eventually(|| hs1.state.rooms.is_joined(&guest, &room).unwrap_or(false)).await,
+        "the join the resident accepted is recorded here"
+    );
+    DELAYED_ROOMS.lock().unwrap().retain(|held| held != &room);
 }
