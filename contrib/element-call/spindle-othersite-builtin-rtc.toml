@@ -17,6 +17,10 @@ filter = "info"
 enabled = false
 
 [registration]
+# Registration requires a token, as in spindle-builtin-rtc.toml: the bind
+# is not loopback, so an unset require_token would follow the bind to the
+# same value (#1025). Set it to false to open registration deliberately.
+require_token = true
 shared_secret = "test_shared_secret_for_local_dev_only"
 
 [federation]
