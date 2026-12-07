@@ -13,6 +13,11 @@ path = "/data/store"
 enabled = false
 
 [registration]
+# Registration requires a token, stated rather than left to the default:
+# the bind above is not loopback, so an unset require_token follows the
+# bind and requires a token anyway (#1025). Set it to false to open
+# registration deliberately.
+require_token = true
 shared_secret = "test_shared_secret_for_local_dev_only"
 
 [federation]
