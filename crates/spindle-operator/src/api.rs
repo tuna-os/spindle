@@ -37,8 +37,8 @@ use crate::auth::{AppState, Authenticated};
 use crate::engine::{Engine, Verb, check_version, new_id, now, sha256_hex};
 use crate::error::ApiError;
 use crate::journal::{Change, Event};
-use crate::model::{Connection, Deployment, OperationState, Policy, Risk, Role};
-use crate::secret::{self, SecretRef};
+use crate::model::{Connection, Deployment, OperationState, PendingPolicy, Policy, Risk, Role};
+use crate::secret;
 
 const PREFIX: &str = "/_spindle/operator/v1";
 
@@ -283,8 +283,12 @@ async fn view(State(app): State<AppState>, who: Authenticated) -> Result<Json<Va
 struct NewConnection {
     name: String,
     base_url: String,
+    /// The name of a credential declared in the operator configuration
+    /// (`[credentials]`), never a reference of the caller's own: the set
+    /// of secrets this operator will present is fixed by its config
+    /// file, not extended by whoever holds an operator session.
     #[serde(default)]
-    credential: Option<SecretRef>,
+    credential: Option<String>,
 }
 
 async fn list_connections(
@@ -312,12 +316,27 @@ async fn create_connection(
         if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
             return Err(ApiError::invalid("base_url must be an http or https URL"));
         }
+        let credential = match &input.credential {
+            Some(name) => Some(app.credentials.get(name).cloned().ok_or_else(|| {
+                ApiError::invalid(format!(
+                    "credential `{name}` is not declared in the operator configuration"
+                ))
+            })?),
+            None => None,
+        };
+        // A credential is bound to the connection it was declared for:
+        // it is only ever sent over https, or to loopback, never in the
+        // clear to an address a session holder chose.
+        if credential.is_some() {
+            crate::config::secure_or_loopback("connection base_url", &base_url)
+                .map_err(ApiError::invalid)?;
+        }
         let connection = Connection {
             id: new_id("conn"),
             version: 1,
             name: input.name,
             base_url,
-            credential: input.credential,
+            credential,
             last_probe: None,
             created_at: now(),
         };
@@ -785,9 +804,37 @@ async fn put_policy(
     }
     let version = if_match(&headers)?;
     let input: PolicyBody = parse_body(&body)?;
-    let policy = app.engine.transact(&who.context(), None, |state| {
+    let subject = who.principal.subject.clone();
+    let applied = app.engine.transact(&who.context(), None, |state| {
         let current = state.policy();
         check_version(current.version, version)?;
+        // A change that removes a protection — a risk that no longer
+        // needs approval, or typed confirmation switched off — takes
+        // two approvers: the first records the proposal, a different
+        // second repeats it, and only then does it apply. One person
+        // does not lower the guardrails alone. Tightening, and every
+        // other change, applies at once and settles any proposal.
+        let loosening = current
+            .approval_risks
+            .difference(&input.approval_risks)
+            .next()
+            .is_some()
+            || (current.typed_confirmation && !input.typed_confirmation);
+        if loosening {
+            let confirmed = state.pending_policy.as_ref().is_some_and(|pending| {
+                pending.approval_risks == input.approval_risks
+                    && pending.typed_confirmation == input.typed_confirmation
+                    && pending.proposed_by != subject
+            });
+            if !confirmed {
+                let pending = PendingPolicy {
+                    approval_risks: input.approval_risks.clone(),
+                    typed_confirmation: input.typed_confirmation,
+                    proposed_by: subject.clone(),
+                };
+                return Ok((vec![Change::PolicyChangeProposed { pending }], None));
+            }
+        }
         let policy = Policy {
             id: current.id,
             version: current.version + 1,
@@ -798,10 +845,16 @@ async fn put_policy(
             vec![Change::PolicyUpdated {
                 policy: policy.clone(),
             }],
-            policy,
+            Some(policy),
         ))
     })?;
-    Ok(resource(&policy))
+    match applied {
+        Some(policy) => Ok(resource(&policy)),
+        None => Ok(with_etag(
+            StatusCode::ACCEPTED,
+            json!({"status": "pending_second_approval"}),
+        )),
+    }
 }
 
 #[derive(Deserialize)]
