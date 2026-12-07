@@ -2183,7 +2183,11 @@ impl Federation {
             .map(|version| format!("ver={version}"))
             .collect::<Vec<_>>()
             .join("&");
-        let uri = format!("/_matrix/federation/v1/make_join/{room_id}/{user_id}?{versions}");
+        let uri = format!(
+            "/_matrix/federation/v1/make_join/{}/{}?{versions}",
+            path_segment(room_id),
+            path_segment(user_id)
+        );
         let authorization = self.sign_request("GET", &uri, destination, None)?;
         let response = self
             .request(reqwest::Method::GET, destination, &uri)
@@ -2228,7 +2232,11 @@ impl Federation {
             .map(|version| format!("ver={version}"))
             .collect::<Vec<_>>()
             .join("&");
-        let uri = format!("/_matrix/federation/v1/make_knock/{room_id}/{user_id}?{versions}");
+        let uri = format!(
+            "/_matrix/federation/v1/make_knock/{}/{}?{versions}",
+            path_segment(room_id),
+            path_segment(user_id)
+        );
         let authorization = self.sign_request("GET", &uri, destination, None)?;
         let response = self
             .request(reqwest::Method::GET, destination, &uri)
@@ -2941,7 +2949,11 @@ impl Federation {
         room_id: &str,
         user_id: &str,
     ) -> Result<Value, FederationError> {
-        let uri = format!("/_matrix/federation/v1/make_leave/{room_id}/{user_id}");
+        let uri = format!(
+            "/_matrix/federation/v1/make_leave/{}/{}",
+            path_segment(room_id),
+            path_segment(user_id)
+        );
         let authorization = self.sign_request("GET", &uri, destination, None)?;
         let response = self
             .request(reqwest::Method::GET, destination, &uri)

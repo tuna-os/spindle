@@ -41,6 +41,7 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::errors::MatrixError;
+use crate::routes::ClientAddr;
 
 /// The path a session is created on.
 pub const CREATE_PATH: &str = "/_matrix/client/unstable/org.matrix.msc4108/rendezvous";
@@ -185,7 +186,21 @@ fn not_found() -> Response {
 }
 
 /// `POST /_matrix/client/unstable/org.matrix.msc4108/rendezvous`
-async fn create(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn create(
+    State(state): State<AppState>,
+    source: ClientAddr,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // A session is a mailbox held for a day, and creating one is open to
+    // anyone: the store's cap alone would let one source be most of it,
+    // evicting everyone else's sessions as it goes.
+    if let Err(retry) = state.limiter.check(
+        &format!("rendezvous:source:{source}"),
+        crate::ratelimit::RENDEZVOUS_PER_SOURCE,
+    ) {
+        return MatrixError::limit_exceeded(retry.as_millis()).into_response();
+    }
     let content_type = match content(&headers, &body) {
         Ok(content_type) => content_type,
         Err(error) => return error.into_response(),

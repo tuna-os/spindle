@@ -1818,12 +1818,27 @@ pub(crate) fn password_uia(
     };
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     let password = auth["password"].as_str().unwrap_or_default();
+    // The per-account budget login spends, checked before the hash. This
+    // re-check exists for the changes a stolen access token must not be
+    // enough to make; without a budget the token is also unlimited
+    // guesses at the password, and a loop of them keeps the password
+    // hasher full for everyone else. The key is login's own, deliberately:
+    // guesses here and guesses there are the same attack on the same
+    // password, and a success clears it as a login does.
+    let account_key = format!("login:account:{localpart}");
+    if let Err(retry) = state
+        .limiter
+        .check(&account_key, crate::ratelimit::FAILED_LOGIN_PER_ACCOUNT)
+    {
+        return Err(MatrixError::limit_exceeded(retry.as_millis()));
+    }
     if !accounts
         .verify_password(localpart, password)
         .map_err(|error| internal(&error))?
     {
         return Err(MatrixError::forbidden("wrong password"));
     }
+    state.limiter.forget(&account_key);
     Ok(None)
 }
 

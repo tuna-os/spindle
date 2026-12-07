@@ -27,6 +27,18 @@ impl Harness {
         }
     }
 
+    fn with_limiter() -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let config = spindle_server::Config::parse(
+            "[server]\nname = \"example.org\"\npublic_base_url = \"https://matrix.example.org\"\n[ratelimit]\nenabled = true\n",
+        ).unwrap();
+        Self {
+            _dir: dir,
+            app: spindle_server::app(config, store).unwrap(),
+        }
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -214,4 +226,31 @@ async fn browsers_can_use_the_conditional_headers_and_versions_advertises_it() {
     assert_eq!(status, StatusCode::OK);
     let versions: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(versions["unstable_features"]["org.matrix.msc4108"], true);
+}
+
+/// Creating sessions is open to anyone, so it is budgeted per source:
+/// the store's whole cap alone would let one source be most of it.
+#[tokio::test]
+async fn one_source_cannot_mint_rendezvous_sessions_without_bound() {
+    let h = Harness::with_limiter();
+    for _ in 0..30 {
+        let (status, _, _) = h
+            .request(
+                "POST",
+                spindle_server::rendezvous::CREATE_PATH,
+                "hello",
+                &[("content-type", "text/plain")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, _, _) = h
+        .request(
+            "POST",
+            spindle_server::rendezvous::CREATE_PATH,
+            "hello",
+            &[("content-type", "text/plain")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }

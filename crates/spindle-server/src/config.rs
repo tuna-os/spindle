@@ -1344,6 +1344,11 @@ pub struct RateLimitConfig {
     /// cached is free to read.
     #[serde(default = "default_remote_media")]
     pub remote_media: Rate,
+    /// Reports one account may file: `POST …/report` for a room, a user
+    /// or an event. Each is a durable row and a piece of operator work,
+    /// so the rate is a person's, not a client's.
+    #[serde(default = "default_reports")]
+    pub reports: Rate,
     /// Requests from one source address that start a federation key
     /// fetch (#943). A name that fails cheaply (NXDOMAIN, connection
     /// refused) takes a negative-cache entry, and the key routes take no
@@ -1400,6 +1405,7 @@ impl Default for RateLimitConfig {
             media_uploads: default_media_uploads(),
             url_previews: default_url_previews(),
             remote_media: default_remote_media(),
+            reports: default_reports(),
             key_fetches: default_key_fetches(),
         }
     }
@@ -1450,6 +1456,12 @@ const fn default_url_previews() -> Rate {
 // A client opening a room with many remote avatars and images is a burst.
 const fn default_remote_media() -> Rate {
     Rate::new(2.0, 100)
+}
+
+// A person reports a handful of things and stops; a script reporting in
+// a loop is making operator work, not using the feature.
+const fn default_reports() -> Rate {
+    Rate::new(0.1, 10)
 }
 
 // A peer meets a handful of new servers a minute at most; a script naming
@@ -2464,6 +2476,7 @@ impl Config {
             ("ratelimit.media_uploads", limits.media_uploads),
             ("ratelimit.url_previews", limits.url_previews),
             ("ratelimit.remote_media", limits.remote_media),
+            ("ratelimit.reports", limits.reports),
             ("ratelimit.key_fetches", limits.key_fetches),
         ] {
             // Same reasoning as the ring: zero burst or zero rate refuses

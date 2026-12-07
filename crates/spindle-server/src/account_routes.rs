@@ -481,6 +481,18 @@ fn refuse_reserved_localpart(state: &AppState, name: &str) -> Result<(), MatrixE
     Ok(())
 }
 
+/// Spend the registration stage session a request carries, if any: one
+/// solved CAPTCHA is one registration, not an hour of them.
+fn spend_stage_session(request: &RegisterRequest) {
+    if let Some(session) = request
+        .auth
+        .as_ref()
+        .and_then(|auth| auth["session"].as_str())
+    {
+        crate::registration_stages::spend(session);
+    }
+}
+
 /// `POST /_matrix/client/v3/register`
 ///
 /// One UIA stage, `m.login.dummy`: the first request without `auth` gets a 401
@@ -608,6 +620,7 @@ async fn register(
         });
     }
 
+    spend_stage_session(&request);
     let user_id = accounts.user_id(username);
     if let Some(address) = address {
         crate::email::bind(&state, username, &address)?;
