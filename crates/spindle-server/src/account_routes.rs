@@ -355,7 +355,7 @@ type StageOutcome = Result<Option<String>, (StatusCode, Json<Value>)>;
 /// caller, once the account exists, so a flow that fails later costs
 /// nothing.
 fn registration_stage(state: &AppState, auth: Option<&Value>) -> Result<StageOutcome, MatrixError> {
-    let require_token = state.config.registration.require_token;
+    let require_token = state.config.registration.requires_token();
     let uia_stage = if require_token {
         "m.login.registration_token"
     } else {
@@ -398,7 +398,7 @@ fn registration_challenge(
     state: &AppState,
     error: Option<(&str, &str)>,
 ) -> (StatusCode, Json<Value>) {
-    let uia_stage = if state.config.registration.require_token {
+    let uia_stage = if state.config.registration.requires_token() {
         "m.login.registration_token"
     } else {
         "m.login.dummy"

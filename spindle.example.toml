@@ -194,10 +194,13 @@ enabled = true
 # genuinely wants previews of an internal wiki and says so range by range.
 allow_private = []
 
-# Who may register. Open by default; with `require_token = true` a new
-# account needs a token an admin minted at `/_spindle/admin/v1/registration_tokens`.
+# Who may register. Left unset, a token is required when the bind
+# address is not loopback, so a public bind is not an open server.
+# Set it to `false` to open registration on a public bind; the server
+# warns at start-up when you do. A token is one an admin minted at
+# `/_spindle/admin/v1/registration_tokens`.
 # [registration]
-# require_token = false
+# require_token = true
 # A policy new accounts must accept before they register (`m.login.terms`,
 # the legacy registration flow). The client shows the link and sends the
 # acceptance. Change `terms_version` when the policy changes.

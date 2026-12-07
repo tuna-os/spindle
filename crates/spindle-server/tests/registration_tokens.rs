@@ -20,13 +20,16 @@ struct Harness {
 
 impl Harness {
     fn new(require_token: bool) -> Self {
-        let dir = TempDir::new().unwrap();
-        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
-        let config = spindle_server::Config::parse(&format!(
+        Self::from_toml(&format!(
             "[server]\nname = \"example.org\"\n[ratelimit]\nenabled = false\n\
              [registration]\nrequire_token = {require_token}\n"
         ))
-        .unwrap();
+    }
+
+    fn from_toml(text: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let config = spindle_server::Config::parse(text).unwrap();
         let app = spindle_server::app(config, Arc::clone(&store)).expect("the app builds");
         Self { dir, store, app }
     }
@@ -390,4 +393,49 @@ async fn an_open_server_ignores_tokens_and_a_plain_user_may_not_mint_them() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn an_unset_require_token_on_a_public_bind_asks_for_a_token() {
+    // #829, decision (a): no `[registration]` section at all and a bind
+    // that is not loopback, so the default is a required token.
+    let server = Harness::from_toml(
+        "[server]\nname = \"example.org\"\nbind = \"0.0.0.0:8008\"\n\
+         [ratelimit]\nenabled = false\n",
+    );
+    let (status, body) = server
+        .send(
+            "POST",
+            "/_matrix/client/v3/register",
+            None,
+            Some(&json!({ "username": "alice", "password": "hunter2" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        body["flows"][0]["stages"],
+        json!(["m.login.registration_token"])
+    );
+    let (status, body) = server
+        .register(
+            "alice",
+            json!({ "type": "m.login.dummy", "session": "register" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn an_explicit_open_registration_on_a_public_bind_stays_open() {
+    // The operator's `false` is honoured as written (#829, decision (a));
+    // the start-up warning, not the default, carries that risk.
+    let server = Harness::from_toml(
+        "[server]\nname = \"example.org\"\nbind = \"0.0.0.0:8008\"\n\
+         [ratelimit]\nenabled = false\n[registration]\nrequire_token = false\n",
+    );
+    let (status, body) = server
+        .register("alice", json!({ "type": "m.login.dummy" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["access_token"].is_string(), "{body}");
 }
