@@ -449,10 +449,15 @@ async fn apply_device_list_update(state: &AppState, origin: &str, content: &Valu
             })
         }
         // An update without the keys is a notice to fetch, wherever it
-        // sits in the chain.
+        // sits in the chain. The fetch runs off this transaction: it is
+        // the peer's whole list, fetched over the network, and awaiting
+        // it here would hold the transaction's admission slot for its
+        // whole duration — a peer can keep a slot busy indefinitely by
+        // naming gaps, and can make every other origin wait behind it.
         _ => {
             let floor = stream_id.max(known).unwrap_or(0);
-            resync_device_list(state, origin, user_id, device_id, floor, content).await
+            spawn_device_list_resync(state, origin, user_id, device_id, floor, known, content);
+            return;
         }
     };
     if let Err(error) = outcome {
@@ -460,6 +465,49 @@ async fn apply_device_list_update(state: &AppState, origin: &str, content: &Valu
         return;
     }
     note_remote_change(state, user_id);
+}
+
+/// The fetch a gapped device-list update asks for, run as its own task
+/// once the transaction that carried it has been answered.
+///
+/// The per-user turn serializes the fetch with the user's other
+/// device-list work, and coalesces a burst: a task that finds the
+/// position has moved since its update was applied is looking at the
+/// result of a fetch (or an inline update) that already accounted for
+/// everything its update could have meant, and does not fetch again.
+/// One that finds the position where its update left it is the first to
+/// act, and fetches.
+fn spawn_device_list_resync(
+    state: &AppState,
+    origin: &str,
+    user_id: &str,
+    device_id: &str,
+    floor: u64,
+    known: Option<u64>,
+    content: &Value,
+) {
+    let state = state.clone();
+    let origin = origin.to_owned();
+    let user_id = user_id.to_owned();
+    let device_id = device_id.to_owned();
+    let content = content.clone();
+    tokio::spawn(async move {
+        let _turn = state.devices.device_list_turn(&user_id).await;
+        match state.devices.remote_device_list_stream_id(&user_id) {
+            Ok(current) if current != known => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, user_id, "cannot read a peer's device-list position");
+                return;
+            }
+        }
+        match resync_device_list(&state, &origin, &user_id, &device_id, floor, &content).await {
+            Ok(()) => note_remote_change(&state, &user_id),
+            Err(error) => {
+                tracing::warn!(%error, user_id, "cannot apply a device-list update");
+            }
+        }
+    });
 }
 
 /// One device's change, as an update carries it.

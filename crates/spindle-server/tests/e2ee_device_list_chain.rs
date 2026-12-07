@@ -561,6 +561,59 @@ async fn to_device_messages_for_missing_devices_are_not_queued() {
     assert_eq!(queued(&real), 1);
 }
 
+/// A burst of notices that each need a fetch: the transaction answers
+/// without fetching, and the background fetch brings this server up to
+/// date once for the whole burst, not once per notice.
+#[tokio::test]
+async fn a_burst_of_fetch_notices_costs_one_refetch_off_the_transaction() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    let device = a.new_device("alice", &alice).await;
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    let notice = json!({
+        "edu_type": "m.device_list_update",
+        "content": {
+            "user_id": alice,
+            "device_id": device,
+            "deleted": false,
+        },
+    });
+    a.send_edus(
+        &b,
+        "burst",
+        vec![
+            notice.clone(),
+            notice.clone(),
+            notice.clone(),
+            notice.clone(),
+            notice,
+        ],
+    )
+    .await;
+    assert!(
+        a.refetches() < 5,
+        "the transaction did the fetches itself: {}",
+        a.refetches()
+    );
+    assert!(
+        eventually(|| a.refetches() == 1).await,
+        "the burst coalesced into {} refetches",
+        a.refetches()
+    );
+    assert!(
+        eventually(|| b
+            .state
+            .devices
+            .all_device_keys(&alice)
+            .unwrap()
+            .contains_key(&device))
+        .await,
+        "the fetched list brought the device to this server"
+    );
+}
+
 #[tokio::test]
 async fn a_fetched_device_list_is_kept_to_the_configured_count() {
     let a = Node::start().await;
