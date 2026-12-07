@@ -133,6 +133,8 @@ account can make the server *hold*.
 | Filters held per user | 1,000 | `[limits] filters_per_user` | 400 `M_LIMIT_EXCEEDED` |
 | Account-data types per user (global + per-room) | 20,000 | `[limits] account_data_per_user` | 400 `M_LIMIT_EXCEEDED`; rewriting an existing type is free |
 | One-time keys held per device | 1,000 | `[limits] one_time_keys_per_device` | 400 `M_LIMIT_EXCEEDED`; counts held plus the batch offered |
+| To-device messages queued per device | 1,000 | `[limits] to_device_per_device` | not refused; the oldest queued messages are dropped. A queue drains only when its device syncs, so the cap is what bounds a device that never does |
+| Devices kept per remote user | 1,000 | `[limits] devices_per_remote_user` | not refused; the rest of the peer's list is not stored. The `/user/devices` answer itself is read at up to 1 MiB |
 | Pushers registered per user | 100 | `[limits] pushers_per_user` | 400 `M_LIMIT_EXCEEDED`; replacing a registration is free |
 | Pending delayed events per sender per room | 100 | `[delayed_events] max_per_room` | 400 `M_LIMIT_EXCEEDED` |
 | Longest delay | 24 h | `[delayed_events] max_delay_ms` | 400, naming the limit |
