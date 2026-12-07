@@ -5955,7 +5955,7 @@ impl Rooms {
         let mut log = restored.log;
         let started = std::time::Instant::now();
         if !log.current_is_settled() {
-            match self.resolve_in(&log, room_id, |log, resolver, load| {
+            match self.resolve_in(&log, room_id, None, |log, resolver, load| {
                 log.resolve_current(resolver, load)
             }) {
                 Ok(current) => {
@@ -6820,7 +6820,7 @@ impl Rooms {
                 .map_err(|error| Self::append_error(&error))?;
             return Ok((state, false));
         }
-        let state = self.resolve_in(log, room_id, |log, resolver, load| {
+        let state = self.resolve_in(log, room_id, None, |log, resolver, load| {
             log.resolve_parents(parents, resolver, load)
         })?;
         Ok((state, true))
@@ -6828,10 +6828,16 @@ impl Rooms {
 
     /// Run `work` with this room's resolver: the room version's algorithm
     /// over the room's bodies, auth DAG and the shared resolution cache.
+    ///
+    /// `pending` is an event the store does not hold yet -- the one being
+    /// appended, whose settling is what the resolution is for -- and its
+    /// body is served from the append itself. Everything else the
+    /// resolver reads is already stored.
     fn resolve_in<T>(
         &self,
         log: &RoomLog,
         room_id: &str,
+        pending: Option<(&str, &Value)>,
         work: impl FnOnce(
             &RoomLog,
             &mut dyn StateResolver,
@@ -6840,7 +6846,14 @@ impl Rooms {
     ) -> Result<T, RoomError> {
         let rules = self.rules_in(log, room_id)?;
         let graph = self.auth_graph(room_id);
-        let body = |id: &str| self.read_event(room_id, &EventId::new(id)).ok();
+        let body = |id: &str| {
+            if let Some((pending_id, pending_json)) = pending
+                && id == pending_id
+            {
+                return Some(pending_json.clone());
+            }
+            self.read_event(room_id, &EventId::new(id)).ok()
+        };
         let mut resolver = crate::state_res::RoomResolver::new(
             &rules,
             room_id,
@@ -6919,16 +6932,17 @@ impl Rooms {
     ///
     /// With one forward extremity the current state is that event's state.
     /// With several it is their resolution, computed here. It runs inside
-    /// [`Self::persist_entry`], after the event is stored -- the resolver
-    /// reads its body -- and before the event's stream id is released, so
-    /// the change it finds is written before any sync can read the event
-    /// (#819).
+    /// [`Self::persist_entry`] before the entry's batch is written, so
+    /// the change it finds can be recorded as a row of that batch; the
+    /// resolver reads the appended event's body from the append itself,
+    /// the store not holding it yet (#819).
     fn resolve_current_state(
         &self,
         log: &mut RoomLog,
         room_id: &str,
         entry: &LogEntry,
         before: &Before<'_>,
+        pending: Option<(&str, &Value)>,
     ) -> Settling {
         let (previous_current, previous_tips) = (before.current, before.tips);
         let mut resolved = false;
@@ -6938,7 +6952,7 @@ impl Rooms {
             // server holds that no remote event cites -- costs that on every
             // append for good, so it is noted for the merge pass (#626).
             self.extremities.note_forked(room_id);
-            match self.resolve_in(log, room_id, |log, resolver, load| {
+            match self.resolve_in(log, room_id, pending, |log, resolver, load| {
                 log.resolve_current(resolver, load)
             }) {
                 Ok(current) => {
@@ -7914,35 +7928,50 @@ impl Rooms {
             spindle_core::keys::room_stream(room_id, stream_id),
             entry.li.get().to_be_bytes().to_vec(),
         ));
+        // What the append did to the room's current state is settled
+        // before the batch is written, so the record of it can be a row
+        // of the batch, under the event's own stream id (#819). It used
+        // to be settled after the write -- the resolver reads event
+        // bodies from the store -- and recorded with a `put` of its own:
+        // a crash between the two kept the event and lost the state it
+        // settled, and no sync could ever show it. The resolver now
+        // reads the appended event's body from the append itself, which
+        // is the one body the store cannot serve yet. A linear append
+        // settled nothing and adds no row.
+        let settling = input
+            .before
+            .as_ref()
+            .map_or_else(Settling::default, |before| {
+                self.resolve_current_state(
+                    log,
+                    room_id,
+                    entry,
+                    before,
+                    Some((event_id, input.json)),
+                )
+            });
+        if !settling.changes.is_empty() {
+            extra.push((
+                spindle_core::keys::room_state_delta(room_id, stream_id),
+                state_delta::encode(entry.li.get(), &settling.changes),
+            ));
+        }
+
         // Timed here rather than around the whole handler: this is the
         // commit SPEC §18.3's local-send target is about, and wrapping
         // the handler would fold request parsing and authorization into
         // a number the target does not describe.
         let started = std::time::Instant::now();
-        let landed = room_store.journal_entry_with(entry, log, &extra).map(|()| {
-            // What the append did to the room's current state is settled
-            // and recorded *before* the id is released, so no sync can
-            // read the event without the state it moved (#819). The
-            // resolver reads the event's body, which is why this is not
-            // before the write.
-            let settling = input
-                .before
-                .as_ref()
-                .map_or_else(Settling::default, |before| {
-                    self.resolve_current_state(log, room_id, entry, before)
-                });
-            let recorded = self.record_state_delta(room_id, stream_id, entry, &settling);
-            (settling, recorded)
-        });
+        let landed = room_store.journal_entry_with(entry, log, &extra);
         // The id is released on *both* outcomes, before the `?`. An
         // allocated id that is never resolved holds the watermark forever,
         // which does not lose this event -- it makes every later event
         // invisible to every client.
         match &landed {
-            Ok(_) => self.stream.commit(stream_id),
+            Ok(()) => self.stream.commit(stream_id),
             Err(_) => self.stream.abandon(stream_id),
         }
-        let (settling, recorded) = landed?;
+        landed?;
         self.metrics.observe_append("group", started.elapsed());
 
         // The index is derived from the event that just landed, and only from
@@ -7952,28 +7981,7 @@ impl Rooms {
             self.index_membership(room_id, input.state_key, input.content, entry.li.get())?;
         }
         self.appended.notify_waiters();
-        recorded?;
         Ok(settling)
-    }
-
-    /// Write the change an append made to the room's current state, under
-    /// the event's own stream id. A linear append made none and writes none.
-    fn record_state_delta(
-        &self,
-        room_id: &str,
-        stream_id: u64,
-        entry: &LogEntry,
-        settling: &Settling,
-    ) -> Result<(), RoomError> {
-        if settling.changes.is_empty() {
-            return Ok(());
-        }
-        spindle_store::Store::put(
-            self.store.as_ref(),
-            &spindle_core::keys::room_state_delta(room_id, stream_id),
-            &state_delta::encode(entry.li.get(), &settling.changes),
-        )?;
-        Ok(())
     }
 
     /// Record `(user, room) -> membership` so `/joined_rooms` need not open
