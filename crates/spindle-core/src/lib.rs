@@ -33,8 +33,9 @@ pub mod version;
 pub use log::{
     AppendError, ChainCheckpoint, ChainHash, DEFAULT_RESIDENT_WINDOW, EventId, EventInput,
     FilledEntry, FilledSidelined, FilledStates, ForkWindow, ForkWindowError, LinearIndex, LogEntry,
-    LogRestore, MAX_AUTHORED_PREV_EVENTS, NodeLoader, RestoreError, RestoredEntry, RestoredLog,
-    RoomLog, RuntimeRestoredLog, Sideline, SidelinedEntry, StateResolver, Strict, Truncation,
+    LogRestore, MAX_AUTHORED_PREV_EVENTS, NodeLoader, PeriodicChainCheckpoint, RestoreError,
+    RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog, Sideline, SidelinedEntry,
+    StateResolver, Strict, Truncation,
 };
 pub use pdu::{Pdu, PduError};
 pub use state::{

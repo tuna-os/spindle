@@ -46,9 +46,9 @@ use fjall::{
     KeyspaceCreateOptions as PartitionCreateOptions, PersistMode, Readable,
 };
 use spindle_core::{
-    CONTENT_DIGEST_VERSION, ChainCheckpoint, EventId, LogRestore, MemStateKeyTable, RestoreError,
-    RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog, StateKeyTable, StateRoot,
-    StateSnapshot,
+    CONTENT_DIGEST_VERSION, ChainCheckpoint, EventId, LogRestore, MemStateKeyTable,
+    PeriodicChainCheckpoint, RestoreError, RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog,
+    StateKeyTable, StateRoot, StateSnapshot,
     keys::{
         KEY_SCHEMA_VERSION, Keyspace, content_addressed, room_li, room_prefix, state_key_intern,
         state_key_intern_prefix, store_marker,
@@ -56,8 +56,9 @@ use spindle_core::{
 };
 
 use crate::codec::{
-    ChainCheckpointRecord, CodecError, CurrentStateRecord, EntryRecord, RECORD_VERSION, RoomRecord,
-    SidelinedRecord, decode_intern_pair, encode_intern_pair,
+    ChainCheckpointRecord, CodecError, CurrentStateRecord, EntryRecord,
+    PeriodicChainCheckpointRecord, RECORD_VERSION, RoomRecord, SidelinedRecord, decode_intern_pair,
+    encode_intern_pair,
 };
 use crate::disk_guard::DiskGuard;
 
@@ -1897,6 +1898,14 @@ mod group_commit_tests {
 /// Rows above which a restore reads and checks on two threads.
 const PIPELINE_ROWS: usize = 16_384;
 
+/// Sequenced entries between two periodic chain checkpoints (#816).
+///
+/// The value trades one small row per stretch of appends against the
+/// hashes a cold load can skip: at this spacing a load re-checks at most
+/// this many entries past the newest checkpoint, and the row itself is
+/// 41 bytes against a log row's several hundred.
+const CHAIN_CHECKPOINT_EVERY: i64 = 1024;
+
 /// Rows handed from the reading thread to the checking one at a time.
 const PIPELINE_BATCH: usize = 4_096;
 
@@ -2154,6 +2163,26 @@ impl<'a, S: Store> RoomStore<'a, S> {
             writes.push((
                 content_addressed(Keyspace::StateNode, address.as_bytes()),
                 node,
+            ));
+        }
+        // Every so often the batch also records the chain value it ends
+        // at, so a later load can start its checking there instead of at
+        // the first entry (#816). The record rides the entry's own batch
+        // or is not written: a checkpoint for an entry a crash kept out
+        // of the log would name a value the rows do not hold. A load
+        // survives meeting one -- a point that disagrees with the rows
+        // is ignored -- but there is no reason to write one on purpose.
+        if let Some(chain) = entry.chain
+            && entry.li.get() > 0
+            && entry.li.get() % CHAIN_CHECKPOINT_EVERY == 0
+        {
+            writes.push((
+                spindle_core::keys::periodic_chain_checkpoint(&self.room_id),
+                PeriodicChainCheckpointRecord {
+                    at: entry.li.get(),
+                    chain: *chain.as_bytes(),
+                }
+                .encode(),
             ));
         }
         writes.extend_from_slice(extra);
@@ -2517,6 +2546,24 @@ impl<'a, S: Store> RoomStore<'a, S> {
                 .encode(),
             )?;
         }
+        // A room persisted whole -- an import, a rehearsal -- starts its
+        // loads from its head rather than its first entry (#816): the
+        // newest chain value the log holds, recorded as a periodic
+        // checkpoint. The appends' spacing takes over from there.
+        if let Some((at, chain)) = log
+            .entries()
+            .rev()
+            .find_map(|entry| entry.chain.map(|chain| (entry.li.get(), chain)))
+        {
+            self.store.put(
+                &spindle_core::keys::periodic_chain_checkpoint(&self.room_id),
+                &PeriodicChainCheckpointRecord {
+                    at,
+                    chain: *chain.as_bytes(),
+                }
+                .encode(),
+            )?;
+        }
         self.store.put(
             &room_prefix(Keyspace::RoomMeta, &self.room_id),
             &Self::meta(log).encode(),
@@ -2579,6 +2626,35 @@ impl<'a, S: Store> RoomStore<'a, S> {
     /// it would break the chain at the first retained entry.
     pub fn chain_checkpoint(&self) -> Result<Option<ChainCheckpoint>, StoreError> {
         Self::checkpoint_in(self.store, &self.room_id)
+    }
+
+    /// The room's periodic chain checkpoint (#816), if one is recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the row cannot be read. A row that does
+    /// not decode is reported as absent rather than an error, unlike the
+    /// truncation checkpoint above: that record is load-bearing, while
+    /// this one is a hint about the log rows, and a load that cannot use
+    /// it falls back to checking them all, which is always correct.
+    pub fn periodic_checkpoint(&self) -> Result<Option<PeriodicChainCheckpoint>, StoreError> {
+        Self::periodic_checkpoint_in(self.store, &self.room_id)
+    }
+
+    fn periodic_checkpoint_in(
+        view: &dyn ReadView,
+        room_id: &str,
+    ) -> Result<Option<PeriodicChainCheckpoint>, StoreError> {
+        let Some(raw) = view.get(&spindle_core::keys::periodic_chain_checkpoint(room_id))? else {
+            return Ok(None);
+        };
+        let Ok(record) = PeriodicChainCheckpointRecord::decode(&raw) else {
+            return Ok(None);
+        };
+        Ok(Some(PeriodicChainCheckpoint {
+            at: record.at,
+            chain: spindle_core::ChainHash::from_bytes(record.chain),
+        }))
     }
 
     fn checkpoint_in(
@@ -2646,7 +2722,15 @@ impl<'a, S: Store> RoomStore<'a, S> {
     /// the restore, which checks its order, its uniqueness and its chain
     /// link before the next row is read. Nothing holds the room's rows as
     /// rows: the only copy of the log this builds is the log.
-    fn stream_records(&self) -> Result<Option<(LogRestore, RestoreProfile)>, StoreError> {
+    ///
+    /// `fast_forward` lets the restore take the room's periodic chain
+    /// checkpoint (#816). Only runtime loads pass it: the exhaustive
+    /// load exists to check every chain value there is, so it never
+    /// takes the shortcut.
+    fn stream_records(
+        &self,
+        fast_forward: bool,
+    ) -> Result<Option<(LogRestore, RestoreProfile)>, StoreError> {
         let started = std::time::Instant::now();
         let snapshot = self.store.snapshot();
         let view: &dyn ReadView = snapshot.as_deref().unwrap_or(self.store);
@@ -2676,6 +2760,9 @@ impl<'a, S: Store> RoomStore<'a, S> {
             Some(checkpoint) => restore.with_chain_checkpoint(checkpoint),
             None => restore,
         };
+        if fast_forward && let Some(point) = Self::periodic_checkpoint_in(view, &self.room_id)? {
+            restore = restore.with_periodic_checkpoint(point);
+        }
         let mut profile = RestoreProfile::default();
         let prefix = room_prefix(Keyspace::Log, &self.room_id);
         let restore = if expected >= PIPELINE_ROWS {
@@ -2737,7 +2824,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
     pub fn load_runtime_profiled(
         &self,
     ) -> Result<Option<(RuntimeRestoredLog, RestoreProfile)>, StoreError> {
-        let Some((mut restore, mut profile)) = self.stream_records()? else {
+        let Some((mut restore, mut profile)) = self.stream_records(true)? else {
             return Ok(None);
         };
         self.stream_outside_records(&mut restore, &mut profile)?;
@@ -2757,7 +2844,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
     /// # Errors
     /// Returns an error for unreadable records, chain, tips or any state root.
     pub fn load_exhaustive(&self) -> Result<Option<RestoredLog>, StoreError> {
-        let Some((mut restore, mut profile)) = self.stream_records()? else {
+        let Some((mut restore, mut profile)) = self.stream_records(false)? else {
             return Ok(None);
         };
         self.stream_outside_records(&mut restore, &mut profile)?;
