@@ -453,7 +453,7 @@ async fn a_suspended_admin_keeps_no_admin_rights() {
     let other = server.register("other").await;
     server.make_admin("root");
     server.make_admin("other");
-    let (status, body) = server.get("/_matrix/client/v1/admin/users", &root).await;
+    let (status, body) = server.get("/_spindle/admin/v1/users", &root).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = server
         .put(
@@ -463,6 +463,6 @@ async fn a_suspended_admin_keeps_no_admin_rights() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = server.get("/_matrix/client/v1/admin/users", &root).await;
+    let (status, body) = server.get("/_spindle/admin/v1/users", &root).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
