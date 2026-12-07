@@ -17,8 +17,9 @@ use spindle_core::{EventId, EventInput, LogEntry, MemStateKeyTable, RoomLog};
 /// The pre-#30 walk: every ancestor of every tip, back to the room's first
 /// event, then intersect.
 fn exhaustive(room: &RoomLog, tips: &[EventId]) -> usize {
-    let by_id: HashMap<&str, &LogEntry> = room
-        .entries()
+    let owned: Vec<LogEntry> = room.entries().collect();
+    let by_id: HashMap<&str, &LogEntry> = owned
+        .iter()
         .map(|entry| (entry.event_id.as_str(), entry))
         .collect();
 

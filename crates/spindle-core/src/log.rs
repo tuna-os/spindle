@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ops::Bound,
     sync::Arc,
 };
 
@@ -26,6 +27,45 @@ const MAX_TIPS: usize = u64::BITS as usize;
 /// §9.1's old `max_fork_window`; ADR 0005 retired that cap, and nothing caps
 /// fork depth now.
 pub const DEFAULT_RESIDENT_WINDOW: usize = 512;
+
+/// How many of a room's newest entries keep their [`LogEntry`] in memory
+/// when the log is backed by a [`LogReader`], by default.
+///
+/// The same bargain as [`DEFAULT_RESIDENT_WINDOW`], one level down: the
+/// bound is on memory, not on what can be answered. An entry outside the
+/// window is read back through the reader, so the window only decides
+/// which reads pay for the store. Entries are far cheaper than snapshots
+/// -- an index row and its parents, not a materialized state -- so the
+/// window is far larger. `0` on a log means no window: the whole index
+/// stays resident, which is every log without a reader.
+pub const DEFAULT_INDEX_WINDOW: usize = 8192;
+
+/// One room's persisted log rows, read back on demand (#816).
+///
+/// A [`RoomLog`] holds only a tail window of its entries in memory; this
+/// is how it answers for the rest. The store implements it over the
+/// room's `Log` rows. The core defines it because the log is the core's,
+/// and the dependency runs the other way: the store depends on the core.
+///
+/// Reads collapse failure into `None`, the convention the state loader
+/// already uses ([`RoomLog::state_before`]'s `load`): a row that cannot
+/// be read is answered as absent, and the caller surfaces that as the
+/// missing predecessor or entry it is, never as a wrong one. An
+/// implementation must only ever serve its own room's rows.
+pub trait LogReader: std::fmt::Debug + Send + Sync {
+    /// The entry at exactly `li`, as the store holds it.
+    fn entry_at(&self, li: i64) -> Option<LogEntry>;
+
+    /// The newest entry at or before `li`, as the store holds it.
+    fn entry_at_or_before(&self, li: i64) -> Option<LogEntry>;
+
+    /// Every entry whose index falls in `range`, oldest first.
+    ///
+    /// A row that does not decode ends the scan: the entries before it
+    /// are returned and the rest are answered as absent, rather than a
+    /// hole being invented in the middle of the room's history.
+    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry>;
+}
 
 /// A Matrix event ID, treated as an opaque value.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -403,6 +443,19 @@ pub struct RoomLog {
     /// out shares this table, so diffs and persists across entries stay
     /// within one id space. Cloned, never rebuilt, on every `Clone`.
     table: Arc<dyn StateKeyTable>,
+    /// The store this log's entries were persisted to, when it has one:
+    /// how an entry outside the resident window is read back (#816).
+    /// `None` for a log that lives only in memory -- a test's, the
+    /// importer's -- whose whole index is resident by construction.
+    reader: Option<Arc<dyn LogReader>>,
+    /// How many of the newest entries stay in `entries`. Only binds with
+    /// a reader: trimming an entry nothing can read back would lose it,
+    /// so a readerless log never trims. `positions` is never trimmed --
+    /// it is an entry's identity, not its payload, and the store holds
+    /// no event-to-position index to serve it from (the `EventIndex`
+    /// keyspace holds event bodies), so an event's position is the one
+    /// thing the log itself must remember for every entry it has.
+    index_window: usize,
 }
 
 impl RoomLog {
@@ -427,6 +480,8 @@ impl RoomLog {
             resident: BTreeMap::new(),
             resident_window: DEFAULT_RESIDENT_WINDOW,
             table,
+            reader: None,
+            index_window: 0,
         }
     }
 
@@ -454,6 +509,63 @@ impl RoomLog {
         let mut log = Self::new(table);
         log.resident_window = window;
         log
+    }
+
+    /// Back this log with a store reader and bound its resident index to
+    /// the newest `window` entries (#816).
+    ///
+    /// From here on, an entry the window no longer holds is read back
+    /// through `reader` by [`Self::entry_at`], [`Self::get`] and the
+    /// iterators, and answers exactly as a resident one does. The caller
+    /// attaches the reader only once every entry the log holds is durable
+    /// in the reader's store -- a restore, or a room whose appends commit
+    /// as they go -- because an entry trimmed before its row exists would
+    /// read back as absent. `window` of 0 keeps the whole index resident
+    /// and the reader is never consulted.
+    pub fn attach_reader(&mut self, reader: Arc<dyn LogReader>, window: usize) {
+        self.reader = Some(reader);
+        self.index_window = window;
+        self.trim_index(i64::MIN);
+    }
+
+    /// How many entries the resident index currently holds.
+    ///
+    /// Exposed for the same reason as [`Self::resident_len`]: so a test
+    /// can assert the window's bound holds rather than assume it.
+    #[must_use]
+    pub fn resident_index_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Drop the oldest resident entries past the index window.
+    ///
+    /// `keep` is the entry just placed, spared however old it is: a
+    /// backfill prepend takes an index below everything held, and its
+    /// caller is still holding the entry to persist it -- the same rule
+    /// [`Self::make_resident`] keeps for snapshots. Entries below a
+    /// truncation checkpoint's floor are never dropped: they are the
+    /// entries the truncation deliberately kept, and the accessor does
+    /// not serve below the floor from the reader (the rows there are
+    /// condemned or rewritten, and the resident map is the log's truth
+    /// for them), so dropping one would lose it.
+    fn trim_index(&mut self, keep: i64) {
+        if self.reader.is_none() || self.index_window == 0 {
+            return;
+        }
+        let floor = self.checkpoint.map(|point| point.floor);
+        while self.entries.len() > self.index_window {
+            let victim = self
+                .entries
+                .keys()
+                .find(|&&li| li != keep && floor.is_none_or(|floor| li >= floor))
+                .copied();
+            match victim {
+                Some(li) => {
+                    self.entries.remove(&li);
+                }
+                None => break,
+            }
+        }
     }
 
     /// Materialized state after the entry at `li`, if it is still resident.
@@ -507,9 +619,9 @@ impl RoomLog {
         load: &mut dyn FnMut(&StateRoot) -> Option<Vec<u8>>,
     ) -> Result<StateSnapshot, AppendError> {
         let (prev_events, li) = if let Some(entry) = self.get(event_id) {
-            (&entry.prev_events, Some(entry.li))
+            (entry.prev_events, Some(entry.li))
         } else if let Some(sidelined) = self.sidelined.get(event_id) {
-            (&sidelined.prev_events, None)
+            (sidelined.prev_events.clone(), None)
         } else {
             return Err(AppendError::UnknownPredecessor(event_id.clone()));
         };
@@ -882,62 +994,132 @@ impl RoomLog {
     }
 
     /// Every entry in linear-index order, oldest first.
+    ///
+    /// Entries outside the resident window are read back through the
+    /// reader, so the walk is the whole log whether or not the whole
+    /// log is in memory (#816). It yields owned entries for the same
+    /// reason: a read-back entry has nothing resident to borrow.
     #[must_use]
-    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &LogEntry> + ExactSizeIterator {
-        self.entries.values()
+    pub fn entries(&self) -> LogEntries<'_> {
+        self.entries_in((Bound::<i64>::Unbounded, Bound::<i64>::Unbounded))
     }
 
     /// The entries whose linear index falls in `range`, oldest first.
     ///
-    /// A `BTreeMap` range probe, so a page that starts deep in a room's
-    /// history does not first walk past everything on the other side of
-    /// it: `entries().filter(..)` reads the same rows and drops most.
-    pub fn entries_in(
-        &self,
-        range: impl std::ops::RangeBounds<i64>,
-    ) -> impl DoubleEndedIterator<Item = &LogEntry> {
-        self.entries.range(range).map(|(_, entry)| entry)
+    /// A page that starts deep in a room's history does not first walk
+    /// past everything on the other side of it: the resident part is a
+    /// `BTreeMap` range probe, and the part only the store holds is one
+    /// range read, taken when the walk reaches it.
+    pub fn entries_in(&self, range: impl std::ops::RangeBounds<i64>) -> LogEntries<'_> {
+        let range = (
+            owned_bound(range.start_bound()),
+            owned_bound(range.end_bound()),
+        );
+        LogEntries::new(self, range)
     }
 
+    /// How many entries the log holds, resident or not.
+    ///
+    /// Counted from `positions`, which is never windowed (see the field),
+    /// so the count is the log's length and not the window's.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.positions.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.positions.is_empty()
     }
 
     /// Look one entry up by event ID.
+    ///
+    /// The position is the log's own; the entry is resident or read back
+    /// through the reader, and an answer that does not name the event
+    /// asked for -- a reader serving another room's rows -- is refused
+    /// rather than served as this room's history.
     #[must_use]
-    pub fn get(&self, event_id: &EventId) -> Option<&LogEntry> {
-        self.positions
-            .get(event_id)
-            .and_then(|li| self.entries.get(li))
+    pub fn get(&self, event_id: &EventId) -> Option<LogEntry> {
+        let li = self.positions.get(event_id).copied()?;
+        let entry = self.entry_at(li)?;
+        (entry.event_id == *event_id).then_some(entry)
     }
 
-    /// The entry at exactly `li`, if the log still holds it.
+    /// The entry at exactly `li`, if the log still holds it: resident,
+    /// or read back through the reader (#816).
     ///
-    /// `entries` is a `BTreeMap`, so this is a probe rather than a walk.
-    /// Worth its own method because the alternative reads naturally and is
-    /// not: `entries().find(|e| e.li.get() == li)` is a linear scan of the
-    /// room, and on a path that runs per event it makes the whole read
-    /// quadratic in the room's length.
+    /// Worth its own method because the alternative reads naturally and
+    /// is not: `entries().find(|e| e.li.get() == li)` is a linear scan
+    /// of the room, and on a path that runs per event it makes the
+    /// whole read quadratic in the room's length.
     #[must_use]
-    pub fn entry_at(&self, li: i64) -> Option<&LogEntry> {
-        self.entries.get(&li)
+    pub fn entry_at(&self, li: i64) -> Option<LogEntry> {
+        if let Some(entry) = self.entries.get(&li) {
+            return Some(entry.clone());
+        }
+        if self.below_floor(li) {
+            return None;
+        }
+        let entry = self.reader.as_ref()?.entry_at(li)?;
+        (entry.li.get() == li).then_some(entry)
     }
 
     /// The newest entry at or before `li` — the seek behind "what did
-    /// this room look like at that point" (SPEC §17.4). One `BTreeMap`
-    /// range probe; `None` means the log starts after that point.
+    /// this room look like at that point" (SPEC §17.4). `None` means the
+    /// log starts after that point.
+    ///
+    /// The resident candidate and the reader's are both considered and
+    /// the newer taken: either can hold the answer the other cannot,
+    /// the reader when the point is older than the window, the resident
+    /// index when it holds a kept entry below the truncation floor.
     #[must_use]
-    pub fn entry_at_or_before(&self, li: i64) -> Option<&LogEntry> {
-        self.entries
+    pub fn entry_at_or_before(&self, li: i64) -> Option<LogEntry> {
+        let resident = self
+            .entries
             .range(..=li)
             .next_back()
-            .map(|(_, entry)| entry)
+            .map(|(_, entry)| entry.clone());
+        if resident.as_ref().is_some_and(|entry| entry.li.get() == li) {
+            return resident;
+        }
+        if self.below_floor(li) {
+            return resident;
+        }
+        let read = self
+            .reader
+            .as_ref()
+            .and_then(|reader| reader.entry_at_or_before(li));
+        let read = read.filter(|entry| !self.below_floor(entry.li.get()));
+        match (resident, read) {
+            (Some(resident), Some(read)) => Some(if read.li > resident.li {
+                read
+            } else {
+                resident
+            }),
+            (resident, read) => resident.or(read),
+        }
+    }
+
+    /// The entry at `li` if it is in the resident index, without
+    /// consulting the reader.
+    ///
+    /// For bookkeeping that asks what the log itself still holds, not
+    /// what it can answer for: retention deciding which stored rows a
+    /// truncation has condemned needs the log's own view, because a
+    /// condemned row is still in the store until the deletion lands and
+    /// the accessor would read it back as live.
+    #[must_use]
+    pub fn resident_entry(&self, li: i64) -> Option<&LogEntry> {
+        self.entries.get(&li)
+    }
+
+    /// Whether `li` is below the truncation checkpoint's floor: the
+    /// stretch where the resident index is the log's only truth, because
+    /// the rows there are the ones a truncation kept (rewritten, and
+    /// resident) or condemned (still stored until the deletion lands,
+    /// and never to be served again).
+    fn below_floor(&self, li: i64) -> bool {
+        self.checkpoint.is_some_and(|point| li < point.floor)
     }
 
     /// Every tip of the federation DAG, including any beyond the newest
@@ -1003,12 +1185,23 @@ impl RoomLog {
     /// was never truncated and has none.
     #[must_use]
     pub fn chain_before(&self, floor: i64) -> ChainHash {
-        self.entries
-            .range(..floor)
-            .rev()
-            .find_map(|(_, entry)| entry.chain)
-            .or_else(|| self.checkpoint.map(|point| point.chain))
-            .unwrap_or_else(ChainHash::seed)
+        // Walk down through the accessor, not the resident index: below
+        // a window the newest chained entry may only be in the store,
+        // and the walk is over entries with no chain value, which a
+        // truncated room has in bulk, so each step seeks rather than
+        // scans.
+        let mut before = floor.checked_sub(1);
+        while let Some(li) = before {
+            let Some(entry) = self.entry_at_or_before(li) else {
+                break;
+            };
+            if let Some(chain) = entry.chain {
+                return chain;
+            }
+            before = entry.li.get().checked_sub(1);
+        }
+        self.checkpoint
+            .map_or_else(ChainHash::seed, |point| point.chain)
     }
 
     /// Drop every entry below `floor` except those in `keep`, which stay
@@ -1035,24 +1228,33 @@ impl RoomLog {
             floor,
             chain: self.chain_before(floor),
         };
-        let doomed: Vec<i64> = self
-            .entries
-            .range(..floor)
-            .map(|(&li, _)| li)
-            .filter(|li| !keep.contains(&LinearIndex(*li)) && !tips.contains(li))
-            .collect();
-        let mut removed = Vec::with_capacity(doomed.len());
-        for li in doomed {
-            if let Some(entry) = self.entries.remove(&li) {
-                self.positions.remove(&entry.event_id);
-                self.resident.remove(&li);
+        // The whole stretch below the floor, through the accessor: an
+        // entry outside the resident window is just as doomed, and just
+        // as kept, as a resident one, and its position has to go with it
+        // or the log would go on answering for an event it dropped.
+        let below: Vec<LogEntry> = self.entries_in(..floor).collect();
+        let mut removed = Vec::new();
+        let mut kept = Vec::new();
+        for entry in below {
+            if keep.contains(&entry.li) || tips.contains(&entry.li.get()) {
+                kept.push(entry);
+            } else {
                 removed.push(entry);
             }
         }
-        let mut kept = Vec::new();
-        for (_, entry) in self.entries.range_mut(..floor) {
+        for entry in &removed {
+            self.entries.remove(&entry.li.get());
+            self.positions.remove(&entry.event_id);
+            self.resident.remove(&entry.li.get());
+        }
+        for entry in &mut kept {
             entry.chain = None;
-            kept.push(entry.clone());
+            // A kept entry is resident from here on, whether it was or
+            // not: below the floor the resident index is the log's only
+            // truth (see `below_floor`), so a kept entry that stayed
+            // only in the store would be one the log could no longer
+            // answer for.
+            self.entries.insert(entry.li.get(), entry.clone());
         }
         self.checkpoint = Some(checkpoint);
         Some(Truncation {
@@ -1122,6 +1324,7 @@ impl RoomLog {
         };
 
         let mut reached: HashMap<i64, u64> = HashMap::new();
+        let mut cache: HashMap<i64, LogEntry> = HashMap::new();
         let mut frontier: BTreeSet<i64> = BTreeSet::new();
         for (index, tip) in tips.iter().enumerate() {
             let Some(li) = self.positions.get(tip) else {
@@ -1179,10 +1382,16 @@ impl RoomLog {
 
             // A backfill frontier names parents older than anything we hold.
             // Those are outside our history, not a corrupt index.
-            for parent in &self.issued_entry(li).prev_events {
-                if let Some(parent_li) = self.positions.get(parent).copied() {
-                    *reached.entry(parent_li).or_default() |= mask;
-                    frontier.insert(parent_li);
+            // The entry comes through the accessor, cached per walk: a
+            // divergent entry outside the resident window is in the
+            // store, and the walk may name it again as another tip's
+            // ancestor.
+            if let Some(entry) = self.cached_entry(&mut cache, li) {
+                for parent in &entry.prev_events {
+                    if let Some(parent_li) = self.positions.get(parent).copied() {
+                        *reached.entry(parent_li).or_default() |= mask;
+                        frontier.insert(parent_li);
+                    }
                 }
             }
         }
@@ -1191,14 +1400,32 @@ impl RoomLog {
             return Err(ForkWindowError::NoCommonAncestor);
         };
 
+        let Some(nearest) = self.cached_entry(&mut cache, nearest) else {
+            return Err(ForkWindowError::NoCommonAncestor);
+        };
+        let mut events = Vec::with_capacity(divergent.len());
+        for li in divergent {
+            let Some(entry) = self.cached_entry(&mut cache, li) else {
+                return Err(ForkWindowError::NoCommonAncestor);
+            };
+            events.push(entry.event_id);
+        }
         Ok(ForkWindow {
-            nearest_common_ancestor: self.issued_entry(nearest).event_id.clone(),
-            events: divergent
-                .into_iter()
-                .map(|li| self.issued_entry(li).event_id.clone())
-                .collect(),
+            nearest_common_ancestor: nearest.event_id,
+            events,
             visited,
         })
+    }
+
+    /// [`Self::entry_at`] through a per-walk cache, for walks that name
+    /// the same entry repeatedly -- a fork walk's ancestors above all.
+    fn cached_entry(&self, cache: &mut HashMap<i64, LogEntry>, li: i64) -> Option<LogEntry> {
+        if let Some(entry) = cache.get(&li) {
+            return Some(entry.clone());
+        }
+        let entry = self.entry_at(li)?;
+        cache.insert(li, entry.clone());
+        Some(entry)
     }
 
     /// Append a received event without changing its signed `prev_events`.
@@ -1248,12 +1475,12 @@ impl RoomLog {
             return Err(AppendError::TooManyPredecessors(input.prev_events.len()));
         }
         if let Some(first) = input.prev_events.first()
-            && self.entries.is_empty()
+            && self.is_empty()
             && self.sidelined.is_empty()
         {
             return Err(AppendError::UnknownPredecessor(first.clone()));
         }
-        if !self.entries.is_empty() && input.prev_events.is_empty() {
+        if !self.is_empty() && input.prev_events.is_empty() {
             return Err(AppendError::MissingPredecessor);
         }
         let mut depth = 0_u64;
@@ -1343,7 +1570,7 @@ impl RoomLog {
         if input.prev_events.is_empty() {
             return Err(AppendError::MissingPredecessor);
         }
-        if self.entries.is_empty() {
+        if self.is_empty() {
             return Err(AppendError::EmptyRoom);
         }
         let mut depth = depth;
@@ -1401,6 +1628,7 @@ impl RoomLog {
         }
         self.positions.insert(entry.event_id.clone(), li);
         self.entries.insert(li, entry);
+        self.trim_index(li);
         // After the extremity set is updated, so a parent that just stopped
         // being an extremity stops being pinned by it.
         self.make_resident(li, state_after);
@@ -1540,6 +1768,7 @@ impl RoomLog {
         self.forward_extremities.insert(entry.event_id.clone());
         self.positions.insert(entry.event_id.clone(), li);
         self.entries.insert(li, entry);
+        self.trim_index(li);
         self.make_resident(li, state_after);
         Ok(self.issued_entry(li))
     }
@@ -1588,9 +1817,8 @@ impl RoomLog {
         // them are in hand, so a failed rehydration leaves the log as it
         // was rather than half filled.
         let ids: Vec<(i64, EventId)> = self
-            .entries
-            .range(from.get()..)
-            .map(|(li, entry)| (*li, entry.event_id.clone()))
+            .entries_in(from.get()..)
+            .map(|entry| (entry.li.get(), entry.event_id))
             .collect();
         let mut old: Vec<(i64, StateSnapshot)> = Vec::with_capacity(ids.len());
         for (li, id) in &ids {
@@ -1623,14 +1851,22 @@ impl RoomLog {
             if state.root() == replaced.root() {
                 continue;
             }
-            let Some(entry) = self.entries.get_mut(&li) else {
-                continue;
-            };
-            entry.state_root = state.root();
-            let entry = entry.clone();
+            // The entry may be outside the resident window: then there
+            // is no in-memory copy to move, and the filled entry the
+            // caller persists carries the new root on its own. Either
+            // way the entry is read back through the accessor and its
+            // root set on the copy, so the persisted record is the
+            // filled one.
+            if let Some(entry) = self.entries.get_mut(&li) {
+                entry.state_root = state.root();
+            }
             if let Some(resident) = self.resident.get_mut(&li) {
                 *resident = state.clone();
             }
+            let Some(mut entry) = self.entry_at(li) else {
+                continue;
+            };
+            entry.state_root = state.root();
             entries.push(FilledEntry {
                 entry,
                 state,
@@ -1693,7 +1929,7 @@ impl RoomLog {
         if input.prev_events.len() > MAX_PREV_EVENTS {
             return Err(AppendError::TooManyPredecessors(input.prev_events.len()));
         }
-        if self.entries.is_empty() {
+        if self.is_empty() {
             return Err(AppendError::EmptyRoom);
         }
         let state_after = state_after.with_table(&self.table);
@@ -1719,12 +1955,342 @@ impl RoomLog {
         // construction, behind everything we already hold.
         self.positions.insert(entry.event_id.clone(), li);
         self.entries.insert(li, entry);
+        self.trim_index(li);
         // Backfill takes descending indices, so it is always below the window
         // floor and this snapshot is dropped again immediately. That is correct
         // and deliberate: backfilled state came from `/state_ids`, is persisted
         // by the commit, and is rehydrated rather than refolded on reopen.
         self.make_resident(li, state_after);
         Ok(self.issued_entry(li))
+    }
+}
+
+fn owned_bound(bound: Bound<&i64>) -> Bound<i64> {
+    match bound {
+        Bound::Included(li) => Bound::Included(*li),
+        Bound::Excluded(li) => Bound::Excluded(*li),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+/// A walk over a [`RoomLog`]'s entries in a range, oldest first: the
+/// resident ones from the index, the rest read back through the log's
+/// reader (#816).
+///
+/// The read-back part is taken once, when the walk first reaches it, so
+/// a walk that stays in the resident tail -- `.rev().take(..)` over
+/// recent history is the common one -- never pays for it: from the back,
+/// the reader is only probed for its newest index in the range, and the
+/// scan itself waits until the resident tail is drained past it.
+pub struct LogEntries<'a> {
+    log: &'a RoomLog,
+    range: (Bound<i64>, Bound<i64>),
+    /// The resident side's live bounds, shrinking as the walk consumes
+    /// entries from either end. Probing the map with them per step is
+    /// O(log n), the same cost the map's own range iterator pays.
+    front_bound: Bound<i64>,
+    back_bound: Bound<i64>,
+    /// The reader's entries in range that are not resident, oldest
+    /// first, read on first reach. `front` and `back` are the cursors
+    /// the two walk directions consume it from.
+    cold: Option<Vec<LogEntry>>,
+    front: usize,
+    back: usize,
+    /// The reader's newest index in range, probed once, so a backward
+    /// walk knows when the resident tail stops being the whole answer.
+    /// The outer `Option` is "not probed yet"; the inner is the probe's
+    /// answer, where `None` means the reader holds nothing in range.
+    #[allow(
+        clippy::option_option,
+        reason = "unprobed and probed-empty are different states of the walk"
+    )]
+    ceiling: Option<Option<i64>>,
+    /// The smallest resident index in range, probed once, so a backward
+    /// walk that has drained the resident side knows whether anything
+    /// cold is left below it before it pays for the scan.
+    #[allow(
+        clippy::option_option,
+        reason = "unprobed and probed-empty are different states of the walk"
+    )]
+    bottom: Option<Option<i64>>,
+}
+
+impl<'a> LogEntries<'a> {
+    fn new(log: &'a RoomLog, range: (Bound<i64>, Bound<i64>)) -> Self {
+        // The probe validates the range the way the map range this
+        // replaces did: an inverted range is a caller bug and panics
+        // here, at the call, not midway through a walk.
+        let _ = log.entries.range(range);
+        Self {
+            log,
+            range,
+            front_bound: range.0,
+            back_bound: range.1,
+            cold: None,
+            front: 0,
+            back: 0,
+            ceiling: None,
+            bottom: None,
+        }
+    }
+
+    /// Whether the resident bounds have met: nothing resident is left
+    /// between them, and probing the map with them would be the
+    /// both-excluded range it refuses.
+    fn resident_spent(&self) -> bool {
+        match (self.front_bound, self.back_bound) {
+            (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
+            (
+                Bound::Included(lo) | Bound::Excluded(lo),
+                Bound::Included(hi) | Bound::Excluded(hi),
+            ) => lo >= hi,
+            _ => false,
+        }
+    }
+
+    fn resident_front(&self) -> Option<(i64, LogEntry)> {
+        if self.resident_spent() {
+            return None;
+        }
+        self.log
+            .entries
+            .range((self.front_bound, self.back_bound))
+            .next()
+            .map(|(li, entry)| (*li, entry.clone()))
+    }
+
+    fn resident_back(&self) -> Option<(i64, LogEntry)> {
+        if self.resident_spent() {
+            return None;
+        }
+        self.log
+            .entries
+            .range((self.front_bound, self.back_bound))
+            .next_back()
+            .map(|(li, entry)| (*li, entry.clone()))
+    }
+
+    /// The range the reader is asked for: the walk's range with its
+    /// start raised to the truncation floor, because below the floor
+    /// the resident index is the log's only truth (see
+    /// [`RoomLog::below_floor`]) and a scan there would only read rows
+    /// the walk then throws away.
+    fn reader_range(&self) -> (Bound<i64>, Bound<i64>) {
+        let Some(point) = self.log.checkpoint else {
+            return self.range;
+        };
+        let start = match self.range.0 {
+            Bound::Included(li) => Bound::Included(li.max(point.floor)),
+            Bound::Excluded(li) if li >= point.floor => Bound::Excluded(li),
+            Bound::Excluded(_) | Bound::Unbounded => Bound::Included(point.floor),
+        };
+        (start, self.range.1)
+    }
+
+    fn materialize(&mut self) {
+        if self.cold.is_some() {
+            return;
+        }
+        let mut entries = match &self.log.reader {
+            Some(reader) => reader.entries_in(self.reader_range()),
+            None => Vec::new(),
+        };
+        // The reader serves rows, not the log's view of them: drop what
+        // is resident (the index's copy is the live one) and what is
+        // below the floor (condemned rows still sit in the store until
+        // the deletion lands, and are never the log's again).
+        entries.retain(|entry| {
+            !self.log.below_floor(entry.li.get()) && !self.log.entries.contains_key(&entry.li.get())
+        });
+        self.back = entries.len();
+        self.cold = Some(entries);
+    }
+
+    fn probe_ceiling(&self) -> Option<i64> {
+        let reader = self.log.reader.as_ref()?;
+        let end = match self.range.1 {
+            Bound::Included(li) => li,
+            Bound::Excluded(li) => li.checked_sub(1)?,
+            Bound::Unbounded => i64::MAX,
+        };
+        reader.entry_at_or_before(end).map(|entry| entry.li.get())
+    }
+
+    /// The smallest resident index in range, probed once.
+    fn resident_bottom(&mut self) -> Option<i64> {
+        if let Some(bottom) = self.bottom {
+            return bottom;
+        }
+        let bottom = self.resident_front().map(|(li, _)| li);
+        self.bottom = Some(bottom);
+        bottom
+    }
+
+    /// Whether the reader holds an entry in range below `bottom` that
+    /// the walk has not reached: the newest store row under the
+    /// resident bottom, checked against the range's start and the
+    /// truncation floor, below which rows are not the log's to serve.
+    fn cold_remains_below(&self, bottom: i64) -> bool {
+        let Some(reader) = &self.log.reader else {
+            return false;
+        };
+        let Some(below) = bottom.checked_sub(1) else {
+            return false;
+        };
+        let end = match self.range.1 {
+            Bound::Included(end) => end.min(below),
+            Bound::Excluded(end) => match end.checked_sub(1) {
+                Some(end) => end.min(below),
+                None => return false,
+            },
+            Bound::Unbounded => below,
+        };
+        let Some(entry) = reader.entry_at_or_before(end) else {
+            return false;
+        };
+        let li = entry.li.get();
+        let start = match self.range.0 {
+            Bound::Included(li) => li,
+            Bound::Excluded(li) => match li.checked_add(1) {
+                Some(li) => li,
+                None => return false,
+            },
+            Bound::Unbounded => i64::MIN,
+        };
+        li >= start && !self.log.below_floor(li)
+    }
+
+    /// The reader's newest index in range below `li`: the ceiling for
+    /// the steps after the entry at `li` has been taken from the back.
+    fn probe_ceiling_below(&self, li: i64) -> Option<i64> {
+        let reader = self.log.reader.as_ref()?;
+        let below = li.checked_sub(1)?;
+        let end = match self.range.1 {
+            Bound::Included(end) => end.min(below),
+            Bound::Excluded(end) => end.checked_sub(1)?.min(below),
+            Bound::Unbounded => below,
+        };
+        reader.entry_at_or_before(end).map(|entry| entry.li.get())
+    }
+
+    fn cold_front_li(&self) -> Option<LinearIndex> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.cold.as_ref()?.get(self.front).map(|entry| entry.li)
+    }
+
+    fn cold_back_li(&self) -> Option<LinearIndex> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.cold.as_ref()?.get(self.back - 1).map(|entry| entry.li)
+    }
+
+    fn take_cold_front(&mut self) -> Option<LogEntry> {
+        if self.front >= self.back {
+            return None;
+        }
+        let entry = self.cold.as_ref()?.get(self.front)?.clone();
+        self.front += 1;
+        Some(entry)
+    }
+
+    fn take_cold_back(&mut self) -> Option<LogEntry> {
+        if self.front >= self.back {
+            return None;
+        }
+        let entry = self.cold.as_ref()?.get(self.back - 1)?.clone();
+        self.back -= 1;
+        Some(entry)
+    }
+
+    fn take_resident_back(&mut self) -> Option<LogEntry> {
+        let (li, entry) = self.resident_back()?;
+        self.back_bound = Bound::Excluded(li);
+        Some(entry)
+    }
+}
+
+impl Iterator for LogEntries<'_> {
+    type Item = LogEntry;
+
+    fn next(&mut self) -> Option<LogEntry> {
+        if self.log.reader.is_some() {
+            self.materialize();
+        }
+        let front = self.resident_front();
+        match (self.cold_front_li(), front) {
+            (Some(cold), Some((li, _))) if cold < LinearIndex(li) => self.take_cold_front(),
+            (_, Some((li, entry))) => {
+                self.front_bound = Bound::Excluded(li);
+                Some(entry)
+            }
+            (Some(_), None) => self.take_cold_front(),
+            (None, None) => None,
+        }
+    }
+}
+
+impl DoubleEndedIterator for LogEntries<'_> {
+    fn next_back(&mut self) -> Option<LogEntry> {
+        if self.cold.is_none() && self.log.reader.is_some() {
+            // Stay out of the store while the resident tail is above
+            // everything the reader holds in range: probe the reader's
+            // newest index once, and only scan when the walk reaches it.
+            let ceiling = if let Some(ceiling) = self.ceiling {
+                ceiling
+            } else {
+                let ceiling = self.probe_ceiling();
+                self.ceiling = Some(ceiling);
+                ceiling
+            };
+            // Captured before the walk drains anything: at the end the
+            // resident side is spent and its bottom can no longer be
+            // probed, which is exactly when the answer is needed.
+            self.resident_bottom();
+            let resident_back = self.resident_back().map(|(li, _)| li);
+            match (resident_back, ceiling) {
+                (Some(_), None) => return self.take_resident_back(),
+                (None, None) => return None,
+                (None, Some(_)) => {
+                    // The resident side is drained. What is left, if
+                    // anything, is cold and below the resident bottom;
+                    // probe for it rather than scanning on the chance.
+                    match self.resident_bottom() {
+                        None => self.materialize(),
+                        Some(bottom) if self.cold_remains_below(bottom) => {
+                            self.materialize();
+                        }
+                        Some(_) => return None,
+                    }
+                }
+                (Some(li), Some(newest)) if li > newest => {
+                    return self.take_resident_back();
+                }
+                (Some(li), Some(newest)) if li == newest => {
+                    // The reader's newest in range is this very entry's
+                    // row, so the resident copy is the answer and the
+                    // cold part is all below it. Step the probe down past
+                    // it, so the next step compares against the reader's
+                    // next newest rather than this one again.
+                    let taken = self.take_resident_back();
+                    self.ceiling = Some(self.probe_ceiling_below(li));
+                    return taken;
+                }
+                _ => self.materialize(),
+            }
+        }
+        let back = self.resident_back();
+        match (self.cold_back_li(), back) {
+            (Some(cold), Some((li, _))) if cold > LinearIndex(li) => self.take_cold_back(),
+            (_, Some((li, entry))) => {
+                self.back_bound = Bound::Excluded(li);
+                Some(entry)
+            }
+            (Some(_), None) => self.take_cold_back(),
+            (None, None) => None,
+        }
     }
 }
 
@@ -2402,6 +2968,8 @@ impl RoomLog {
             checkpoint,
             resident: BTreeMap::new(),
             resident_window: DEFAULT_RESIDENT_WINDOW,
+            reader: None,
+            index_window: 0,
         };
         let mut unverified = Vec::new();
         let mut broken_chain = Vec::new();

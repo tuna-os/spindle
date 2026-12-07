@@ -895,7 +895,7 @@ impl Rooms {
                 .iter()
                 .filter(|id| {
                     let id = EventId::new(id.as_str());
-                    log.get(&id).is_none_or(passes)
+                    log.get(&id).is_none_or(|entry| passes(&entry))
                         && log.sidelined(&id).is_none()
                         && !log.historically_rejected(&id)
                 })

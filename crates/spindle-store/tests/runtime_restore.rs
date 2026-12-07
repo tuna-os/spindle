@@ -164,7 +164,7 @@ type EntryView = (
     [u8; 32],
 );
 
-fn entries_of<'a>(entries: impl Iterator<Item = &'a spindle_core::LogEntry>) -> Vec<EntryView> {
+fn entries_of(entries: impl Iterator<Item = spindle_core::LogEntry>) -> Vec<EntryView> {
     entries
         .map(|e| {
             (

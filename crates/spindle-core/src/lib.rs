@@ -31,11 +31,11 @@ pub mod state_table;
 pub mod version;
 
 pub use log::{
-    AppendError, ChainCheckpoint, ChainHash, DEFAULT_RESIDENT_WINDOW, EventId, EventInput,
-    FilledEntry, FilledSidelined, FilledStates, ForkWindow, ForkWindowError, LinearIndex, LogEntry,
-    LogRestore, MAX_AUTHORED_PREV_EVENTS, NodeLoader, PeriodicChainCheckpoint, RestoreError,
-    RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog, Sideline, SidelinedEntry,
-    StateResolver, Strict, Truncation,
+    AppendError, ChainCheckpoint, ChainHash, DEFAULT_INDEX_WINDOW, DEFAULT_RESIDENT_WINDOW,
+    EventId, EventInput, FilledEntry, FilledSidelined, FilledStates, ForkWindow, ForkWindowError,
+    LinearIndex, LogEntries, LogEntry, LogReader, LogRestore, MAX_AUTHORED_PREV_EVENTS, NodeLoader,
+    PeriodicChainCheckpoint, RestoreError, RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog,
+    Sideline, SidelinedEntry, StateResolver, Strict, Truncation,
 };
 pub use pdu::{Pdu, PduError};
 pub use state::{

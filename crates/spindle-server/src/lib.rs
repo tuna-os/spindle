@@ -486,6 +486,7 @@ fn open_rooms(
     )
     .map_err(|error| AppError::Store(error.to_string()))?;
     rooms.set_max_resident_rooms(config.storage.max_resident_rooms);
+    rooms.set_log_tail_window(config.storage.log_tail_window);
     rooms.set_search_index(config.search.index);
     Ok(Arc::new(rooms))
 }

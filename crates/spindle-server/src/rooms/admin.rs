@@ -220,7 +220,7 @@ impl RoomAdmin<'_> {
                     if from.is_some_and(|from| entry.li.get() <= from) {
                         continue;
                     }
-                    if visit(entry) {
+                    if visit(&entry) {
                         break;
                     }
                 }
@@ -232,7 +232,7 @@ impl RoomAdmin<'_> {
                     if from.is_some_and(|from| entry.li.get() >= from) {
                         continue;
                     }
-                    if visit(entry) {
+                    if visit(&entry) {
                         break;
                     }
                 }

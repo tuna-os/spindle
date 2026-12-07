@@ -84,10 +84,10 @@ fn history_scans_back_in_log_order_after_a_reopen() {
     RoomStore::new(&store, ROOM).save(&room).unwrap();
     let restored = RoomStore::new(&store, ROOM).load().unwrap().unwrap();
 
-    let order: Vec<&str> = restored
+    let order: Vec<String> = restored
         .log
         .entries()
-        .map(|entry| entry.event_id.as_str())
+        .map(|entry| entry.event_id.as_str().to_owned())
         .collect();
     // Backfilled history sorts first purely on key bytes -- nothing re-sorts.
     assert_eq!(order, vec!["$older", "$create", "$topic", "$message"]);

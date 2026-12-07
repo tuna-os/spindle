@@ -51,6 +51,10 @@ path = "./data"
 # longest are dropped and load again from disk when asked for. A room in use
 # is never dropped. 0 means no limit.
 # max_resident_rooms = 4096
+# How many of a room's newest entries its log keeps in memory. Older entries
+# are read back from disk on demand, so a long room's index stays this deep
+# however long the room gets. 0 keeps the whole log in memory.
+# log_tail_window = 8192
 # How hard a commit is made durable before it is acknowledged.
 #   "strict"  fsync data and metadata for every commit.
 #   "group"   one fsync shared by concurrent commits. The default.
