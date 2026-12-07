@@ -39,7 +39,7 @@ A normal client or federation request follows this shape:
    `spindle-store` backend and builds the application state.
 2. `crates/spindle-server/src/routes.rs` mounts the Axum route table. The
    surface checks also use the `MOUNTED` table. The coverage gate compares
-   the table with the router, so the two cannot drift apart.
+   the table with the router and fails if the two do not match.
 3. A handler in `crates/spindle-server/src/` authenticates the caller, applies
    the route's access checks and delegates room/event work to the server
    services.
