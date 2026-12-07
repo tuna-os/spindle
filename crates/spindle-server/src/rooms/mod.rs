@@ -4508,6 +4508,25 @@ impl Rooms {
         }
     }
 
+    /// Whether the room's own current state holds an `invite` for
+    /// `user_id`. A pending record is not this: it is an inviter's word,
+    /// recorded out of band when the invite event could not enter the
+    /// room, and it stands even when the room has never heard of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the room cannot be read.
+    pub(crate) fn room_state_invites(
+        &self,
+        room_id: &str,
+        user_id: &str,
+    ) -> Result<bool, RoomError> {
+        let Some((event, _)) = self.membership_event(room_id, user_id)? else {
+            return Ok(false);
+        };
+        Ok(event["content"]["membership"].as_str() == Some("invite"))
+    }
+
     /// `user_id`'s current membership event in `room_id`, and its `li`.
     ///
     /// Read from current state rather than by walking the log: the *latest*

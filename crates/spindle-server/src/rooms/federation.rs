@@ -1452,6 +1452,19 @@ impl Rooms {
             }
             Err(error) => return Err(error),
         };
+        // A pending record stands for an invite that never entered this
+        // room: the inviter's word, not the room's. What the invitee is
+        // shown is the state the inviter sent with it, as for a room this
+        // server is not in — the room's own name, topic and the rest are
+        // for an invite the room itself holds.
+        if !self.room_state_invites(room_id, user_id)?
+            && let Some(record) = self.pending_invite(user_id, room_id)?
+        {
+            return Ok(record["invite_state"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default());
+        }
         let mut stripped = Vec::with_capacity(ids.len() + 1);
         let mut inviter: Option<String> = None;
         for (event_type, state_key, id) in ids {

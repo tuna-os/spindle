@@ -1274,6 +1274,39 @@ async fn leave_room(
                 .map_err(room_error)?;
             Ok(Json(json!({})))
         }
+        // The room is held here and its rules refuse the leave, but what
+        // stands for the user is an out-of-band invite the room's own
+        // state never held. Leaving is how the invitee declines it, and
+        // it clears the record as the unknown-room path above does.
+        Err(_)
+            if state
+                .rooms
+                .pending_invite(&identity.user_id, &room_id)
+                .ok()
+                .flatten()
+                .is_some()
+                && !state
+                    .rooms
+                    .room_state_invites(&room_id, &identity.user_id)
+                    .unwrap_or(false)
+                && !state
+                    .rooms
+                    .is_joined(&identity.user_id, &room_id)
+                    .unwrap_or(true) =>
+        {
+            leave_remote(
+                &state,
+                &identity.user_id,
+                &room_id,
+                invite_origin(&state, &identity.user_id, &room_id).as_deref(),
+            )
+            .await;
+            state
+                .rooms
+                .clear_pending_invite(&identity.user_id, &room_id)
+                .map_err(room_error)?;
+            Ok(Json(json!({})))
+        }
         Err(error) => Err(room_error(error)),
     }
 }

@@ -1017,3 +1017,50 @@ async fn an_invite_its_senders_server_did_not_sign_is_refused() {
     let sync = local.sync(&bob).await;
     assert!(sync["rooms"]["invite"][&room].is_null(), "{sync}");
 }
+
+/// An invite that never entered a room this server holds is a stranger's
+/// word: it must not show the invitee the room's own name, and the invitee
+/// must be able to decline it.
+#[tokio::test]
+async fn an_invite_that_fails_ingest_shows_a_stranger_nothing_of_a_held_room() {
+    let attacker = ForeignInviter::start().await;
+    let local = Instance::start().await;
+    let bob = local.register("bob").await;
+    let carol = local.register("carol").await;
+    let carol_id = format!("@carol:{}", local.name);
+    let room = local.named_room(&bob, "bob's private plans").await;
+
+    // No parents and no auth events: `ingest` cannot place it.
+    let (event_id, event) = hostile_invite(&attacker, &attacker.name, &room, &carol_id, &[], &[]);
+    let body = json!({ "room_version": "11", "event": event, "invite_room_state": [] });
+    let _ = attacker
+        .put(
+            &local.name,
+            &format!("/_matrix/federation/v2/invite/{room}/{event_id}"),
+            &body,
+        )
+        .await;
+
+    let sync = local.sync(&carol).await;
+    let shown = sync["rooms"]["invite"][&room].to_string();
+    assert!(
+        !shown.contains("bob's private plans"),
+        "carol, whom nobody in the room invited, is shown its name: {sync}"
+    );
+    if sync["rooms"]["invite"][&room].is_object() {
+        let (status, body) = local
+            .request(
+                reqwest::Method::POST,
+                &format!("/_matrix/client/v3/rooms/{room}/leave"),
+                Some(&carol),
+                Some(&json!({})),
+            )
+            .await;
+        assert_eq!(status, 200, "carol can decline it: {body}");
+        let sync = local.sync(&carol).await;
+        assert!(
+            sync["rooms"]["invite"][&room].is_null(),
+            "and it is gone: {sync}"
+        );
+    }
+}
