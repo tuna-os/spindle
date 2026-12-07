@@ -1072,36 +1072,10 @@ async fn join_remote(
             }
         };
 
-        let mut join = join;
-        merge_returned_signatures(&mut join, &response["event"]);
-
-        // #342: the room may already be held here with a stale copy, which
-        // is exactly how an unresident join reaches this path. The seeder
-        // below only takes fresh rooms, while the resident has already
-        // made the decision, so a held room records the resident's own
-        // event on the state the resident answered with instead.
-        if let Some(answer) =
-            record_held_join(state, user_id, room_id, server, &response, &join, &join_id).await
-        {
-            return answer;
-        }
-
-        let (seed_state, seed_rest) = join_seeds(&response);
-        let partial = partial_join(server, room_id, &join_id, &version, &response);
-        state
-            .rooms
-            .join_remote(
-                room_id,
-                &seed_state,
-                &seed_rest,
-                &join,
-                &join_id,
-                partial.as_ref(),
-            )
-            .map_err(room_error)?;
-        record_join_history(state, room_id, &join, &join_id, server);
-        state.rooms.wake_sync_waiters();
-        return Ok(Json(json!({ "room_id": room_id })));
+        return finish_join(
+            state, server, room_id, user_id, &version, &response, join, &join_id,
+        )
+        .await;
     }
 
     Err(answered.unwrap_or_else(|| {
@@ -1111,6 +1085,50 @@ async fn join_remote(
             format!("no server admitted the join: {last_refusal}"),
         )
     }))
+}
+
+/// Finish a join the resident accepted: record it into a room this
+/// server already holds, or seed a fresh room from the answer.
+///
+/// #342: the room may already be held here with a stale copy, which is
+/// exactly how an unresident join reaches this path. The seeder only
+/// takes fresh rooms, while the resident has already made the decision,
+/// so a held room records the resident's own event on the state the
+/// resident answered with instead.
+#[allow(clippy::too_many_arguments, reason = "one hand-off, named at the call")]
+async fn finish_join(
+    state: &AppState,
+    server: &str,
+    room_id: &str,
+    user_id: &str,
+    version: &ruma::RoomVersionId,
+    response: &Value,
+    join: Value,
+    join_id: &str,
+) -> Result<Json<Value>, MatrixError> {
+    let mut join = join;
+    merge_returned_signatures(&mut join, &response["event"]);
+    if let Some(answer) =
+        record_held_join(state, user_id, room_id, server, response, &join, join_id).await
+    {
+        return answer;
+    }
+    let (seed_state, seed_rest) = join_seeds(response);
+    let partial = partial_join(server, room_id, join_id, version, response);
+    state
+        .rooms
+        .join_remote(
+            room_id,
+            &seed_state,
+            &seed_rest,
+            &join,
+            join_id,
+            partial.as_ref(),
+        )
+        .map_err(room_error)?;
+    record_join_history(state, room_id, &join, join_id, server);
+    state.rooms.wake_sync_waiters();
+    Ok(Json(json!({ "room_id": room_id })))
 }
 
 /// The events a `send_join` answer seeds the room from: what becomes its

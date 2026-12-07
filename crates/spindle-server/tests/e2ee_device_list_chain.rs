@@ -613,7 +613,7 @@ async fn a_fetched_device_list_is_kept_to_the_configured_count() {
     );
 }
 
-/// The Complement sequence (TestUnbanViaInvite) in the state that
+/// The Complement sequence (`TestUnbanViaInvite`) in the state that
 /// breaks it: the resident unbanned the guest and invited them again,
 /// the invite reached this server out of band and stands as a record,
 /// but the transactions carrying the unban and the invite are still in
