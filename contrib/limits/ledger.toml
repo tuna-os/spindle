@@ -694,6 +694,7 @@ text = "A request with no account adds to it."
 "ratelimit.rs RateLimiter.buckets" = { caps = ["MAX_TRACKED_KEYS"], test = "bucket_flood_cannot_reset_live_budgets" }
 "ratelimit.rs RateLimiter.windows" = { caps = ["MAX_TRACKED_KEYS"], test = "identifier_flood_cannot_allocate_or_reset_live_budgets" }
 "remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true }
+"registration_stages.rs SPENT" = { caps = ["MAX_SPENT_SESSIONS"], test = "a_completed_session_registers_one_account_only" }
 "rendezvous.rs Rendezvous.sessions" = { caps = ["CAPACITY"], test = "limits_refuse_bad_messages_and_evict_the_oldest_mailbox" }
 "rooms/extremities.rs Tracker.attempts" = { sweep = "claim", test = "expired_claims_are_forgotten" }
 "rooms/extremities.rs Tracker.forked" = { sweep = "take_forked", test = "forked_rooms_are_taken_once" }
