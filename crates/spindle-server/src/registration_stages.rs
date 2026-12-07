@@ -9,7 +9,7 @@
 //! the flow again. The stages run in a fixed order, policy first, so none
 //! can be used to skip another.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -105,12 +105,12 @@ fn session_done(session: &str) -> u8 {
 /// attach to registrations for the session's whole hour, and the stage
 /// adds one solve per hour and nothing more. Capped and swept like the
 /// other in-memory tables, so the cure is not a new unbounded store.
-static SPENT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+static SPENT: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
 
 const MAX_SPENT_SESSIONS: usize = 10_000;
 
-fn spent() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
-    SPENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn spent() -> &'static Mutex<std::collections::HashMap<String, u64>> {
+    SPENT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Whether `session` has already registered an account.
