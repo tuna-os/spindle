@@ -37,6 +37,21 @@ impl Harness {
         spindle_server::app(config, store).expect("a signing key is established")
     }
 
+    /// The limiter on, at the default rates: for the tests that are about
+    /// a budget being spent at all.
+    fn with_limiter() -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let config = spindle_server::Config::parse(
+            "[server]\nname = \"example.org\"\n[ratelimit]\nenabled = true\n",
+        )
+        .unwrap();
+        Self {
+            app: spindle_server::app(config, store).expect("a signing key is established"),
+            _dir: dir,
+        }
+    }
+
     async fn call(&self, request: Request<Body>) -> (StatusCode, Value) {
         let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
@@ -390,4 +405,29 @@ async fn deleting_an_absent_device_is_not_an_error() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The password re-check behind an account change spends the login
+/// budget: a held access token is not unlimited guesses at the password
+/// it gates.
+#[tokio::test]
+async fn the_password_recheck_is_bounded_by_the_login_budget() {
+    let harness = Harness::with_limiter();
+    let alice = harness.register("alice").await;
+    let mut last = StatusCode::OK;
+    for _ in 0..8 {
+        let (status, _) = harness
+            .post(
+                "/_matrix/client/v3/account/deactivate",
+                &alice,
+                &json!({ "auth": Harness::password_auth("wrong", "deactivate") }),
+            )
+            .await;
+        last = status;
+    }
+    assert_eq!(
+        last,
+        StatusCode::TOO_MANY_REQUESTS,
+        "eight wrong passwords through the re-check were all answered"
+    );
 }

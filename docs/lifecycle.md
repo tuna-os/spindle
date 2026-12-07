@@ -402,6 +402,16 @@ account pages. See [delegated-auth.md](delegated-auth.md).
 
 ## A full disk
 
+The disk-pressure guard acts before the disk fills: the store measures
+the free space on its disk before a write reaches the journal. Two
+levels in `[storage]` set where it acts: `disk_warn_free_bytes`
+(5 GiB by default) and `disk_refuse_free_bytes` (2 GiB by default).
+Below the first level, the server logs a warning and writes go on.
+Below the second level, the guard refuses a write, the error names
+the free space it found, and reads continue. Free space is the whole
+remedy: the next write goes through and no restart is necessary. A
+level of 0 turns that level off.
+
 When the disk fills, the store refuses the write that does not fit. The
 client gets a 500 for that request. From then on the store refuses every
 write until the process restarts, because fjall locks its database after a

@@ -86,6 +86,13 @@ struct Session {
     expires: Instant,
 }
 
+/// The longest `next_link` a session holds: a continuation URL, not a
+/// document.
+const MAX_NEXT_LINK_BYTES: usize = 2048;
+
+/// The most sessions in flight at once, across every source.
+const MAX_SESSIONS: usize = 4096;
+
 /// The sessions in flight, by `sid`.
 #[derive(Default)]
 pub struct Sessions {
@@ -215,6 +222,14 @@ fn request_token(
     {
         return Err(invalid_param("next_link must be an http(s) URL"));
     }
+    // The link is stored whole and copied into the mail that goes out;
+    // nothing a client continues to needs kilobytes of URL.
+    if next_link
+        .as_deref()
+        .is_some_and(|link| link.len() > MAX_NEXT_LINK_BYTES)
+    {
+        return Err(invalid_param("next_link is too long"));
+    }
 
     // SPEC: a repeated request with the same secret, address and an
     // attempt number no higher is a retry, and gets the same session
@@ -268,6 +283,15 @@ fn request_token(
                 && session.address == address
                 && session.client_secret == body.client_secret)
         });
+        // The map is capped as well as swept: the per-source budget is
+        // per address family and protocol, so many sources together
+        // could otherwise hold sessions without bound until each one's
+        // own expiry.
+        let now = Instant::now();
+        map.retain(|_, session| session.expires > now);
+        if map.len() >= MAX_SESSIONS {
+            return Err(MatrixError::limit_exceeded(60_000));
+        }
         map.insert(
             sid.clone(),
             Session {

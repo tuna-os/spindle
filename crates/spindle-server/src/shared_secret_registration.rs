@@ -11,6 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const NONCE_TTL_MS: u64 = 60_000;
 
+/// The most challenges outstanding at once. A nonce is a minute of
+/// memory; without a cap, the unauthenticated route that mints them is
+/// an unbounded store a stranger can fill.
+const MAX_NONCES: usize = 1024;
+
 /// Outstanding shared-secret registration challenges.
 pub struct RegistrationNonces {
     live: Mutex<HashMap<String, u64>>,
@@ -24,9 +29,12 @@ impl RegistrationNonces {
         }
     }
 
-    /// Mint a challenge that expires after one minute.
+    /// Mint a challenge that expires after one minute, or `None` when
+    /// the outstanding cap is reached: minting refuses rather than
+    /// evicting, because evicting would let a flood kill the challenge
+    /// an operator is mid-registration with.
     #[must_use]
-    pub fn issue(&self) -> String {
+    pub fn issue(&self) -> Option<String> {
         let mut bytes = [0_u8; 32];
         crate::secrets::fill(&mut bytes);
         let nonce = hex(&bytes);
@@ -36,8 +44,11 @@ impl RegistrationNonces {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         live.retain(|_, expires| *expires > now);
+        if live.len() >= MAX_NONCES {
+            return None;
+        }
         live.insert(nonce.clone(), now.saturating_add(NONCE_TTL_MS));
-        nonce
+        Some(nonce)
     }
 
     /// Consume a challenge. A second use fails even when the first MAC did not.
@@ -72,4 +83,18 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outstanding_nonces_are_capped() {
+        let nonces = RegistrationNonces::new();
+        for _ in 0..MAX_NONCES {
+            assert!(nonces.issue().is_some());
+        }
+        assert!(nonces.issue().is_none());
+    }
 }

@@ -6,8 +6,8 @@ use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::rooms::{ReadScope, SearchPlan};
 use crate::routes::{
-    PublicRoomsQuery, PublicRoomsRequest, RoomStreamOrder, SEARCH_LIMIT_MAX, SearchHit, as_seen_by,
-    directory_error, directory_page, page_by_stream, parse_stream_cursor, room_error,
+    ClientAddr, PublicRoomsQuery, PublicRoomsRequest, RoomStreamOrder, SEARCH_LIMIT_MAX, SearchHit,
+    as_seen_by, directory_error, directory_page, page_by_stream, parse_stream_cursor, room_error,
     stream_cursor,
 };
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
@@ -52,6 +52,7 @@ pub fn routes() -> Router<AppState> {
 /// list would tell a client there is nowhere to join through.
 async fn resolve_alias(
     State(state): State<AppState>,
+    source: ClientAddr,
     axum::extract::Path(room_alias): axum::extract::Path<String>,
 ) -> Result<Json<Value>, MatrixError> {
     if let Some(record) = state
@@ -63,6 +64,16 @@ async fn resolve_alias(
             "room_id": record.room_id,
             "servers": [state.config.server.name.clone()],
         })));
+    }
+    // Both ways onward from here make someone else work: an appservice
+    // query, or a signed directory query to the alias's home server. A
+    // stranger naming aliases in a loop gets the local table for free
+    // and a budget for everything past it.
+    if let Err(retry) = state.limiter.check(
+        &format!("directory:source:{source}"),
+        crate::ratelimit::DIRECTORY_LOOKUP_PER_SOURCE,
+    ) {
+        return Err(MatrixError::limit_exceeded(retry.as_millis()));
     }
     // The classic appservice room query: an alias inside a service's
     // namespace may spring into being when asked — the service creates

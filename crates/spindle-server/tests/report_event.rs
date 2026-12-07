@@ -174,17 +174,30 @@ async fn a_report_reaches_the_admin_audit_log() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{log}");
-    let found = log["entries"]
+    let entry = log["entries"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|entry| {
-            entry["action"] == "report"
-                && entry["target"] == event.as_str()
-                && entry["detail"]["reason"] == "spam"
-                && entry["detail"]["score"] == -100
-        });
-    assert!(found, "the report is not in the operator's feed: {log}");
+        .find(|entry| entry["action"] == "report" && entry["target"] == event.as_str());
+    let Some(entry) = entry else {
+        panic!("the report is not in the operator's feed: {log}");
+    };
+    assert_eq!(entry["detail"]["score"], -100, "{entry}");
+    // The audit row names the report; the reason lives on the report
+    // itself, kept once, not copied into a second store.
+    assert!(entry["detail"].get("reason").is_none(), "{entry}");
+    let report_id = entry["detail"]["report_id"].as_u64().unwrap();
+    let (status, report) = harness
+        .call(
+            Request::builder()
+                .uri(format!("/_spindle/admin/v1/event_reports/{report_id}"))
+                .header("authorization", format!("Bearer {alice}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["reason"], "spam", "{report}");
 }
 
 /// The privacy property: an outsider gets the same 404 for an event that

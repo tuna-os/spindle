@@ -1344,6 +1344,11 @@ pub struct RateLimitConfig {
     /// cached is free to read.
     #[serde(default = "default_remote_media")]
     pub remote_media: Rate,
+    /// Reports one account may file: `POST …/report` for a room, a user
+    /// or an event. Each is a durable row and a piece of operator work,
+    /// so the rate is a person's, not a client's.
+    #[serde(default = "default_reports")]
+    pub reports: Rate,
     /// Requests from one source address that start a federation key
     /// fetch (#943). A name that fails cheaply (NXDOMAIN, connection
     /// refused) takes a negative-cache entry, and the key routes take no
@@ -1400,6 +1405,7 @@ impl Default for RateLimitConfig {
             media_uploads: default_media_uploads(),
             url_previews: default_url_previews(),
             remote_media: default_remote_media(),
+            reports: default_reports(),
             key_fetches: default_key_fetches(),
         }
     }
@@ -1450,6 +1456,12 @@ const fn default_url_previews() -> Rate {
 // A client opening a room with many remote avatars and images is a burst.
 const fn default_remote_media() -> Rate {
     Rate::new(2.0, 100)
+}
+
+// A person reports a handful of things and stops; a script reporting in
+// a loop is making operator work, not using the feature.
+const fn default_reports() -> Rate {
+    Rate::new(0.1, 10)
 }
 
 // A peer meets a handful of new servers a minute at most; a script naming
@@ -1942,6 +1954,23 @@ pub struct StorageConfig {
     /// back; this lets the supervisor do it. `0` never exits.
     #[serde(default = "default_exit_on_write_refused_secs")]
     pub exit_on_write_refused_secs: u64,
+    /// Free bytes on the disk holding `[storage] path` below which the
+    /// store's disk-pressure guard warns (#891). The server logs the
+    /// pressure as it changes; writes continue. `0` turns the warning
+    /// off. The guard is the early line in front of the full disk of
+    /// #21's drill: it acts while there is still room to act in.
+    #[serde(default = "default_disk_warn_free_bytes")]
+    pub disk_warn_free_bytes: u64,
+    /// Free bytes on the disk holding `[storage] path` below which the
+    /// store refuses a write before it reaches the journal (#891), with
+    /// an error that names the space it found. Reads are never refused,
+    /// and writes resume on their own once space is freed: unlike the
+    /// engine's refusal after a failed write, nothing here latches, so
+    /// no restart is owed. `0` turns the refusal off. Must not exceed
+    /// `disk_warn_free_bytes` unless that is `0`: a floor above the
+    /// warning would refuse writes the operator was never warned about.
+    #[serde(default = "default_disk_refuse_free_bytes")]
+    pub disk_refuse_free_bytes: u64,
     /// Where `POST /_spindle/admin/v1/backup` writes backups (#813). Unset
     /// turns the endpoint off: it answers with an error and writes nothing.
     /// The endpoint takes no path from the request, so an admin token cannot
@@ -1983,6 +2012,14 @@ fn default_relaxed_sync_interval_ms() -> u64 {
 
 fn default_exit_on_write_refused_secs() -> u64 {
     60
+}
+
+fn default_disk_warn_free_bytes() -> u64 {
+    5 * 1024 * 1024 * 1024
+}
+
+fn default_disk_refuse_free_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 
 fn default_max_resident_rooms() -> usize {
@@ -2082,6 +2119,8 @@ impl Default for StorageConfig {
             durability: DurabilityMode::default(),
             relaxed_sync_interval_ms: default_relaxed_sync_interval_ms(),
             exit_on_write_refused_secs: default_exit_on_write_refused_secs(),
+            disk_warn_free_bytes: default_disk_warn_free_bytes(),
+            disk_refuse_free_bytes: default_disk_refuse_free_bytes(),
             backup_dir: None,
         }
     }
@@ -2333,6 +2372,16 @@ impl Config {
                 message: "must be greater than zero; a zero interval would never wait".to_owned(),
             });
         }
+        if self.storage.disk_warn_free_bytes != 0
+            && self.storage.disk_refuse_free_bytes > self.storage.disk_warn_free_bytes
+        {
+            return Err(ConfigError::Invalid {
+                field: "storage.disk_refuse_free_bytes",
+                message: "must not exceed storage.disk_warn_free_bytes; a refusal floor above \
+                          the warning level refuses writes the operator was never warned about"
+                    .to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -2427,6 +2476,7 @@ impl Config {
             ("ratelimit.media_uploads", limits.media_uploads),
             ("ratelimit.url_previews", limits.url_previews),
             ("ratelimit.remote_media", limits.remote_media),
+            ("ratelimit.reports", limits.reports),
             ("ratelimit.key_fetches", limits.key_fetches),
         ] {
             // Same reasoning as the ring: zero burst or zero rate refuses

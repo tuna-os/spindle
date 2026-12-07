@@ -69,6 +69,17 @@ path = "./data"
 # seconds, so a restart policy brings the server back. 0 never exits.
 # exit_on_write_refused_secs = 60
 
+# The disk-pressure guard. The store measures the free space on the disk
+# that holds the store before a write reaches the journal. Below the
+# warning level the server logs the pressure and writes go on. Below the
+# refusal level a write is refused with an error that names the space it
+# found, instead of meeting a full disk part way through the journal.
+# Reads are never refused, and writes resume when space is freed; no
+# restart is owed. Each level is free bytes on that disk, and 0 turns
+# the level off.
+# disk_warn_free_bytes = 5368709120 # 5 GiB
+# disk_refuse_free_bytes = 2147483648 # 2 GiB
+
 # Directory for online backups taken with POST /_spindle/admin/v1/backup.
 # Unset turns the endpoint off. Each backup is a new file in this directory.
 # backup_dir = "./backups"
@@ -162,6 +173,9 @@ url_previews = { per_second = 0.5, burst = 20 }
 # Authenticated downloads and thumbnails of remote media not yet cached: one
 # per fetch. Media already cached is free to read.
 remote_media = { per_second = 2.0, burst = 100 }
+# Reports one account may file (a room, a user or an event): each is a
+# durable row and a piece of operator work.
+reports = { per_second = 0.1, burst = 10 }
 # Requests from one source address that start a federation key fetch: the
 # X-Matrix check of a server not seen before, and the key notary routes.
 # Answers from the key cache are free. Over the budget the caller gets 429.
