@@ -317,16 +317,11 @@ async fn create_connection(
             return Err(ApiError::invalid("base_url must be an http or https URL"));
         }
         let credential = match &input.credential {
-            Some(name) => Some(
-                app.credentials
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ApiError::invalid(format!(
-                            "credential `{name}` is not declared in the operator configuration"
-                        ))
-                    })?,
-            ),
+            Some(name) => Some(app.credentials.get(name).cloned().ok_or_else(|| {
+                ApiError::invalid(format!(
+                    "credential `{name}` is not declared in the operator configuration"
+                ))
+            })?),
             None => None,
         };
         // A credential is bound to the connection it was declared for:
