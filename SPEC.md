@@ -1469,7 +1469,9 @@ partial-state join or with a fork is left alone. The `[retention]` policy
 maximum lifetime for each room, and a background job truncates each room
 below the events that lifetime has expired. The server limits clamp the
 room's choice. `purge_history` truncates when it is sent `"truncate": true`
-and otherwise deletes only bodies. Media retention is not built.
+and otherwise deletes only bodies. Media retention is separate: `[media]
+remote_retention_days` sets how long a cached copy of remote media stays,
+and a background loop deletes the copies that pass that age.
 
 ---
 
