@@ -177,6 +177,49 @@ impl Harness {
         (self.store.reads() - reads, self.store.scanned() - scanned)
     }
 
+    /// One ranked search page (`order_by: rank`).
+    async fn search_ranked(
+        &self,
+        app: &axum::Router,
+        term: &str,
+        limit: u64,
+        next: Option<&str>,
+    ) -> Value {
+        let path = next.map_or_else(
+            || "/_matrix/client/v3/search".to_owned(),
+            |token| format!("/_matrix/client/v3/search?next_batch={token}"),
+        );
+        let body = json!({ "search_categories": { "room_events": {
+            "search_term": term, "order_by": "rank", "filter": { "limit": limit },
+        } } });
+        let (status, answer) = ask(app, "POST", &path, Some(&self.token), &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// Every page of a ranked search, as the client would walk them.
+    async fn ranked_pages(&self, app: &axum::Router, term: &str, limit: u64) -> Vec<Value> {
+        let mut pages = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let page = self.search_ranked(app, term, limit, next.as_deref()).await;
+            let events = &page["search_categories"]["room_events"];
+            next = events["next_batch"].as_str().map(str::to_owned);
+            pages.push(page);
+            if next.is_none() || pages.len() > 100 {
+                return pages;
+            }
+        }
+    }
+
+    /// The reads and scanned rows one ranked search costs, caches warm.
+    async fn cost_ranked(&self, app: &axum::Router, term: &str) -> (u64, u64) {
+        self.search_ranked(app, term, 10, None).await;
+        let (reads, scanned) = (self.store.reads(), self.store.scanned());
+        self.search_ranked(app, term, 10, None).await;
+        (self.store.reads() - reads, self.store.scanned() - scanned)
+    }
+
     /// Every index row, raw.
     fn index_rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         use spindle_core::keys::{Keyspace, keyspace_prefix};
@@ -275,6 +318,36 @@ async fn a_search_reads_the_candidates_not_the_room() {
     assert!(
         phrase_scanned - idle_scanned <= 4 * NEEDLES,
         "whole words read only their postings: {phrase_scanned}"
+    );
+}
+
+/// #830's counting gate, extended to ranked search: a ranked page is
+/// scored from every candidate, so the walk behind it reads them all —
+/// and the index is what keeps that off the whole room. The answers,
+/// ranks included, are the scan's answers.
+#[tokio::test]
+async fn a_ranked_search_answers_the_same_and_reads_the_candidates() {
+    let harness = Harness::new(true).await;
+    let scan = harness.app(false);
+    for term in ["needle", "needle in the haystack"] {
+        for limit in [1, 2, 10] {
+            assert_eq!(
+                harness.ranked_pages(&harness.on, term, limit).await,
+                harness.ranked_pages(&scan, term, limit).await,
+                "{term:?} at limit {limit}: the index changes no ranked answer"
+            );
+        }
+    }
+    let (scan_reads, _) = harness.cost_ranked(&scan, "needle").await;
+    let (index_reads, _) = harness.cost_ranked(&harness.on, "needle").await;
+    assert!(
+        scan_reads >= EVENTS as u64,
+        "a ranked scan reads every body to score it: {scan_reads}"
+    );
+    assert!(
+        index_reads * 2 < scan_reads,
+        "a ranked search through the index reads the candidates, not the room: \
+         {index_reads} against {scan_reads}"
     );
 }
 

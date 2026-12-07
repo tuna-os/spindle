@@ -822,6 +822,153 @@ async fn the_filter_and_the_context_are_honoured() {
     assert!(page["state"].get(&other).is_none(), "{page}");
 }
 
+fn ranks(page: &Value) -> Vec<f64> {
+    page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["rank"].as_f64().unwrap())
+        .collect()
+}
+
+/// #830: `order_by: rank` scores every hit and serves the best first.
+/// The score is how many times the search's words occur in the event, so
+/// an older event that talks about the term three times outranks a
+/// newer one that mentions it once. `recent` is unchanged: newest
+/// first, every rank 1.0.
+#[tokio::test]
+async fn rank_orders_by_score_and_recent_stays_newest_first() {
+    let h = Harness::new();
+    let alice = h.register("alice").await;
+    let room = h.create_room(&alice, json!({})).await;
+    h.say(&room, &alice, "needle needle needle, the oldest")
+        .await;
+    h.say(&room, &alice, "a needle in passing").await;
+    h.say(&room, &alice, "needle and needle, the newest").await;
+
+    let (status, page) = h
+        .search(
+            &alice,
+            json!({ "search_term": "needle", "order_by": "rank" }),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        bodies(&page),
+        vec![
+            "needle needle needle, the oldest",
+            "needle and needle, the newest",
+            "a needle in passing",
+        ],
+        "best first, not newest first"
+    );
+    assert_eq!(ranks(&page), vec![3.0, 2.0, 1.0]);
+
+    // The same room without an order: newest first, rank 1.0 throughout.
+    let (status, page) = h
+        .search(&alice, json!({ "search_term": "needle" }), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        bodies(&page),
+        vec![
+            "needle and needle, the newest",
+            "a needle in passing",
+            "needle needle needle, the oldest",
+        ]
+    );
+    assert_eq!(ranks(&page), vec![1.0, 1.0, 1.0]);
+}
+
+/// Walk a ranked search to its end at `limit`, asserting nothing comes
+/// back twice; returns the event IDs in the order served.
+async fn walk_ranked(
+    h: &Harness,
+    token: &str,
+    limit: usize,
+    next_batch: Option<String>,
+) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut next = next_batch;
+    let mut pages = 0;
+    loop {
+        let (status, page) = h
+            .search(
+                token,
+                json!({
+                    "search_term": "needle",
+                    "order_by": "rank",
+                    "filter": { "limit": limit },
+                }),
+                next.as_deref(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        pages += 1;
+        assert!(pages <= 20, "ranked paging at {limit} does not end");
+        for id in event_ids(&page) {
+            assert!(!seen.contains(&id), "{id} came back twice at limit {limit}");
+            seen.push(id);
+        }
+        match page["next_batch"].as_str() {
+            Some(token) => next = Some(token.to_owned()),
+            None => return seen,
+        }
+    }
+}
+
+/// #830: a ranked page is cut from the whole walk by (rank, position),
+/// so paging serves every hit once in global rank order, across rooms,
+/// at any page size. Equal scores keep the recent order. A hit sent
+/// mid-walk is not in the walk: the ranked walk is a snapshot too.
+#[tokio::test]
+async fn rank_pages_walk_every_hit_once_in_rank_order() {
+    let h = Harness::new();
+    let alice = h.register("alice").await;
+    let one = h.create_room(&alice, json!({})).await;
+    let two = h.create_room(&alice, json!({})).await;
+    let three = h.say(&one, &alice, "needle needle needle in one").await;
+    let two_first = h.say(&two, &alice, "needle needle in two").await;
+    let two_second = h.say(&one, &alice, "needle needle in one again").await;
+    let four = h
+        .say(&two, &alice, "needle needle needle needle in two")
+        .await;
+    let one_hit = h.say(&one, &alice, "one needle only").await;
+    // Global rank order: score, then newest first among equals.
+    let expected = vec![four, three, two_second, two_first, one_hit];
+    for limit in 1..=expected.len() + 1 {
+        let seen = walk_ranked(&h, &alice, limit, None).await;
+        assert_eq!(seen, expected, "limit {limit}: every hit, ranked, once");
+    }
+
+    // A snapshot: the first page of a walk, then a better hit arrives.
+    // The walk does not serve it; a fresh walk leads with it.
+    let (status, first) = h
+        .search(
+            &alice,
+            json!({
+                "search_term": "needle",
+                "order_by": "rank",
+                "filter": { "limit": 2 },
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(event_ids(&first), expected[..2].to_vec());
+    let late = h
+        .say(&one, &alice, "needle needle needle needle needle, late")
+        .await;
+    let token = first["next_batch"].as_str().unwrap().to_owned();
+    let rest = walk_ranked(&h, &alice, 2, Some(token)).await;
+    let mut seen = event_ids(&first);
+    seen.extend(rest);
+    assert_eq!(seen, expected, "the late hit is not in the walk");
+    let seen = walk_ranked(&h, &alice, 2, None).await;
+    assert_eq!(seen[0], late, "and it leads the next walk");
+}
+
 #[tokio::test]
 async fn an_empty_term_or_an_unknown_order_is_refused_and_no_category_is_empty() {
     let h = Harness::new();
