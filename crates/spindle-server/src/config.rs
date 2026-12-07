@@ -221,11 +221,21 @@ fn default_terms_name() -> String {
 }
 
 impl RegistrationConfig {
+    /// Whether registration needs a token, once `Config::parse` has
+    /// resolved an unset `require_token` against the bind address. A
+    /// config that never went through `Config::parse` (one built field
+    /// by field) and left it unset means no token: the resolution, not
+    /// this read, is what closes a public bind.
+    #[must_use]
+    pub fn requires_token(&self) -> bool {
+        self.require_token.unwrap_or(false)
+    }
+
     /// Whether registration is open to anyone who can reach the server: no
     /// token is required.
     #[must_use]
-    pub const fn is_open(&self) -> bool {
-        !self.require_token
+    pub fn is_open(&self) -> bool {
+        !self.requires_token()
     }
 }
 
@@ -352,8 +362,14 @@ impl CaptchaConfig {
 #[serde(deny_unknown_fields)]
 pub struct RegistrationConfig {
     /// Require an `m.login.registration_token` stage at registration.
+    ///
+    /// What the operator wrote. `Config::parse` resolves an unset value
+    /// against `[server] bind`: a bind that is not loopback requires a
+    /// token, so the quick-start configuration on a public address is
+    /// not an open server (#829). An operator who sets the value gets it
+    /// as written, including `false` on a public bind.
     #[serde(default)]
-    pub require_token: bool,
+    pub require_token: Option<bool>,
     /// Policy document a new account must accept (`m.login.terms`). Absent,
     /// registration asks for no acceptance. An `http` or `https` URL.
     #[serde(default)]
@@ -2204,21 +2220,35 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("./data")
 }
 
+/// Whether a `bind` value names a loopback address. `bind` is validated
+/// as `address:port`, so a parse failure is not reachable; if one ever
+/// happened, the address counts as not loopback, which is the safe side
+/// of both questions this answers (it requires a token, and it warns).
+fn bind_is_loopback(bind: &str) -> bool {
+    bind.parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.ip().is_loopback())
+}
+
 impl Config {
     /// Whether anyone who can reach the listener may create an account:
     /// registration needs no token and the bind address is not loopback.
-    /// The server warns at start-up when this holds, because the quick-start
-    /// configuration is exactly this and nothing else limits sign-ups.
+    /// The server warns at start-up when this holds. After the resolution
+    /// in `parse`, only an operator who set `require_token = false` on a
+    /// public bind can hold it: the warning is for a choice, not a default.
     #[must_use]
     pub fn open_registration_exposed(&self) -> bool {
-        // `bind` is validated as `address:port`, so a parse failure is not
-        // reachable; treat it as exposed rather than quiet.
-        let loopback = self
-            .server
-            .bind
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|address| address.ip().is_loopback());
-        self.registration.is_open() && !loopback
+        self.registration.is_open() && !bind_is_loopback(&self.server.bind)
+    }
+
+    /// Fill in `[registration] require_token` when the operator left it
+    /// out (#829, decision (a)): a bind that is not loopback requires a
+    /// token. Without this, the three-line quick-start configuration on
+    /// a public address is an open server, and the start-up warning was
+    /// the only thing between it and the network.
+    fn resolve_require_token(&mut self) {
+        if self.registration.require_token.is_none() {
+            self.registration.require_token = Some(!bind_is_loopback(&self.server.bind));
+        }
     }
 
     /// Parse and validate configuration from TOML text.
@@ -2232,6 +2262,7 @@ impl Config {
         let mut config: Self = toml::from_str(text).map_err(|error| ConfigError::Syntax {
             message: error.to_string(),
         })?;
+        config.resolve_require_token();
         if let Some(livekit) = &mut config.rtc.livekit {
             livekit.read_secret_file()?;
         }
@@ -2981,10 +3012,42 @@ mod open_registration_tests {
     fn open_registration_is_exposed_only_off_loopback_without_a_token() {
         assert!(!exposed("bind = \"127.0.0.1:8008\"\n"));
         assert!(!exposed("bind = \"[::1]:8008\"\n"));
-        assert!(exposed("bind = \"0.0.0.0:8008\"\n"));
-        assert!(exposed("bind = \"[::]:8008\"\n"));
+        // Left unset on a public bind, a token is required by default
+        // (#829), so nothing is exposed.
+        assert!(!exposed("bind = \"0.0.0.0:8008\"\n"));
+        assert!(!exposed("bind = \"[::]:8008\"\n"));
+        // An operator who opens registration on a public bind on purpose
+        // is exposed by their own setting, and the start-up warning is
+        // for them.
+        assert!(exposed(
+            "bind = \"0.0.0.0:8008\"\n[registration]\nrequire_token = false\n"
+        ));
         assert!(!exposed(
             "bind = \"0.0.0.0:8008\"\n[registration]\nrequire_token = true\n"
+        ));
+    }
+
+    #[test]
+    fn an_unset_require_token_follows_the_bind() {
+        let open = |extra: &str| {
+            Config::parse(&format!("[server]\nname = \"x.org\"\n{extra}"))
+                .unwrap()
+                .registration
+                .is_open()
+        };
+        // The default bind is loopback, and a loopback bind left unset
+        // stays open: the first account is made on a local server.
+        assert!(open(""));
+        assert!(open("bind = \"[::1]:8008\"\n"));
+        assert!(!open("bind = \"0.0.0.0:8008\"\n"));
+        assert!(!open("bind = \"[::]:8008\"\n"));
+        assert!(!open("bind = \"192.0.2.1:8008\"\n"));
+        // What the operator writes is what they get, on either bind.
+        assert!(open(
+            "bind = \"0.0.0.0:8008\"\n[registration]\nrequire_token = false\n"
+        ));
+        assert!(!open(
+            "bind = \"127.0.0.1:8008\"\n[registration]\nrequire_token = true\n"
         ));
     }
 }

@@ -179,7 +179,7 @@ async fn request_add_token(
 /// beside a required token would have to be two stages, and one without
 /// the token would be a way around it.
 pub(crate) fn registration_by_email(state: &AppState) -> bool {
-    sessions(state).is_ok() && !state.config.registration.require_token
+    sessions(state).is_ok() && !state.config.registration.requires_token()
 }
 
 /// `POST /_matrix/client/v3/register/email/requestToken`
