@@ -40,6 +40,7 @@ pub mod notifications;
 pub mod postgres;
 pub mod recovery;
 mod replay_cache;
+mod replay_cache_file;
 mod replay_spool;
 pub mod resolve;
 pub mod signatures;

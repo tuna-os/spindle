@@ -15,8 +15,9 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use spindle_core::StateSnapshot;
+use spindle_core::{StateKey, StateSnapshot};
 
 use crate::import::{Resolution, StateMap};
 
@@ -100,6 +101,157 @@ impl ReplayCache {
         }
         known
     }
+
+    /// The three maps in the form the cross-run file carries (ADR 0007).
+    /// The entries come out in a sorted order, so two files learned from
+    /// the same room read the same.
+    pub fn persisted(&self) -> PersistedCache {
+        let mut resolutions: Vec<PersistedResolution> = self
+            .resolutions
+            .iter()
+            .map(|(print, resolution)| PersistedResolution {
+                print: hex_lower(print),
+                contested: resolution
+                    .contested
+                    .iter()
+                    .map(|key| {
+                        (
+                            key.event_type().as_str().to_owned(),
+                            key.state_key().to_owned(),
+                        )
+                    })
+                    .collect(),
+                slots: resolution
+                    .slots
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            (
+                                key.event_type().as_str().to_owned(),
+                                key.state_key().to_owned(),
+                            ),
+                            value.clone(),
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        resolutions.sort_by(|a, b| a.print.cmp(&b.print));
+        let mut keyed: Vec<PersistedKeyed> = self
+            .keyed
+            .iter()
+            .map(|((event_id, keys), state)| PersistedKeyed {
+                event_id: event_id.clone(),
+                keys: keys.clone(),
+                state: state
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            })
+            .collect();
+        keyed.sort_by(|a, b| (&a.event_id, &a.keys).cmp(&(&b.event_id, &b.keys)));
+        let mut sources: Vec<(String, String)> = self
+            .sources
+            .iter()
+            .map(|(event_id, print)| (event_id.clone(), hex_lower(print)))
+            .collect();
+        sources.sort();
+        PersistedCache {
+            resolutions,
+            keyed,
+            sources,
+        }
+    }
+
+    /// A cache from its persisted form, with no hits yet: the count is
+    /// this run's, not the run that wrote the file. `None` when a print
+    /// in the form is not a print — the bytes were not written by this
+    /// code, and the caller discards the whole file.
+    pub fn from_persisted(persisted: PersistedCache) -> Option<Self> {
+        let mut resolutions = HashMap::with_capacity(persisted.resolutions.len());
+        for entry in persisted.resolutions {
+            let print = print_from_hex(&entry.print)?;
+            let resolution = Resolution {
+                contested: entry
+                    .contested
+                    .into_iter()
+                    .map(|(kind, key)| StateKey::new(kind, key))
+                    .collect(),
+                slots: entry
+                    .slots
+                    .into_iter()
+                    .map(|((kind, key), value)| (StateKey::new(kind, key), value))
+                    .collect(),
+            };
+            resolutions.insert(print, resolution);
+        }
+        let mut keyed = HashMap::with_capacity(persisted.keyed.len());
+        for entry in persisted.keyed {
+            keyed.insert(
+                (entry.event_id, entry.keys),
+                entry.state.into_iter().collect(),
+            );
+        }
+        let mut sources = HashMap::with_capacity(persisted.sources.len());
+        for (event_id, print) in persisted.sources {
+            sources.insert(event_id, print_from_hex(&print)?);
+        }
+        Some(Self {
+            resolutions,
+            keyed,
+            sources,
+            hits: 0,
+        })
+    }
+}
+
+/// The maps of a [`ReplayCache`] in the form serde carries, for the file
+/// that keeps the cache across runs (ADR 0007). Prints travel as hex.
+/// An entry keeps the print of its inputs, so a hit from the file needs
+/// the same match a hit needs in memory: the file's stamp gates the
+/// whole file, and the prints gate each entry inside it.
+#[derive(Serialize, Deserialize)]
+pub struct PersistedCache {
+    resolutions: Vec<PersistedResolution>,
+    keyed: Vec<PersistedKeyed>,
+    sources: Vec<(String, String)>,
+}
+
+/// One resolver answer, with the print of the sets it was asked for.
+#[derive(Serialize, Deserialize)]
+struct PersistedResolution {
+    print: String,
+    contested: Vec<(String, String)>,
+    slots: Vec<((String, String), Option<String>)>,
+}
+
+/// One keyed state read: the state after an event, on the named slots.
+#[derive(Serialize, Deserialize)]
+struct PersistedKeyed {
+    event_id: String,
+    keys: Vec<(String, String)>,
+    state: Vec<((String, String), String)>,
+}
+
+/// A print as lowercase hex, the form the report and the cache file use.
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn print_from_hex(text: &str) -> Option<Print> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut print = [0_u8; 32];
+    for (index, byte) in print.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(print)
 }
 
 fn entry(hasher: &mut Sha256, kind: &str, key: &str, value: &str) {
@@ -274,5 +426,62 @@ mod tests {
             &snapshot(&[("m.room.topic", "", "$z"), ("m.room.name", "", "$n")])
         ));
         assert!(!cache.source_matches("$other", &derived));
+    }
+
+    #[test]
+    fn a_persisted_cache_answers_as_the_cache_that_wrote_it() {
+        let one = snapshot(&[("m.room.topic", "", "$a")]);
+        let two = snapshot(&[("m.room.topic", "", "$b")]);
+        let slots = vec![("m.room.topic".to_owned(), String::new())];
+        let mut state = StateMap::new();
+        state.insert(("m.room.topic".to_owned(), String::new()), "$a".to_owned());
+
+        let mut cache = ReplayCache::default();
+        let _ = cache.resolution(&[&one, &two], || Some(Ok(resolution(1))));
+        let _ = cache.keyed("$e", &slots, || Ok(state.clone()));
+        cache.remember_source("$e", &state);
+
+        let mut restored = ReplayCache::from_persisted(cache.persisted()).expect("own form");
+        assert_eq!(restored.hits, 0, "the count belongs to the new run");
+        // Every lookup the first run learned is answered from the form,
+        // with the source unreachable: the closures fail the test if used.
+        let answer = restored
+            .resolution(&[&one, &two], || panic!("the resolver was asked again"))
+            .expect("a resolver")
+            .expect("an answer");
+        assert_eq!(answer.contested.len(), 1);
+        let read = restored
+            .keyed("$e", &slots, || panic!("the state was read again"))
+            .expect("a read");
+        assert_eq!(read, state);
+        assert!(restored.source_matches("$e", &one));
+        assert_eq!(restored.hits, 3);
+        // The prints still gate each entry: other sets are a miss, as in
+        // the cache that wrote the form.
+        assert!(
+            restored
+                .resolution(&[&one, &one], || Some(Ok(resolution(0))))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_persisted_form_with_a_bad_print_is_refused() {
+        let bad = PersistedCache {
+            resolutions: vec![PersistedResolution {
+                print: "not a print".to_owned(),
+                contested: Vec::new(),
+                slots: Vec::new(),
+            }],
+            keyed: Vec::new(),
+            sources: Vec::new(),
+        };
+        assert!(ReplayCache::from_persisted(bad).is_none());
+        let bad = PersistedCache {
+            resolutions: Vec::new(),
+            keyed: Vec::new(),
+            sources: vec![("$e".to_owned(), "abcd".to_owned())],
+        };
+        assert!(ReplayCache::from_persisted(bad).is_none());
     }
 }
