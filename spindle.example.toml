@@ -716,6 +716,16 @@ registrations = []
 # stopped claiming, not run short.
 # one_time_keys_per_device = 1000
 #
+# To-device messages queued for one device. A device drains its queue by
+# syncing; one that never syncs would hold every message a peer sends it,
+# so past the cap the oldest queued message is dropped.
+# to_device_per_device = 1000
+#
+# Devices kept for one remote user, from the list their server answers
+# with. A peer can name as many devices as it likes; this is how many of
+# them this server stores.
+# devices_per_remote_user = 1000
+#
 # Pushers one account may register. A client registers one per device.
 # pushers_per_user = 100
 #

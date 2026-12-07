@@ -166,8 +166,13 @@ const KNOCK_STATE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// same bound the state resync gives `/state`.
 const SEND_JOIN_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// The cap `signed_json` applies when its caller names none: key queries,
-/// key claims, device lists, and an application service's proxied request.
+/// key claims, and an application service's proxied request.
 const SIGNED_JSON_DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// A `/user/devices` answer: one person's devices with their keys. A
+/// megabyte holds thousands of them; a bigger answer is not a device
+/// list, and what it costs to read and store lands here, not on the peer
+/// that sent it.
+const USER_DEVICES_MAX_BYTES: usize = 1024 * 1024;
 /// The body of a refusal, read only to quote it in a log line or to find
 /// an `errcode`.
 const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
@@ -2626,11 +2631,12 @@ impl Federation {
         destination: &str,
         user_id: &str,
     ) -> Result<Value, FederationError> {
-        self.signed_json(
+        self.signed_json_bounded(
             destination,
             &format!("/_matrix/federation/v1/user/devices/{user_id}"),
             None,
             "user/devices",
+            USER_DEVICES_MAX_BYTES,
         )
         .await
     }

@@ -57,7 +57,11 @@ fn main() -> std::process::ExitCode {
         // No graceful drain is needed for correctness: every step is
         // checkpointed before it runs, so a stop at any instant resumes
         // cleanly. Ctrl-C ends the process; the journal is already synced.
-        let serve = axum::serve(listener, router).with_graceful_shutdown(async {
+        let serve = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         });
         match serve.await {

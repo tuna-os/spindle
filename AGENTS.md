@@ -55,6 +55,7 @@ scripts. Run the ones that your change can affect:
 python3 scripts/coverage-dashboard.py --check   # docs/dashboard.md and the router
 python3 scripts/spec-drift.py --check           # docs/spec-gaps.md
 python3 scripts/msc-ledger.py --check           # contrib/msc/ledger.toml and docs/mscs.md
+python3 scripts/limits-ledger.py --check        # contrib/limits/ledger.toml, the router and the limiter
 python3 scripts/config-drift.py                 # spindle.example.toml and config.rs
 python3 scripts/readme-numbers.py --check       # the numbers in the README
 python3 scripts/check-observability-pack.py     # metric names in deploy/ and docs/metrics.md
