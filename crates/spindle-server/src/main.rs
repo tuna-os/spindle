@@ -1259,6 +1259,8 @@ async fn serve() -> ExitCode {
     };
     let periodic_sync = apply_durability(&store, &config.storage);
 
+    apply_disk_guard(&store, &config.storage);
+
     let exit_on_write_refused_secs = config.storage.exit_on_write_refused_secs;
     let bind = config.server.bind.clone();
     let name = config.server.name.clone();
@@ -1453,6 +1455,41 @@ fn apply_durability(
     store.set_durability(storage.durability.into());
     (storage.durability == spindle_server::config::DurabilityMode::Relaxed)
         .then(|| store.spawn_periodic_sync(Duration::from_millis(storage.relaxed_sync_interval_ms)))
+}
+
+/// Set the disk-pressure guard's levels from `[storage]` (#891) and
+/// start the watcher that logs its changes of level.
+///
+/// The guard itself measures on every write, so a fast fill is refused
+/// in real time; the thirty-second poll is only how late the operator's
+/// notice of a slow one can be. The watcher holds the store weakly, so
+/// it ends with the server and never keeps the store open.
+fn apply_disk_guard(store: &Arc<FjallStore>, storage: &spindle_server::config::StorageConfig) {
+    store.set_disk_guard(storage.disk_warn_free_bytes, storage.disk_refuse_free_bytes);
+    let disk_warn_free_bytes = storage.disk_warn_free_bytes;
+    let disk_refuse_free_bytes = storage.disk_refuse_free_bytes;
+    tokio::spawn(spindle_server::disk_watchdog::watch_disk_pressure(
+        Arc::downgrade(store),
+        Duration::from_secs(30),
+        move |pressure| match pressure {
+            spindle_store::DiskPressure::Ok => {
+                tracing::info!("disk pressure cleared: the disk holding the store has room again");
+            }
+            spindle_store::DiskPressure::Low { free_bytes } => {
+                tracing::warn!(
+                    "disk space low: {free_bytes} bytes free on the disk holding the store, \
+                     under the warning level of {disk_warn_free_bytes}; writes continue, and \
+                     are refused under {disk_refuse_free_bytes}"
+                );
+            }
+            spindle_store::DiskPressure::Refusing { free_bytes } => {
+                tracing::error!(
+                    "disk space critical: {free_bytes} bytes free on the disk holding the \
+                     store; writes are refused until space is freed, and reads continue"
+                );
+            }
+        },
+    ));
 }
 
 /// Close the store here, on the thread that opened it, once nothing else

@@ -798,3 +798,30 @@ fn storage_durability_defaults_to_group_and_takes_the_three_modes() {
         }
     ));
 }
+
+#[test]
+fn storage_disk_guard_levels_default_and_validate() {
+    let config = parse("[server]\nname='example.org'\n").unwrap();
+    assert_eq!(config.storage.disk_warn_free_bytes, 5 * 1024 * 1024 * 1024);
+    assert_eq!(
+        config.storage.disk_refuse_free_bytes,
+        2 * 1024 * 1024 * 1024
+    );
+    // A floor at the warning level parses, and either level at zero is
+    // that level off -- including a floor with no warning above it.
+    parse("[server]\nname='example.org'\n[storage]\ndisk_warn_free_bytes=10\ndisk_refuse_free_bytes=10\n")
+        .unwrap();
+    parse("[server]\nname='example.org'\n[storage]\ndisk_warn_free_bytes=0\ndisk_refuse_free_bytes=10\n")
+        .unwrap();
+    let error = parse(
+        "[server]\nname='example.org'\n[storage]\ndisk_warn_free_bytes=10\ndisk_refuse_free_bytes=11\n",
+    )
+    .expect_err("a refusal floor above the warning level is refused");
+    assert!(matches!(
+        error,
+        ConfigError::Invalid {
+            field: "storage.disk_refuse_free_bytes",
+            ..
+        }
+    ));
+}

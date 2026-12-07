@@ -43,6 +43,12 @@ ring = "0.17"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 fjall = "3.1.9"
+# `statvfs` only: the store's disk-pressure guard (#891) reads the free
+# space of the filesystem holding the store, the standard library does
+# not expose it, and this workspace forbids the unsafe block the raw
+# call needs. Already in the tree under tempfile and fjall, so this
+# names a crate the build already carries.
+rustix = { version = "1", features = ["fs"] }
 proptest = "1.7"
 rand = "0.10"
 # The Synapse importer's SQLite reader only, behind the non-default

@@ -15,6 +15,7 @@ publish = false
 [dependencies]
 blake3.workspace = true
 fjall.workspace = true
+rustix.workspace = true
 spindle-core = { path = "../spindle-core" }
 
 [dev-dependencies]
