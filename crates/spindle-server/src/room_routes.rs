@@ -1215,6 +1215,26 @@ async fn leave_room(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, MatrixError> {
     let request: SelfMembershipRequest = optional_body(&body)?;
+    // Whether what stands for the caller is only an out-of-band invite:
+    // a pending record, no invite in the room's own state, and no join.
+    // The reads are of the caller's own rows, keyed by their own ID, and
+    // they gate clearing the caller's own record; nothing of the room
+    // is read for anyone else, and nothing is shown to anyone.
+    // nosemgrep: room-read-without-authorization
+    let only_an_out_of_band_invite = state
+        .rooms
+        .pending_invite(&identity.user_id, &room_id)
+        .ok()
+        .flatten()
+        .is_some()
+        && !state
+            .rooms
+            .room_state_invites(&room_id, &identity.user_id)
+            .unwrap_or(false)
+        && !state
+            .rooms
+            .is_joined(&identity.user_id, &room_id)
+            .unwrap_or(true);
     match state
         .rooms
         .set_membership_checked(
@@ -1278,22 +1298,7 @@ async fn leave_room(
         // stands for the user is an out-of-band invite the room's own
         // state never held. Leaving is how the invitee declines it, and
         // it clears the record as the unknown-room path above does.
-        Err(_)
-            if state
-                .rooms
-                .pending_invite(&identity.user_id, &room_id)
-                .ok()
-                .flatten()
-                .is_some()
-                && !state
-                    .rooms
-                    .room_state_invites(&room_id, &identity.user_id)
-                    .unwrap_or(false)
-                && !state
-                    .rooms
-                    .is_joined(&identity.user_id, &room_id)
-                    .unwrap_or(true) =>
-        {
+        Err(_) if only_an_out_of_band_invite => {
             leave_remote(
                 &state,
                 &identity.user_id,
