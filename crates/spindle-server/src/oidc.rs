@@ -14,7 +14,9 @@
 //! calls `create_session`, and every later request resolves it exactly
 //! the way a password login's token resolves. The OAuth layer is only
 //! the front door — discovery, client registration, an authorization
-//! page, PKCE — and the house behind it is unchanged.
+//! page, a verification page for the device grant's clients with no
+//! browser of their own (MSC4341), PKCE — and the house behind it
+//! is unchanged.
 //!
 //! Around that front door sit the pages a user reaches from their client
 //! (#607, `account.rs`): profile, password, sessions, deactivation — and
@@ -128,6 +130,161 @@ struct PendingCode {
     expires: Instant,
 }
 
+/// The device grant's name, at the token endpoint and in discovery:
+/// RFC 8628's URN, which MSC4341 adopts unchanged.
+pub const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// How long a device code may sit unanswered. Ten minutes is long
+/// enough to find a second device and sign in on it, and short
+/// enough that a photographed code goes stale quickly.
+const DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(600);
+
+/// The first polling interval a device grant hands out. Five seconds
+/// is RFC 8628's own default when a server says nothing; saying it
+/// outright keeps a client from having to guess.
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How much a `slow_down` answer adds to the polling interval, per
+/// RFC 8628 §3.5: five seconds, for this and every later poll.
+const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+
+/// The most device grants one client may have waiting. A client is
+/// signing devices in, not stockpiling codes; the cap is per client,
+/// so one client's flood cannot push out another's sign-in.
+const MAX_DEVICE_CODES_PER_CLIENT: usize = 16;
+
+/// The alphabet a user code is drawn from: the letters and digits a
+/// person cannot mistake for each other when reading one screen and
+/// typing on another — no 0/O, no 1/I/L. Eight symbols from these 31
+/// are about 2^40 codes; the verification page's budgets price the
+/// guessing that leaves.
+const USER_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const USER_CODE_SYMBOLS: usize = 8;
+
+/// Whether the person has answered a device grant, and how.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceGrantState {
+    /// Nobody has answered yet.
+    Pending,
+    /// The person approved; the grant may be redeemed once.
+    Approved,
+    /// The person refused; the polling client is told once.
+    Denied,
+}
+
+/// One device grant, waiting for a person. Memory-only, like the
+/// authorization codes: a grant that does not survive a restart
+/// costs one more trip through the flow, while a durable device
+/// code would be a credential at rest.
+struct PendingDevice {
+    client_id: String,
+    scope: String,
+    device_id: String,
+    /// The user code as it is compared: upper case, no dash.
+    user_code: String,
+    state: DeviceGrantState,
+    /// The account that approved, once one has. Redemption mints
+    /// the session for this account and no other.
+    approved_by: Option<String>,
+    expires: Instant,
+    /// The interval the polling client currently owes, as widened
+    /// by every `slow_down` so far.
+    interval: Duration,
+    /// When the next poll counts as timely.
+    next_poll: Instant,
+}
+
+/// What starting a device grant hands the client (RFC 8628 §3.2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceGrantStarted {
+    pub device_code: String,
+    /// The user code in its typed shape: four symbols, a dash, four.
+    pub user_code: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+/// A device grant as the verification page reads it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceGrantInfo {
+    pub client_id: String,
+    pub scope: String,
+    pub device_id: String,
+    /// The user code in its typed shape, so the page can ask the
+    /// person to check it against the device in front of them.
+    pub user_code: String,
+    pub state: DeviceGrantState,
+}
+
+/// The answer to one poll of the token endpoint (RFC 8628 §3.5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DevicePoll {
+    /// No grant by that code: unknown, or already redeemed.
+    Unknown,
+    /// The code belongs to another client; nothing changed.
+    ClientMismatch,
+    /// The grant lapsed unanswered; this poll swept it.
+    Expired,
+    /// The person refused; this poll swept the grant.
+    Denied,
+    /// The person has not answered, and this poll came inside the
+    /// interval: the interval has grown by the slow-down step.
+    TooFast,
+    /// The person has not answered; the poll was timely.
+    Pending,
+    /// The person approved, and this poll redeems the grant — the
+    /// one and only redemption, for the account that approved.
+    Approved {
+        localpart: String,
+        scope: String,
+        device_id: String,
+    },
+}
+
+/// The answer to a person's decision on a device grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceDecide {
+    /// The decision is recorded.
+    Decided,
+    /// Someone — the same person, a second tab — already answered.
+    AlreadyDecided,
+    /// No live grant by that code.
+    Unknown,
+}
+
+/// A fresh user code, in its stored shape: eight symbols, no dash.
+/// Drawn by rejection from the random bytes, so every symbol of the
+/// alphabet is equally likely; a modulo would lean on the first few,
+/// and a user code is a credential until it lapses.
+fn new_user_code() -> String {
+    let mut code = String::with_capacity(USER_CODE_SYMBOLS);
+    while code.len() < USER_CODE_SYMBOLS {
+        let mut byte = [0_u8; 1];
+        crate::secrets::fill(&mut byte);
+        // 31 symbols × 8 = 248: the bytes below it map evenly.
+        if byte[0] < 248 {
+            code.push(char::from(USER_CODE_ALPHABET[usize::from(byte[0] % 31)]));
+        }
+    }
+    code
+}
+
+/// The typed shape of a user code: `WDJB-MJHT`.
+fn display_user_code(stored: &str) -> String {
+    format!("{}-{}", &stored[..4], &stored[4..])
+}
+
+/// A user code as it is compared: the dash, the spaces and the case
+/// a person types around it do not matter, so they are not kept.
+fn normalize_user_code(typed: &str) -> String {
+    typed
+        .bytes()
+        .map(|byte| byte.to_ascii_uppercase())
+        .filter(|byte| USER_CODE_ALPHABET.contains(byte))
+        .map(char::from)
+        .collect()
+}
+
 /// The provider's in-flight state. Codes are memory-only on purpose: a
 /// code that does not survive a restart costs the user one more login
 /// page, while a durable code would be a credential at rest. The client
@@ -135,6 +292,7 @@ struct PendingCode {
 /// for the same reason.
 pub struct BuiltinOidc {
     codes: Mutex<HashMap<String, PendingCode>>,
+    device_codes: Mutex<HashMap<String, PendingDevice>>,
     pub(crate) threepid: crate::threepid::Sessions,
 }
 
@@ -143,6 +301,7 @@ impl BuiltinOidc {
     pub fn new() -> Self {
         Self {
             codes: Mutex::new(HashMap::new()),
+            device_codes: Mutex::new(HashMap::new()),
             threepid: crate::threepid::Sessions::default(),
         }
     }
@@ -174,6 +333,199 @@ impl BuiltinOidc {
         }
         codes.insert(code, pending);
     }
+
+    /// Start a device grant for `client_id` (RFC 8628 §3.1): the
+    /// device code the client polls with, and the user code the
+    /// person carries to the verification page.
+    ///
+    /// Lapsed grants are swept as the new one arrives, and the
+    /// client's oldest go while it holds the most it may — the same
+    /// discipline [`BuiltinOidc::keep_code`] holds the authorization
+    /// codes to, one table over.
+    pub fn start_device_grant(
+        &self,
+        client_id: &str,
+        scope: &str,
+        device_id: &str,
+        now: Instant,
+    ) -> DeviceGrantStarted {
+        let mut grants = self
+            .device_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        grants.retain(|_, held| held.expires > now);
+        let mut theirs: Vec<(Instant, String)> = grants
+            .iter()
+            .filter(|(_, held)| held.client_id == client_id)
+            .map(|(key, held)| (held.expires, key.clone()))
+            .collect();
+        if theirs.len() >= MAX_DEVICE_CODES_PER_CLIENT {
+            theirs.sort_unstable();
+            let excess = theirs.len() + 1 - MAX_DEVICE_CODES_PER_CLIENT;
+            for (_, oldest) in theirs.into_iter().take(excess) {
+                grants.remove(&oldest);
+            }
+        }
+        // A user code names one live grant: redraw while a live one
+        // already carries it, so the page never has to choose.
+        let user_code = loop {
+            let candidate = new_user_code();
+            if !grants.values().any(|held| held.user_code == candidate) {
+                break candidate;
+            }
+        };
+        let device_code = random_hex(32);
+        grants.insert(
+            device_code.clone(),
+            PendingDevice {
+                client_id: client_id.to_owned(),
+                scope: scope.to_owned(),
+                device_id: device_id.to_owned(),
+                user_code: user_code.clone(),
+                state: DeviceGrantState::Pending,
+                approved_by: None,
+                expires: now + DEVICE_CODE_LIFETIME,
+                interval: DEVICE_POLL_INTERVAL,
+                next_poll: now,
+            },
+        );
+        DeviceGrantStarted {
+            device_code,
+            user_code: display_user_code(&user_code),
+            expires_in: DEVICE_CODE_LIFETIME.as_secs(),
+            interval: DEVICE_POLL_INTERVAL.as_secs(),
+        }
+    }
+
+    /// The grant a user code names, as the verification page reads
+    /// it. A lapsed grant is swept and reads as none.
+    pub fn device_grant_info(&self, user_code: &str, now: Instant) -> Option<DeviceGrantInfo> {
+        let wanted = normalize_user_code(user_code);
+        let mut grants = self
+            .device_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = grants
+            .iter()
+            .find(|(_, held)| held.user_code == wanted)
+            .map(|(key, _)| key.clone())?;
+        let held = grants.get(&key)?;
+        if held.expires <= now {
+            grants.remove(&key);
+            return None;
+        }
+        Some(DeviceGrantInfo {
+            client_id: held.client_id.clone(),
+            scope: held.scope.clone(),
+            device_id: held.device_id.clone(),
+            user_code: display_user_code(&held.user_code),
+            state: held.state,
+        })
+    }
+
+    /// Record the person's answer to a device grant. The account
+    /// that approves is bound here, at the answer, so the poll that
+    /// redeems the grant later has no say in whose session it mints.
+    pub fn decide_device_grant(
+        &self,
+        user_code: &str,
+        localpart: &str,
+        approve: bool,
+        now: Instant,
+    ) -> DeviceDecide {
+        let wanted = normalize_user_code(user_code);
+        let mut grants = self
+            .device_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(key) = grants
+            .iter()
+            .find(|(_, held)| held.user_code == wanted)
+            .map(|(key, _)| key.clone())
+        else {
+            return DeviceDecide::Unknown;
+        };
+        let Some(held) = grants.get_mut(&key) else {
+            return DeviceDecide::Unknown;
+        };
+        if held.expires <= now {
+            grants.remove(&key);
+            return DeviceDecide::Unknown;
+        }
+        if held.state != DeviceGrantState::Pending {
+            return DeviceDecide::AlreadyDecided;
+        }
+        held.state = if approve {
+            DeviceGrantState::Approved
+        } else {
+            DeviceGrantState::Denied
+        };
+        if approve {
+            held.approved_by = Some(localpart.to_owned());
+        }
+        DeviceDecide::Decided
+    }
+
+    /// One poll of the token endpoint (RFC 8628 §3.5), with the
+    /// pacing kept here, where the interval lives: a timely poll
+    /// while the person has not answered restarts the interval, an
+    /// early one widens it, and an answered grant is taken out by
+    /// its first poll either way — approved redeems exactly once,
+    /// denied is reported exactly once.
+    pub fn poll_device_grant(
+        &self,
+        device_code: &str,
+        client_id: &str,
+        now: Instant,
+    ) -> DevicePoll {
+        let mut grants = self
+            .device_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(held) = grants.get(device_code) else {
+            return DevicePoll::Unknown;
+        };
+        let (bound, lapsed, state) = (held.client_id == client_id, held.expires <= now, held.state);
+        if !bound {
+            return DevicePoll::ClientMismatch;
+        }
+        if lapsed {
+            grants.remove(device_code);
+            return DevicePoll::Expired;
+        }
+        match state {
+            DeviceGrantState::Denied => {
+                grants.remove(device_code);
+                DevicePoll::Denied
+            }
+            DeviceGrantState::Approved => {
+                let Some(held) = grants.remove(device_code) else {
+                    return DevicePoll::Unknown;
+                };
+                let Some(localpart) = held.approved_by else {
+                    return DevicePoll::Unknown;
+                };
+                DevicePoll::Approved {
+                    localpart,
+                    scope: held.scope,
+                    device_id: held.device_id,
+                }
+            }
+            DeviceGrantState::Pending => {
+                let Some(held) = grants.get_mut(device_code) else {
+                    return DevicePoll::Unknown;
+                };
+                if now < held.next_poll {
+                    held.interval += SLOW_DOWN_STEP;
+                    held.next_poll = now + held.interval;
+                    DevicePoll::TooFast
+                } else {
+                    held.next_poll = now + held.interval;
+                    DevicePoll::Pending
+                }
+            }
+        }
+    }
 }
 
 impl Default for BuiltinOidc {
@@ -188,6 +540,15 @@ struct ClientRecord {
     client_id: String,
     redirect_uris: Vec<String>,
     client_name: Option<String>,
+    /// The grants this client may use. Rows stored before
+    /// registration recorded grants were all the one shape it meant
+    /// then: the code grant, with refresh.
+    #[serde(default = "legacy_grant_types")]
+    grant_types: Vec<String>,
+}
+
+fn legacy_grant_types() -> Vec<String> {
+    vec!["authorization_code".to_owned(), "refresh_token".to_owned()]
 }
 
 pub fn routes() -> Router<AppState> {
@@ -199,6 +560,8 @@ pub fn routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_REGISTRATION_BODY)),
         )
         .route("/oauth2/authorize", get(authorize_page).post(authorize))
+        .route("/oauth2/device_authorization", post(device_authorization))
+        .route("/oauth2/device", get(device_page).post(device_submit))
         .route("/oauth2/token", post(token))
         .route("/oauth2/revoke", post(revoke))
 }
@@ -237,9 +600,10 @@ pub fn metadata(state: &AppState) -> Value {
         "token_endpoint": format!("{issuer}/oauth2/token"),
         "registration_endpoint": format!("{issuer}/oauth2/registration"),
         "revocation_endpoint": format!("{issuer}/oauth2/revoke"),
+        "device_authorization_endpoint": format!("{issuer}/oauth2/device_authorization"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "fragment"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT],
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["login"],
@@ -257,12 +621,18 @@ async fn discovery(State(state): State<AppState>) -> Result<Json<Value>, MatrixE
 
 #[derive(Deserialize)]
 struct RegistrationRequest {
+    #[serde(default)]
     redirect_uris: Vec<String>,
     client_name: Option<String>,
-    // Everything else a client sends (grant_types, response_types,
-    // application_type, client_uri, logo_uri…) is accepted and unread:
-    // this provider supports exactly one shape — public client, code +
-    // PKCE — and registering is declaring redirect URIs for it.
+    /// Read, unlike the rest: whether a client holds the device
+    /// grant is decided here, at registration, and a client
+    /// registered for it alone needs no redirect URIs at all.
+    #[serde(default)]
+    grant_types: Vec<String>,
+    // Everything else a client sends (response_types,
+    // application_type, client_uri, logo_uri…) is accepted and
+    // unread: this provider's clients are public, and PKCE is the
+    // code grant's proof of continuity.
 }
 
 /// `POST /oauth2/registration` — RFC 7591 dynamic registration.
@@ -289,12 +659,13 @@ async fn register_client(
             &format!("too many registrations; retry in {} ms", retry.as_millis()),
         ));
     }
-    check_registration(&request)?;
+    let grants = check_registration(&request)?;
     let client_id = format!("oc_{}", random_hex(16));
     let record = ClientRecord {
         client_id: client_id.clone(),
         redirect_uris: request.redirect_uris.clone(),
         client_name: request.client_name.clone(),
+        grant_types: grants.clone(),
     };
     Store::put(
         state.store.as_ref(),
@@ -311,8 +682,12 @@ async fn register_client(
             "redirect_uris": request.redirect_uris,
             "client_name": request.client_name,
             "token_endpoint_auth_method": "none",
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
+            "grant_types": grants,
+            "response_types": if record.grant_types.iter().any(|grant| grant == "authorization_code") {
+                json!(["code"])
+            } else {
+                json!([])
+            },
         })),
     ))
 }
@@ -330,10 +705,48 @@ const MAX_CLIENT_NAME_BYTES: usize = 256;
 /// URI: `javascript:` and its kin would turn the redirect into script in
 /// the browser. RFC 8252 allows `https`, loopback `http`, and private-use
 /// schemes written as a reversed domain name.
-fn check_registration(request: &RegistrationRequest) -> Result<(), OAuthError> {
+/// The grants a registration asks for, as this provider grants
+/// them: the code grant (with refresh) when `grant_types` is absent
+/// or names it — the one shape registration has always meant — plus
+/// the device grant when it names that. Naming neither is a
+/// registration for nothing, and is refused rather than stored.
+fn granted_types(request: &RegistrationRequest) -> Result<Vec<String>, OAuthError> {
+    let code = request.grant_types.is_empty()
+        || request
+            .grant_types
+            .iter()
+            .any(|grant| grant == "authorization_code");
+    let device = request
+        .grant_types
+        .iter()
+        .any(|grant| grant == DEVICE_GRANT);
+    if !code && !device {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client_metadata",
+            "grant_types names no grant this provider supports",
+        ));
+    }
+    let mut grants = Vec::new();
+    if code {
+        grants.push("authorization_code".to_owned());
+        grants.push("refresh_token".to_owned());
+    }
+    if device {
+        grants.push(DEVICE_GRANT.to_owned());
+    }
+    Ok(grants)
+}
+
+fn check_registration(request: &RegistrationRequest) -> Result<Vec<String>, OAuthError> {
+    let grants = granted_types(request)?;
     let invalid =
         |reason: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", reason);
-    if request.redirect_uris.is_empty() {
+    // Redirect URIs are the code grant's return address; a client
+    // registered for the device grant alone has no use for one and
+    // is not asked to invent one (MSC4341, and MAS the same).
+    if grants.iter().any(|grant| grant == "authorization_code") && request.redirect_uris.is_empty()
+    {
         return Err(invalid("at least one redirect_uri is required"));
     }
     if request.redirect_uris.len() > MAX_REDIRECT_URIS {
@@ -359,7 +772,7 @@ fn check_registration(request: &RegistrationRequest) -> Result<(), OAuthError> {
             return Err(invalid("a redirect_uri is not acceptable"));
         }
     }
-    Ok(())
+    Ok(grants)
 }
 
 fn redirect_scheme_allowed(uri: &str) -> bool {
@@ -530,6 +943,17 @@ fn check_authorize(state: &AppState, params: &AuthorizeParams) -> Result<(), OAu
         )
     })?;
     if !client
+        .grant_types
+        .iter()
+        .any(|grant| grant == "authorization_code")
+    {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unauthorized_client",
+            "this client is not registered for the authorization code grant",
+        ));
+    }
+    if !client
         .redirect_uris
         .iter()
         .any(|registered| redirect_matches(registered, &params.redirect_uri))
@@ -564,32 +988,36 @@ fn check_authorize(state: &AppState, params: &AuthorizeParams) -> Result<(), OAu
             "code_challenge is too long",
         ));
     }
-    if params.scope.len() > MAX_SCOPE_BYTES {
+    check_scope(&params.scope)?;
+    Ok(())
+}
+
+/// The scope half of a request, shared by the code grant and the
+/// device grant, whose sessions are the same shape: the scope is
+/// bounded, it carries the client API scope, and it names the
+/// device the session binds to. Returns the device ID.
+fn check_scope(scope: &str) -> Result<String, OAuthError> {
+    if scope.len() > MAX_SCOPE_BYTES {
         return Err(oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
             "scope is too long",
         ));
     }
-    if !params
-        .scope
-        .split(' ')
-        .any(|part| API_SCOPES.contains(&part))
-    {
+    if !scope.split(' ').any(|part| API_SCOPES.contains(&part)) {
         return Err(oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
             "the MSC2967 client API scope is required",
         ));
     }
-    if device_id_of(&params.scope).is_none() {
-        return Err(oauth_error(
+    device_id_of(scope).ok_or_else(|| {
+        oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
             "an MSC2967 device scope is required",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 fn device_id_of(scope: &str) -> Option<String> {
@@ -831,7 +1259,14 @@ async fn authorize(
             .record_login(LoginMethod::OidcSession, LoginResult::Success);
         (session.localpart, None)
     } else {
-        match password_sign_in(&state, &headers, &source.to_string(), &form)? {
+        match password_sign_in(
+            &state,
+            &headers,
+            &source.to_string(),
+            form.username.as_deref(),
+            form.password.as_deref(),
+            form.login_csrf.as_deref(),
+        )? {
             Ok(localpart) => {
                 let cookie = web::start_browser_session(&state, &localpart)?;
                 (localpart, Some(cookie))
@@ -876,22 +1311,26 @@ async fn authorize(
     })
 }
 
-/// The password half of the authorization form: the localpart it signs
-/// in, or the status and message to re-render the form with. Counted
-/// against the shared attempt budget before the Argon2 work.
+/// The password half of a provider form — the authorization form's,
+/// and the device page's, which sign a person in the same way: the
+/// localpart it signs in, or the status and message to re-render the
+/// form with. Counted against the shared attempt budget before the
+/// Argon2 work.
 fn password_sign_in(
     state: &AppState,
     headers: &HeaderMap,
     source: &str,
-    form: &AuthorizeForm,
+    username: Option<&str>,
+    password: Option<&str>,
+    login_csrf: Option<&str>,
 ) -> Result<Result<String, (StatusCode, &'static str)>, OAuthError> {
-    let (Some(username), Some(password)) = (&form.username, &form.password) else {
+    let (Some(username), Some(password)) = (username, password) else {
         return Ok(Err((
             StatusCode::BAD_REQUEST,
             "Enter your username and password.",
         )));
     };
-    if form.login_csrf.is_some() && !web::signed_out_csrf_ok(headers, form.login_csrf.as_deref()) {
+    if login_csrf.is_some() && !web::signed_out_csrf_ok(headers, login_csrf) {
         return Ok(Err((
             StatusCode::FORBIDDEN,
             "That form has expired. Please try again.",
@@ -944,6 +1383,479 @@ fn password_sign_in(
 }
 
 #[derive(Deserialize)]
+struct DeviceAuthorizationRequest {
+    client_id: String,
+    scope: String,
+}
+
+/// `POST /oauth2/device_authorization` — RFC 8628 §3.1, as MSC4341
+/// profiles it: a client with no browser asks for a code a person
+/// can carry to one. The client must have registered for the device
+/// grant; the scope rules are the code grant's, since the session
+/// this ends in is the same shape.
+async fn device_authorization(
+    State(state): State<AppState>,
+    source: ClientAddr,
+    Form(request): Form<DeviceAuthorizationRequest>,
+) -> Result<Json<Value>, OAuthError> {
+    let oidc = provider(&state)?;
+    if let Err(retry) = state.limiter.check(
+        &format!("oidc-device:source:{source}"),
+        crate::ratelimit::DEVICE_CODE_PER_SOURCE,
+    ) {
+        return Err(oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            &format!(
+                "too many device authorization requests; retry in {} ms",
+                retry.as_millis()
+            ),
+        ));
+    }
+    let client = load_client(&state, &request.client_id)?.ok_or_else(|| {
+        oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "unknown client_id — register first",
+        )
+    })?;
+    if !client.grant_types.iter().any(|grant| grant == DEVICE_GRANT) {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unauthorized_client",
+            "this client is not registered for the device grant",
+        ));
+    }
+    let device_id = check_scope(&request.scope)?;
+    let started = oidc.start_device_grant(
+        &request.client_id,
+        &request.scope,
+        &device_id,
+        Instant::now(),
+    );
+    let issuer = issuer(&state);
+    Ok(Json(json!({
+        "device_code": started.device_code,
+        "user_code": started.user_code,
+        "verification_uri": format!("{issuer}/oauth2/device"),
+        "verification_uri_complete": format!(
+            "{issuer}/oauth2/device?user_code={}",
+            urlencode(&started.user_code)
+        ),
+        "expires_in": started.expires_in,
+        "interval": started.interval,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeviceQuery {
+    user_code: Option<String>,
+}
+
+/// `GET /oauth2/device` — the verification URI (RFC 8628 §3.3): the
+/// page a person opens on a device with a browser to answer a grant
+/// another device started. Approval requires the browser session,
+/// exactly as the authorization page does; signed out, the page is
+/// the sign-in form, carrying the code through.
+async fn device_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    source: ClientAddr,
+    Query(query): Query<DeviceQuery>,
+) -> Result<Response, OAuthError> {
+    let oidc = provider(&state)?;
+    let Some(session) = web::browser_session(&state, &headers)? else {
+        return Ok(device_login_response(
+            &state,
+            &headers,
+            StatusCode::OK,
+            query.user_code.as_deref(),
+            None,
+        ));
+    };
+    device_signed_in_page(
+        &state,
+        oidc,
+        &session,
+        &source.to_string(),
+        query.user_code.as_deref(),
+        None,
+    )
+}
+
+#[derive(Deserialize)]
+struct DeviceForm {
+    username: Option<String>,
+    password: Option<String>,
+    login_csrf: Option<String>,
+    csrf: Option<String>,
+    user_code: Option<String>,
+    decision: Option<String>,
+}
+
+/// `POST /oauth2/device` — the verification page's three answers: a
+/// password (signed out), a code to look up (signed in), or a
+/// decision on the grant the page showed (signed in).
+async fn device_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    source: ClientAddr,
+    Form(form): Form<DeviceForm>,
+) -> Result<Response, OAuthError> {
+    let oidc = provider(&state)?;
+    if form.csrf.is_none() {
+        // The password form. Sign in, then hand over to the signed-in
+        // page under the session it starts, so the confirmation is
+        // rendered by the same path a returning browser takes.
+        return match password_sign_in(
+            &state,
+            &headers,
+            &source.to_string(),
+            form.username.as_deref(),
+            form.password.as_deref(),
+            form.login_csrf.as_deref(),
+        )? {
+            Ok(localpart) => {
+                let cookie = web::start_browser_session(&state, &localpart)?;
+                let target = match form
+                    .user_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                {
+                    Some(code) => format!("/oauth2/device?user_code={}", urlencode(code)),
+                    None => "/oauth2/device".to_owned(),
+                };
+                Ok(web::with_cookie(
+                    Redirect::to(&target).into_response(),
+                    &cookie,
+                ))
+            }
+            Err((status, message)) => Ok(device_login_response(
+                &state,
+                &headers,
+                status,
+                form.user_code.as_deref(),
+                Some(message),
+            )),
+        };
+    }
+    // The signed-in forms: the browser session is the credential,
+    // and its CSRF secret proves the form is one this server
+    // rendered for this account.
+    let Some(session) = web::browser_session(&state, &headers)? else {
+        return Ok(device_login_response(
+            &state,
+            &headers,
+            StatusCode::UNAUTHORIZED,
+            form.user_code.as_deref(),
+            Some("Your sign-in has expired. Please sign in again."),
+        ));
+    };
+    if !session.csrf_ok(form.csrf.as_deref()) {
+        return Ok(device_login_response(
+            &state,
+            &headers,
+            StatusCode::FORBIDDEN,
+            form.user_code.as_deref(),
+            Some("That form has expired. Please sign in again."),
+        ));
+    }
+    let source = source.to_string();
+    let Some(code) = form
+        .user_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    else {
+        return device_signed_in_page(&state, oidc, &session, &source, None, None);
+    };
+    let Some(decision) = &form.decision else {
+        // Looking the code up: back to the GET, which renders the
+        // confirmation (or the miss) under the session.
+        let target = format!("/oauth2/device?user_code={}", urlencode(code));
+        return Ok(Redirect::to(&target).into_response());
+    };
+    let approve = match decision.as_str() {
+        "approve" => true,
+        "deny" => false,
+        _ => {
+            return device_signed_in_page(
+                &state,
+                oidc,
+                &session,
+                &source,
+                Some(code),
+                Some("That answer was not one of the buttons. Nothing was decided."),
+            );
+        }
+    };
+    device_decision(&state, oidc, &session, &source, code, approve)
+}
+
+/// Record a decision the verification page posted, and render what
+/// stands: the outcome, or — when the grant was answered between
+/// the render and this post, the race the state machine arbitrates
+/// — the answer that got there first.
+fn device_decision(
+    state: &AppState,
+    oidc: &BuiltinOidc,
+    session: &web::BrowserSession,
+    source: &str,
+    code: &str,
+    approve: bool,
+) -> Result<Response, OAuthError> {
+    let Some(info) = oidc.device_grant_info(code, Instant::now()) else {
+        return Ok(device_unknown_code(state, session, source));
+    };
+    if info.state != DeviceGrantState::Pending {
+        return Ok(web::html(
+            StatusCode::OK,
+            FormTargets::SelfOnly,
+            device_done_page(state, &client_name(state, &info.client_id)?, info.state),
+        ));
+    }
+    match oidc.decide_device_grant(code, &session.localpart, approve, Instant::now()) {
+        DeviceDecide::Decided => Ok(web::html(
+            StatusCode::OK,
+            FormTargets::SelfOnly,
+            device_done_page(
+                state,
+                &client_name(state, &info.client_id)?,
+                if approve {
+                    DeviceGrantState::Approved
+                } else {
+                    DeviceGrantState::Denied
+                },
+            ),
+        )),
+        DeviceDecide::AlreadyDecided => match oidc.device_grant_info(code, Instant::now()) {
+            Some(now) => Ok(web::html(
+                StatusCode::OK,
+                FormTargets::SelfOnly,
+                device_done_page(state, &client_name(state, &now.client_id)?, now.state),
+            )),
+            None => Ok(device_unknown_code(state, session, source)),
+        },
+        DeviceDecide::Unknown => Ok(device_unknown_code(state, session, source)),
+    }
+}
+
+/// The signed-in verification page for `user_code`: the entry form
+/// when no code came, the confirmation while the grant waits, the
+/// outcome once it is answered — and, for a code that matches
+/// nothing, the entry form again with the miss priced against the
+/// guessing budgets, since a user code is short enough to guess at.
+fn device_signed_in_page(
+    state: &AppState,
+    oidc: &BuiltinOidc,
+    session: &web::BrowserSession,
+    source: &str,
+    user_code: Option<&str>,
+    notice: Option<&str>,
+) -> Result<Response, OAuthError> {
+    let Some(code) = user_code.map(str::trim).filter(|code| !code.is_empty()) else {
+        return Ok(web::html(
+            StatusCode::OK,
+            FormTargets::SelfOnly,
+            device_entry_page(state, session, notice),
+        ));
+    };
+    match oidc.device_grant_info(code, Instant::now()) {
+        Some(info) if info.state == DeviceGrantState::Pending => Ok(web::html(
+            StatusCode::OK,
+            FormTargets::SelfOnly,
+            device_confirm_page(state, &info, &client_name(state, &info.client_id)?, session),
+        )),
+        Some(info) => Ok(web::html(
+            StatusCode::OK,
+            FormTargets::SelfOnly,
+            device_done_page(state, &client_name(state, &info.client_id)?, info.state),
+        )),
+        None => Ok(device_unknown_code(state, session, source)),
+    }
+}
+
+/// The verification page's answer to a code that names no live
+/// grant: the entry form with an explanation, or a wait once the
+/// guessing budgets are spent.
+fn device_unknown_code(state: &AppState, session: &web::BrowserSession, source: &str) -> Response {
+    if !spend_device_verify(state, session, source) {
+        return web::html(
+            StatusCode::TOO_MANY_REQUESTS,
+            FormTargets::SelfOnly,
+            device_entry_page(
+                state,
+                session,
+                Some("Too many codes that did not match. Wait a minute and try again."),
+            ),
+        );
+    }
+    web::html(
+        StatusCode::OK,
+        FormTargets::SelfOnly,
+        device_entry_page(
+            state,
+            session,
+            Some("That code did not match a waiting device. Check it and try again."),
+        ),
+    )
+}
+
+/// Spend one failed user-code lookup against the verify budgets,
+/// per account and per source. False when either is spent: the
+/// answer becomes a wait, not another guess.
+fn spend_device_verify(state: &AppState, session: &web::BrowserSession, source: &str) -> bool {
+    state
+        .limiter
+        .check(
+            &format!("oidc-device-verify:account:{}", session.localpart),
+            crate::ratelimit::DEVICE_CODE_VERIFY_PER_SOURCE,
+        )
+        .is_ok()
+        && state
+            .limiter
+            .check(
+                &format!("oidc-device-verify:source:{source}"),
+                crate::ratelimit::DEVICE_CODE_VERIFY_PER_SOURCE,
+            )
+            .is_ok()
+}
+
+fn device_login_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    status: StatusCode,
+    user_code: Option<&str>,
+    error: Option<&str>,
+) -> Response {
+    let (csrf, set_csrf) = web::signed_out_csrf(state, headers);
+    let response = web::html(
+        status,
+        FormTargets::SelfOnly,
+        device_login_page(state, user_code, error, &csrf),
+    );
+    match set_csrf {
+        Some(cookie) => web::with_cookie(response, &cookie),
+        None => response,
+    }
+}
+
+/// The signed-out verification page: sign in first, then the code
+/// is answered. The code rides along in its own field, so signing
+/// in does not lose it.
+fn device_login_page(
+    state: &AppState,
+    user_code: Option<&str>,
+    error: Option<&str>,
+    csrf: &str,
+) -> String {
+    let notice = error.map_or(String::new(), |message| {
+        format!("<p class=\"error\">{}</p>", escape(message))
+    });
+    let forgot = crate::recovery::recovery_links(state);
+    let return_to = match user_code.map(str::trim).filter(|code| !code.is_empty()) {
+        Some(code) => format!("/oauth2/device?user_code={}", urlencode(code)),
+        None => "/oauth2/device".to_owned(),
+    };
+    let upstream = crate::upstream::buttons(state, &return_to);
+    let body = format!(
+        "<form method=\"post\" action=\"/oauth2/device\">\
+         <h1>Sign in to {server}</h1>\
+         <p>A device is asking to sign in to your account. Sign in, then check its code before you approve anything.</p>{notice}\
+         <input name=\"user_code\" value=\"{code}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\">\
+         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
+         <input name=\"password\" type=\"password\" placeholder=\"Password\" autocomplete=\"current-password\" required>{csrf}\
+         <button type=\"submit\">Sign in</button></form>{upstream}{forgot}",
+        server = escape(&state.config.server.name),
+        code = escape(user_code.unwrap_or_default()),
+        csrf = hidden("login_csrf", csrf),
+    );
+    web::page(state, "Sign in", &body)
+}
+
+fn device_entry_page(
+    state: &AppState,
+    session: &web::BrowserSession,
+    error: Option<&str>,
+) -> String {
+    let user_id =
+        Accounts::new(state.store.as_ref(), &state.config.server.name).user_id(&session.localpart);
+    let notice = error.map_or(String::new(), |message| {
+        format!("<p class=\"error\">{}</p>", escape(message))
+    });
+    let body = format!(
+        "<h1>Sign a device in</h1>\
+         <p>You are signed in as <strong>{user}</strong>. Enter the code shown on the device you want to sign in.</p>{notice}\
+         <form method=\"post\" action=\"/oauth2/device\">\
+         <input name=\"user_code\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" required>{csrf}\
+         <button type=\"submit\">Continue</button></form>",
+        user = escape(&user_id),
+        csrf = hidden("csrf", &session.csrf),
+    );
+    web::page(state, "Sign a device in", &body)
+}
+
+/// The confirmation: who is asking, for what device, with which
+/// scopes, and the code to check against the device itself — the
+/// page a person must be able to refuse as easily as approve.
+fn device_confirm_page(
+    state: &AppState,
+    info: &DeviceGrantInfo,
+    client_name: &str,
+    session: &web::BrowserSession,
+) -> String {
+    let user_id =
+        Accounts::new(state.store.as_ref(), &state.config.server.name).user_id(&session.localpart);
+    let mut scopes = String::new();
+    for scope in info.scope.split(' ') {
+        let _ = write!(scopes, "<li><code>{}</code></li>", escape(scope));
+    }
+    let body = format!(
+        "<h1>Approve this sign-in?</h1>\
+         <p><strong>{client}</strong> is asking to sign in as <strong>{user}</strong> on a new device.</p>\
+         <p>Device: <code>{device}</code></p>\
+         <p>The code on that device should read <strong>{code}</strong>. If it does not, deny.</p>\
+         <p>It is asking for:</p><ul>{scopes}</ul>\
+         <p>Only approve if you started this sign-in. Approving signs that device in as you, with your messages and rooms.</p>\
+         <form method=\"post\" action=\"/oauth2/device\">{fields}{csrf}\
+         <button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>\
+         <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form>",
+        client = escape(client_name),
+        user = escape(&user_id),
+        device = escape(&info.device_id),
+        code = escape(&info.user_code),
+        fields = hidden("user_code", &info.user_code),
+        csrf = hidden("csrf", &session.csrf),
+    );
+    web::page(state, "Approve sign-in", &body)
+}
+
+fn device_done_page(state: &AppState, client_name: &str, grant_state: DeviceGrantState) -> String {
+    let (title, body) = match grant_state {
+        DeviceGrantState::Approved => (
+            "Approved",
+            format!(
+                "<h1>Approved</h1><p>You approved the sign-in for <strong>{}</strong>. Go back to the device; it finishes on its own.</p>",
+                escape(client_name)
+            ),
+        ),
+        DeviceGrantState::Denied => (
+            "Denied",
+            format!(
+                "<h1>Denied</h1><p>You refused the sign-in for <strong>{}</strong>. Nothing was signed in. If you did not start it, someone showed you a code that was not yours to approve.</p>",
+                escape(client_name)
+            ),
+        ),
+        DeviceGrantState::Pending => (
+            "Sign a device in",
+            "<h1>Nothing to answer yet</h1><p>That sign-in is still waiting.</p>".to_owned(),
+        ),
+    };
+    web::page(state, title, &body)
+}
+
+#[derive(Deserialize)]
 struct TokenRequest {
     grant_type: String,
     code: Option<String>,
@@ -951,6 +1863,7 @@ struct TokenRequest {
     client_id: Option<String>,
     code_verifier: Option<String>,
     refresh_token: Option<String>,
+    device_code: Option<String>,
 }
 
 /// `POST /oauth2/token`
@@ -967,6 +1880,7 @@ async fn token(
     let grant = match request.grant_type.as_str() {
         "authorization_code" => Some(TokenGrant::AuthorizationCode),
         "refresh_token" => Some(TokenGrant::RefreshToken),
+        DEVICE_GRANT => Some(TokenGrant::DeviceCode),
         _ => None,
     };
     let outcome = grant_token(&state, oidc, &request);
@@ -975,6 +1889,15 @@ async fn token(
             Ok(_) => GrantResult::Success,
             Err(error) if error.code == "invalid_grant" => GrantResult::InvalidGrant,
             Err(error) if error.code == "invalid_request" => GrantResult::InvalidRequest,
+            // The device grant's waiting answers are a result of
+            // their own, not failures: a sign-in polls through
+            // several on its way to success.
+            Err(error) if error.code == "authorization_pending" || error.code == "slow_down" => {
+                GrantResult::Pending
+            }
+            Err(error) if error.code == "access_denied" || error.code == "expired_token" => {
+                GrantResult::InvalidGrant
+            }
             Err(_) => GrantResult::Error,
         };
         state.metrics.record_token_grant(grant, result);
@@ -1053,10 +1976,72 @@ fn grant_token(
             // reconstructed in a spelling the client did not use.
             Ok(Json(session_json(&session, None)))
         }
+        DEVICE_GRANT => grant_device_code(state, oidc, request),
         other => Err(oauth_error(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
             &format!("unsupported grant_type {other:?}"),
+        )),
+    }
+}
+
+/// The device grant at the token endpoint (RFC 8628 §3.5): one
+/// poll, answered from the state machine. The poll itself decides
+/// pacing, expiry and the single redemption under its lock, so two
+/// polls racing cannot both be answered with a session.
+fn grant_device_code(
+    state: &AppState,
+    oidc: &BuiltinOidc,
+    request: &TokenRequest,
+) -> Result<Json<Value>, OAuthError> {
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let (Some(device_code), Some(client_id)) = (&request.device_code, &request.client_id) else {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "device_code and client_id are required",
+        ));
+    };
+    match oidc.poll_device_grant(device_code, client_id, Instant::now()) {
+        DevicePoll::Approved {
+            localpart,
+            scope,
+            device_id,
+        } => {
+            let session = accounts
+                .create_session(&localpart, Some(device_id), None, true)
+                .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            Ok(Json(session_json(&session, Some(&scope))))
+        }
+        DevicePoll::Pending => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "authorization_pending",
+            "the person has not answered yet",
+        )),
+        DevicePoll::TooFast => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "slow_down",
+            "polling faster than the interval; the interval has grown",
+        )),
+        DevicePoll::Denied => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "access_denied",
+            "the person refused this sign-in",
+        )),
+        DevicePoll::Expired => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "expired_token",
+            "the device code has expired",
+        )),
+        DevicePoll::Unknown => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "unknown, used, or expired device code",
+        )),
+        DevicePoll::ClientMismatch => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "client_id must match the device authorization",
         )),
     }
 }
@@ -1146,6 +2131,40 @@ mod tests {
             device_id: "DEVICE".to_owned(),
             expires,
         }
+    }
+
+    #[test]
+    fn a_client_keeps_only_its_newest_device_codes() {
+        let oidc = BuiltinOidc::new();
+        let start = Instant::now();
+        let other = oidc.start_device_grant("oc_other", "scope", "DEVICE", start);
+        let mut now = start;
+        let mut first = String::new();
+        for n in 0..=MAX_DEVICE_CODES_PER_CLIENT {
+            now += Duration::from_millis(1);
+            let started = oidc.start_device_grant("oc_cli", "scope", "DEVICE", now);
+            if n == 0 {
+                first = started.device_code;
+            }
+        }
+        // The client's oldest grant went to make room; its newest and
+        // the other client's are untouched.
+        assert_eq!(
+            oidc.poll_device_grant(&first, "oc_cli", now),
+            DevicePoll::Unknown
+        );
+        assert_eq!(
+            oidc.poll_device_grant(&other.device_code, "oc_other", now),
+            DevicePoll::Pending
+        );
+        let grants = oidc.device_codes.lock().unwrap();
+        assert_eq!(
+            grants
+                .values()
+                .filter(|held| held.client_id == "oc_cli")
+                .count(),
+            MAX_DEVICE_CODES_PER_CLIENT
+        );
     }
 
     #[test]

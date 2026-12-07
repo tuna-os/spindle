@@ -341,6 +341,7 @@ pub const MOUNTED: &[&str] = &[
     "/account/recovery/generate",
     "/account/sessions/end",
     "/health",
+    "/oauth2/device_authorization",
     "/oauth2/registration",
     "/oauth2/revoke",
     "/oauth2/token",
