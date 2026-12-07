@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     Actor, Approval, Artifact, Assessment, Connection, Deployment, Millis, Operation,
-    OperationState, Policy, Principal, Probe,
+    OperationState, PendingPolicy, Policy, Principal, Probe,
 };
 
 /// One line of the journal.
@@ -84,6 +84,11 @@ pub enum Change {
     },
     PolicyUpdated {
         policy: Policy,
+    },
+    /// A loosening policy change recorded but not applied, waiting for
+    /// a second approver to repeat it.
+    PolicyChangeProposed {
+        pending: PendingPolicy,
     },
     AssessmentRecorded {
         assessment: Assessment,

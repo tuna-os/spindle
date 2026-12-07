@@ -144,11 +144,11 @@ COPY --from=build /src/target/release/spindle /usr/local/bin/spindle
     manifest = """\
       containers:
       - name: synapse
-        image: oci.element.io/synapse:v1.156.0
+        image: ghcr.io/element-hq/synapse:v1.156.0
       - image: "busybox:1.36"
 """
     assert pinned.unpinned_images("scripts/rig/k8s/synapse.yaml", manifest) == [
-        (3, "oci.element.io/synapse:v1.156.0"),
+        (3, "ghcr.io/element-hq/synapse:v1.156.0"),
         (4, "busybox:1.36"),
     ]
 
@@ -165,7 +165,7 @@ FROM debian:bookworm-slim@{digest}
     manifest = f"""\
         image: __SPINDLE_IMAGE__
         image: ${{SPINDLE_IMAGE:-complement-spindle:latest}}
-        image: oci.element.io/synapse:v1.156.0@{digest}
+        image: ghcr.io/element-hq/synapse:v1.156.0@{digest}
 """
     assert pinned.unpinned_images("contrib/compose.yml", manifest) == []
 

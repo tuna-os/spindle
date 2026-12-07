@@ -68,10 +68,15 @@ async fn upstream(app: &AppState, connection: &str, path: &str) -> Result<Value,
         )
     })?;
     let token = credential.resolve().map_err(|why| {
+        // The detail names the reference and the filesystem's answer:
+        // that is the operator's to read, in the log. The caller gets
+        // one fixed sentence, so the response is not a map of which
+        // files and variables exist on this host.
+        tracing::warn!(error = %why, "a connection credential could not be read");
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "credential_unavailable",
-            why,
+            "the connection's credential could not be read; the operator log has the detail",
         )
     })?;
     let url = format!("{}{path}", base.trim_end_matches('/'));

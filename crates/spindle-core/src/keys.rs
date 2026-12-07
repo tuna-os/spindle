@@ -1987,6 +1987,23 @@ pub fn federation_txn(origin: &str, txn_id: &str) -> Vec<u8> {
     key
 }
 
+/// The replay row for one to-device EDU a peer sent: the origin, a fixed
+/// `edu` part, then the message ID the sender chose. It lives under
+/// [`Keyspace::FederationTxn`] so the per-origin sweep that bounds the
+/// transaction rows bounds these too; the third part keeps it from ever
+/// colliding with a [`federation_txn`] row, whose key has two parts.
+#[must_use]
+pub fn federation_edu_replay(origin: &str, message_id: &str) -> Vec<u8> {
+    let mut key = federation_txn_origin(origin);
+    for part in ["edu", message_id] {
+        let bytes = part.as_bytes();
+        let (len, bytes) = framed(bytes);
+        key.extend_from_slice(&len.to_be_bytes());
+        key.extend_from_slice(bytes);
+    }
+    key
+}
+
 /// The scan prefix covering every [`Keyspace::FederationTxn`] row one origin
 /// wrote, and no other origin's: the origin is length-framed, so a name that
 /// is a prefix of another does not match it (#814).

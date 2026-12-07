@@ -38,7 +38,7 @@ use crate::error::ApiError;
 use crate::journal::{Change, Event, Journal};
 use crate::model::{
     Actor, Approval, Artifact, Assessment, Connection, Deployment, Lease, Millis, Operation,
-    OperationState, Policy, Principal, Probe, Role, Step, StepState,
+    OperationState, PendingPolicy, Policy, Principal, Probe, Role, Step, StepState,
 };
 use crate::secret;
 
@@ -113,6 +113,9 @@ pub struct State {
     pub operations: BTreeMap<String, Operation>,
     pub artifacts: BTreeMap<String, Artifact>,
     pub policies: BTreeMap<String, Policy>,
+    /// A policy change that removes a protection, waiting for a second
+    /// approver to repeat it before it takes effect.
+    pub pending_policy: Option<PendingPolicy>,
     pub leases: BTreeMap<String, Lease>,
     pub sessions: HashMap<String, Session>,
     pub idempotency: HashMap<(String, String), StoredResponse>,
@@ -183,6 +186,13 @@ impl State {
             }
             Change::PolicyUpdated { policy } => {
                 self.policies.insert(policy.id.clone(), policy.clone());
+                // An applied policy settles any proposal waiting on a
+                // second approver: it either was that proposal, or it
+                // supersedes it.
+                self.pending_policy = None;
+            }
+            Change::PolicyChangeProposed { pending } => {
+                self.pending_policy = Some(pending.clone());
             }
             Change::AssessmentRecorded { assessment } => {
                 self.assessments

@@ -182,6 +182,34 @@ mod tests {
     }
 
     #[test]
+    fn an_edu_replay_row_is_swept_with_its_origins_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStore::open(dir.path()).unwrap();
+        let now = 10 * REPLAY_TTL_MS;
+        store
+            .put(
+                &keys::federation_edu_replay("a.example", "old"),
+                &encode(now - REPLAY_TTL_MS - 1, b""),
+            )
+            .unwrap();
+        store
+            .put(
+                &keys::federation_edu_replay("a.example", "fresh"),
+                &encode(now - 1_000, b""),
+            )
+            .unwrap();
+        let removed = sweep_origin(&store, "a.example", now).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            store
+                .get(&keys::federation_edu_replay("a.example", "fresh"))
+                .unwrap()
+                .is_some(),
+            "a row inside the TTL stays"
+        );
+    }
+
+    #[test]
     fn rows_do_not_pile_up_while_one_origin_keeps_sending() {
         let dir = tempfile::tempdir().unwrap();
         let store = FjallStore::open(dir.path()).unwrap();
