@@ -1,5 +1,6 @@
 //! The [`LogReader`] a windowed [`RoomLog`] reads its cold entries
-//! back through (#816): the room's `Log` rows in this store.
+//! back through (#816): the room's `Log` rows in this store, and the
+//! `EventPosition` rows that say where each event sits among them.
 //!
 //! Every read collapses failure into absence, which is the trait's
 //! contract: a row that cannot be read or decoded is answered as not
@@ -12,8 +13,8 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use spindle_core::{
-    LinearIndex, LogEntry, LogReader,
-    keys::{Keyspace, room_li, room_prefix},
+    EventId, LinearIndex, LogEntry, LogReader,
+    keys::{Keyspace, event_position, room_li, room_prefix},
 };
 
 use crate::FjallStore;
@@ -55,6 +56,10 @@ impl StoreLogReader {
         EntryRecord::decode(bytes)
             .ok()
             .map(|record| record.to_log_entry())
+    }
+
+    fn position_key(&self, event_id: &EventId) -> Vec<u8> {
+        event_position(&self.room_id, event_id.as_str())
     }
 }
 
@@ -108,5 +113,15 @@ impl LogReader for StoreLogReader {
             entries.push(entry);
         }
         entries
+    }
+
+    fn position_of(&self, event_id: &EventId) -> Option<i64> {
+        // The row is eight big-endian bytes, written with the entry and
+        // deleted with it. Anything else -- no row, a short row -- is
+        // answered as no position, as every read here answers failure
+        // as absence.
+        let bytes = self.store.get(&self.position_key(event_id)).ok()??;
+        let raw: [u8; 8] = bytes.as_slice().try_into().ok()?;
+        Some(i64::from_be_bytes(raw))
     }
 }

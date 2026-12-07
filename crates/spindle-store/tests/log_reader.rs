@@ -6,8 +6,8 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use spindle_core::{LogEntry, RoomLog, StateKey};
-use spindle_store::{FjallStore, ReadView, RoomStore};
+use spindle_core::{EventId, LogEntry, RoomLog, StateKey};
+use spindle_store::{Durability, FjallStore, ReadView, RoomStore};
 use tempfile::TempDir;
 
 const ROOM: &str = "!room:example.org";
@@ -118,4 +118,82 @@ fn a_windowed_log_answers_through_the_reader_after_a_reopen() {
     let walked: Vec<_> = log.entries().collect();
     let expected: Vec<_> = original.entries().collect();
     same_all(&walked, &expected);
+}
+
+/// The reader serves an event's position from the stored index: the
+/// position `save` wrote with each entry, for every entry, and no
+/// position for an event the room does not hold or another room's.
+#[test]
+fn the_reader_serves_positions_of_saved_entries() {
+    let dir = TempDir::new().unwrap();
+    let store = FjallStore::open(dir.path()).unwrap();
+    let original = room_with(&store.key_table(), 40);
+    RoomStore::new(&store, ROOM).save(&original).unwrap();
+    let expected: Vec<_> = original.entries().collect();
+
+    let store = Arc::new(store);
+    let reader = store.log_reader(ROOM);
+    for entry in &expected {
+        assert_eq!(
+            reader.position_of(&entry.event_id),
+            Some(entry.li.get()),
+            "position of {}",
+            entry.event_id.as_str()
+        );
+    }
+    assert_eq!(reader.position_of(&EventId::new("$never")), None);
+    let other = store.log_reader("!other:example.org");
+    assert_eq!(other.position_of(&expected[0].event_id), None);
+
+    // A whole-room save is born complete: the marker row is there, at
+    // the newest entry's index, so no load has a fill to run.
+    let marker = ReadView::get(store.as_ref(), &spindle_core::keys::position_marker(ROOM))
+        .unwrap()
+        .expect("a saved room carries its position marker");
+    assert_eq!(
+        i64::from_be_bytes(marker.as_slice().try_into().unwrap()),
+        expected.last().unwrap().li.get()
+    );
+}
+
+/// Positions are written in the entry's own commit on the serving
+/// path too, and a log reopened onto them windows its positions down
+/// with its entries and still answers for the oldest event.
+#[test]
+fn positions_committed_with_each_entry_answer_after_a_reopen() {
+    let dir = TempDir::new().unwrap();
+    let store = FjallStore::open(dir.path()).unwrap();
+    let room_store = RoomStore::new(&store, ROOM);
+    let mut log = RoomLog::new(store.key_table());
+    let create = log
+        .append_local("$create", Some(StateKey::new("m.room.create", "")))
+        .unwrap()
+        .clone();
+    room_store
+        .commit_entry(&create, &log, Durability::Relaxed)
+        .unwrap();
+    for number in 0..60 {
+        let entry = log
+            .append_local(format!("$event-{number}"), None)
+            .unwrap()
+            .clone();
+        room_store
+            .commit_entry(&entry, &log, Durability::Relaxed)
+            .unwrap();
+    }
+    let original = log;
+    drop(store);
+
+    let store = FjallStore::open(dir.path()).unwrap();
+    let restored = RoomStore::new(&store, ROOM).load().unwrap().unwrap();
+    let mut log = restored.log;
+    let store = Arc::new(store);
+    log.attach_reader(store.log_reader(ROOM), 4);
+
+    assert_eq!(log.resident_index_len(), 4);
+    assert_eq!(log.resident_position_len(), 4);
+    assert_eq!(log.len(), original.len());
+    let first = original.entry_at(1).unwrap();
+    assert_eq!(log.position_of(&first.event_id), Some(1));
+    same(&log.get(&first.event_id).unwrap(), &first);
 }

@@ -65,6 +65,17 @@ pub trait LogReader: std::fmt::Debug + Send + Sync {
     /// are returned and the rest are answered as absent, rather than a
     /// hole being invented in the middle of the room's history.
     fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry>;
+
+    /// The position of `event_id` in this room, as the store's
+    /// event-to-position index holds it.
+    ///
+    /// The `Log` rows are keyed by position, so an event's position
+    /// cannot be read off them; the store keeps a row per entry for it
+    /// (#816). The answer must agree with the entries this reader
+    /// serves: a position for an entry, and no position for an event
+    /// the room does not hold -- a removed entry's row is deleted with
+    /// it, so a position never outlives the entry it names.
+    fn position_of(&self, event_id: &EventId) -> Option<i64>;
 }
 
 /// A Matrix event ID, treated as an opaque value.
@@ -403,7 +414,18 @@ pub const MAX_AUTHORED_PREV_EVENTS: usize = 10;
 #[derive(Clone, Debug)]
 pub struct RoomLog {
     entries: BTreeMap<i64, LogEntry>,
+    /// The resident half of the event-to-position index: the positions
+    /// of the entries `entries` holds, no more. A position outside it is
+    /// read back through the reader, whose store keeps a row for every
+    /// entry (#816), so the map windows down with the entries instead
+    /// of growing with the room. A readerless log holds them all, as it
+    /// holds all its entries.
     positions: HashMap<EventId, i64>,
+    /// How many entries the log holds, resident or not. Counted apart
+    /// from `positions` because the window makes that map's length the
+    /// window's, not the log's; every place that takes or drops an
+    /// entry keeps this in step.
+    held_entries: usize,
     forward_extremities: BTreeSet<EventId>,
     /// Soft-failed and rejected events: in the DAG, out of the timeline.
     sidelined: HashMap<EventId, SidelinedEntry>,
@@ -450,11 +472,9 @@ pub struct RoomLog {
     reader: Option<Arc<dyn LogReader>>,
     /// How many of the newest entries stay in `entries`. Only binds with
     /// a reader: trimming an entry nothing can read back would lose it,
-    /// so a readerless log never trims. `positions` is never trimmed --
-    /// it is an entry's identity, not its payload, and the store holds
-    /// no event-to-position index to serve it from (the `EventIndex`
-    /// keyspace holds event bodies), so an event's position is the one
-    /// thing the log itself must remember for every entry it has.
+    /// so a readerless log never trims. An entry's position trims with
+    /// it: the reader's store holds a position row for every entry, so
+    /// what the window drops here it can still answer for.
     index_window: usize,
 }
 
@@ -466,6 +486,7 @@ impl RoomLog {
         Self {
             entries: BTreeMap::new(),
             positions: HashMap::new(),
+            held_entries: 0,
             forward_extremities: BTreeSet::new(),
             sidelined: HashMap::new(),
             sidelined_state: HashMap::new(),
@@ -520,8 +541,11 @@ impl RoomLog {
     /// attaches the reader only once every entry the log holds is durable
     /// in the reader's store -- a restore, or a room whose appends commit
     /// as they go -- because an entry trimmed before its row exists would
-    /// read back as absent. `window` of 0 keeps the whole index resident
-    /// and the reader is never consulted.
+    /// read back as absent. The same goes for positions: an entry's
+    /// position trims with it, so the store's position index must hold a
+    /// row for every entry the log holds before the reader is attached.
+    /// `window` of 0 keeps the whole index resident and the reader is
+    /// never consulted.
     pub fn attach_reader(&mut self, reader: Arc<dyn LogReader>, window: usize) {
         self.reader = Some(reader);
         self.index_window = window;
@@ -535,6 +559,34 @@ impl RoomLog {
     #[must_use]
     pub fn resident_index_len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How many event positions the resident index currently holds.
+    ///
+    /// Exposed for the same reason as [`Self::resident_index_len`]: the
+    /// positions window down with the entries, and a test asserts the
+    /// bound rather than assuming it.
+    #[must_use]
+    pub fn resident_position_len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// The position of `event_id` in this log: the resident index, or
+    /// the reader's stored one for an entry the window no longer holds
+    /// (#816).
+    ///
+    /// The one way anything in this log asks where an event sits, so
+    /// the two halves of the index cannot drift apart in what they
+    /// answer: the reader's row for an entry is written and deleted
+    /// with the entry, and a position it serves is checked by the
+    /// callers that act on it exactly as a resident one is ([`Self::get`]
+    /// compares the entry it reads back).
+    #[must_use]
+    pub fn position_of(&self, event_id: &EventId) -> Option<i64> {
+        if let Some(li) = self.positions.get(event_id) {
+            return Some(*li);
+        }
+        self.reader.as_ref()?.position_of(event_id)
     }
 
     /// Drop the oldest resident entries past the index window.
@@ -561,7 +613,14 @@ impl RoomLog {
                 .copied();
             match victim {
                 Some(li) => {
-                    self.entries.remove(&li);
+                    // The position goes with the entry: the resident
+                    // index holds exactly the positions of the entries
+                    // it holds, so the floor rule above spares a kept
+                    // entry's position with the entry, and the reader
+                    // answers for every position dropped here.
+                    if let Some(entry) = self.entries.remove(&li) {
+                        self.positions.remove(&entry.event_id);
+                    }
                 }
                 None => break,
             }
@@ -582,9 +641,8 @@ impl RoomLog {
     /// Materialized state after `event_id`, if it is still resident.
     #[must_use]
     pub fn state_after_event(&self, event_id: &EventId) -> Option<&StateSnapshot> {
-        self.positions
-            .get(event_id)
-            .and_then(|li| self.resident.get(li))
+        self.position_of(event_id)
+            .and_then(|li| self.resident.get(&li))
     }
 
     /// The state before `event_id`: its parents' states resolved by the
@@ -733,7 +791,7 @@ impl RoomLog {
     /// Whether this log holds `event_id`, in the timeline or sidelined.
     #[must_use]
     pub fn holds(&self, event_id: &EventId) -> bool {
-        self.positions.contains_key(event_id) || self.sidelined.contains_key(event_id)
+        self.position_of(event_id).is_some() || self.sidelined.contains_key(event_id)
     }
 
     /// A soft-failed or rejected event this log holds, if `event_id` is one.
@@ -961,6 +1019,17 @@ impl RoomLog {
         self.evict(li);
     }
 
+    /// Places one restored entry: its position, its payload slot and its
+    /// state, the entry counted once however the restore arrived.
+    fn insert_restored(&mut self, entry: LogEntry, state: StateSnapshot) {
+        let li = entry.li.get();
+        if self.positions.insert(entry.event_id.clone(), li).is_none() {
+            self.held_entries += 1;
+        }
+        self.entries.insert(li, entry);
+        self.make_resident(li, state);
+    }
+
     /// Retain the window, `keep`, and every forward extremity at any age.
     ///
     /// The extremity rule is the one that is not obvious and is load-bearing:
@@ -987,7 +1056,7 @@ impl RoomLog {
         let pinned: BTreeSet<i64> = self
             .forward_extremities
             .iter()
-            .filter_map(|id| self.positions.get(id).copied())
+            .filter_map(|id| self.position_of(id))
             .collect();
         self.resident
             .retain(|&li, _| li >= floor || li == keep || pinned.contains(&li));
@@ -1020,16 +1089,16 @@ impl RoomLog {
 
     /// How many entries the log holds, resident or not.
     ///
-    /// Counted from `positions`, which is never windowed (see the field),
-    /// so the count is the log's length and not the window's.
+    /// Counted in `held_entries`, apart from either resident index, so
+    /// the count is the log's length and not the window's.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.positions.len()
+        self.held_entries
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
+        self.held_entries == 0
     }
 
     /// Look one entry up by event ID.
@@ -1040,7 +1109,7 @@ impl RoomLog {
     /// rather than served as this room's history.
     #[must_use]
     pub fn get(&self, event_id: &EventId) -> Option<LogEntry> {
-        let li = self.positions.get(event_id).copied()?;
+        let li = self.position_of(event_id)?;
         let entry = self.entry_at(li)?;
         (entry.event_id == *event_id).then_some(entry)
     }
@@ -1142,7 +1211,7 @@ impl RoomLog {
         let mut tips: Vec<(i64, &EventId)> = self
             .forward_extremities
             .iter()
-            .map(|tip| (self.positions.get(tip).copied().unwrap_or(i64::MIN), tip))
+            .map(|tip| (self.position_of(tip).unwrap_or(i64::MIN), tip))
             .collect();
         tips.sort_unstable_by(|left, right| right.cmp(left));
         tips.truncate(MAX_AUTHORED_PREV_EVENTS);
@@ -1222,7 +1291,7 @@ impl RoomLog {
         let tips: BTreeSet<i64> = self
             .forward_extremities
             .iter()
-            .filter_map(|id| self.positions.get(id).copied())
+            .filter_map(|id| self.position_of(id))
             .collect();
         let checkpoint = ChainCheckpoint {
             floor,
@@ -1245,6 +1314,7 @@ impl RoomLog {
         for entry in &removed {
             self.entries.remove(&entry.li.get());
             self.positions.remove(&entry.event_id);
+            self.held_entries -= 1;
             self.resident.remove(&entry.li.get());
         }
         for entry in &mut kept {
@@ -1327,11 +1397,11 @@ impl RoomLog {
         let mut cache: HashMap<i64, LogEntry> = HashMap::new();
         let mut frontier: BTreeSet<i64> = BTreeSet::new();
         for (index, tip) in tips.iter().enumerate() {
-            let Some(li) = self.positions.get(tip) else {
+            let Some(li) = self.position_of(tip) else {
                 return Err(ForkWindowError::UnknownTip(tip.clone()));
             };
-            *reached.entry(*li).or_default() |= 1_u64 << index;
-            frontier.insert(*li);
+            *reached.entry(li).or_default() |= 1_u64 << index;
+            frontier.insert(li);
         }
 
         let mut divergent: BTreeSet<i64> = BTreeSet::new();
@@ -1388,7 +1458,7 @@ impl RoomLog {
             // ancestor.
             if let Some(entry) = self.cached_entry(&mut cache, li) {
                 for parent in &entry.prev_events {
-                    if let Some(parent_li) = self.positions.get(parent).copied() {
+                    if let Some(parent_li) = self.position_of(parent) {
                         *reached.entry(parent_li).or_default() |= mask;
                         frontier.insert(parent_li);
                     }
@@ -1626,7 +1696,9 @@ impl RoomLog {
         if self.forward_extremities.len() == 1 {
             self.current = None;
         }
-        self.positions.insert(entry.event_id.clone(), li);
+        if self.positions.insert(entry.event_id.clone(), li).is_none() {
+            self.held_entries += 1;
+        }
         self.entries.insert(li, entry);
         self.trim_index(li);
         // After the extremity set is updated, so a parent that just stopped
@@ -1739,7 +1811,7 @@ impl RoomLog {
         state_after: StateSnapshot,
         depth: u64,
     ) -> Result<&LogEntry, AppendError> {
-        if self.positions.contains_key(&input.event_id) {
+        if self.position_of(&input.event_id).is_some() {
             return Err(AppendError::DuplicateEvent(input.event_id));
         }
         if input.prev_events.len() > MAX_PREV_EVENTS {
@@ -1766,7 +1838,9 @@ impl RoomLog {
         self.forward_extremities.clear();
         self.current = None;
         self.forward_extremities.insert(entry.event_id.clone());
-        self.positions.insert(entry.event_id.clone(), li);
+        if self.positions.insert(entry.event_id.clone(), li).is_none() {
+            self.held_entries += 1;
+        }
         self.entries.insert(li, entry);
         self.trim_index(li);
         self.make_resident(li, state_after);
@@ -1923,7 +1997,7 @@ impl RoomLog {
         state_after: StateSnapshot,
         depth: u64,
     ) -> Result<&LogEntry, AppendError> {
-        if self.positions.contains_key(&input.event_id) {
+        if self.position_of(&input.event_id).is_some() {
             return Err(AppendError::DuplicateEvent(input.event_id));
         }
         if input.prev_events.len() > MAX_PREV_EVENTS {
@@ -1953,7 +2027,9 @@ impl RoomLog {
 
         // Backfilled history is never a forward extremity: it is, by
         // construction, behind everything we already hold.
-        self.positions.insert(entry.event_id.clone(), li);
+        if self.positions.insert(entry.event_id.clone(), li).is_none() {
+            self.held_entries += 1;
+        }
         self.entries.insert(li, entry);
         self.trim_index(li);
         // Backfill takes descending indices, so it is always below the window
@@ -2503,7 +2579,7 @@ impl LogRestore {
     /// Whether an accepted record holds `event_id`.
     #[must_use]
     pub fn holds_entry(&self, event_id: &EventId) -> bool {
-        self.log.positions.contains_key(event_id)
+        self.log.position_of(event_id).is_some()
     }
 
     /// Accept the next record, which must sort after every one before it.
@@ -2579,6 +2655,7 @@ impl LogRestore {
         if log.positions.insert(entry.event_id.clone(), li).is_some() {
             return Err(RestoreError::DuplicateEvent(entry.event_id));
         }
+        log.held_entries += 1;
         self.entries.push((li, entry));
         Ok(())
     }
@@ -2661,10 +2738,9 @@ impl LogRestore {
             .collect();
         for tip in &log.forward_extremities {
             let li = log
-                .positions
-                .get(tip)
+                .position_of(tip)
                 .ok_or_else(|| RestoreError::MissingExtremity(tip.clone()))?;
-            selected.insert(*li);
+            selected.insert(li);
         }
         let mut verified_nodes = VerifiedNodeCache::new(64 * 1024 * 1024);
         let table = log.table().clone();
@@ -2954,6 +3030,7 @@ impl RoomLog {
         let mut log = Self {
             entries: BTreeMap::new(),
             positions: HashMap::new(),
+            held_entries: 0,
             forward_extremities: forward_extremities.into_iter().collect(),
             table,
             sidelined: HashMap::new(),
@@ -3072,12 +3149,10 @@ impl RoomLog {
                 // its own snapshot does not hash to.
                 state_root: state_after.root(),
             };
-            log.positions.insert(entry.event_id.clone(), li);
-            log.entries.insert(li, entry);
             // Bounded here too. A reopen that materialized every entry's state
             // would exhaust memory on exactly the rooms this bound exists for,
             // and would do it before the server finished starting.
-            log.make_resident(li, state_after);
+            log.insert_restored(entry, state_after);
         }
 
         Ok(RestoredLog {
