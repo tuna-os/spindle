@@ -4,7 +4,7 @@
 //! Built only *without* `--features hub-mode`; `hub_mode.rs` is its
 //! counterpart. What a build without the feature must not do:
 //!
-//! - serve any hub endpoint, or name one in its route table;
+//! - serve any hub endpoint;
 //! - accept `[federation.hub] enabled = true` and then quietly ignore it;
 //! - put anything namespaced for hub mode into what it sends a peer, or act
 //!   on an `m.room.hub` event: in a room that has one, two such servers
@@ -20,15 +20,14 @@ use hub_rig::{Node, eventually};
 use serde_json::json;
 use spindle_server::metrics::{EduResult, EduType};
 
-#[test]
-fn the_route_table_names_no_hub_endpoint() {
-    for path in spindle_server::routes::MOUNTED {
-        assert!(
-            !path.contains("msc3995") && !path.contains("org.spindle"),
-            "{path} is hub mode's"
-        );
-    }
-}
+// There is no route-table test here any more. There was one: it read
+// `routes::MOUNTED` and asserted no hub path was in it. But MOUNTED was
+// a hand-kept subset of the router that never contained a hub path, so
+// the test could not fail. The coverage gate now pins MOUNTED to the
+// router itself (#930), and `surface.rs` holds every entry in the table
+// to a minimal-config build like this one, so a hub path in the table
+// would fail there. What is left for this file is the behaviour: the
+// request-level test below.
 
 #[test]
 fn a_config_that_turns_hub_mode_on_is_refused_rather_than_ignored() {
