@@ -847,8 +847,29 @@ fn spawn_spindle(config_path: &std::path::Path) -> std::process::Child {
         .unwrap()
 }
 
-async fn wait_up(client: &reqwest::Client, name: &str) {
-    for _ in 0..100 {
+async fn wait_up(client: &reqwest::Client, name: &str, child: &mut std::process::Child) {
+    // Poll the versions endpoint — the readiness the test goes on to
+    // use — against a wall-clock deadline, the shape the subprocess
+    // waits in metrics_listener.rs and shutdown.rs already use. The
+    // old wait counted attempts (100 tries, 100 ms apart), which prices
+    // startup at about 10 s of wall clock however slow the machine is.
+    // Under the coverage workflow the spawned binary is instrumented
+    // and starts far slower, while the whole instrumented suite runs
+    // beside it; the 2026-12-07 coverage run spent the whole count on
+    // a server that came up after the panic. A deadline measures the
+    // time that matters, and the budget grows under instrumentation
+    // (cargo-llvm-cov sets LLVM_PROFILE_FILE for the processes it
+    // runs) because that is the run whose startups are slow. A child
+    // that has exited is a dead server, not a slow one, so it fails at
+    // once instead of waiting the deadline out. The deadline still
+    // fails the test when the server truly never comes up.
+    let budget = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        std::time::Duration::from_secs(180)
+    } else {
+        std::time::Duration::from_secs(30)
+    };
+    let deadline = std::time::Instant::now() + budget;
+    loop {
         if client
             .get(format!("http://{name}/_matrix/client/versions"))
             .send()
@@ -857,9 +878,15 @@ async fn wait_up(client: &reqwest::Client, name: &str) {
         {
             return;
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("spindle exited ({status}) before coming up on {name}");
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("spindle never came up on {name} within {budget:?}");
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    panic!("spindle never came up on {name}");
 }
 
 #[tokio::test]
@@ -886,7 +913,7 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     let config_path = subprocess_config(&work, &as_url, &name);
     let client = reqwest::Client::new();
     let mut child = spawn_spindle(&config_path);
-    wait_up(&client, &name).await;
+    wait_up(&client, &name, &mut child).await;
 
     // One ghost message; every delivery attempt fails, so the cursor
     // never advances.
@@ -960,7 +987,7 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     child.wait().unwrap();
     bridge.fail_next(0);
     let mut child = spawn_spindle(&config_path);
-    wait_up(&client, &name).await;
+    wait_up(&client, &name, &mut child).await;
 
     assert!(
         eventually(|| {
