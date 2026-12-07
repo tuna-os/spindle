@@ -192,6 +192,10 @@ pub struct RecoveryGate {
     failure_ttl: Duration,
     /// [`super::INGEST_SLOTS`] turns at room work (`blocking` says why).
     ingest: tokio::sync::Semaphore,
+    /// One turn per origin at room work: `origin` -> its semaphore.
+    /// Weak, so an origin nobody is hearing from holds nothing; dead
+    /// entries are swept on entry, as the room locks above.
+    origin_turns: Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>,
 }
 
 impl RecoveryGate {
@@ -207,6 +211,7 @@ impl RecoveryGate {
             failed: Mutex::default(),
             failure_ttl: failure_ttl.min(MAX_FAILURE_TTL),
             ingest: tokio::sync::Semaphore::new(super::INGEST_SLOTS),
+            origin_turns: Mutex::default(),
         }
     }
 
@@ -217,6 +222,34 @@ impl RecoveryGate {
         &self,
     ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
         self.ingest.acquire().await
+    }
+
+    /// Wait for this origin's own turn at inbound room work: one
+    /// transaction per origin at a time. Taken before the shared
+    /// [`super::INGEST_SLOTS`] turns, so a peer with a deep backlog — or
+    /// one deliberately sending transactions that are slow to serve —
+    /// waits on its own semaphore and not in a shared slot the other
+    /// origins are queuing for. The wait is a task waiting, not a
+    /// thread, as with the shared turns.
+    pub(super) async fn origin_turn(
+        &self,
+        origin: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        let semaphore = {
+            let mut turns = self
+                .origin_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            if let Some(turn) = turns.get(origin).and_then(Weak::upgrade) {
+                turn
+            } else {
+                let turn = Arc::new(tokio::sync::Semaphore::new(1));
+                turns.insert(origin.to_owned(), Arc::downgrade(&turn));
+                turn
+            }
+        };
+        semaphore.acquire_owned().await
     }
 
     /// Wait for this room's turn to recover. The guard is the turn.
@@ -1843,5 +1876,31 @@ mod tests {
         assert!(waiting.has_changed().is_err(), "a lost recovery closes");
         drop(second);
         assert!(gate.inflight.lock().unwrap().is_empty());
+    }
+
+    /// One origin's turn is its own: a second transaction from the same
+    /// origin waits, another origin does not, and the wait ends when the
+    /// first turn is given back.
+    #[tokio::test]
+    async fn an_origin_turn_is_one_transaction_per_origin() {
+        let gate = RecoveryGate::new(Duration::from_secs(60));
+        let first = gate.origin_turn("a.example").await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("a.example"),)
+                .await
+                .is_err(),
+            "a second transaction from one origin waited for nothing"
+        );
+        let _other =
+            tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("b.example"))
+                .await
+                .expect("another origin is not behind the first")
+                .unwrap();
+        drop(first);
+        let _again =
+            tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("a.example"))
+                .await
+                .expect("the origin's turn is free once given back")
+                .unwrap();
     }
 }

@@ -658,6 +658,10 @@ pub(crate) async fn send_transaction(
         })?)
     };
 
+    // This origin's own turn first, and only then one of the shared
+    // turns: a peer's second transaction waits here, outside the shared
+    // slots, so one peer's backlog cannot hold them all.
+    let _origin_turn = origin_turn(&state, &origin).await?;
     // A turn before any room work, held until the EDUs are applied too:
     // receipts and presence touch rooms as PDUs do.
     let _turn = ingest_turn(&state).await?;
@@ -760,6 +764,20 @@ async fn ingest_turn(state: &AppState) -> Result<tokio::sync::SemaphorePermit<'_
     state
         .recovery
         .ingest_turn()
+        .await
+        .map_err(|_| MatrixError::internal("inbound admission closed"))
+}
+
+/// This origin's own turn at inbound room work, from the gate
+/// (`RecoveryGate::origin_turn`).
+async fn origin_turn(
+    state: &AppState,
+    origin: &str,
+) -> Result<tokio::sync::OwnedSemaphorePermit, MatrixError> {
+    // Never closed, so this cannot fail; said rather than unwrapped.
+    state
+        .recovery
+        .origin_turn(origin)
         .await
         .map_err(|_| MatrixError::internal("inbound admission closed"))
 }
