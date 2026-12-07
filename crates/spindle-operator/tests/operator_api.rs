@@ -292,6 +292,10 @@ fn config_for(dir: &TempDir, issuer: &str, public_url: &str) -> Config {
     std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).unwrap();
     let admin = dir.path().join("admin-token");
     std::fs::write(&admin, "syt_admin\n").unwrap();
+    let hs_admin = dir.path().join("hs-admin-token");
+    std::fs::write(&hs_admin, format!("{ADMIN_TOKEN}\n")).unwrap();
+    let hs_wrong = dir.path().join("hs-wrong-token");
+    std::fs::write(&hs_wrong, "syt_not_the_right_token\n").unwrap();
     Config::parse(&format!(
         r#"
 [operator]
@@ -311,10 +315,16 @@ approver = ["group:approvers"]
 
 [credentials]
 main_admin = "file:{admin}"
+admin_token = "env:ADMIN_TOKEN"
+missing = "file:/nonexistent/spindle-token"
+hs_admin = "file:{hs_admin}"
+hs_wrong = "file:{hs_wrong}"
 "#,
         data = dir.path().join("data").display(),
         secret = secret.display(),
         admin = admin.display(),
+        hs_admin = hs_admin.display(),
+        hs_wrong = hs_wrong.display(),
     ))
     .unwrap()
 }
@@ -682,7 +692,7 @@ async fn the_console_answers_while_both_homeservers_are_down() {
                 &alice,
                 "/connections",
                 name,
-                &json!({"name": name, "base_url": url, "credential": "env:ADMIN_TOKEN"}),
+                &json!({"name": name, "base_url": url, "credential": "admin_token"}),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{connection}");
@@ -1417,9 +1427,15 @@ impl Operator {
     async fn connection(&self, session: &Session, url: &str, token: Option<&str>) -> String {
         let mut body = json!({"name": "homeserver", "base_url": url});
         if let Some(token) = token {
-            let path = self.dir.path().join(format!("token-{}", rand_suffix()));
-            std::fs::write(&path, format!("{token}\n")).unwrap();
-            body["credential"] = json!(format!("file:{}", path.display()));
+            // The name the test configuration declares for this token's
+            // file; a connection names a declared credential, never a
+            // reference of its own.
+            let name = match token {
+                ADMIN_TOKEN => "hs_admin",
+                "syt_not_the_right_token" => "hs_wrong",
+                other => panic!("the test configuration declares no credential for {other}"),
+            };
+            body["credential"] = json!(name);
         }
         let (status, connection) = self
             .post(
@@ -1581,7 +1597,7 @@ async fn homeserver_failures_are_named_not_blank() {
             &alice,
             "/connections",
             "missing-secret",
-            &json!({"name": "gone", "base_url": url, "credential": "file:/nonexistent/spindle-token"}),
+            &json!({"name": "gone", "base_url": url, "credential": "missing"}),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{error}");
@@ -1775,7 +1791,7 @@ async fn a_connection_can_only_name_a_declared_credential() {
         ),
     ] {
         let (status, error) = operator.post(&alice, "/connections", key, &body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {error}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{key}: {error}");
     }
     let (status, connection) = operator
         .post(

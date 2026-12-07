@@ -332,9 +332,28 @@ struct LoginQuery {
     return_to: Option<String>,
 }
 
+/// The address a request arrived from, read from the connection info
+/// the server attaches in `main`. A router served without it — the
+/// tests do — reports `unknown`, and every such request shares one
+/// bucket for the per-source cap.
+struct SourceAddr(String);
+
+impl FromRequestParts<AppState> for SourceAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map_or_else(|| "unknown".to_owned(), |info| info.0.to_string()),
+        ))
+    }
+}
+
 async fn login(
     State(app): State<AppState>,
-    source: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    SourceAddr(source): SourceAddr,
     Query(query): Query<LoginQuery>,
 ) -> Response {
     let auth = &app.auth;
@@ -342,7 +361,6 @@ async fn login(
         Ok(found) => found,
         Err(error) => return error.into_response(),
     };
-    let source = source.map_or_else(|| "unknown".to_owned(), |info| info.0.to_string());
     let state = random_token();
     let binding = random_token();
     let nonce = random_token();
