@@ -91,11 +91,65 @@ fn session_done(session: &str) -> u8 {
         return 0;
     };
     let fresh = now_ms().saturating_sub(timestamp) < SESSION_TTL_MS;
-    if fresh && mac(timestamp, done) == tag {
+    if fresh && crate::web::ct_eq(mac(timestamp, done).as_bytes(), tag.as_bytes()) {
         done
     } else {
         0
     }
+}
+
+/// Sessions that have already registered an account, by their MAC, kept
+/// until they would have gone stale anyway. A completed session is a
+/// pass, and a pass is spent by the registration it lets through:
+/// without this, one solved CAPTCHA is a pass any number of clients can
+/// attach to registrations for the session's whole hour, and the stage
+/// adds one solve per hour and nothing more. Capped and swept like the
+/// other in-memory tables, so the cure is not a new unbounded store.
+static SPENT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+
+const MAX_SPENT_SESSIONS: usize = 10_000;
+
+fn spent() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    SPENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Whether `session` has already registered an account.
+fn is_spent(session: &str) -> bool {
+    let Some(tag) = session.rsplit('.').next() else {
+        return false;
+    };
+    spent()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(tag)
+}
+
+/// Mark `session` as having registered an account. Called by the
+/// register handler once the account exists; a registration that fails
+/// does not spend the session, so an honest client can fix its request
+/// and retry with the stages it already proved.
+pub fn spend(session: &str) {
+    let Some(tag) = session.rsplit('.').next() else {
+        return;
+    };
+    let now = now_ms();
+    let mut spent = spent()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    spent.retain(|_, minted| now.saturating_sub(*minted) < SESSION_TTL_MS);
+    if spent.len() >= MAX_SPENT_SESSIONS {
+        // The oldest go first, as in the other capped tables: a session
+        // near its own expiry is the one whose loss matters least.
+        let mut by_age: Vec<(u64, String)> = spent
+            .iter()
+            .map(|(tag, minted)| (*minted, tag.clone()))
+            .collect();
+        by_age.sort_unstable();
+        for (_, tag) in by_age.iter().take(spent.len() - MAX_SPENT_SESSIONS + 1) {
+            spent.remove(tag);
+        }
+    }
+    spent.insert(tag.to_owned(), now);
 }
 
 /// The stages in front of registration's last one. `None` lets the request
@@ -113,7 +167,13 @@ pub async fn gate(
     let all = stages.iter().fold(0, |mask, (bit, _)| mask | bit);
     let done = auth
         .and_then(|auth| auth["session"].as_str())
-        .map_or(0, session_done);
+        .map_or(0, |session| {
+            if is_spent(session) {
+                0
+            } else {
+                session_done(session)
+            }
+        });
     if all != 0 && done & all == all {
         return None;
     }

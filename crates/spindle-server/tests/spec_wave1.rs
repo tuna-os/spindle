@@ -442,3 +442,27 @@ async fn a_suspended_user_can_read_and_log_out_but_not_write() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// Suspension takes the admin surface away with the rest: the admin flag
+/// alone does not keep read access to the user list, any more than it
+/// keeps the delegated session's.
+#[tokio::test]
+async fn a_suspended_admin_keeps_no_admin_rights() {
+    let server = Harness::new(PLAIN);
+    let root = server.register("root").await;
+    let other = server.register("other").await;
+    server.make_admin("root");
+    server.make_admin("other");
+    let (status, body) = server.get("/_matrix/client/v1/admin/users", &root).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = server
+        .put(
+            "/_matrix/client/v1/admin/suspend/@root:example.org",
+            &other,
+            &json!({"suspended": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = server.get("/_matrix/client/v1/admin/users", &root).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}

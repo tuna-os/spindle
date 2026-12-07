@@ -369,7 +369,9 @@ impl FromRequestParts<AppState> for AdminActor {
         let is_admin = accounts
             .account(&localpart)
             .map_err(|error| MatrixError::internal(&error.to_string()))?
-            .is_some_and(|account| account.admin && !account.deactivated);
+            .is_some_and(|account| {
+                account.admin && !account.deactivated && !account.locked && !account.suspended
+            });
         if !is_admin {
             return Err(MatrixError::forbidden("not a server admin"));
         }
@@ -608,9 +610,9 @@ pub fn is_server_admin(
     let Some(localpart) = local_localpart(state, user_id) else {
         return Ok(false);
     };
-    Ok(accounts
-        .account(&localpart)?
-        .is_some_and(|account| account.admin && !account.deactivated))
+    Ok(accounts.account(&localpart)?.is_some_and(|account| {
+        account.admin && !account.deactivated && !account.locked && !account.suspended
+    }))
 }
 
 pub(crate) fn local_localpart(state: &AppState, user_id: &str) -> Option<String> {

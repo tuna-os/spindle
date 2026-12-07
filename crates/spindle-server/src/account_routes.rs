@@ -608,6 +608,15 @@ async fn register(
         });
     }
 
+    // The stage session that let this registration through is spent: one
+    // solved CAPTCHA is one registration, not an hour of them.
+    if let Some(session) = request
+        .auth
+        .as_ref()
+        .and_then(|auth| auth["session"].as_str())
+    {
+        crate::registration_stages::spend(session);
+    }
     let user_id = accounts.user_id(username);
     if let Some(address) = address {
         crate::email::bind(&state, username, &address)?;
