@@ -556,9 +556,9 @@ text = "A request with no account adds to it."
 "Keyspace::Filter" = { caps = ["[limits] filters_per_user"], test = "the_filter_store_is_capped_per_user" }
 "Keyspace::Media" = { none = "account" }
 "Keyspace::Transaction" = { none = "peer" }
-"Keyspace::DeviceKeys" = { none = "peer" }
+"Keyspace::DeviceKeys" = { caps = ["[limits] devices_per_remote_user"], test = "a_fetched_device_list_is_kept_to_the_configured_count" }
 "Keyspace::OneTimeKeys" = { caps = ["[limits] one_time_keys_per_device"], test = "one_time_keys_are_capped_per_device" }
-"Keyspace::ToDevice" = { none = "peer" }
+"Keyspace::ToDevice" = { caps = ["[limits] to_device_per_device"], test = "to_device_queue_is_capped_per_device" }
 "Keyspace::FallbackKeys" = { none = "account" }
 "Keyspace::DeviceListChange" = { none = "one-per" }
 "Keyspace::KeyBackup" = { none = "account" }

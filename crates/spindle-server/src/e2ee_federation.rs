@@ -294,9 +294,12 @@ fn deliver_to_device(state: &AppState, origin: &str, content: &Value) {
     };
     // Redelivery is not an error: a peer whose response was lost sends the
     // same `message_id` again, and the recipient must not see it twice.
+    // The row lives with the transaction replay rows, so the sweep that
+    // bounds those bounds it too; a row in the client transaction keyspace
+    // was never swept and stayed for good.
     let replay = content["message_id"]
         .as_str()
-        .map(|id| spindle_core::keys::transaction(origin, "edu", id));
+        .map(|id| spindle_core::keys::federation_edu_replay(origin, id));
     if let Some(key) = &replay
         && let Ok(Some(_)) = spindle_store::ReadView::get(state.store.as_ref(), key)
     {
@@ -332,19 +335,31 @@ fn deliver_to_device(state: &AppState, origin: &str, content: &Value) {
                 let stream_write = state.rooms.reserve_stream_id();
                 let seq = stream_write.id();
                 let message = json!({ "type": event_type, "sender": sender, "content": body });
-                if let Err(error) =
-                    state
-                        .devices
-                        .queue_to_device(target_user, &device_id, seq, &message)
-                {
+                if let Err(error) = state.devices.queue_to_device_capped(
+                    target_user,
+                    &device_id,
+                    seq,
+                    &message,
+                    state.config.limits.to_device_per_device,
+                ) {
                     tracing::warn!(%error, "cannot queue a federated to-device message");
                 }
                 delivered = true;
             }
         }
     }
-    if let Some(key) = replay {
-        let _ = spindle_store::Store::put(state.store.as_ref(), &key, b"");
+    // The replay row is written only when something was delivered: a row
+    // for a message nobody here took would still be a row a peer can mint
+    // at will, and the sweep can only bound rows that exist for a reason.
+    if delivered && let Some(key) = replay {
+        let received_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        let _ = spindle_store::Store::put(
+            state.store.as_ref(),
+            &key,
+            &crate::txn_replay::encode(received_ms, b""),
+        );
     }
     if delivered {
         state.rooms.wake_sync_waiters();
@@ -545,7 +560,16 @@ fn store_remote_devices(
         .cloned()
         .collect();
     let mut seen = Vec::new();
-    for device in listing["devices"].as_array().into_iter().flatten() {
+    // The list is the peer's to write, and it is read at up to a megabyte:
+    // thousands of devices for one person. What this server keeps stops
+    // at the configured count, and the removal pass below then takes any
+    // rows a longer earlier list left past it.
+    let kept = listing["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(state.config.limits.devices_per_remote_user);
+    for device in kept {
         let Some(device_id) = device["device_id"].as_str() else {
             continue;
         };
