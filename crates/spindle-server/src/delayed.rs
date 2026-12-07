@@ -1157,6 +1157,7 @@ pub async fn fire_loop(
     delayed: Weak<Delayed>,
     rooms: Weak<Rooms>,
     key: Weak<crate::signing::ServerKey>,
+    server_name: String,
     tick: Duration,
 ) {
     loop {
@@ -1181,38 +1182,59 @@ pub async fn fire_loop(
             if delayed.take(&event).is_err() {
                 continue;
             }
-            let sent = match &event.state_key {
-                Some(state_key) => {
-                    rooms
-                        .set_state_sticky_checked(
-                            &event.room_id,
-                            &event.sender,
-                            key.pair(),
-                            &event.event_type,
-                            state_key,
-                            &event.content,
-                            event.sticky_ms,
-                        )
-                        .await
-                }
-                None => {
-                    rooms
-                        .send_sticky_checked(
-                            &event.room_id,
-                            &event.sender,
-                            key.pair(),
-                            &event.event_type,
-                            &event.content,
-                            event.sticky_ms,
-                            None,
-                        )
-                        .await
-                }
-            };
             // MSC4309: whatever happened, the client that scheduled this is
             // very likely not here -- that is what a dead-man's switch means
             // -- so the outcome is recorded for its next sync to carry.
-            let record = FinalisedDelay::of(&event, sent.as_ref().cloned().map_err(refusal));
+            let record = if let Some(hold) =
+                write_hold(delayed.store.as_ref(), &server_name, &event.sender)
+            {
+                // A hold placed after the delay was scheduled still stops
+                // it: the send is a write in the sender's name, and there
+                // is no request here to refuse, so the refusal becomes the
+                // delay's outcome, as a refusal by the room would.
+                FinalisedDelay::of(&event, Err(hold))
+            } else {
+                let sent = match &event.state_key {
+                    Some(state_key) => {
+                        rooms
+                            .set_state_sticky_checked(
+                                &event.room_id,
+                                &event.sender,
+                                key.pair(),
+                                &event.event_type,
+                                state_key,
+                                &event.content,
+                                event.sticky_ms,
+                            )
+                            .await
+                    }
+                    None => {
+                        rooms
+                            .send_sticky_checked(
+                                &event.room_id,
+                                &event.sender,
+                                key.pair(),
+                                &event.event_type,
+                                &event.content,
+                                event.sticky_ms,
+                                None,
+                            )
+                            .await
+                    }
+                };
+                if let Err(error) = &sent {
+                    // Expected, not exceptional: by the time a departure
+                    // comes due the sender may have left the room, or been
+                    // kicked, and the rules refuse it. The delay is gone
+                    // either way, which is the outcome the caller wanted.
+                    tracing::debug!(
+                        delay_id = %event.delay_id,
+                        room_id = %event.room_id,
+                        "a delayed event was refused when it came due: {error}"
+                    );
+                }
+                FinalisedDelay::of(&event, sent.as_ref().cloned().map_err(refusal))
+            };
             // A send takes the position of the event it produced; a refusal
             // takes the head, because nothing was appended and there is no
             // position of its own to take.
@@ -1223,19 +1245,27 @@ pub async fn fire_loop(
                     "a delayed event finalised but its outcome was not recorded: {error}"
                 );
             }
-            if let Err(error) = sent {
-                // Expected, not exceptional: by the time a departure comes
-                // due the sender may have left the room, or been kicked, and
-                // the rules refuse it. The delay is gone either way, which
-                // is the outcome the caller wanted.
-                tracing::debug!(
-                    delay_id = %event.delay_id,
-                    room_id = %event.room_id,
-                    "a delayed event was refused when it came due: {error}"
-                );
-            }
         }
     }
+}
+
+/// The hold that stops `sender` writing, as the `(errcode, message)` pair
+/// a finalised outcome carries — or nothing, when the account is in good
+/// standing (or is not one of this server's accounts at all).
+fn write_hold(
+    store: &FjallStore,
+    server_name: &str,
+    sender: &str,
+) -> Option<(String, String)> {
+    let localpart = sender
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(localpart, _)| localpart)?;
+    crate::accounts::Accounts::new(store, server_name)
+        .write_refusal(localpart)
+        .ok()
+        .flatten()
+        .map(|error| (error.errcode.to_owned(), error.error))
 }
 
 #[cfg(test)]

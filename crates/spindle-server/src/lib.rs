@@ -685,6 +685,7 @@ fn spawn_delivery_loops(state: &AppState) {
         Arc::downgrade(&state.delayed),
         Arc::downgrade(&state.rooms),
         Arc::downgrade(&state.key),
+        state.config.server.name.clone(),
         std::time::Duration::from_millis(100),
     ));
     // Forks no event merges are merged with dummy events, and the census

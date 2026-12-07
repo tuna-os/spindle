@@ -526,6 +526,24 @@ fn limit_send(
     event_type: &str,
     txn_id: &str,
 ) -> Result<(), MatrixError> {
+    spend_ring(state, identity, event_type)?;
+    let key = spindle_core::keys::transaction(&identity.user_id, &identity.device_id, txn_id);
+    if matches!(
+        spindle_store::ReadView::get(state.store.as_ref(), &key),
+        Ok(Some(_))
+    ) {
+        return Ok(());
+    }
+    limit_write(state, Budget::Message, &identity.user_id)
+}
+
+/// The ring limit of one send attempt, spent on the trying: a ring the
+/// room then refuses has still made its attempt at every phone in it.
+fn spend_ring(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    event_type: &str,
+) -> Result<(), MatrixError> {
     if crate::push::is_ring(event_type) {
         let limit = crate::ratelimit::Limit::new(
             state.config.ratelimit.rings_per_minute,
@@ -538,13 +556,21 @@ fn limit_send(
             return Err(MatrixError::limit_exceeded(retry.as_millis()));
         }
     }
-    let key = spindle_core::keys::transaction(&identity.user_id, &identity.device_id, txn_id);
-    if matches!(
-        spindle_store::ReadView::get(state.store.as_ref(), &key),
-        Ok(Some(_))
-    ) {
-        return Ok(());
-    }
+    Ok(())
+}
+
+/// The ring limit and the message budget of one send attempt, for a
+/// route that keeps its own transaction record: the caller has already
+/// answered a retried transaction from what it recorded, so nothing here
+/// looks at one. The delayed-event route spends this, so that scheduling
+/// an event costs what sending it now would — the budgets say "delayed
+/// or not", and a delay is not a way around them.
+pub(crate) fn spend_send(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    event_type: &str,
+) -> Result<(), MatrixError> {
+    spend_ring(state, identity, event_type)?;
     limit_write(state, Budget::Message, &identity.user_id)
 }
 

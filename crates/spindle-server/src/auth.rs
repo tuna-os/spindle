@@ -222,7 +222,14 @@ impl FromRequestParts<AppState> for MaybeAuthenticated {
         };
         let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
         match accounts.identify(&token) {
-            Ok(Some(identity)) => Ok(Self(Some(identity))),
+            Ok(Some(identity)) => {
+                // A local session here is a session: the holds apply as
+                // they do to `Authenticated`, or a locked account's token
+                // would still be good on the routes that take this
+                // extractor.
+                refuse_if_locked_or_suspended(parts, &accounts, &identity)?;
+                Ok(Self(Some(identity)))
+            }
             Ok(None) => appservice_identity(parts, state, &token).map(|id| Self(Some(id))),
             Err(error) => Err(MatrixError::internal(&error.to_string())),
         }

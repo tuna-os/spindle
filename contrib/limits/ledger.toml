@@ -91,7 +91,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}" = { none = "account-read" }
 "POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}" = { none = "account-write" }
 "POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}/{action}" = { none = "capability" }
-"PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{room_id}/delayed_event/{event_type}/{txn_id}" = { none = "account-write" }
+"PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{room_id}/delayed_event/{event_type}/{txn_id}" = { spends = ["Budget::Message", "rings_per_minute"] }
 "GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports" = { none = "account-read" }
 "POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync" = { none = "account-read" }
 "GET /_matrix/client/v1/admin/lock/{user_id}" = { none = "account-read" }
@@ -199,7 +199,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/v3/rooms/{room_id}/aliases" = { none = "account-read" }
 "POST /_matrix/client/v3/rooms/{room_id}/ban" = { none = "account-write" }
 "GET /_matrix/client/v3/rooms/{room_id}/context/{event_id}" = { none = "account-read" }
-"PUT /_matrix/client/v3/rooms/{room_id}/delayed_event/{event_type}/{txn_id}" = { none = "account-write" }
+"PUT /_matrix/client/v3/rooms/{room_id}/delayed_event/{event_type}/{txn_id}" = { spends = ["Budget::Message", "rings_per_minute"] }
 "GET /_matrix/client/v3/rooms/{room_id}/event/{event_id}" = { none = "account-read" }
 "POST /_matrix/client/v3/rooms/{room_id}/forget" = { none = "account-write" }
 "POST /_matrix/client/v3/rooms/{room_id}/invite" = { spends = ["Budget::Invite", "Budget::Invited"] }

@@ -245,6 +245,23 @@ pub(crate) async fn send_delayed_now(
     state: &AppState,
     event: &crate::delayed::DelayedEvent,
 ) -> Result<(), MatrixError> {
+    // The send is a write in the sender's name, and the route that calls
+    // this may carry no token at all: a hold placed after the delay was
+    // scheduled — a lock, a suspension, a deactivation — refuses it here,
+    // as it refuses the sender's own requests.
+    let accounts = crate::accounts::Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let localpart = event
+        .sender
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(localpart, _)| localpart);
+    if let Some(localpart) = localpart
+        && let Some(refusal) = accounts
+            .write_refusal(localpart)
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+    {
+        return Err(refusal);
+    }
     let sent = match &event.state_key {
         Some(state_key) => {
             state
@@ -435,6 +452,9 @@ fn schedule_delayed_event(
     {
         return Ok(Json(json!({ "delay_id": delay_id })));
     }
+    // After the transaction answer, so a retry spends nothing, and before
+    // anything is scheduled: a delayed send spends what a send now does.
+    crate::timeline_routes::spend_send(state, identity, &event_type)?;
     if !state
         .rooms
         .is_joined(&identity.user_id, &room_id)

@@ -478,6 +478,41 @@ impl<'a, S: Store> Accounts<'a, S> {
         }
     }
 
+    /// Why `localpart` may not write, if it may not: the account is
+    /// deactivated, locked or suspended. The token extractors refuse a
+    /// held account's own requests with these answers; this is the same
+    /// judgement for work the server does in the account's name when no
+    /// request is being made — a delayed event coming due — where a hold
+    /// placed after the work was scheduled must still stop it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage or decoding error.
+    pub fn write_refusal(
+        &self,
+        localpart: &str,
+    ) -> Result<Option<crate::errors::MatrixError>, AccountError> {
+        let Some(account) = self.account(localpart)? else {
+            return Ok(None);
+        };
+        if account.deactivated {
+            return Ok(Some(crate::errors::MatrixError::forbidden(
+                "this account is deactivated",
+            )));
+        }
+        if account.locked {
+            return Ok(Some(crate::errors::MatrixError::user_locked()));
+        }
+        if account.suspended {
+            return Ok(Some(crate::errors::MatrixError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "M_USER_SUSPENDED",
+                "this account is suspended",
+            )));
+        }
+        Ok(None)
+    }
+
     /// Check a password against a stored account.
     ///
     /// Returns `false` for an unknown user as well as a wrong password, and
