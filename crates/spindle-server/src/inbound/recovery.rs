@@ -192,9 +192,10 @@ pub struct RecoveryGate {
     failure_ttl: Duration,
     /// [`super::INGEST_SLOTS`] turns at room work (`blocking` says why).
     ingest: tokio::sync::Semaphore,
-    /// One turn per origin at room work: `origin` -> its semaphore.
-    /// Weak, so an origin nobody is hearing from holds nothing; dead
-    /// entries are swept on entry, as the room locks above.
+    /// Turns per origin at room work: `origin` -> its semaphore, with
+    /// [`super::ORIGIN_TXN_PERMITS`] permits. Weak, so an origin nobody
+    /// is hearing from holds nothing; dead entries are swept on entry,
+    /// as the room locks above.
     origin_turns: Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>,
 }
 
@@ -224,13 +225,14 @@ impl RecoveryGate {
         self.ingest.acquire().await
     }
 
-    /// Wait for this origin's own turn at inbound room work: one
-    /// transaction per origin at a time. Taken before the shared
-    /// [`super::INGEST_SLOTS`] turns, so a peer with a deep backlog — or
-    /// one deliberately sending transactions that are slow to serve —
-    /// waits on its own semaphore and not in a shared slot the other
-    /// origins are queuing for. The wait is a task waiting, not a
-    /// thread, as with the shared turns.
+    /// Wait for one of this origin's own turns at inbound room work.
+    /// Taken before the shared [`super::INGEST_SLOTS`] turns, so a peer
+    /// with a deep backlog — or one deliberately sending transactions
+    /// that are slow to serve — waits on its own semaphore and not in
+    /// shared slots the other origins are queuing for: one origin holds
+    /// at most [`super::ORIGIN_TXN_PERMITS`] of the sixteen, never all
+    /// of them. The wait is a task waiting, not a thread, as with the
+    /// shared turns.
     pub(super) async fn origin_turn(
         &self,
         origin: &str,
@@ -244,7 +246,7 @@ impl RecoveryGate {
             if let Some(turn) = turns.get(origin).and_then(Weak::upgrade) {
                 turn
             } else {
-                let turn = Arc::new(tokio::sync::Semaphore::new(1));
+                let turn = Arc::new(tokio::sync::Semaphore::new(super::ORIGIN_TXN_PERMITS));
                 turns.insert(origin.to_owned(), Arc::downgrade(&turn));
                 turn
             }
@@ -1878,29 +1880,33 @@ mod tests {
         assert!(gate.inflight.lock().unwrap().is_empty());
     }
 
-    /// One origin's turn is its own: a second transaction from the same
-    /// origin waits, another origin does not, and the wait ends when the
-    /// first turn is given back.
+    /// An origin's turns are its own, and there are only so many: past
+    /// the share, another transaction from the same origin waits, a
+    /// different origin does not, and the wait ends when a turn is
+    /// given back.
     #[tokio::test]
-    async fn an_origin_turn_is_one_transaction_per_origin() {
+    async fn an_origin_holds_at_most_its_share_of_turns() {
         let gate = RecoveryGate::new(Duration::from_secs(60));
-        let first = gate.origin_turn("a.example").await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..crate::inbound::ORIGIN_TXN_PERMITS {
+            held.push(gate.origin_turn("a.example").await.unwrap());
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("a.example"),)
                 .await
                 .is_err(),
-            "a second transaction from one origin waited for nothing"
+            "one origin held more than its share of turns"
         );
         let _other =
             tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("b.example"))
                 .await
                 .expect("another origin is not behind the first")
                 .unwrap();
-        drop(first);
+        drop(held.pop());
         let _again =
             tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("a.example"))
                 .await
-                .expect("the origin's turn is free once given back")
+                .expect("a turn is free once given back")
                 .unwrap();
     }
 }

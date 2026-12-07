@@ -56,6 +56,17 @@ pub(crate) use resync::run as run_resync;
 /// waiting threads, not throughput.
 pub const INGEST_SLOTS: usize = 16;
 
+/// How many of the [`INGEST_SLOTS`] one origin may hold at once.
+///
+/// Not one: a peer's transactions for different rooms are independent,
+/// and a recovery that hangs in one room must not hold back the same
+/// peer's traffic for every other room — the recovery tests pin that.
+/// Not sixteen either: one peer, however deep its backlog, gets a
+/// quarter of the slots and the other three quarters stay for everyone
+/// else. Four is also the most the recovery suite ever asks one origin
+/// to run at once.
+pub const ORIGIN_TXN_PERMITS: usize = 4;
+
 /// Say that a peer's event was refused, and name what it was refused over.
 ///
 /// Otherwise this is silent. The transaction still answers 200 -- one bad
@@ -658,9 +669,10 @@ pub(crate) async fn send_transaction(
         })?)
     };
 
-    // This origin's own turn first, and only then one of the shared
-    // turns: a peer's second transaction waits here, outside the shared
-    // slots, so one peer's backlog cannot hold them all.
+    // One of this origin's own turns first, and only then one of the
+    // shared turns: past its share, a peer's next transaction waits
+    // here, outside the shared slots, so one peer's backlog cannot
+    // hold them all.
     let _origin_turn = origin_turn(&state, &origin).await?;
     // A turn before any room work, held until the EDUs are applied too:
     // receipts and presence touch rooms as PDUs do.
