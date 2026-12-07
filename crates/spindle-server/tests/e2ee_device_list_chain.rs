@@ -611,6 +611,9 @@ async fn a_burst_of_fetch_notices_costs_one_refetch_off_the_transaction() {
             .contains_key(&device))
         .await,
         "the fetched list brought the device to this server"
+    );
+}
+
 #[tokio::test]
 async fn a_fetched_device_list_is_kept_to_the_configured_count() {
     let a = Node::start().await;
