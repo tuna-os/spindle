@@ -45,6 +45,7 @@ use spindle_store::{FjallStore, ReadView, Store};
 use super::ReadError;
 use super::postgres::Snapshot;
 use super::replay_cache::ReplayCache;
+use super::replay_cache_file;
 use super::replay_spool::ReplaySpool;
 use super::resolve::RoomResolver;
 use super::signatures::{KeyRing, Verdict};
@@ -629,6 +630,16 @@ pub fn run(
                 run.target.rooms.release_imported_room(room_id);
                 run.sync()?;
                 save_checkpoint(&run.options.checkpoint, &run.report)?;
+            }
+            if !run.options.dry_run {
+                // The room imported cleanly in an earlier run. A cache
+                // file still beside the checkpoint — a stop between the
+                // checkpoint write and the removal — helps nothing now
+                // (ADR 0007).
+                replay_cache_file::discard(
+                    &replay_cache_file::directory(&run.options.checkpoint),
+                    room_id,
+                );
             }
             continue;
         }
@@ -1672,6 +1683,24 @@ impl Run<'_, '_> {
         Ok(count)
     }
 
+    /// The system identifier of the source database, for the replay
+    /// cache's stamp (ADR 0007). Text form, so the stamp holds the value
+    /// as `pg_control_system()` reports it, with no width question. The
+    /// caller treats every failure as "no stamp": a run that cannot name
+    /// its source replays with an empty cache rather than stopping.
+    fn source_system_identifier(&mut self) -> Result<String, String> {
+        let rows = self
+            .snapshot
+            .query(
+                "SELECT system_identifier::text FROM pg_control_system()",
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+        rows.first()
+            .map(|row| row.get::<_, String>(0))
+            .ok_or_else(|| "pg_control_system() returned no row".to_owned())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn import_room(&mut self, room_id: &str, position: usize, total: usize) -> Result<(), Error> {
         let started = Instant::now();
@@ -1717,7 +1746,26 @@ impl Run<'_, '_> {
         let mut states = HashMap::new();
         // Shared by every pass and the retry at the head: neither the
         // resolver's answers nor Synapse's state depend on the marks.
-        let mut cache = ReplayCache::default();
+        // The cache starts from the file an earlier run of this room
+        // left, when the stamp says this run reads the same snapshot
+        // (ADR 0007). A run that cannot stamp its source — the database
+        // cannot name itself — starts empty, as every run did before.
+        let cache_directory = replay_cache_file::directory(&self.options.checkpoint);
+        let stamp = match self.source_system_identifier() {
+            Ok(identifier) => Some(replay_cache_file::Stamp::of(
+                &identifier,
+                &self.options.server_name,
+                &version,
+                &source,
+            )),
+            Err(error) => {
+                eprintln!("replay cache: room={room_id} the source has no stamp: {error}");
+                None
+            }
+        };
+        let mut cache = stamp.as_ref().map_or_else(ReplayCache::default, |stamp| {
+            replay_cache_file::load(&cache_directory, stamp)
+        });
         let source_head = current_head_needs_source(&source);
         if source_head {
             eprintln!("replay: room={room_id} source_head=accepted_current_outlier");
@@ -1758,6 +1806,15 @@ impl Run<'_, '_> {
             "replay: room={room_id} reused_from_earlier_passes={}",
             cache.hits
         );
+        // The replay of the room is done; keep what it learned for a
+        // later run of this room (ADR 0007). A failed write costs that
+        // run its head start and nothing else, so it is logged, never
+        // raised.
+        if let Some(stamp) = &stamp
+            && let Err(error) = replay_cache_file::save(&cache_directory, stamp, &cache)
+        {
+            eprintln!("replay cache: room={room_id} not kept: {error}");
+        }
         room_report.compat_user_ids = auth_engine.stand_ins.iter().cloned().collect();
         drop(auth_engine);
         let resolved = match resolved {
@@ -2049,6 +2106,13 @@ impl Run<'_, '_> {
         self.report.rooms.insert(room_id.to_owned(), room_report);
         self.imported_rooms.insert(room_id.to_owned());
         save_checkpoint(&self.options.checkpoint, &self.report)?;
+        // The room imported cleanly and the checkpoint says so, so its
+        // cache file has no later run to help (ADR 0007). A dry run
+        // keeps the file: it imported nothing, and the real run that
+        // follows is the later run the file was kept for.
+        if !self.options.dry_run {
+            replay_cache_file::discard(&cache_directory, room_id);
+        }
         let events: u64 = self
             .report
             .rooms
