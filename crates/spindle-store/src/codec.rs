@@ -446,6 +446,48 @@ impl ChainCheckpointRecord {
     }
 }
 
+/// A room's periodic chain checkpoint (#816): the chain value an append
+/// recorded partway along the log, so a load can start its checking
+/// there. The same shape as [`ChainCheckpointRecord`] with the other
+/// meaning: that record's value is the chain *before* its floor, and
+/// this one's is the chain *after* its entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeriodicChainCheckpointRecord {
+    pub at: i64,
+    pub chain: [u8; 32],
+}
+
+impl PeriodicChainCheckpointRecord {
+    const LEN: usize = 1 + 8 + 32;
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.push(RECORD_VERSION);
+        out.extend_from_slice(&self.at.to_be_bytes());
+        out.extend_from_slice(&self.chain);
+        out
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] for an unknown version, a truncated record
+    /// or trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut cursor = Cursor { bytes, at: 0 };
+        let version = cursor.byte()?;
+        if version != RECORD_VERSION {
+            return Err(CodecError::UnsupportedVersion(version));
+        }
+        let at = i64::from_be_bytes(cursor.array::<8>()?);
+        let chain = cursor.array::<32>()?;
+        if let Some(extra) = bytes.get(cursor.at) {
+            return Err(CodecError::Malformed(*extra));
+        }
+        Ok(Self { at, chain })
+    }
+}
+
 fn put_len(out: &mut Vec<u8>, len: usize) {
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());

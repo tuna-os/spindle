@@ -153,6 +153,21 @@ pub struct ChainCheckpoint {
     pub chain: ChainHash,
 }
 
+/// A chain value recorded partway along the log (#816).
+///
+/// Appends record the chain every so often, so a restore can start its
+/// checking from the newest recorded value instead of from the first
+/// entry. The record is a hint about the rows, never a replacement for
+/// them: [`LogRestore::with_periodic_checkpoint`] says what happens when
+/// it and the rows disagree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeriodicChainCheckpoint {
+    /// The index of the entry the recorded value belongs to.
+    pub at: i64,
+    /// `chain[at]`: the chain value that entry carries.
+    pub chain: ChainHash,
+}
+
 /// What [`RoomLog::truncate_below`] changed in memory, for the caller to
 /// make durable.
 #[derive(Clone, Debug)]
@@ -1806,6 +1821,7 @@ const MAX_RESTORE_RESERVATION: usize = 1 << 21;
 /// order: ascending unique positions, unique events, the recomputed chain,
 /// and, in [`Self::finish_runtime`], the counters, the tips and the
 /// selected roots.
+
 #[derive(Debug)]
 pub struct LogRestore {
     log: RoomLog,
@@ -1816,6 +1832,11 @@ pub struct LogRestore {
     /// each node full, which is most of the memory the log's index costs
     /// and a good part of the time.
     entries: Vec<(i64, LogEntry)>,
+    /// A recorded chain value the restore has not reached yet (#816):
+    /// entries below it are accepted without re-hashing, and the entry
+    /// at it decides whether that was sound. See
+    /// [`Self::with_periodic_checkpoint`].
+    fast_forward: Option<PeriodicChainCheckpoint>,
     previous: Option<i64>,
     /// A recorded resolution of the room's fork: the digest of what it
     /// resolved ([`RoomLog::current_inputs`]) and its state's root.
@@ -1842,6 +1863,7 @@ impl LogRestore {
         Self {
             log,
             entries: Vec::with_capacity(reserve),
+            fast_forward: None,
             previous: None,
             current: None,
         }
@@ -1858,6 +1880,31 @@ impl LogRestore {
     pub fn with_chain_checkpoint(mut self, checkpoint: ChainCheckpoint) -> Self {
         self.log.head_chain = checkpoint.chain;
         self.log.checkpoint = Some(checkpoint);
+        self
+    }
+
+    /// Trust a recorded chain value partway along the log (#816), so the
+    /// entries below it are not hashed again: a room of a million entries
+    /// pays a hash per entry on every cold load, and the value the
+    /// appends recorded is the one those hashes would recompute.
+    ///
+    /// The record is a hint, and the rows outrank it. The entry at the
+    /// recorded index must carry the recorded value; if it does, checking
+    /// resumes from there. If it does not -- the entry is missing, or
+    /// carries another value, or none -- the record is ignored and the
+    /// stretch it covered is checked from the rows, exactly as if it had
+    /// never been recorded. A point below a truncation checkpoint's
+    /// floor is ignored outright: those entries are gone, and the
+    /// checkpoint already says where the chain restarts.
+    #[must_use]
+    pub fn with_periodic_checkpoint(mut self, point: PeriodicChainCheckpoint) -> Self {
+        if self
+            .log
+            .checkpoint
+            .is_none_or(|floor_point| point.at >= floor_point.floor)
+        {
+            self.fast_forward = Some(point);
+        }
         self
     }
 
@@ -1920,16 +1967,39 @@ impl LogRestore {
         {
             return Ok(());
         }
-        let chain = match restored.chain {
-            Some(stored) => {
-                let recomputed = log.head_chain.extend(&restored.event_id);
-                if *recomputed.as_bytes() != stored {
-                    return Err(RestoreError::BrokenChain(li));
-                }
-                log.head_chain = recomputed;
-                Some(recomputed)
+        let chain = match self.fast_forward {
+            Some(point) if li < point.at => {
+                // Below the recorded point (#816): the entry is taken as
+                // it stands and its chain is not recomputed. The point
+                // attests this stretch, and it is checked against its own
+                // entry when that entry arrives; if it disagrees, the
+                // stretch is checked then, from the rows.
+                restored.chain.map(ChainHash::from_bytes)
             }
-            None => None,
+            Some(point) => {
+                // This entry decides the point, one way or the other.
+                self.fast_forward = None;
+                if li == point.at
+                    && restored
+                        .chain
+                        .is_some_and(|stored| stored == *point.chain.as_bytes())
+                {
+                    // The point and the rows agree: checking resumes from
+                    // the recorded value, and every entry above this one
+                    // is checked as it always was.
+                    log.head_chain = point.chain;
+                    Some(point.chain)
+                } else {
+                    // The point disagrees with the rows: it names an
+                    // entry that is not here, or a value that entry does
+                    // not carry. The point is ignored -- the stretch it
+                    // covered is checked now, from the rows -- and this
+                    // entry is checked the same way.
+                    log.head_chain = recheck_chain(&self.entries, log.head_chain)?;
+                    verify_chain(&mut log.head_chain, &restored)?
+                }
+            }
+            None => verify_chain(&mut log.head_chain, &restored)?,
         };
         let entry = LogEntry {
             li: restored.li,
@@ -1991,6 +2061,12 @@ impl LogRestore {
 
     fn finish(self, load_node: NodeLoader<'_>, exhaustive: bool) -> Result<RoomLog, RestoreError> {
         let mut log = self.log;
+        if self.fast_forward.is_some() {
+            // The recorded point was never reached: it named an entry
+            // the rows do not have, so it is ignored and the stretch it
+            // would have covered is checked from the rows (#816).
+            log.head_chain = recheck_chain(&self.entries, log.head_chain)?;
+        }
         // Already strictly ascending -- `push` refused anything else -- so
         // the sort inside `collect` is one linear pass that finds a single
         // run, and the map is bulk-built from it.
@@ -2082,6 +2158,55 @@ impl LogRestore {
         }
         Ok(log)
     }
+}
+
+/// Check one restored entry's chain against the running value, and
+/// advance the value. A chain-less entry -- backfilled history, which
+/// carries no attestation from this server -- checks nothing and
+/// advances nothing.
+///
+/// # Errors
+///
+/// Returns [`RestoreError::BrokenChain`] for an entry whose stored value
+/// is not the running value extended by its event.
+fn verify_chain(
+    head: &mut ChainHash,
+    restored: &RestoredEntry,
+) -> Result<Option<ChainHash>, RestoreError> {
+    match restored.chain {
+        Some(stored) => {
+            let recomputed = head.extend(&restored.event_id);
+            if *recomputed.as_bytes() != stored {
+                return Err(RestoreError::BrokenChain(restored.li.get()));
+            }
+            *head = recomputed;
+            Ok(Some(recomputed))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Recompute the chain over entries a periodic point covered, starting
+/// from `seed`, the value the first of them extends: the fallback when a
+/// recorded point disagrees with the rows (#816). The point is ignored
+/// and the rows are checked exactly as if it had never been recorded.
+///
+/// # Errors
+///
+/// Returns [`RestoreError::BrokenChain`] for the first entry whose
+/// stored value the recomputation does not reach.
+fn recheck_chain(entries: &[(i64, LogEntry)], seed: ChainHash) -> Result<ChainHash, RestoreError> {
+    let mut head = seed;
+    for (_, entry) in entries {
+        if let Some(stored) = entry.chain {
+            let recomputed = head.extend(&entry.event_id);
+            if recomputed != stored {
+                return Err(RestoreError::BrokenChain(entry.li.get()));
+            }
+            head = recomputed;
+        }
+    }
+    Ok(head)
 }
 
 impl RoomLog {

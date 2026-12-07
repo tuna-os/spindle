@@ -1018,6 +1018,19 @@ pub fn chain_checkpoint(room_id: &str) -> Vec<u8> {
     room_prefix(Keyspace::ChainCheckpoint, room_id)
 }
 
+/// A room's periodic chain checkpoint row (#816), in the same keyspace
+/// as the truncation row above.
+///
+/// The truncation row is the bare room prefix; this row is that prefix
+/// plus one byte. The room frame is length-prefixed, so no room's bare
+/// key can equal another's extended key, and each row is read on its own.
+#[must_use]
+pub fn periodic_chain_checkpoint(room_id: &str) -> Vec<u8> {
+    let mut key = room_prefix(Keyspace::ChainCheckpoint, room_id);
+    key.push(1);
+    key
+}
+
 /// A room's administrative block row.
 #[must_use]
 pub fn room_block(room_id: &str) -> Vec<u8> {

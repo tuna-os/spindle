@@ -376,8 +376,9 @@ longest when a load takes the open count past it. A room that something still
 holds, a partial-state room and a room with an unmerged fork are kept. Eviction
 drops the whole room, not "all but the root": while a room is resident its log
 index (`entries` and `positions`) is still held in full, so per-room memory is
-`O(events)`. Keeping only a tail window of the log index and a chain checkpoint
-for loads are not built (#816). The snapshot window below is built.
+`O(events)`. Keeping only a tail window of the log index is not built (#816).
+The snapshot window below is built, and loads use a chain checkpoint: the list
+at the end of this section says how.
 
 Within a room the same rule applies per entry. Every log entry keeps its state
 root — 32 bytes, forever — but the materialized snapshot it names is held only
@@ -421,6 +422,11 @@ per resident room is not.
 - A resident room still keeps its whole log index in memory (`entries` and
   `positions` in `RoomLog`). Memory per resident room is `O(events)`. A tail
   window over `EventIndex` is not built.
+- Appends record the chain value every 1024 sequenced entries, in the same
+  batch as the entry it belongs to. A load starts its chain check from the
+  newest record and checks only the entries above it. If the record and the
+  rows disagree, the load ignores the record and checks every row. The
+  exhaustive load never uses the record: it checks every value there is.
 - The retention rule in the first paragraph is therefore only half true
   today: rooms evict, but the log index of a room that stays open does not.
 
