@@ -13,7 +13,8 @@ use crate::routes::{
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The directories and search.
 pub fn routes() -> Router<AppState> {
@@ -526,8 +527,8 @@ fn text_at<'a>(event: &'a Value, path: &str) -> Option<&'a str> {
 
 /// Does `event` pass the search's filter and carry the term under one of
 /// its keys? Case-insensitive containment, which is what "search basics"
-/// means here: no stemming and no ranking. The optional word index
-/// (`[search] index`) only narrows which events are tested.
+/// means here: no stemming. The optional word index (`[search] index`)
+/// only narrows which events are tested.
 fn search_matches(event: &Value, needle: &str, keys: &[String], filter: &SearchFilter) -> bool {
     let sender = event["sender"].as_str().unwrap_or_default();
     let event_type = event["type"].as_str().unwrap_or_default();
@@ -551,6 +552,28 @@ fn search_matches(event: &Value, needle: &str, keys: &[String], filter: &SearchF
         .any(|key| text_at(event, key).is_some_and(|text| text.to_lowercase().contains(needle)))
 }
 
+/// The score `order_by: rank` sorts by: how many times the search's
+/// words occur in the event's searched texts, counted as the plain
+/// case-insensitive substrings the match itself tests, each distinct
+/// word once however often the needle repeats it. A hit contains the
+/// term by construction, so its score is at least one. Nothing more is
+/// claimed for the number: it is a count, fixed for a given event and
+/// term, which is what paging by (rank, position) needs to resume
+/// exactly.
+fn search_score(event: &Value, needle: &str, keys: &[String]) -> u64 {
+    let words: BTreeSet<&str> = needle.split_whitespace().collect();
+    keys.iter()
+        .filter_map(|key| text_at(event, key))
+        .map(|text| {
+            let text = text.to_lowercase();
+            words
+                .iter()
+                .map(|word| text.matches(word).count() as u64)
+                .sum::<u64>()
+        })
+        .sum()
+}
+
 /// What one walk of the rooms produced: the page's hits, the scope each
 /// searched room was read under, and whether there is a page after this.
 struct SearchPage {
@@ -565,15 +588,18 @@ struct SearchPage {
 /// rooms they are joined to, or the `filter.rooms` they name, each under
 /// its own [`crate::rooms::Rooms::read_scope`] so a former member searches only the stretch
 /// they may read and a room the caller may not see contributes nothing
-/// rather than refusing the whole search. Newest first in the server-wide
-/// stream order, the order events reached this server, not
-/// `origin_server_ts` (see [`page_by_stream`] for why); `rank` is the same
-/// order, since nothing here scores.
+/// rather than refusing the whole search. `order_by: recent` serves the
+/// newest first in the server-wide stream order, the order events
+/// reached this server, not `origin_server_ts` (see [`page_by_stream`]
+/// for why). `order_by: rank` scores every hit up to the snapshot and
+/// serves the best first (see [`search_rooms_ranked`]).
 ///
 /// `count` is the number on this page. The spec calls the field an
 /// approximation of the total, and a true total would mean walking every
-/// room to its end on every search, which is the one cost this endpoint
-/// declines: a page costs the rooms it walks to fill itself, and no more.
+/// room to its end on every search, which is the one cost the `recent`
+/// walk declines: a page costs the rooms it walks to fill itself, and
+/// no more. The ranked walk pays it on purpose; that is its recorded
+/// trade (#830).
 async fn search(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
@@ -605,40 +631,39 @@ async fn search(
         .limit
         .unwrap_or(SEARCH_LIMIT)
         .clamp(1, SEARCH_LIMIT_MAX);
-    let (snapshot, mut cursor) = match query.next_batch.as_deref() {
-        Some(token) => parse_stream_cursor(token, "next_batch")?,
-        None => (None, BTreeMap::new()),
-    };
-    // A token from before the snapshot existed resumes against the stream
-    // as it stands now; the token handed back carries that position.
-    let snapshot = snapshot.unwrap_or_else(|| state.rooms.stream_position());
     let matches = |event: &Value| search_matches(event, &needle, &keys, &criteria.filter);
     // The index covers `content.body` and nothing else.
     let indexed_needle = (keys == ["content.body"]).then_some(needle.as_str());
+    let plan = SearchPlan {
+        needle: indexed_needle,
+        matches: &matches,
+    };
 
-    let SearchPage { hits, scopes, more } = search_rooms(
+    let SearchOutcome {
+        hits,
+        scopes,
+        next_token,
+    } = search_page(
         &state,
         &identity.user_id,
-        criteria.filter.rooms.as_deref(),
-        &criteria.filter.not_rooms,
-        &SearchPlan {
-            needle: indexed_needle,
-            matches: &matches,
-        },
+        &criteria,
+        &query,
+        &plan,
+        &|event| search_score(event, &needle, &keys),
         limit,
-        (snapshot, &mut cursor),
     )?;
 
+    let hit_rooms: Vec<&str> = hits.iter().map(|(hit, _)| hit.room_id.as_str()).collect();
     let results: Vec<Value> = hits
         .iter()
-        .map(|hit| {
+        .map(|(hit, rank)| {
             let mut event = hit.event.json.clone();
             if let Some(object) = event.as_object_mut() {
                 object.insert("event_id".to_owned(), json!(hit.event.event_id));
                 object.insert("room_id".to_owned(), json!(hit.room_id));
             }
             let event = as_seen_by(&state, &hit.room_id, &identity, event);
-            let mut result = json!({ "rank": 1.0, "result": event });
+            let mut result = json!({ "rank": rank, "result": event });
             if let Some(wanted) = &criteria.event_context
                 && let Some(scope) = scopes.get(&hit.room_id)
             {
@@ -655,21 +680,102 @@ async fn search(
         json!(needle.split_whitespace().collect::<Vec<_>>()),
     );
     room_events.insert("results".to_owned(), Value::Array(results));
-    if more {
-        room_events.insert(
-            "next_batch".to_owned(),
-            json!(stream_cursor(snapshot, &cursor)),
-        );
+    if let Some(token) = next_token {
+        room_events.insert("next_batch".to_owned(), json!(token));
     }
     if criteria.include_state {
         room_events.insert(
             "state".to_owned(),
-            Value::Object(search_state(&state, &identity.user_id, &hits, &scopes)?),
+            Value::Object(search_state(
+                &state,
+                &identity.user_id,
+                &hit_rooms,
+                &scopes,
+            )?),
         );
     }
     Ok(Json(json!({
         "search_categories": { "room_events": Value::Object(room_events) }
     })))
+}
+
+/// What one page of a search produced, whichever order cut it: the
+/// hits with their ranks, the scope each searched room was read under,
+/// and the `next_batch` token if a further page exists.
+struct SearchOutcome {
+    hits: Vec<(SearchHit, f64)>,
+    scopes: BTreeMap<String, ReadScope>,
+    next_token: Option<String>,
+}
+
+/// One page of a search, in the order the criteria ask for. The two
+/// orders share the rooms and the scopes and differ in how a page is
+/// cut and resumed: `recent` pages by stream position, `rank` by
+/// (rank, position) (see [`search_rooms_ranked`]).
+fn search_page(
+    state: &AppState,
+    user_id: &str,
+    criteria: &RoomEventsCriteria,
+    query: &SearchQuery,
+    plan: &SearchPlan<'_>,
+    score_of: &(dyn Fn(&Value) -> u64 + Sync),
+    limit: usize,
+) -> Result<SearchOutcome, MatrixError> {
+    if criteria.order_by.as_deref() == Some("rank") {
+        let (snapshot, cut) = match query.next_batch.as_deref() {
+            Some(token) => {
+                let (snapshot, cut) = parse_rank_cursor(token, "next_batch")?;
+                (Some(snapshot), Some(cut))
+            }
+            None => (None, None),
+        };
+        let snapshot = snapshot.unwrap_or_else(|| state.rooms.stream_position());
+        let page = search_rooms_ranked(
+            state,
+            user_id,
+            criteria.filter.rooms.as_deref(),
+            &criteria.filter.not_rooms,
+            plan,
+            score_of,
+            limit,
+            snapshot,
+            cut.as_ref(),
+        )?;
+        let token = match (page.more, &page.cut) {
+            (true, Some(cut)) => Some(rank_cursor(snapshot, cut)),
+            _ => None,
+        };
+        Ok(SearchOutcome {
+            hits: page.hits,
+            scopes: page.scopes,
+            next_token: token,
+        })
+    } else {
+        let (snapshot, mut cursor) = match query.next_batch.as_deref() {
+            Some(token) => parse_stream_cursor(token, "next_batch")?,
+            None => (None, BTreeMap::new()),
+        };
+        // A token from before the snapshot existed resumes against the
+        // stream as it stands now; the token handed back carries that
+        // position.
+        let snapshot = snapshot.unwrap_or_else(|| state.rooms.stream_position());
+        let page = search_rooms(
+            state,
+            user_id,
+            criteria.filter.rooms.as_deref(),
+            &criteria.filter.not_rooms,
+            plan,
+            limit,
+            (snapshot, &mut cursor),
+        )?;
+        let token = page.more.then(|| stream_cursor(snapshot, &cursor));
+        let hits = page.hits.into_iter().map(|hit| (hit, 1.0)).collect();
+        Ok(SearchOutcome {
+            hits,
+            scopes: page.scopes,
+            next_token: token,
+        })
+    }
 }
 
 /// Walk every room the search covers and gather what `matches` accepts:
@@ -728,33 +834,220 @@ fn search_rooms(
     Ok(SearchPage { hits, scopes, more })
 }
 
+/// One hit of a ranked walk, with its score and its stream key.
+struct RankedHit {
+    score: u64,
+    key: u64,
+    hit: SearchHit,
+}
+
+/// Where a ranked walk resumes: the sort key of the last hit a page
+/// served. Rank interleaves the rooms' positions, so no per-room cursor
+/// can say what was served; the cut can. A later page re-scores the
+/// walk up to the same snapshot and drops everything at or before the
+/// cut, which the snapshot keeps exact: the walk cannot change under
+/// it, so nothing is served twice and nothing is skipped.
+struct RankCut {
+    score: u64,
+    key: u64,
+    room_id: String,
+    li: i64,
+}
+
+/// The sort key of one ranked hit: score first, then the stream order
+/// [`page_by_stream`] merges by, so equal scores keep the recent order
+/// and the order over all hits is total.
+fn rank_key(
+    score: u64,
+    key: u64,
+    room_id: &str,
+    li: i64,
+) -> (Reverse<u64>, Reverse<u64>, &str, Reverse<i64>) {
+    (Reverse(score), Reverse(key), room_id, Reverse(li))
+}
+
+/// The token a ranked search hands back: `R<snapshot>;` and the cut,
+/// score and stream key plain, then the position first in its pair
+/// because a room ID has colons of its own, as in [`stream_cursor`].
+/// The `R` keeps it out of the stream cursor's grammar entirely: each
+/// order refuses the other's tokens as malformed.
+fn rank_cursor(snapshot: u64, cut: &RankCut) -> String {
+    format!(
+        "R{snapshot};{};{};{}:{}",
+        cut.score, cut.key, cut.li, cut.room_id
+    )
+}
+
+/// A ranked `next_batch`, parsed: the snapshot the walk is cut to and
+/// the cut it resumes after. [`rank_cursor`] is the only writer, so the
+/// shape is fixed; anything else is malformed. `param` names the query
+/// parameter in the error, as in [`parse_stream_cursor`].
+fn parse_rank_cursor(token: &str, param: &str) -> Result<(u64, RankCut), MatrixError> {
+    let malformed = || MatrixError::bad_json(format!("{param} is not a pagination token"));
+    let rest = token.strip_prefix('R').ok_or_else(malformed)?;
+    let mut parts = rest.split(';');
+    let number = |parts: &mut std::str::Split<'_, char>| {
+        parts
+            .next()
+            .and_then(|part| part.parse::<u64>().ok())
+            .ok_or_else(malformed)
+    };
+    let snapshot = number(&mut parts)?;
+    let score = number(&mut parts)?;
+    let key = number(&mut parts)?;
+    let pair = parts.next().ok_or_else(malformed)?;
+    if parts.next().is_some() {
+        return Err(malformed());
+    }
+    let (li, room_id) = pair.split_once(':').ok_or_else(malformed)?;
+    let li = li.parse::<i64>().map_err(|_| malformed())?;
+    Ok((
+        snapshot,
+        RankCut {
+            score,
+            key,
+            room_id: room_id.to_owned(),
+            li,
+        },
+    ))
+}
+
+/// What one ranked walk produced: the page's hits with their scores,
+/// the scope each searched room was read under, whether there is a page
+/// after this, and where that page resumes.
+struct RankedPage {
+    hits: Vec<(SearchHit, f64)>,
+    scopes: BTreeMap<String, ReadScope>,
+    more: bool,
+    cut: Option<RankCut>,
+}
+
+/// The walk behind `order_by: rank` (#830): every hit in every room the
+/// search covers, scored, sorted globally and cut to a page by (rank,
+/// position) — the option the issue records as A. Each room is walked
+/// to the snapshot bound with no page limit, because a hit's rank is
+/// only known against all the others; each page then re-walks and
+/// re-scores, so a ranked search reads every candidate on every page.
+/// That is the trade A accepts, and the word index is what narrows the
+/// candidates it reads. `recent` keeps the cheap walk in
+/// [`search_rooms`].
+#[allow(clippy::too_many_arguments)]
+fn search_rooms_ranked(
+    state: &AppState,
+    user_id: &str,
+    rooms: Option<&[String]>,
+    not_rooms: &[String],
+    plan: &SearchPlan<'_>,
+    score_of: &(dyn Fn(&Value) -> u64 + Sync),
+    limit: usize,
+    snapshot: u64,
+    cut: Option<&RankCut>,
+) -> Result<RankedPage, MatrixError> {
+    let rooms = match rooms {
+        Some(rooms) => rooms.to_vec(),
+        None => state.rooms.joined(user_id).map_err(room_error)?,
+    };
+    let mut scopes: BTreeMap<String, ReadScope> = BTreeMap::new();
+    let mut hits: Vec<RankedHit> = Vec::new();
+    for room_id in rooms {
+        if not_rooms.contains(&room_id) {
+            continue;
+        }
+        // As in `search_rooms`: a room the caller may not read
+        // contributes nothing, rather than refusing the search.
+        let Ok(scope) = state.rooms.read_scope(user_id, &room_id) else {
+            continue;
+        };
+        let order = RoomStreamOrder::new(state.rooms.stream_rows(&room_id).map_err(room_error)?);
+        let from = order.start(None, snapshot);
+        let (found, _) = state
+            .rooms
+            .reader_with(user_id, &room_id, scope.clone())
+            .search_planned(from, usize::MAX, plan)
+            .map_err(room_error)?;
+        hits.extend(found.into_iter().map(|event| RankedHit {
+            score: score_of(&event.json),
+            key: order.key(event.li),
+            hit: SearchHit {
+                room_id: room_id.clone(),
+                event,
+            },
+        }));
+        scopes.insert(room_id, scope);
+    }
+    let (hits, more, cut) = page_by_rank(&mut hits, limit, cut);
+    Ok(RankedPage {
+        hits,
+        scopes,
+        more,
+        cut,
+    })
+}
+
+/// Cut a scored walk to one page: sort by [`rank_key`], drop what the
+/// walk's earlier pages served (everything at or before `cut`), take
+/// `limit`. Returns the page with its scores as the spec's floats,
+/// whether a further page exists, and the cut it resumes from.
+#[allow(clippy::cast_precision_loss)] // A word count in one event is far below 2^52.
+fn page_by_rank(
+    hits: &mut Vec<RankedHit>,
+    limit: usize,
+    cut: Option<&RankCut>,
+) -> (Vec<(SearchHit, f64)>, bool, Option<RankCut>) {
+    hits.sort_by(|a, b| {
+        rank_key(a.score, a.key, &a.hit.room_id, a.hit.event.li).cmp(&rank_key(
+            b.score,
+            b.key,
+            &b.hit.room_id,
+            b.hit.event.li,
+        ))
+    });
+    if let Some(cut) = cut {
+        let at = rank_key(cut.score, cut.key, &cut.room_id, cut.li);
+        hits.retain(|hit| rank_key(hit.score, hit.key, &hit.hit.room_id, hit.hit.event.li) > at);
+    }
+    let more = hits.len() > limit;
+    hits.truncate(limit);
+    let next = hits.last().map(|hit| RankCut {
+        score: hit.score,
+        key: hit.key,
+        room_id: hit.hit.room_id.clone(),
+        li: hit.hit.event.li,
+    });
+    let page = hits
+        .drain(..)
+        .map(|hit| (hit.hit, hit.score as f64))
+        .collect();
+    (page, more, next)
+}
+
 /// The current state of each room with a hit, for `include_state`: the
 /// present for a member, the room as it stood at the bound for a former
 /// one, exactly as `/state` answers.
 fn search_state(
     state: &AppState,
     user_id: &str,
-    hits: &[SearchHit],
+    hit_rooms: &[&str],
     scopes: &BTreeMap<String, ReadScope>,
 ) -> Result<serde_json::Map<String, Value>, MatrixError> {
     let mut states = serde_json::Map::new();
-    for hit in hits {
-        if states.contains_key(&hit.room_id) {
+    for room_id in hit_rooms {
+        if states.contains_key(*room_id) {
             continue;
         }
-        let Some(scope) = scopes.get(&hit.room_id) else {
+        let Some(scope) = scopes.get(*room_id) else {
             continue;
         };
         // The gate already ran once per room to build `scopes`; the reader
         // carries that answer rather than asking again.
         let rendered = state
             .rooms
-            .reader_with(user_id, &hit.room_id, scope.clone())
+            .reader_with(user_id, room_id, scope.clone())
             .state_serialized()
             .map_err(room_error)?;
         let room_state = serde_json::from_str::<Value>(&rendered)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        states.insert(hit.room_id.clone(), room_state);
+        states.insert((*room_id).to_owned(), room_state);
     }
     Ok(states)
 }
