@@ -367,8 +367,17 @@ impl Rooms {
         let keep = self.bodies_to_keep(room_id, log)?;
         // Before the bodies go: the words to drop are read from them.
         report.index_rows += self.unindex_doomed(room_id, &doomed)?;
-        let (mut bodies, mut reverse) = (Vec::new(), Vec::new());
+        let (mut bodies, mut reverse, mut positions) = (Vec::new(), Vec::new(), Vec::new());
         for (_, record) in &doomed {
+            // A position follows its entry alone: nothing outside the
+            // log reads it, so it goes for every doomed entry, kept
+            // body or not. One that outlived its entry would have the
+            // log's reader answering for an event the room no longer
+            // holds (#816).
+            positions.push(spindle_core::keys::event_position(
+                room_id,
+                &record.event_id,
+            ));
             if !keep.contains(&record.event_id) {
                 bodies.push(event_body_key(room_id, &record.event_id));
                 reverse.push(spindle_core::keys::event_room(&record.event_id));
@@ -376,6 +385,7 @@ impl Rooms {
         }
         report.bodies = delete_counting(store, &bodies)?;
         report.index_rows += delete_counting(store, &reverse)?;
+        report.index_rows += delete_counting(store, &positions)?;
         report.index_rows += self.delete_stream_rows(room_id, log, floor)?;
         report.index_rows += self.delete_state_delta_rows(room_id, log, floor)?;
         report.index_rows += self.delete_relation_rows(room_id, log, floor)?;

@@ -5996,7 +5996,22 @@ impl Rooms {
         // After the resolution, so the load above reads the log as the
         // store built it; from here the window governs what stays in
         // memory and the reader answers for the rest (#816).
-        self.attach_log_reader(room_id, &mut log);
+        if self.log_window.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            // The window drops positions with entries, so the store's
+            // position index has to be complete before the reader is
+            // attached. A store written before the index existed holds
+            // no rows: this load fills them, once, from the log it just
+            // restored. A failed fill leaves the room unwindowed rather
+            // than unloaded -- the log is whole in memory either way --
+            // and the next load tries the fill again.
+            match crate::position_index::fill(self.store.as_ref(), room_id, &log) {
+                Ok(_) => self.attach_log_reader(room_id, &mut log),
+                Err(error) => tracing::warn!(
+                    room = room_id,
+                    "cannot fill the room's position index; leaving it unwindowed: {error}"
+                ),
+            }
+        }
         Ok((log, profile, started.elapsed()))
     }
 

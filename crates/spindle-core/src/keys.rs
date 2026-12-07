@@ -717,12 +717,31 @@ pub enum Keyspace {
     /// (big-endian, order-preserving `i64`). A room without the row is
     /// not indexed and is searched by scanning.
     SearchMarker = 0x82,
+    /// `(room_id, event_id)` -> the entry's `li` (big-endian `i64`): the
+    /// stored half of the log's event-to-position index (#816). The
+    /// `Log` rows are keyed by position, so without this an event's
+    /// position exists only in the resident log; with it, a windowed log
+    /// serves the positions of entries it no longer holds. Written in
+    /// the entry's own batch and deleted with the entry, so a row is
+    /// there exactly while the entry is.
+    ///
+    /// `0x83` and up, with the search rows: the other stored index over
+    /// a room's log, apart from the run other branches allocate from.
+    EventPosition = 0x83,
+    /// `room_id` -> the `li` a room's position fill reached (big-endian
+    /// `i64`). A store written before the index existed holds no
+    /// [`Self::EventPosition`] rows; the first load that windows such a
+    /// room fills them from its log rows and writes this row last, so a
+    /// room with the row has a complete index, and a room without one is
+    /// filled again -- a fill interrupted before this row lands is
+    /// repeated, and its rows rewrite identically.
+    PositionMarker = 0x84,
 }
 
 impl Keyspace {
     /// Every keyspace, in declaration order. `spindle stats` walks it to name
     /// the rows it counts; a test holds it to the enum above.
-    pub const ALL: [Self; 105] = [
+    pub const ALL: [Self; 107] = [
         Self::Log,
         Self::EventIndex,
         Self::StateNode,
@@ -828,6 +847,8 @@ impl Keyspace {
         Self::SearchPosting,
         Self::SearchVocab,
         Self::SearchMarker,
+        Self::EventPosition,
+        Self::PositionMarker,
     ];
 
     /// The keyspace a key tag byte names, or `None` for a tag no version of
@@ -885,6 +906,12 @@ pub fn search_vocab(room_id: &str, token: &str) -> Vec<u8> {
 #[must_use]
 pub fn search_marker(room_id: &str) -> Vec<u8> {
     room_prefix(Keyspace::SearchMarker, room_id)
+}
+
+/// The row that says a room's position index is filled.
+#[must_use]
+pub fn position_marker(room_id: &str) -> Vec<u8> {
+    room_prefix(Keyspace::PositionMarker, room_id)
 }
 
 /// The global-profile row for one user.
@@ -1860,6 +1887,20 @@ pub fn sticky_parts(key: &[u8], room_id: &str) -> Option<(u64, String)> {
 #[must_use]
 pub fn event_body(room_id: &str, event_id: &str) -> Vec<u8> {
     let mut key = room_prefix(Keyspace::EventIndex, room_id);
+    key.extend_from_slice(event_id.as_bytes());
+    key
+}
+
+/// The scan prefix of one room's event-to-position rows.
+#[must_use]
+pub fn event_position_prefix(room_id: &str) -> Vec<u8> {
+    room_prefix(Keyspace::EventPosition, room_id)
+}
+
+/// Where a room's position for one event is stored, by room and event ID.
+#[must_use]
+pub fn event_position(room_id: &str, event_id: &str) -> Vec<u8> {
+    let mut key = event_position_prefix(room_id);
     key.extend_from_slice(event_id.as_bytes());
     key
 }

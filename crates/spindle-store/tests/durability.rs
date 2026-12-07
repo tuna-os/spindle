@@ -236,8 +236,11 @@ fn an_append_costs_a_fixed_number_of_writes() {
             .unwrap();
     }
 
-    // Two writes per append: the entry, and the room metadata.
-    assert_eq!(*store.writes_seen.borrow(), 100);
+    // Three writes per append: the entry, its position row (#816) and
+    // the room metadata. The position row is the price of the stored
+    // event-to-position index; it is one small row, still constant per
+    // append.
+    assert_eq!(*store.writes_seen.borrow(), 150);
 }
 
 #[test]

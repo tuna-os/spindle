@@ -26,6 +26,7 @@ struct FakeStore {
     rows: BTreeMap<i64, LogEntry>,
     point_reads: Mutex<usize>,
     scanned_rows: Mutex<usize>,
+    position_reads: Mutex<usize>,
 }
 
 impl FakeStore {
@@ -39,6 +40,10 @@ impl FakeStore {
 
     fn scanned_rows(&self) -> usize {
         *self.scanned_rows.lock().unwrap()
+    }
+
+    fn position_reads(&self) -> usize {
+        *self.position_reads.lock().unwrap()
     }
 }
 
@@ -57,6 +62,14 @@ impl LogReader for FakeStore {
         let entries: Vec<LogEntry> = self.rows.range(range).map(|(_, e)| e.clone()).collect();
         *self.scanned_rows.lock().unwrap() += entries.len();
         entries
+    }
+
+    fn position_of(&self, event_id: &EventId) -> Option<i64> {
+        *self.position_reads.lock().unwrap() += 1;
+        self.rows
+            .values()
+            .find(|entry| &entry.event_id == event_id)
+            .map(|entry| entry.li.get())
     }
 }
 
@@ -395,12 +408,270 @@ fn truncation_matches_the_unwindowed_log() {
         assert!(windowed.entry_at(entry.li.get()).is_none());
         assert!(windowed.get(&entry.event_id).is_none());
     }
+    // Positions follow the entries: a kept entry below the floor keeps
+    // its position in the resident index (the floor rule spares both),
+    // and an entry above the floor keeps its position, resident or
+    // read back, exactly as the unwindowed log answers it.
     for entry in &expected.kept {
-        let held = windowed.entry_at(entry.li.get()).unwrap();
-        same(&held, entry);
+        assert_eq!(
+            windowed.position_of(&entry.event_id),
+            reference.position_of(&entry.event_id),
+            "kept entry {} lost its position",
+            entry.event_id.as_str()
+        );
+    }
+    let head = reference.entry_at(101).unwrap();
+    assert_eq!(
+        windowed.position_of(&head.event_id),
+        reference.position_of(&head.event_id)
+    );
+    for entry in &expected.kept {
+        let served = windowed.entry_at(entry.li.get()).unwrap();
+        same(&served, entry);
     }
     let seek = windowed.entry_at_or_before(50).unwrap();
     assert_eq!(seek.li.get(), 41);
     let head = windowed.entry_at(101).unwrap();
     assert_eq!(head.li.get(), 101);
+}
+
+/// The positions window down with the entries: the resident index
+/// holds the positions of the entries it holds and no more, the count
+/// is still the log's length, and a position outside the window is the
+/// reader's to answer -- identically to the unwindowed log's.
+#[test]
+fn positions_window_down_with_the_entries() {
+    let table = MemStateKeyTable::shared();
+    let (mut windowed, store) = room(500, table.clone());
+    let (reference, _) = room(500, table);
+    windowed.attach_reader(store.clone(), 32);
+
+    assert_eq!(windowed.resident_index_len(), 32);
+    assert_eq!(
+        windowed.resident_position_len(),
+        32,
+        "the resident positions are not the window's"
+    );
+    assert_eq!(windowed.len(), 501, "the log's length is not the window's");
+
+    // Every event, oldest first: the position the windowed log answers
+    // is the unwindowed log's, and the entry it names is the same.
+    for entry in reference.entries() {
+        assert_eq!(
+            windowed.position_of(&entry.event_id),
+            reference.position_of(&entry.event_id),
+            "position of {}",
+            entry.event_id.as_str()
+        );
+        assert!(windowed.holds(&entry.event_id));
+        same(&windowed.get(&entry.event_id).unwrap(), &entry);
+    }
+    assert!(
+        store.position_reads() > 0,
+        "the cold positions came from the reader, not from memory"
+    );
+    assert_eq!(
+        windowed.position_of(&EventId::new("$never")),
+        None,
+        "an event the room does not hold has no position"
+    );
+    assert!(!windowed.holds(&EventId::new("$never")));
+}
+
+/// Appends after the window is attached trim positions as they trim
+/// entries: however long the room grows, the resident positions stay
+/// at the window, in step with the resident entries.
+#[test]
+fn positions_stay_bounded_as_the_room_grows() {
+    let (mut windowed, store) = room(100, MemStateKeyTable::shared());
+    windowed.attach_reader(store, 8);
+    assert_eq!(windowed.resident_position_len(), 8);
+
+    for number in 0..50 {
+        windowed
+            .append_local(format!("$more-{number}"), None)
+            .unwrap();
+        assert!(
+            windowed.resident_position_len() <= 8,
+            "the positions grew past the window at append {number}"
+        );
+        assert_eq!(
+            windowed.resident_position_len(),
+            windowed.resident_index_len(),
+            "positions and entries fell out of step at append {number}"
+        );
+    }
+    assert_eq!(windowed.len(), 151);
+    // The oldest event of all is long out of the window; its position
+    // is still the reader's to answer, and it names the create.
+    assert_eq!(windowed.position_of(&EventId::new("$create")), Some(1));
+    assert_eq!(windowed.get(&EventId::new("$create")).unwrap().li.get(), 1);
+}
+
+/// Across a fork, the windowed log's positions are the unwindowed
+/// log's: both branches, the shared trunk, and the tips the next
+/// append will name.
+#[test]
+fn positions_match_across_a_fork() {
+    let table = MemStateKeyTable::shared();
+    let build = |windowed: bool| -> RoomLog {
+        let mut log = RoomLog::new(table.clone());
+        let mut store = FakeStore::default();
+        let create = log
+            .append_local("$create", Some(StateKey::new("m.room.create", "")))
+            .unwrap()
+            .clone();
+        store.commit(&create);
+        for branch in ["a", "b"] {
+            let mut head = create.event_id.clone();
+            for number in 0..60 {
+                let entry = log
+                    .append_remote(EventInput::new(
+                        format!("${branch}-{number}"),
+                        vec![head.clone()],
+                    ))
+                    .unwrap()
+                    .clone();
+                head = entry.event_id.clone();
+                store.commit(&entry);
+            }
+        }
+        if windowed {
+            log.attach_reader(Arc::new(store), 8);
+        }
+        log
+    };
+
+    let windowed = build(true);
+    let reference = build(false);
+    assert_eq!(windowed.len(), reference.len());
+    assert_eq!(windowed.resident_position_len(), 8);
+    for entry in reference.entries() {
+        assert_eq!(
+            windowed.position_of(&entry.event_id),
+            reference.position_of(&entry.event_id),
+            "position of {}",
+            entry.event_id.as_str()
+        );
+        assert_eq!(
+            windowed.holds(&entry.event_id),
+            reference.holds(&entry.event_id)
+        );
+    }
+    let windowed_tips: Vec<EventId> = windowed.authoring_extremities().cloned().collect();
+    let reference_tips: Vec<EventId> = reference.authoring_extremities().cloned().collect();
+    assert_eq!(windowed_tips, reference_tips);
+}
+
+/// Backfilled history takes descending indices below everything held;
+/// its positions window and answer like any other's.
+#[test]
+fn backfilled_positions_window_and_answer() {
+    let table = MemStateKeyTable::shared();
+    let mut log = RoomLog::new(table);
+    let mut store = FakeStore::default();
+    let create = log
+        .append_local("$create", Some(StateKey::new("m.room.create", "")))
+        .unwrap()
+        .clone();
+    store.commit(&create);
+    for number in 0..10 {
+        let entry = log
+            .append_local(format!("$event-{number}"), None)
+            .unwrap()
+            .clone();
+        store.commit(&entry);
+    }
+    // Each prepend committed as it lands, the way the server's
+    // backfill commits: the state is the head's, which is what a
+    // backfill chunk folded forward carries.
+    let head = log.entry_at(11).unwrap();
+    let state = log.state_after(head.li).unwrap().clone();
+    let first = log
+        .prepend_remote(
+            EventInput::new("$old-1", vec![EventId::new("$older-still")]),
+            state.clone(),
+            1,
+        )
+        .unwrap()
+        .clone();
+    store.commit(&first);
+    let second = log
+        .prepend_remote(
+            EventInput::new("$old-2", vec![EventId::new("$old-1")]),
+            state,
+            2,
+        )
+        .unwrap()
+        .clone();
+    store.commit(&second);
+    assert_eq!(log.len(), 13);
+
+    log.attach_reader(Arc::new(store), 4);
+    assert_eq!(log.len(), 13);
+    assert_eq!(log.resident_position_len(), 4);
+    assert_eq!(log.position_of(&EventId::new("$old-1")), Some(0));
+    assert_eq!(log.position_of(&EventId::new("$old-2")), Some(-1));
+    assert_eq!(log.get(&EventId::new("$old-2")).unwrap().li.get(), -1);
+    assert!(log.holds(&EventId::new("$old-1")));
+    // A duplicate of a backfilled event is still a duplicate, though
+    // its position is out of the window: the reader answers for it.
+    let head = log.entry_at(11).unwrap();
+    let state = log.state_after(head.li).unwrap().clone();
+    assert!(matches!(
+        log.prepend_remote(
+            EventInput::new("$old-1", vec![EventId::new("$older-still")]),
+            state,
+            1,
+        ),
+        Err(spindle_core::AppendError::DuplicateEvent(_))
+    ));
+}
+
+/// After a truncation and the store's paired deletion of the removed
+/// entries' rows (retention's second step), a removed event's position
+/// resolves nowhere: not resident, and not from the reader either.
+#[test]
+fn truncated_positions_stop_resolving_once_the_store_drops_them() {
+    let table = MemStateKeyTable::shared();
+    let (mut windowed, store) = room(100, table.clone());
+    let (mut reference, _) = room(100, table);
+    windowed.attach_reader(store, 8);
+
+    let floor = 60;
+    let keep: std::collections::BTreeSet<spindle_core::LinearIndex> = [3, 41]
+        .into_iter()
+        .map(spindle_core::LinearIndex::from_raw)
+        .collect();
+    let actual = windowed.truncate_below(floor, &keep).unwrap();
+    let expected = reference.truncate_below(floor, &keep).unwrap();
+    assert_eq!(actual.removed.len(), expected.removed.len());
+
+    // The store retention leaves behind: every entry the log still
+    // holds, and none of the ones it dropped.
+    let mut retained = FakeStore::default();
+    for entry in reference.entries() {
+        retained.commit(&entry);
+    }
+    windowed.attach_reader(Arc::new(retained), 8);
+
+    assert_eq!(windowed.len(), reference.len());
+    for entry in &expected.removed {
+        assert_eq!(
+            windowed.position_of(&entry.event_id),
+            None,
+            "removed entry {} still resolves",
+            entry.event_id.as_str()
+        );
+        assert!(!windowed.holds(&entry.event_id));
+        assert!(windowed.get(&entry.event_id).is_none());
+    }
+    for entry in reference.entries() {
+        assert_eq!(
+            windowed.position_of(&entry.event_id),
+            reference.position_of(&entry.event_id),
+            "held entry {} lost its position",
+            entry.event_id.as_str()
+        );
+    }
 }

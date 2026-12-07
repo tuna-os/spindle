@@ -2138,6 +2138,17 @@ impl<'a, S: Store> RoomStore<'a, S> {
         self.write_entry(entry, log, extra, Some(durability))
     }
 
+    /// The position row for one entry (#816): written wherever the
+    /// entry's `Log` row is written, in the same batch, so the stored
+    /// event-to-position index holds a position exactly while the store
+    /// holds the entry. Retention deletes it with the entry.
+    fn position_row(room_id: &str, entry: &spindle_core::LogEntry) -> Record {
+        (
+            spindle_core::keys::event_position(room_id, entry.event_id.as_str()),
+            entry.li.get().to_be_bytes().to_vec(),
+        )
+    }
+
     /// The batch both forms build. `durability` of `None` journals without
     /// syncing.
     fn write_entry(
@@ -2170,6 +2181,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
                 room_li(Keyspace::Log, &self.room_id, entry.li),
                 EntryRecord::from_entry(entry).encode(),
             ),
+            Self::position_row(&self.room_id, entry),
             (
                 room_prefix(Keyspace::RoomMeta, &self.room_id),
                 Self::meta(log).encode(),
@@ -2276,6 +2288,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
                 room_li(Keyspace::Log, &self.room_id, filled.entry.li),
                 EntryRecord::from_entry(&filled.entry).encode(),
             ));
+            writes.push(Self::position_row(&self.room_id, &filled.entry));
             for (address, node) in filled.state.delta_nodes(Some(&filled.replaced)) {
                 writes.push((
                     content_addressed(Keyspace::StateNode, address.as_bytes()),
@@ -2526,7 +2539,9 @@ impl<'a, S: Store> RoomStore<'a, S> {
     /// table than this store's, which no row count could persist correctly.
     pub fn save(&self, log: &RoomLog) -> Result<(), StoreError> {
         let mut previous: Option<&spindle_core::StateSnapshot> = None;
+        let mut newest: Option<i64> = None;
         for entry in log.entries() {
+            newest = Some(entry.li.get());
             // Persist the state trie here too, so both write paths restore
             // identically. A seeding path that produced a differently
             // restorable room would be a trap for whoever hit it first.
@@ -2542,7 +2557,10 @@ impl<'a, S: Store> RoomStore<'a, S> {
             // no entry record behind for the next open to trip over.
             self.check_state_table(state)?;
             let key = room_li(Keyspace::Log, &self.room_id, entry.li);
-            let mut writes = vec![(key, EntryRecord::from_entry(&entry).encode())];
+            let mut writes = vec![
+                (key, EntryRecord::from_entry(&entry).encode()),
+                Self::position_row(&self.room_id, &entry),
+            ];
             for (address, node) in state.delta_nodes(previous) {
                 writes.push((
                     content_addressed(Keyspace::StateNode, address.as_bytes()),
@@ -2584,6 +2602,17 @@ impl<'a, S: Store> RoomStore<'a, S> {
             &room_prefix(Keyspace::RoomMeta, &self.room_id),
             &Self::meta(log).encode(),
         )?;
+        // The room is persisted whole, so its position index is born
+        // complete: every entry above wrote its row with its `Log` row.
+        // The marker says so, at the newest entry's index, and spares
+        // the first load the fill a store written before the index
+        // existed needs (#816).
+        if let Some(newest) = newest {
+            self.store.put(
+                &spindle_core::keys::position_marker(&self.room_id),
+                &newest.to_be_bytes(),
+            )?;
+        }
         for id in log.historical_rejections() {
             self.store.put(
                 &spindle_core::keys::historical_rejection(&self.room_id, id.as_str()),
