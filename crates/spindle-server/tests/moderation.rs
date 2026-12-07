@@ -30,6 +30,16 @@ impl Harness {
         Self { _dir: dir, app }
     }
 
+    fn with(extra: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let config =
+            spindle_server::Config::parse(&format!("[server]\nname = \"example.org\"\n{extra}"))
+                .unwrap();
+        let app = spindle_server::app(config, store).expect("a signing key is established");
+        Self { _dir: dir, app }
+    }
+
     async fn call(&self, request: Request<Body>) -> (StatusCode, Value) {
         let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
@@ -685,4 +695,36 @@ async fn forgetting_a_room_that_does_not_exist_is_a_404() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// Filing reports spends a budget of its own, and the reason is bounded:
+/// a report is a durable row and a piece of operator work, not a free
+/// write with an unbounded field.
+#[tokio::test]
+async fn filing_reports_spends_the_report_budget() {
+    let harness = Harness::with("[ratelimit]\nreports = { per_second = 0.01, burst = 2 }\n");
+    let alice = harness.register("alice").await;
+    let room = harness.create_room(&alice).await;
+    let path = format!("/_matrix/client/v3/rooms/{room}/report");
+
+    // A reason past the bound is refused before anything is filed, and
+    // spends nothing.
+    let (status, body) = harness
+        .post(&path, &alice, &json!({ "reason": "x".repeat(2001) }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, body) = harness
+        .post(&path, &alice, &json!({ "reason": "spam" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness
+        .post(&path, &alice, &json!({ "reason": "more spam" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness
+        .post(&path, &alice, &json!({ "reason": "and again" }))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["errcode"], "M_LIMIT_EXCEEDED");
 }

@@ -41,6 +41,7 @@ use crate::AppState;
 use crate::accounts::{Account, Accounts, unguessable_password};
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
+use crate::routes::ClientAddr;
 
 #[allow(clippy::too_many_lines, reason = "one row per route")]
 pub fn routes() -> Router<AppState> {
@@ -196,7 +197,11 @@ fn synapse_spellings() -> Router<AppState> {
 /// `GET /_synapse/admin/v1/register` — one short-lived registration nonce.
 async fn shared_secret_nonce(State(state): State<AppState>) -> Result<Json<Value>, MatrixError> {
     shared_registration_secret(&state)?;
-    Ok(Json(json!({ "nonce": state.registration_nonces.issue() })))
+    let nonce = state
+        .registration_nonces
+        .issue()
+        .ok_or_else(|| MatrixError::limit_exceeded(60_000))?;
+    Ok(Json(json!({ "nonce": nonce })))
 }
 
 #[derive(Deserialize)]
@@ -214,8 +219,18 @@ struct SharedSecretRegistration {
 /// `POST /_synapse/admin/v1/register` — Synapse's shared-secret fixture API.
 async fn shared_secret_register(
     State(state): State<AppState>,
+    source: ClientAddr,
     Json(request): Json<SharedSecretRegistration>,
 ) -> Result<Json<Value>, MatrixError> {
+    // The same per-source budget as the main register route, on the same
+    // key: this route creates administrators, and a source that has
+    // spent its registrations at the front door has spent them here.
+    if let Err(retry) = state.limiter.check(
+        &format!("register:source:{source}"),
+        crate::ratelimit::REGISTER_PER_SOURCE,
+    ) {
+        return Err(MatrixError::limit_exceeded(retry.as_millis()));
+    }
     let secret = shared_registration_secret(&state)?;
     // Spent before the MAC is judged. A failed guess does not leave a live
     // challenge to brute-force, and two concurrent requests cannot both win.
@@ -2400,7 +2415,14 @@ async fn list_event_reports(
         "f" => false,
         other => return Err(invalid_param(format!("Unknown direction: {other}"))),
     };
-    let mut reports = Vec::new();
+    // The page is taken as the scan goes, not after it: every match is
+    // counted for `total`, but only the window the page needs is held.
+    // Newest first reads its window off the end of the ascending scan,
+    // so the window is the last `from + limit` matches, kept as they
+    // pass and reversed at the end.
+    let window = from.saturating_add(limit);
+    let mut kept: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    let mut total = 0_usize;
     for (_, raw) in
         spindle_store::ReadView::scan_prefix(state.store.as_ref(), &keys::event_reports_prefix())
             .map_err(|error| MatrixError::internal(&error.to_string()))?
@@ -2414,24 +2436,40 @@ async fn list_event_reports(
                     .is_some_and(|value| value.contains(wanted.as_str()))
             })
         };
-        if contains("room_id", query.room_id.as_ref())
+        if !(contains("room_id", query.room_id.as_ref())
             && contains("user_id", query.user_id.as_ref())
             && query
                 .event_sender_user_id
                 .as_deref()
-                .is_none_or(|sender| record["sender"] == sender)
+                .is_none_or(|sender| record["sender"] == sender))
         {
-            reports.push(record);
+            continue;
+        }
+        total += 1;
+        if newest_first {
+            if window > 0 {
+                if kept.len() == window {
+                    kept.pop_front();
+                }
+                kept.push_back(record);
+            }
+        } else if total > from && kept.len() < limit {
+            kept.push_back(record);
         }
     }
+    let mut held: Vec<Value> = kept.into_iter().collect();
     if newest_first {
-        reports.reverse();
+        held.reverse();
     }
-    let total = reports.len();
-    let page: Vec<Value> = reports
+    // Forward, `held` is the page itself; newest-first, it is the head
+    // of the reversed list and the page is cut from it.
+    let page: Vec<Value> = if newest_first {
+        held.into_iter().skip(from).take(limit).collect()
+    } else {
+        held
+    };
+    let page: Vec<Value> = page
         .into_iter()
-        .skip(from)
-        .take(limit)
         .map(|mut record| {
             report_room_labels(&state, &actor, &mut record);
             record
@@ -2700,7 +2738,10 @@ async fn audit_log(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, MatrixError> {
     let prefix = [keys::KEY_SCHEMA_VERSION, keys::Keyspace::AuditLog as u8];
-    let mut entries = Vec::new();
+    // As the report list: count every match, hold only the page.
+    let limit = query.limit.unwrap_or(100);
+    let mut page: Vec<Value> = Vec::new();
+    let mut total = 0_usize;
     for (_, raw) in spindle_store::ReadView::scan_prefix(state.store.as_ref(), &prefix)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
     {
@@ -2715,12 +2756,12 @@ async fn audit_log(
                 .as_deref()
                 .is_none_or(|action| record["action"] == action);
         if keep {
-            entries.push(record);
+            total += 1;
+            if total > query.from && page.len() < limit {
+                page.push(record);
+            }
         }
     }
-    let total = entries.len();
-    let limit = query.limit.unwrap_or(100);
-    let page: Vec<Value> = entries.into_iter().skip(query.from).take(limit).collect();
     let mut body = json!({ "entries": page, "total": total });
     if query.from + limit < total {
         body["next_token"] = json!((query.from + limit).to_string());

@@ -338,6 +338,9 @@ pub enum Budget {
     /// A fetch of another server's media on an authenticated download or
     /// thumbnail (#833).
     RemoteMedia,
+    /// A room, user or event report: each one is a durable row and a
+    /// piece of operator work.
+    Report,
 }
 
 impl Budget {
@@ -352,6 +355,7 @@ impl Budget {
             Self::MediaUpload => config.media_uploads,
             Self::UrlPreview => config.url_previews,
             Self::RemoteMedia => config.remote_media,
+            Self::Report => config.reports,
         }
     }
 
@@ -368,6 +372,7 @@ impl Budget {
             Self::MediaUpload => "media",
             Self::UrlPreview => "url-preview",
             Self::RemoteMedia => "remote-media",
+            Self::Report => "report",
         }
     }
 }
@@ -466,6 +471,17 @@ pub const FAILED_LOGIN_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60
 /// durable write, and a bulk-registration flood is both a spam problem and a
 /// cheap way to make the server do work.
 pub const REGISTER_PER_SOURCE: Limit = Limit::new(5, Duration::from_secs(300));
+
+/// Outbound directory lookups per source address: a local alias is a
+/// table read and stays free, but a miss this server carries onward —
+/// to an appservice, or as a signed query to the alias's home server —
+/// is work a stranger can make this server do in a loop.
+pub const DIRECTORY_LOOKUP_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60));
+
+/// Rendezvous sessions created per source address. A session is a
+/// mailbox held for a day; the store is capped as a whole, and this
+/// keeps one source from being most of it.
+pub const RENDEZVOUS_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60));
 
 /// `OpenID` token mints, per user.
 ///

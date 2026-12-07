@@ -162,6 +162,9 @@ url_previews = { per_second = 0.5, burst = 20 }
 # Authenticated downloads and thumbnails of remote media not yet cached: one
 # per fetch. Media already cached is free to read.
 remote_media = { per_second = 2.0, burst = 100 }
+# Reports one account may file (a room, a user or an event): each is a
+# durable row and a piece of operator work.
+reports = { per_second = 0.1, burst = 10 }
 # Requests from one source address that start a federation key fetch: the
 # X-Matrix check of a server not seen before, and the key notary routes.
 # Answers from the key cache are free. Over the budget the caller gets 429.
