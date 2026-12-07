@@ -803,6 +803,13 @@ fn parse_to_device_key(key: &[u8]) -> Option<(String, String, u64)> {
     Some((user_id, device_id, seq))
 }
 
+/// The device ID a [`keys::device_scoped`] key names, given its user prefix.
+fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
+    let rest = key.strip_prefix(user_prefix)?;
+    let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+    String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,11 +848,4 @@ mod tests {
             .collect();
         assert_eq!(kept, vec![3, 4, 5]);
     }
-}
-
-/// The device ID a [`keys::device_scoped`] key names, given its user prefix.
-fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
-    let rest = key.strip_prefix(user_prefix)?;
-    let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
-    String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
 }
