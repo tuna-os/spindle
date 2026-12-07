@@ -428,7 +428,7 @@ impl Rooms {
             return;
         }
         // A failure is `settle`'s to report: it asks the same question.
-        let Ok(resolved) = self.resolve_in(log, room_id, |log, resolver, load| {
+        let Ok(resolved) = self.resolve_in(log, room_id, None, |log, resolver, load| {
             log.resolve_current(resolver, load)
         }) else {
             return;

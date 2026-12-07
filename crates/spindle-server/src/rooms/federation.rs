@@ -495,7 +495,7 @@ impl Rooms {
             // ban that reached either side still lands in the resolution,
             // so a gap manufactured to dodge one does not dodge it.
             let tips: Vec<EventId> = log.forward_extremities().iter().cloned().collect();
-            let current = rooms.resolve_in(log, room_id, |log, resolver, load| {
+            let current = rooms.resolve_in(log, room_id, None, |log, resolver, load| {
                 let mut states: Vec<StateSnapshot> = Vec::with_capacity(tips.len() + 1);
                 for tip in &tips {
                     let tip_state = log.state_after_any(tip, load)?;
@@ -1337,7 +1337,7 @@ impl Rooms {
             if !log.holds(&EventId::new(event_id)) {
                 return Err(RoomError::MissingBody(event_id.to_owned()));
             }
-            rooms.resolve_in(log, room_id, |log, resolver, load| {
+            rooms.resolve_in(log, room_id, None, |log, resolver, load| {
                 log.state_before(&EventId::new(event_id), resolver, load)
             })
         })
