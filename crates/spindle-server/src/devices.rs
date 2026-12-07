@@ -604,6 +604,40 @@ impl Devices {
         )
     }
 
+    /// Queue one message for a device, holding at most `cap` for it: past
+    /// the cap the oldest queued messages go. A queue is drained only by
+    /// its device syncing, and the writers are other servers and other
+    /// accounts, so an unbounded queue is storage a stranger controls.
+    /// The keys under one device are in sequence order, so the oldest are
+    /// the first in the scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the scan, a delete or the write fails.
+    pub fn queue_to_device_capped(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        seq: u64,
+        message: &Value,
+        cap: usize,
+    ) -> Result<(), StoreError> {
+        let prefix = keys::device_scoped(Keyspace::ToDevice, user_id, device_id, &[]);
+        let held: Vec<Vec<u8>> = ReadView::scan_prefix(self.store.as_ref(), &prefix)?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        // One slot is needed for the new message; a queue already at the
+        // cap gives up its oldest for it.
+        for key in held
+            .iter()
+            .take(held.len().saturating_sub(cap.saturating_sub(1)))
+        {
+            Store::delete(self.store.as_ref(), key)?;
+        }
+        self.queue_to_device(user_id, device_id, seq, message)
+    }
+
     /// Every queued to-device message whose sequence lies in
     /// `(since, until]`, with its owner, device, and raw store key — the
     /// appservice push's read (MSC2409).
@@ -774,4 +808,44 @@ fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
     let rest = key.strip_prefix(user_prefix)?;
     let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
     String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn devices() -> (tempfile::TempDir, Devices) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        (dir, Devices::new(store))
+    }
+
+    #[test]
+    fn to_device_queue_is_capped_per_device() {
+        let (_dir, devices) = devices();
+        // Five messages for one device, a cap of three: the two oldest go,
+        // and another device's queue is untouched.
+        for seq in 1..=5u64 {
+            devices
+                .queue_to_device_capped(
+                    "@alice:example.org",
+                    "PHONE",
+                    seq,
+                    &json!({ "seq": seq }),
+                    3,
+                )
+                .unwrap();
+        }
+        devices
+            .queue_to_device_capped("@alice:example.org", "LAPTOP", 1, &json!({ "seq": 1 }), 3)
+            .unwrap();
+        let kept: Vec<u64> = devices
+            .pending_to_device_in(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.device_id == "PHONE")
+            .map(|row| row.message["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(kept, vec![3, 4, 5]);
+    }
 }

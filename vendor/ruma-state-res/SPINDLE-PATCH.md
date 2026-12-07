@@ -1,16 +1,16 @@
 # Spindle's local Ruma patch
 
-Base: ruma-state-res 0.18.0, from crates.io. Registry checksum:
+Base: ruma-state-res 0.19.0, from crates.io. Registry checksum:
 
 ```text
-08294aac3a4cc6b20e29c7822a2cd13c13541b1175ec260065503ac37c8207ed
+a0c638dd174719c87256ebc26d7fb3c3b53344fdc7c68b805da4ae3fc8e4d5e3
 ```
 
 Upstream: https://github.com/ruma/ruma. License: MIT; see LICENSE.
 
-Upstream commit: `13e95d7c5857928331d241290f112a4595ff268b`
+Upstream commit: `0d81d1f19339008b89fced2673f1fe21af0f29d3`
 
-The crate's `.cargo_vcs_info.json` names this commit: ruma made the 0.18.0
+The crate's `.cargo_vcs_info.json` names this commit: ruma made the 0.19.0
 package from `crates/ruma-state-res` at it.
 
 The extension adds `resolve_with_candidate_policy`.
@@ -60,7 +60,7 @@ docs/maintenance.md, "Rebase vendor/ruma-state-res".
 | `.clippy.toml` | removed | | Ruma's workspace lint settings; nothing lints this directory, which sits outside Spindle's workspace. |
 | `.rustfmt.toml` | added | | The stable subset of Ruma's formatting settings, so formatting an edit here does not reflow upstream's code. |
 | `CHANGELOG.md` | removed | | Upstream's release notes, read upstream. |
-| `Cargo.toml` | `@@ -142,3 +142,5 @@` | `cb7d8e939bd36a9b` | An empty `[workspace]`, so `cargo test --manifest-path` builds the crate on its own rather than as a stray member of Spindle's workspace. |
+| `Cargo.toml` | `@@ -145,3 +145,5 @@` | `cb7d8e939bd36a9b` | An empty `[workspace]`, so `cargo test --manifest-path` builds the crate on its own rather than as a stray member of Spindle's workspace. |
 | `LICENSE` | added | | Ruma's MIT licence, which the crate does not ship and the copy must carry. |
 | `SPINDLE-PATCH.md` | added | | This file. |
 | `src/lib.rs` | `@@ -83,5 +83,8 @@` | `9925576413f54ec4` | Exports `resolve_with_candidate_policy` and `take_auth_rejections`. |
