@@ -334,8 +334,10 @@ async fn put_deny(
             "The deny list must not match this server's own name",
         ));
     }
-    let before = state.federation.added_deny();
-    state
+    // The replaced list comes back from the replace itself, read under
+    // its write guard, so the audit diff is against the list that was
+    // actually in force, not one a concurrent replace already changed.
+    let before = state
         .federation
         .set_added_deny(list.clone())
         .map_err(|error| MatrixError::internal(&error.to_string()))?;

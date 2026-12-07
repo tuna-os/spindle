@@ -805,23 +805,33 @@ impl Federation {
             .clone()
     }
 
-    /// Replace the admin API's deny list. Saved first, so a failed write
-    /// leaves the running list as it was; takes effect for the next
-    /// request, with no restart.
+    /// Replace the admin API's deny list, returning the list it replaced.
+    /// Takes effect for the next request, with no restart.
+    ///
+    /// The write guard is held across the save, and the replaced list is
+    /// read under it: two replaces cannot interleave so that the store
+    /// holds one list and the running list another, and a caller's diff
+    /// against the replaced list is exact. A failed save leaves the
+    /// running list as it was.
     ///
     /// # Errors
     /// The store refused the write.
     ///
     /// # Panics
     /// Never in practice: a list of strings always serialises.
-    pub fn set_added_deny(&self, list: Vec<String>) -> Result<(), spindle_store::StoreError> {
+    pub fn set_added_deny(
+        &self,
+        list: Vec<String>,
+    ) -> Result<Vec<String>, spindle_store::StoreError> {
         let bytes = serde_json::to_vec(&list).expect("a list of strings serialises");
-        Store::put(self.store.as_ref(), &keys::federation_deny_list(), &bytes)?;
-        *self
+        let mut running = self
             .added_deny
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
-        Ok(())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let replaced = running.clone();
+        Store::put(self.store.as_ref(), &keys::federation_deny_list(), &bytes)?;
+        *running = list;
+        Ok(replaced)
     }
 
     /// The `[federation] deny` globs from the file.

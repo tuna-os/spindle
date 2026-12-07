@@ -345,3 +345,27 @@ async fn an_unreadable_stored_deny_list_stops_the_build() {
         "an unreadable deny list must not open the gate"
     );
 }
+
+#[tokio::test]
+async fn set_added_deny_returns_the_list_it_replaced() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let key = Arc::new(spindle_server::signing::ServerKey::load_or_create(store.as_ref()).unwrap());
+    let federation = spindle_server::federation::Federation::new(
+        Arc::clone(&store),
+        "example.org",
+        Arc::clone(&key),
+        false,
+        &[],
+    )
+    .unwrap()
+    .with_server_lists(&[], &[])
+    .unwrap();
+
+    let replaced = federation
+        .set_added_deny(vec!["bad.example".to_owned()])
+        .unwrap();
+    assert!(replaced.is_empty(), "nothing was in force before");
+    let replaced = federation.set_added_deny(Vec::new()).unwrap();
+    assert_eq!(replaced, ["bad.example".to_owned()]);
+}
