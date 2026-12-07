@@ -665,17 +665,17 @@ async fn scheduling_a_delayed_event_spends_the_send_budgets() {
     // Rings have their own budget, spent the same way on this endpoint.
     let bob = harness.register("bob").await;
     harness.join(&room, &bob).await;
-    let ring = |txn: &str| {
-        harness.call(
-            "PUT",
-            &format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.rtc.notification/{txn}"),
-            Some(bob.as_str()),
-            Some(json!({ "delay_ms": 60_000, "content": { "call_id": "c1", "lifetime": 30_000 } })),
-        )
-    };
-    let (status, _) = ring("r1").await;
+    let ring_body =
+        json!({ "delay_ms": 60_000, "content": { "call_id": "c1", "lifetime": 30_000 } });
+    let path = format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.rtc.notification/r1");
+    let (status, _) = harness
+        .call("PUT", &path, Some(bob.as_str()), Some(ring_body.clone()))
+        .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, refused) = ring("r2").await;
+    let path = format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.rtc.notification/r2");
+    let (status, refused) = harness
+        .call("PUT", &path, Some(bob.as_str()), Some(ring_body))
+        .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
     assert_eq!(refused["errcode"], "M_LIMIT_EXCEEDED");
 }
