@@ -94,6 +94,15 @@ filter = "${SPINDLE_LOG:-info}"
 [ratelimit]
 enabled = false
 
+# Open, because Complement registers a fresh user for nearly every test
+# and cannot spend a token first. Left unset, registration would require
+# one: the bind above is not loopback, and an unset `require_token`
+# follows the bind (#829). The shipped default protects an operator who
+# exposes the quick-start configuration; this is a test image and says
+# so, like the rate limit above.
+[registration]
+require_token = false
+
 # Federation over TLS on the port peers actually knock on. The certificate
 # is the one signed by Complement's CA above; peers were told to trust it.
 [federation]
