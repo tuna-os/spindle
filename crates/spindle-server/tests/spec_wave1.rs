@@ -443,6 +443,43 @@ async fn a_suspended_user_can_read_and_log_out_but_not_write() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+#[tokio::test]
+async fn a_suspended_user_cannot_send_a_delayed_event_they_scheduled_before() {
+    let server = Harness::new(PLAIN);
+    let alice = server.register("alice").await;
+    let admin = server.register("admin").await;
+    server.make_admin("admin");
+    let room = server.create_room(&alice).await;
+    let (status, body) = server
+        .put(
+            &format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.room.message/t1"),
+            &alice,
+            &json!({"delay_ms": 3_600_000, "content": {"msgtype": "m.text", "body": "later"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let delay_id = body["delay_id"].as_str().unwrap().to_owned();
+    let (status, body) = server
+        .put(
+            "/_matrix/client/v1/admin/suspend/@alice:example.org",
+            &admin,
+            &json!({"suspended": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No token: the unstable route takes the delay ID as the capability.
+    let (status, body) = server
+        .send(
+            "POST",
+            &format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}/send"),
+            None,
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["errcode"], "M_USER_SUSPENDED");
+}
+
 /// Suspension takes the admin surface away with the rest: the admin flag
 /// alone does not keep read access to the user list, any more than it
 /// keeps the delegated session's.

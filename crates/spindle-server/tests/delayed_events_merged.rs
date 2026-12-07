@@ -42,6 +42,19 @@ impl Harness {
         Self { _dir: dir, app }
     }
 
+    /// The limiter on, with `extra` inside its table: the rates a budget
+    /// test wants are small enough to spend in a few requests.
+    fn with_limiter(extra: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let config = spindle_server::Config::parse(&format!(
+            "[server]\nname = \"example.org\"\n[ratelimit]\nenabled = true\n{extra}"
+        ))
+        .unwrap();
+        let app = spindle_server::app(config, store).unwrap();
+        Self { _dir: dir, app }
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -618,4 +631,51 @@ async fn the_delegation_probe_is_answered_not_found() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// Scheduling spends what sending now would: the message budget and the
+/// ring limit both say "delayed or not", and the dedicated endpoint is
+/// not a way around either. A retried transaction spends nothing, as on
+/// `/send`.
+#[tokio::test]
+async fn scheduling_a_delayed_event_spends_the_send_budgets() {
+    let harness = Harness::with_limiter(
+        "messages = { per_second = 0.01, burst = 2 }\nrings_per_minute = 1\n",
+    );
+    let alice = harness.register("alice").await;
+    let room = harness.create_room(&alice).await;
+    let body =
+        |txn: &str| json!({ "delay_ms": 60_000, "content": { "msgtype": "m.text", "body": txn } });
+
+    let (status, first) = harness.schedule("", &room, &alice, "t1", body("t1")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, _) = harness.schedule("", &room, &alice, "t2", body("t2")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = harness.schedule("", &room, &alice, "t3", body("t3")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    assert_eq!(refused["errcode"], "M_LIMIT_EXCEEDED");
+    assert!(refused["retry_after_ms"].is_number(), "{refused}");
+
+    // The first transaction again: answered from what it recorded, and
+    // the answer is the same delay.
+    let (status, retry) = harness.schedule("", &room, &alice, "t1", body("t1")).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["delay_id"], first["delay_id"]);
+
+    // Rings have their own budget, spent the same way on this endpoint.
+    let bob = harness.register("bob").await;
+    harness.join(&room, &bob).await;
+    let ring_body =
+        json!({ "delay_ms": 60_000, "content": { "call_id": "c1", "lifetime": 30_000 } });
+    let path = format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.rtc.notification/r1");
+    let (status, _) = harness
+        .call("PUT", &path, Some(bob.as_str()), Some(ring_body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.rtc.notification/r2");
+    let (status, refused) = harness
+        .call("PUT", &path, Some(bob.as_str()), Some(ring_body))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    assert_eq!(refused["errcode"], "M_LIMIT_EXCEEDED");
 }

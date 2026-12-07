@@ -397,6 +397,25 @@ pub(crate) fn deactivate_user(
         .set_deactivated(localpart, true)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let user_id = accounts.user_id(localpart);
+    // The account's pending delays go with its devices: a delay is a
+    // write the account prepared, and this path does not leave the
+    // account's rooms, whose rules would refuse the events when they
+    // came due. Each is cancelled with its outcome recorded, as a
+    // cancel of the owner's own would be.
+    if let Ok(pending) = state.delayed.list(&user_id) {
+        for event in &pending {
+            if state
+                .delayed
+                .act(&event.delay_id, &user_id, crate::delayed::Action::Cancel)
+                .is_ok()
+            {
+                let record = crate::delayed::FinalisedDelay::cancelled(event);
+                let _ = state
+                    .delayed
+                    .finalise(&user_id, state.rooms.stream_position(), &record);
+            }
+        }
+    }
     // Device-less verdicts (an admin-scoped token) are not covered by the
     // per-device evictions above. Re-introspection after this refuses the
     // account as deactivated, whatever the provider still says.

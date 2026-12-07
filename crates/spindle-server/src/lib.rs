@@ -654,6 +654,19 @@ fn presence_for(config: &Config, store: &Arc<FjallStore>) -> Arc<presence::Prese
 /// never across a request in flight, so a cancellation mid-send finds
 /// nothing to drop either. `delivery_loops.rs` pins both -- the router
 /// dropped while every loop is idle, and while each is mid-request.
+/// The delayed-event fire loop, on its own spawn: it needs the server
+/// name as well as the stores, to judge a sender's standing when an
+/// event comes due.
+fn spawn_delayed_loop(state: &AppState) {
+    tokio::spawn(delayed::fire_loop(
+        Arc::downgrade(&state.delayed),
+        Arc::downgrade(&state.rooms),
+        Arc::downgrade(&state.key),
+        state.config.server.name.clone(),
+        std::time::Duration::from_millis(100),
+    ));
+}
+
 fn spawn_delivery_loops(state: &AppState) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
@@ -682,12 +695,7 @@ fn spawn_delivery_loops(state: &AppState) {
     // half a second late at the median, where Synapse's timer landed it in
     // sixty milliseconds. The idle tick reads one row (#350), so ten of
     // them a second cost microseconds.
-    tokio::spawn(delayed::fire_loop(
-        Arc::downgrade(&state.delayed),
-        Arc::downgrade(&state.rooms),
-        Arc::downgrade(&state.key),
-        std::time::Duration::from_millis(100),
-    ));
+    spawn_delayed_loop(state);
     // Forks no event merges are merged with dummy events, and the census
     // behind `spindle_rooms_by_forward_extremities` is taken, once a minute
     // -- Synapse's cadence for the same job (#626).
