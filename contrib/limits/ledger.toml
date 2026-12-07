@@ -679,7 +679,6 @@ text = "A request with no account adds to it."
 "inbound/recovery.rs RecoveryGate.failed" = { caps = ["MAX_FAILED_DEPENDENCIES"], test = "the_cache_is_bounded_and_drops_the_oldest_entry" }
 "inbound/recovery.rs RecoveryGate.gap_admissions" = { caps = ["[federation] gap_acceptances_per_room"], test = "gap_acceptances_are_capped_per_room_and_per_origin" }
 "inbound/recovery.rs RecoveryGate.inflight" = { caps = ["MAX_ROOM_RECOVERIES"], test = "a_room_holds_two_recoveries_and_a_retry_joins_its_own" }
-"inbound/recovery.rs RecoveryGate.origin_turns" = { caps = ["ORIGIN_TXN_PERMITS"], test = "an_origin_holds_at_most_its_share_of_turns" }
 "inbound/recovery.rs RecoveryGate.rooms" = { sweep = "enter", untested = true }
 "livekit.rs Minter.unreachable" = { caps = ["MAX_UNREACHABLE"], untested = true }
 "media.rs Media.decode_failures" = { caps = ["DECODE_FAILURE_CAP"], untested = true }

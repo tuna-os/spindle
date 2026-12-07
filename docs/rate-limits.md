@@ -141,7 +141,6 @@ account can make the server *hold*.
 | Rate-limit counter keys | 65,536 windows and 65,536 write buckets; identifiers at most 512 bytes | `ratelimit::MAX_TRACKED_KEYS`, `MAX_KEY_BYTES` | new identifiers refused at saturation; expired windows and refilled buckets reclaimed without resetting live budgets |
 | Peer-key fetches | 32 concurrent direct fetches; 8,192 entries in each direct-fetch cache | `federation::MAX_CONCURRENT_KEY_FETCHES`, `MAX_KEY_FETCH_ORIGINS` | excess direct fetches refused; failures retained for 60 s and successful refetches throttled for 10 s |
 | Incoming EDUs processed per transaction | 100 | `inbound::send` | additional EDUs ignored; entire transaction body limited to 1 MiB |
-| Federation transactions in flight per origin | 4 of the 16 shared slots | `inbound::ORIGIN_TXN_PERMITS` | past its share the origin's next transaction waits as a task, outside the shared slots, so one peer's backlog cannot hold them all; four, not one, because a peer's transactions for different rooms are independent and a hung recovery in one must not hold back the rest |
 | Device-list refetches per remote user | coalesced: one fetch per position change, run in the background off the transaction | `e2ee_federation::spawn_device_list_resync` | a burst of gapped updates for one user costs one fetch of their list, however many updates wait on it |
 | Pending delayed events per sender across rooms | 1,000 | `[delayed_events] max_per_user` | 400 `M_LIMIT_EXCEEDED` |
 | PDUs per federation transaction | 50 | fixed (the spec's own number) | 400 `M_BAD_JSON` |

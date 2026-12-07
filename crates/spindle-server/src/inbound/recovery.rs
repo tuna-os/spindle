@@ -192,11 +192,6 @@ pub struct RecoveryGate {
     failure_ttl: Duration,
     /// [`super::INGEST_SLOTS`] turns at room work (`blocking` says why).
     ingest: tokio::sync::Semaphore,
-    /// Turns per origin at room work: `origin` -> its semaphore, with
-    /// [`super::ORIGIN_TXN_PERMITS`] permits. Weak, so an origin nobody
-    /// is hearing from holds nothing; dead entries are swept on entry,
-    /// as the room locks above.
-    origin_turns: Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>,
 }
 
 impl RecoveryGate {
@@ -212,7 +207,6 @@ impl RecoveryGate {
             failed: Mutex::default(),
             failure_ttl: failure_ttl.min(MAX_FAILURE_TTL),
             ingest: tokio::sync::Semaphore::new(super::INGEST_SLOTS),
-            origin_turns: Mutex::default(),
         }
     }
 
@@ -223,35 +217,6 @@ impl RecoveryGate {
         &self,
     ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
         self.ingest.acquire().await
-    }
-
-    /// Wait for one of this origin's own turns at inbound room work.
-    /// Taken before the shared [`super::INGEST_SLOTS`] turns, so a peer
-    /// with a deep backlog — or one deliberately sending transactions
-    /// that are slow to serve — waits on its own semaphore and not in
-    /// shared slots the other origins are queuing for: one origin holds
-    /// at most [`super::ORIGIN_TXN_PERMITS`] of the sixteen, never all
-    /// of them. The wait is a task waiting, not a thread, as with the
-    /// shared turns.
-    pub(super) async fn origin_turn(
-        &self,
-        origin: &str,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
-        let semaphore = {
-            let mut turns = self
-                .origin_turns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            turns.retain(|_, turn| turn.strong_count() > 0);
-            if let Some(turn) = turns.get(origin).and_then(Weak::upgrade) {
-                turn
-            } else {
-                let turn = Arc::new(tokio::sync::Semaphore::new(super::ORIGIN_TXN_PERMITS));
-                turns.insert(origin.to_owned(), Arc::downgrade(&turn));
-                turn
-            }
-        };
-        semaphore.acquire_owned().await
     }
 
     /// Wait for this room's turn to recover. The guard is the turn.
@@ -1878,35 +1843,5 @@ mod tests {
         assert!(waiting.has_changed().is_err(), "a lost recovery closes");
         drop(second);
         assert!(gate.inflight.lock().unwrap().is_empty());
-    }
-
-    /// An origin's turns are its own, and there are only so many: past
-    /// the share, another transaction from the same origin waits, a
-    /// different origin does not, and the wait ends when a turn is
-    /// given back.
-    #[tokio::test]
-    async fn an_origin_holds_at_most_its_share_of_turns() {
-        let gate = RecoveryGate::new(Duration::from_secs(60));
-        let mut held = Vec::new();
-        for _ in 0..crate::inbound::ORIGIN_TXN_PERMITS {
-            held.push(gate.origin_turn("a.example").await.unwrap());
-        }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("a.example"),)
-                .await
-                .is_err(),
-            "one origin held more than its share of turns"
-        );
-        let _other =
-            tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("b.example"))
-                .await
-                .expect("another origin is not behind the first")
-                .unwrap();
-        drop(held.pop());
-        let _again =
-            tokio::time::timeout(Duration::from_millis(100), gate.origin_turn("a.example"))
-                .await
-                .expect("a turn is free once given back")
-                .unwrap();
     }
 }
