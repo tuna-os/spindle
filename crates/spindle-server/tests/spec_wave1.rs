@@ -471,9 +471,7 @@ async fn a_suspended_user_cannot_send_a_delayed_event_they_scheduled_before() {
     let (status, body) = server
         .send(
             "POST",
-            &format!(
-                "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}/send"
-            ),
+            &format!("/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}/send"),
             None,
             Some(&json!({})),
         )

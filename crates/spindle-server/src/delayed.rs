@@ -1252,11 +1252,7 @@ pub async fn fire_loop(
 /// The hold that stops `sender` writing, as the `(errcode, message)` pair
 /// a finalised outcome carries — or nothing, when the account is in good
 /// standing (or is not one of this server's accounts at all).
-fn write_hold(
-    store: &FjallStore,
-    server_name: &str,
-    sender: &str,
-) -> Option<(String, String)> {
+fn write_hold(store: &FjallStore, server_name: &str, sender: &str) -> Option<(String, String)> {
     let localpart = sender
         .strip_prefix('@')
         .and_then(|rest| rest.split_once(':'))

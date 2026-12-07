@@ -644,7 +644,8 @@ async fn scheduling_a_delayed_event_spends_the_send_budgets() {
     );
     let alice = harness.register("alice").await;
     let room = harness.create_room(&alice).await;
-    let body = |txn: &str| json!({ "delay_ms": 60_000, "content": { "msgtype": "m.text", "body": txn } });
+    let body =
+        |txn: &str| json!({ "delay_ms": 60_000, "content": { "msgtype": "m.text", "body": txn } });
 
     let (status, first) = harness.schedule("", &room, &alice, "t1", body("t1")).await;
     assert_eq!(status, StatusCode::OK, "{first}");
