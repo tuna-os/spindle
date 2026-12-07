@@ -121,6 +121,7 @@ pub fn build(
     let state = AppState {
         engine: Arc::clone(&engine),
         auth,
+        credentials: config.credentials.clone(),
     };
     let router = Router::new()
         .merge(auth::routes())

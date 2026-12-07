@@ -26,6 +26,14 @@ pub struct Config {
     pub oidc: OidcConfig,
     #[serde(default)]
     pub drivers: BTreeMap<String, ExecDriverConfig>,
+    /// The credentials a connection may use, by name. A connection
+    /// names one of these and nothing else: it cannot name a reference
+    /// of its own, so the set of secrets the operator will ever present
+    /// to a homeserver is the set written in this file, by whoever is
+    /// trusted to write it — not a set any operator-role session can
+    /// extend by creating a connection.
+    #[serde(default)]
+    pub credentials: BTreeMap<String, SecretRef>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -91,7 +99,7 @@ fn default_roles_claim() -> String {
 /// Plain HTTP is accepted only for loopback, where tests and a local
 /// tunnel live. Anywhere else a session cookie or an authorization code
 /// would cross the network in the clear.
-fn secure_or_loopback(what: &str, url: &str) -> Result<(), String> {
+pub(crate) fn secure_or_loopback(what: &str, url: &str) -> Result<(), String> {
     if url.starts_with("https://") {
         return Ok(());
     }

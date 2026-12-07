@@ -60,8 +60,13 @@ Account locks, device sign-out, room blocks and room deletion remain unavailable
 
 ### People and rooms
 
-To browse a homeserver, give its connection a `credential` reference to an
-admin access token, for example `"credential": "env:SPINDLE_ADMIN_TOKEN"`.
+To browse a homeserver, declare the admin access token in the operator
+configuration under `[credentials]`, for example
+`synapse_admin = "env:SPINDLE_ADMIN_TOKEN"`, and give the connection the
+name: `"credential": "synapse_admin"`. A connection can only name a
+credential declared there, so the set of secrets the operator will present
+is fixed by its configuration file. With a credential attached, the
+connection's `base_url` must be https (plain http only on loopback).
 The operator calls the homeserver's Synapse admin API
 (`/_synapse/admin`) with that token. Spindle and Synapse both serve this API.
 The token goes only to the homeserver.

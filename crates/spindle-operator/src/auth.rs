@@ -51,6 +51,12 @@ pub const CSRF_HEADER: &str = "x-csrf-token";
 const LOGIN_WINDOW: Duration = Duration::from_secs(600);
 /// Logins started and not yet finished, at most.
 const MAX_PENDING_LOGINS: usize = 1024;
+/// Logins in flight from one source address, at most. The global cap
+/// alone lets one address fill the table and drop everyone else's
+/// half-finished logins; a person signs in from one address at a time,
+/// and a browser that needs more than this many tries inside the
+/// window is not a person signing in.
+const MAX_PENDING_LOGINS_PER_SOURCE: usize = 16;
 const PREFIX: &str = "/_spindle/operator/v1";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -66,6 +72,8 @@ struct Pending {
     verifier: String,
     return_to: String,
     created: Instant,
+    /// The address that started the login, for the per-source cap.
+    source: String,
 }
 
 pub struct Auth {
@@ -81,6 +89,9 @@ pub struct Auth {
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub auth: Arc<Auth>,
+    /// The credentials a connection may name, from the operator
+    /// configuration. Fixed at startup; no API call extends it.
+    pub credentials: std::collections::BTreeMap<String, crate::secret::SecretRef>,
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -321,12 +332,17 @@ struct LoginQuery {
     return_to: Option<String>,
 }
 
-async fn login(State(app): State<AppState>, Query(query): Query<LoginQuery>) -> Response {
+async fn login(
+    State(app): State<AppState>,
+    source: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Query(query): Query<LoginQuery>,
+) -> Response {
     let auth = &app.auth;
     let discovery = match auth.discovery().await {
         Ok(found) => found,
         Err(error) => return error.into_response(),
     };
+    let source = source.map_or_else(|| "unknown".to_owned(), |info| info.0.to_string());
     let state = random_token();
     let binding = random_token();
     let nonce = random_token();
@@ -335,6 +351,22 @@ async fn login(State(app): State<AppState>, Query(query): Query<LoginQuery>) -> 
         URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
     if let Ok(mut pending) = auth.pending.lock() {
         pending.retain(|_, login| login.created.elapsed() < LOGIN_WINDOW);
+        // One address may hold only so many of the table: past its cap
+        // the start is refused, so a flood from one place cannot drop
+        // the half-finished logins of everyone else.
+        if pending
+            .values()
+            .filter(|login| login.source == source)
+            .count()
+            >= MAX_PENDING_LOGINS_PER_SOURCE
+        {
+            return ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_logins",
+                "too many logins are in flight from this address; finish one or wait for it to lapse",
+            )
+            .into_response();
+        }
         // Anyone can start a login, so the number in flight is capped: past
         // the cap the oldest is dropped (its browser just starts again)
         // rather than letting unauthenticated requests grow memory.
@@ -356,6 +388,7 @@ async fn login(State(app): State<AppState>, Query(query): Query<LoginQuery>) -> 
                 verifier,
                 return_to: safe_return_to(query.return_to.as_deref()),
                 created: Instant::now(),
+                source,
             },
         );
     }

@@ -290,6 +290,8 @@ struct Operator {
 fn config_for(dir: &TempDir, issuer: &str, public_url: &str) -> Config {
     let secret = dir.path().join("oidc-secret");
     std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).unwrap();
+    let admin = dir.path().join("admin-token");
+    std::fs::write(&admin, "syt_admin\n").unwrap();
     Config::parse(&format!(
         r#"
 [operator]
@@ -306,9 +308,13 @@ client_secret_ref = "file:{secret}"
 viewer = ["group:viewers"]
 operator = ["group:ops"]
 approver = ["group:approvers"]
+
+[credentials]
+main_admin = "file:{admin}"
 "#,
         data = dir.path().join("data").display(),
         secret = secret.display(),
+        admin = admin.display(),
     ))
     .unwrap()
 }
@@ -1705,4 +1711,111 @@ async fn refusals_are_not_stored_under_their_key() {
         assert!(response.headers().get("idempotent-replayed").is_none());
     }
     assert_eq!(operator.journal().lines().count(), before);
+}
+
+/// A policy change that removes a protection takes two approvers: the
+/// first records the proposal and the policy is unchanged, the same
+/// approver again changes nothing, and a different approver repeating
+/// the change applies it.
+#[tokio::test]
+async fn a_loosening_policy_change_takes_two_approvers() {
+    let operator = Operator::start().await;
+    let bob = operator.login("bob").await.unwrap();
+    let carol = operator.login("carol").await.unwrap();
+    let (_, policy) = operator.get(&bob, "/policies/default").await;
+    assert_eq!(policy["approval_risks"], json!(["high"]));
+    let version = policy["version"].as_u64().unwrap();
+    let loosen = json!({"approval_risks": [], "typed_confirmation": true});
+    let put = |session: &Session| {
+        operator
+            .call(reqwest::Method::PUT, "/policies/default", Some(session))
+            .header("if-match", format!("\"{version}\""))
+            .json(&loosen)
+    };
+    let (status, _) = reply(put(&bob)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, policy) = operator.get(&bob, "/policies/default").await;
+    assert_eq!(
+        policy["approval_risks"],
+        json!(["high"]),
+        "one approver proposed; nothing was lowered"
+    );
+    // The same approver again is not a second.
+    let (status, _) = reply(put(&bob)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, policy) = operator.get(&bob, "/policies/default").await;
+    assert_eq!(policy["approval_risks"], json!(["high"]));
+    // A different approver repeating the identical change applies it.
+    let (status, _) = reply(put(&carol)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, policy) = operator.get(&bob, "/policies/default").await;
+    assert_eq!(policy["approval_risks"], json!([]));
+}
+
+/// A connection names a credential declared in the operator
+/// configuration, and only that: an undeclared name and a raw reference
+/// are both refused, and a declared credential will not be sent to a
+/// plain-http address off loopback.
+#[tokio::test]
+async fn a_connection_can_only_name_a_declared_credential() {
+    let operator = Operator::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    for (key, body) in [
+        (
+            "undeclared",
+            json!({"name": "x", "base_url": "https://hs.example", "credential": "nope"}),
+        ),
+        (
+            "raw-reference",
+            json!({"name": "x", "base_url": "https://hs.example", "credential": "env:SPINDLE_ADMIN_TOKEN"}),
+        ),
+        (
+            "in-the-clear",
+            json!({"name": "x", "base_url": "http://hs.example", "credential": "main_admin"}),
+        ),
+    ] {
+        let (status, error) = operator.post(&alice, "/connections", key, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {error}");
+    }
+    let (status, connection) = operator
+        .post(
+            &alice,
+            "/connections",
+            "declared",
+            &json!({"name": "x", "base_url": "https://hs.example", "credential": "main_admin"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{connection}");
+    let stored = connection["credential"].as_str().unwrap();
+    assert!(
+        stored.starts_with("file:") && stored.ends_with("admin-token"),
+        "the declared reference is what the connection holds: {stored}"
+    );
+}
+
+/// Logins in flight from one address are capped, so one address cannot
+/// fill the pending table and drop everyone else's sign-ins.
+#[tokio::test]
+async fn logins_in_flight_from_one_address_are_capped() {
+    let operator = Operator::start().await;
+    for _ in 0..16 {
+        let start = operator
+            .http
+            .get(format!("{}{PREFIX}/session/login", operator.base))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            start.status().is_redirection(),
+            "a login start redirects to the provider: {}",
+            start.status()
+        );
+    }
+    let start = operator
+        .http
+        .get(format!("{}{PREFIX}/session/login", operator.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::TOO_MANY_REQUESTS);
 }
