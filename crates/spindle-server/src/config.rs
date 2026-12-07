@@ -1942,6 +1942,23 @@ pub struct StorageConfig {
     /// back; this lets the supervisor do it. `0` never exits.
     #[serde(default = "default_exit_on_write_refused_secs")]
     pub exit_on_write_refused_secs: u64,
+    /// Free bytes on the disk holding `[storage] path` below which the
+    /// store's disk-pressure guard warns (#891). The server logs the
+    /// pressure as it changes; writes continue. `0` turns the warning
+    /// off. The guard is the early line in front of the full disk of
+    /// #21's drill: it acts while there is still room to act in.
+    #[serde(default = "default_disk_warn_free_bytes")]
+    pub disk_warn_free_bytes: u64,
+    /// Free bytes on the disk holding `[storage] path` below which the
+    /// store refuses a write before it reaches the journal (#891), with
+    /// an error that names the space it found. Reads are never refused,
+    /// and writes resume on their own once space is freed: unlike the
+    /// engine's refusal after a failed write, nothing here latches, so
+    /// no restart is owed. `0` turns the refusal off. Must not exceed
+    /// `disk_warn_free_bytes` unless that is `0`: a floor above the
+    /// warning would refuse writes the operator was never warned about.
+    #[serde(default = "default_disk_refuse_free_bytes")]
+    pub disk_refuse_free_bytes: u64,
     /// Where `POST /_spindle/admin/v1/backup` writes backups (#813). Unset
     /// turns the endpoint off: it answers with an error and writes nothing.
     /// The endpoint takes no path from the request, so an admin token cannot
@@ -1983,6 +2000,14 @@ fn default_relaxed_sync_interval_ms() -> u64 {
 
 fn default_exit_on_write_refused_secs() -> u64 {
     60
+}
+
+fn default_disk_warn_free_bytes() -> u64 {
+    5 * 1024 * 1024 * 1024
+}
+
+fn default_disk_refuse_free_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 
 fn default_max_resident_rooms() -> usize {
@@ -2082,6 +2107,8 @@ impl Default for StorageConfig {
             durability: DurabilityMode::default(),
             relaxed_sync_interval_ms: default_relaxed_sync_interval_ms(),
             exit_on_write_refused_secs: default_exit_on_write_refused_secs(),
+            disk_warn_free_bytes: default_disk_warn_free_bytes(),
+            disk_refuse_free_bytes: default_disk_refuse_free_bytes(),
             backup_dir: None,
         }
     }
@@ -2331,6 +2358,16 @@ impl Config {
             return Err(ConfigError::Invalid {
                 field: "storage.relaxed_sync_interval_ms",
                 message: "must be greater than zero; a zero interval would never wait".to_owned(),
+            });
+        }
+        if self.storage.disk_warn_free_bytes != 0
+            && self.storage.disk_refuse_free_bytes > self.storage.disk_warn_free_bytes
+        {
+            return Err(ConfigError::Invalid {
+                field: "storage.disk_refuse_free_bytes",
+                message: "must not exceed storage.disk_warn_free_bytes; a refusal floor above \
+                          the warning level refuses writes the operator was never warned about"
+                    .to_owned(),
             });
         }
         Ok(())

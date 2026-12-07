@@ -1259,6 +1259,40 @@ async fn serve() -> ExitCode {
     };
     let periodic_sync = apply_durability(&store, &config.storage);
 
+    // The disk-pressure guard (#891) takes its levels from the same
+    // [storage] section, and its watcher logs each change of level.
+    // The guard itself measures on every write, so a fast fill is
+    // refused in real time; the thirty-second poll is only how late
+    // the operator's notice of a slow one can be.
+    store.set_disk_guard(
+        config.storage.disk_warn_free_bytes,
+        config.storage.disk_refuse_free_bytes,
+    );
+    let disk_warn_free_bytes = config.storage.disk_warn_free_bytes;
+    let disk_refuse_free_bytes = config.storage.disk_refuse_free_bytes;
+    tokio::spawn(spindle_server::disk_watchdog::watch_disk_pressure(
+        Arc::downgrade(&store),
+        Duration::from_secs(30),
+        move |pressure| match pressure {
+            spindle_store::DiskPressure::Ok => {
+                tracing::info!("disk pressure cleared: the disk holding the store has room again");
+            }
+            spindle_store::DiskPressure::Low { free_bytes } => {
+                tracing::warn!(
+                    "disk space low: {free_bytes} bytes free on the disk holding the store, \
+                     under the warning level of {disk_warn_free_bytes}; writes continue, and \
+                     are refused under {disk_refuse_free_bytes}"
+                );
+            }
+            spindle_store::DiskPressure::Refusing { free_bytes } => {
+                tracing::error!(
+                    "disk space critical: {free_bytes} bytes free on the disk holding the \
+                     store; writes are refused until space is freed, and reads continue"
+                );
+            }
+        },
+    ));
+
     let exit_on_write_refused_secs = config.storage.exit_on_write_refused_secs;
     let bind = config.server.bind.clone();
     let name = config.server.name.clone();

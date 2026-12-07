@@ -24,6 +24,7 @@
 
 pub mod backup;
 pub mod codec;
+pub mod disk_guard;
 pub mod gc;
 pub mod maintain;
 pub mod migrate;
@@ -31,7 +32,7 @@ pub mod snapshots;
 pub mod stats;
 pub mod verify;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -58,6 +59,9 @@ use crate::codec::{
     ChainCheckpointRecord, CodecError, CurrentStateRecord, EntryRecord, RECORD_VERSION, RoomRecord,
     SidelinedRecord, decode_intern_pair, encode_intern_pair,
 };
+use crate::disk_guard::DiskGuard;
+
+pub use crate::disk_guard::DiskPressure;
 
 /// How hard a commit tries to be on disk before it is acknowledged.
 ///
@@ -748,6 +752,14 @@ pub struct FjallStore {
     /// Holds a drain through journal insertion so another room cannot
     /// persist nodes before the batch carrying their intern rows.
     intern_drain: Mutex<()>,
+    /// The directory the store was opened at.
+    ///
+    /// Kept because the disk-pressure guard measures the filesystem
+    /// that holds the store, and the engine does not hand its path back.
+    path: PathBuf,
+    /// The disk-pressure guard (#891): the free-space levels the server
+    /// set after open, and the last reading taken against them.
+    disk_guard: DiskGuard,
 }
 
 /// Guard for the thread [`FjallStore::spawn_periodic_sync`] starts.
@@ -900,6 +912,46 @@ impl FjallStore {
     /// Returns a backend error if the engine cannot total its files.
     pub fn disk_space(&self) -> Result<u64, StoreError> {
         self.db.disk_space().map_err(StoreError::from)
+    }
+
+    /// Set the disk-pressure guard's levels (#891): the free bytes on
+    /// the disk holding the store below which the guard warns, and
+    /// below which it refuses a write before the write reaches the
+    /// journal. Zero turns a level off.
+    ///
+    /// Call once after open, before serving, like
+    /// [`Self::set_durability`]. A store nobody calls this on is
+    /// unguarded, which is what the offline commands want: `spindle
+    /// maintain` runs against a disk that may already be under the
+    /// floor, and the space its run returns is the way back over it.
+    pub fn set_disk_guard(&self, warn_below_free: u64, refuse_below_free: u64) {
+        self.disk_guard
+            .set_levels(warn_below_free, refuse_below_free);
+    }
+
+    /// The disk pressure of the last measurement the guard took: on a
+    /// write, or from [`Self::measure_disk_pressure`].
+    #[must_use]
+    pub fn disk_pressure(&self) -> DiskPressure {
+        self.disk_guard.pressure()
+    }
+
+    /// Measure the store's disk now, record the reading, and return
+    /// the pressure it puts the store under.
+    ///
+    /// For a watcher that reports pressure while the server is quiet:
+    /// a reading taken only on writes says nothing about a disk that
+    /// filled while nothing was writing, which is when the operator
+    /// most needs to hear it.
+    #[must_use]
+    pub fn measure_disk_pressure(&self) -> DiskPressure {
+        self.disk_guard.measure(&self.path)
+    }
+
+    /// Refuse the write that is about to journal when the guard's
+    /// reading is under its floor. See [`crate::disk_guard`].
+    fn check_disk_guard(&self) -> Result<(), StoreError> {
+        self.disk_guard.check(&self.path)
     }
 
     /// Merge every segment into as few as the engine makes them,
@@ -1149,6 +1201,8 @@ impl FjallStore {
             partition,
             state_table,
             intern_drain: Mutex::new(()),
+            path: path.as_ref().to_path_buf(),
+            disk_guard: DiskGuard::default(),
         })
     }
 
@@ -1560,6 +1614,7 @@ impl Store for FjallStore {
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         self.injected(false)?;
+        self.check_disk_guard()?;
         self.latch(self.partition.insert(key, value).map_err(StoreError::from))?;
         self.written.fetch_add(1, Ordering::Relaxed);
         self.unbatched.fetch_add(1, Ordering::Relaxed);
@@ -1582,6 +1637,7 @@ impl Store for FjallStore {
 
     fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
         self.injected(false)?;
+        self.check_disk_guard()?;
         self.latch(self.partition.remove(key).map_err(StoreError::from))?;
         self.written.fetch_add(1, Ordering::Relaxed);
         self.unbatched.fetch_add(1, Ordering::Relaxed);
@@ -1590,6 +1646,7 @@ impl Store for FjallStore {
 
     fn delete_batch(&self, keys: &[Vec<u8>]) -> Result<(), StoreError> {
         self.injected(false)?;
+        self.check_disk_guard()?;
         let mut batch = self.db.batch();
         for key in keys {
             batch.remove(&self.partition, key.as_slice());
@@ -1627,6 +1684,7 @@ impl Store for FjallStore {
 
     fn commit_deferred(&self, writes: &[Record]) -> Result<(), StoreError> {
         self.injected(false)?;
+        self.check_disk_guard()?;
         let mut batch = self.db.batch();
         for (key, value) in writes {
             batch.insert(&self.partition, key.as_slice(), value.as_slice());
@@ -1636,6 +1694,7 @@ impl Store for FjallStore {
 
     fn commit_ops_deferred(&self, ops: &[BatchOp]) -> Result<(), StoreError> {
         self.injected(false)?;
+        self.check_disk_guard()?;
         let mut batch = self.db.batch();
         for op in ops {
             match op {
@@ -2791,6 +2850,20 @@ pub enum StoreError {
     /// [`ReadView::key_table`] of the store it will be saved to, or rebase
     /// it with [`StateSnapshot::with_table`] at the handoff.
     ForeignStateTable,
+    /// The disk holding the store is under the free-space floor the
+    /// disk-pressure guard was set with (#891), so the write was
+    /// refused before it reached the journal.
+    ///
+    /// Deliberately not the engine's refusal: nothing failed and
+    /// nothing latched, so this is not the state
+    /// [`Store::accepts_writes`] reports. Freeing space is the whole
+    /// remedy, and the next write after it succeeds in this process.
+    DiskPressure {
+        /// Free bytes the guard's measurement found.
+        free_bytes: u64,
+        /// The floor the measurement was under.
+        floor_bytes: u64,
+    },
 }
 
 impl From<fjall::Error> for StoreError {
@@ -2866,6 +2939,17 @@ impl std::fmt::Display for StoreError {
             Self::ForeignStateTable => write!(
                 formatter,
                 "log was built against another store's intern table; save it to its own store"
+            ),
+            Self::DiskPressure {
+                free_bytes,
+                floor_bytes,
+            } => write!(
+                formatter,
+                "the disk holding the store has {free_bytes} bytes free, under the \
+                 {floor_bytes}-byte floor of the disk-pressure guard: the write was \
+                 refused before it reached the journal; free space on that disk (or \
+                 lower [storage] disk_refuse_free_bytes) and writes resume; reads \
+                 are unaffected"
             ),
         }
     }

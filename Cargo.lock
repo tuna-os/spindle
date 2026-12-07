@@ -3452,6 +3452,7 @@ dependencies = [
  "blake3",
  "fjall",
  "proptest",
+ "rustix",
  "spindle-core",
  "tempfile",
 ]

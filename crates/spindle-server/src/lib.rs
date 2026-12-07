@@ -37,6 +37,7 @@ pub mod devices;
 pub mod directory;
 pub mod directory_routes;
 pub mod discovery_routes;
+pub mod disk_watchdog;
 pub mod e2ee_federation;
 pub mod email;
 pub mod errors;
