@@ -918,17 +918,27 @@ async fn join(
         .unwrap_or(false);
     // Either record counts: the pending index feeds `/sync`, while the
     // room's own member event is what authorization reads, and the two
-    // can disagree mid-flight.
-    let invited = state
+    // can disagree mid-flight. One disagreement is not mid-flight but
+    // standing: a room this server holds, whose own state does not
+    // invite the user, with a record that arrived out of band. There
+    // the record is the inviter's claim against this server's
+    // authoritative state — a user it still shows as banned would be
+    // refused by the local path on the strength of a grant the state
+    // never gave. The resident who sent the invite holds the state
+    // that honors it, so that join goes remote and is judged there.
+    let invited_by_state = state
         .rooms
-        .pending_invite(user_id, room_id)
-        .map(|invite| invite.is_some())
-        .unwrap_or(false)
-        || state
-            .rooms
-            .state_event_full(room_id, "m.room.member", user_id)
-            .map(|event| event["content"]["membership"] == "invite")
-            .unwrap_or(false);
+        .state_event_full(room_id, "m.room.member", user_id)
+        .map(|event| event["content"]["membership"] == "invite")
+        .unwrap_or(false);
+    let held = state.rooms.summary(room_id).is_ok();
+    let invited = invited_by_state
+        || (!held
+            && state
+                .rooms
+                .pending_invite(user_id, room_id)
+                .map(|invite| invite.is_some())
+                .unwrap_or(false));
     let blocked = state
         .rooms
         .room_block(room_id)
