@@ -629,7 +629,10 @@ impl Devices {
             .collect();
         // One slot is needed for the new message; a queue already at the
         // cap gives up its oldest for it.
-        for key in held.iter().take(held.len().saturating_sub(cap.saturating_sub(1))) {
+        for key in held
+            .iter()
+            .take(held.len().saturating_sub(cap.saturating_sub(1)))
+        {
             Store::delete(self.store.as_ref(), key)?;
         }
         self.queue_to_device(user_id, device_id, seq, message)
@@ -827,13 +830,7 @@ mod tests {
                 .unwrap();
         }
         devices
-            .queue_to_device_capped(
-                "@alice:example.org",
-                "LAPTOP",
-                1,
-                &json!({ "seq": 1 }),
-                3,
-            )
+            .queue_to_device_capped("@alice:example.org", "LAPTOP", 1, &json!({ "seq": 1 }), 3)
             .unwrap();
         let kept: Vec<u64> = devices
             .pending_to_device_in(0, u64::MAX)

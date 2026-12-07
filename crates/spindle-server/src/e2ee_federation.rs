@@ -354,7 +354,9 @@ fn deliver_to_device(state: &AppState, origin: &str, content: &Value) {
     if delivered && let Some(key) = replay {
         let received_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
         let _ = spindle_store::Store::put(
             state.store.as_ref(),
             &key,
