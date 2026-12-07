@@ -15,6 +15,22 @@ use crate::errors::MatrixError;
 use crate::routes::{internal, localpart_of, may_read_room};
 use crate::{AppState, accounts::Accounts};
 
+/// The longest reason a report carries. A reason is a sentence or two
+/// for an operator; anything longer is data looking for a store, and
+/// the report row is not one.
+const MAX_REASON_BYTES: usize = 2000;
+
+/// Spend the reporter's report budget and bound the reason, before any
+/// of the three report routes files anything.
+fn limit_report(state: &AppState, reporter: &str, reason: Option<&str>) -> Result<(), MatrixError> {
+    if reason.is_some_and(|reason| reason.len() > MAX_REASON_BYTES) {
+        return Err(MatrixError::bad_json(format!(
+            "reason must be at most {MAX_REASON_BYTES} bytes"
+        )));
+    }
+    crate::ratelimit::limit_write(state, crate::ratelimit::Budget::Report, reporter)
+}
+
 /// `POST /_matrix/client/v3/rooms/{room_id}/report`
 ///
 /// A user tells the server's operators that a room is a problem.
@@ -31,6 +47,7 @@ async fn report_room(
     // gate here. What is checked is that the room exists at all: a
     // member already knows that, and a stranger learns nothing more from
     // the 404 than they would from a join attempt.
+    limit_report(&state, &identity.user_id, request.reason.as_deref())?;
     if may_read_room(&state, &identity.user_id, &room_id).is_err() {
         // A stranger: still allowed to report, but only a room that exists.
         if state.rooms.summary(&room_id).is_err() {
@@ -50,12 +67,14 @@ async fn report_room(
         request.reason.as_deref(),
         None,
     )?;
+    // The audit row names the report; the reason lives on the report
+    // itself, so it is kept once, not twice.
     crate::admin::audit(
         &state,
         &identity.user_id,
         "report",
         &room_id,
-        &json!({ "room_id": room_id, "reason": request.reason, "report_id": report_id }),
+        &json!({ "room_id": room_id, "report_id": report_id }),
     )?;
     Ok(Json(json!({})))
 }
@@ -84,6 +103,7 @@ async fn report_user(
             "no such user here",
         ));
     }
+    limit_report(&state, &identity.user_id, request.reason.as_deref())?;
     let report_id = crate::admin::file_report(
         &state,
         &identity.user_id,
@@ -98,7 +118,7 @@ async fn report_user(
         &identity.user_id,
         "report",
         &user_id,
-        &json!({ "user_id": user_id, "reason": request.reason, "report_id": report_id }),
+        &json!({ "user_id": user_id, "report_id": report_id }),
     )?;
     Ok(Json(json!({})))
 }
@@ -132,6 +152,7 @@ async fn report_event(
             "score must be between -100 and 0, not {score}"
         )));
     }
+    limit_report(&state, &identity.user_id, request.reason.as_deref())?;
     let not_found = || MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", "no such event");
     if may_read_room(&state, &identity.user_id, &room_id).is_err() {
         return Err(not_found());
@@ -157,7 +178,6 @@ async fn report_event(
         &event_id,
         &json!({
             "room_id": room_id,
-            "reason": request.reason,
             "score": request.score,
             "report_id": report_id,
         }),

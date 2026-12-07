@@ -521,13 +521,10 @@ async fn query_existence(
     kind: &str,
     id: &str,
 ) -> bool {
-    let encoded = id
-        .replace('%', "%25")
-        .replace('#', "%23")
-        .replace('?', "%3F");
     let target = format!(
-        "{}/_matrix/app/v1/{kind}/{encoded}",
-        url.trim_end_matches('/')
+        "{}/_matrix/app/v1/{kind}/{}",
+        url.trim_end_matches('/'),
+        crate::federation::path_segment(id)
     );
     client
         .get(target)
