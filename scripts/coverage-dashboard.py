@@ -224,6 +224,100 @@ AREA_RULES = [
 ]
 
 
+# Paths the router registers but a server on the minimal configuration
+# does not answer. Each sits behind a config switch: its GET handler
+# answers 404 M_UNRECOGNIZED until the switch is on, so
+# `routes::MOUNTED` cannot claim them — `tests/surface.rs` holds every
+# entry in that table to a bare GET on a minimal-config server. (A
+# POST-only path behind the same switch is in the table, not here: a
+# bare GET gets a 405 from the router, which is an answer. The LiveKit
+# minter paths in the table are the standing example.) This is the one
+# part of the served surface that lives outside the table, and
+# `check_mounted` holds it to the router as strictly as PLANNED above —
+# a served path on neither list fails the gate, and so does an entry
+# here that the router stops serving.
+MOUNTED_EXCLUSIONS = {
+    # The built-in OIDC provider's own surface: its discovery document,
+    # the authorize page and the account pages a browser is sent to. Off
+    # unless `[auth] builtin_oidc = true`.
+    "/.well-known/openid-configuration": "[auth] builtin_oidc",
+    "/account": "[auth] builtin_oidc",
+    "/account/": "[auth] builtin_oidc",
+    "/account/login": "[auth] builtin_oidc",
+    "/account/recover": "[auth] builtin_oidc",
+    "/oauth2/authorize": "[auth] builtin_oidc",
+    # The provider's mail flows: they need `[email]` on top of the
+    # provider itself.
+    "/account/3pid/validate": "[email]",
+    "/account/emails/verify": "[email]",
+    "/account/password/forgot": "[email]",
+    "/account/password/reset": "[email]",
+    # MSC2965 auth metadata: served when the provider is built in or when
+    # `[auth.delegated]` names one; with neither there is no metadata to
+    # publish.
+    "/_matrix/client/v1/auth_metadata": "[auth] builtin_oidc or [auth.delegated]",
+    "/_matrix/client/unstable/org.matrix.msc2965/auth_metadata":
+        "[auth] builtin_oidc or [auth.delegated]",
+    # Sign-in through an upstream provider: nothing answers until
+    # `[[auth.upstream_oidc]]` configures one.
+    "/_matrix/client/v3/login/sso/redirect": "[[auth.upstream_oidc]]",
+    "/_matrix/client/v3/login/sso/redirect/{idp_id}": "[[auth.upstream_oidc]]",
+    "/upstream/authorize/{id}": "[[auth.upstream_oidc]]",
+    "/upstream/callback/{id}": "[[auth.upstream_oidc]]",
+}
+
+
+def mounted_paths() -> list[str]:
+    """The paths `routes::MOUNTED` names, read out of `routes.rs`.
+
+    The table is a string literal in the file the router is built in, so
+    reading it back is a parse, not a second copy of the list.
+    """
+    source = ROUTES.read_text()
+    block = source.split("pub const MOUNTED", 1)[1].split("];", 1)[0]
+    return re.findall(r'"([^"]+)"', block)
+
+
+def check_mounted() -> None:
+    """Fail if the router serves a path `routes::MOUNTED` does not name.
+
+    `tests/surface.rs` holds the other direction at runtime — every path
+    in the table must answer on a minimal-config server — but a test
+    cannot check this direction: the table is all it can see. So the
+    missing half lives here, beside the parser that already reads the
+    router for the dashboard. Until it did, the table named 62 of the
+    paths the router serves and the checks that trust it covered only
+    those (#930).
+    """
+    served = {path for path, _ in parse_routes()}
+    mounted = set(mounted_paths())
+    excluded = set(MOUNTED_EXCLUSIONS)
+    both = sorted(mounted & excluded)
+    if both:
+        raise SystemExit(
+            "coverage-dashboard: these paths are in both routes::MOUNTED "
+            "and MOUNTED_EXCLUSIONS; a path belongs on exactly one list:\n"
+            + "\n".join(f"  {path}" for path in both)
+        )
+    stale = sorted(excluded - served)
+    if stale:
+        raise SystemExit(
+            "coverage-dashboard: MOUNTED_EXCLUSIONS names paths the router "
+            "does not serve; remove them:\n"
+            + "\n".join(f"  {path}" for path in stale)
+        )
+    missing = sorted(served - mounted - excluded)
+    if missing:
+        raise SystemExit(
+            "coverage-dashboard: the router serves paths that "
+            "routes::MOUNTED does not name. Add each to MOUNTED in "
+            "crates/spindle-server/src/routes.rs, or — only if a config "
+            "switch gates it — to MOUNTED_EXCLUSIONS in this script, with "
+            "the switch as its reason:\n"
+            + "\n".join(f"  {path}" for path in missing)
+        )
+
+
 def route_sources() -> list[pathlib.Path]:
     """Every file that contributes routes to the merged router.
 
@@ -257,7 +351,20 @@ def route_sources() -> list[pathlib.Path]:
             continue
         module = match.group(1)
         path = ROUTES.parent / f"{module}.rs"
-        if path.exists() and path not in files:
+        if not path.exists():
+            # A module can be a directory with a `mod.rs` instead of a
+            # sibling file — `hub/` is the one today. The fallback matters
+            # even though hub's merge is feature-gated and skipped above:
+            # if that gate ever comes off, this parser is what makes the
+            # checks see hub's routes and demand they be accounted for,
+            # rather than skipping the module in silence (#930).
+            path = ROUTES.parent / module / "mod.rs"
+        if not path.exists():
+            raise SystemExit(
+                f"coverage-dashboard: routes.rs merges crate::{module}::routes() "
+                f"but neither {module}.rs nor {module}/mod.rs exists"
+            )
+        if path not in files:
             files.append(path)
     return files
 
@@ -697,6 +804,7 @@ def main() -> int:
                         help="also write the HTML page form here")
     arguments = parser.parse_args()
 
+    check_mounted()
     markdown = build_markdown() + "\n"
     if arguments.check:
         current = DASHBOARD.read_text() if DASHBOARD.exists() else ""

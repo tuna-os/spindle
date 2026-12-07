@@ -950,7 +950,13 @@ async fn send_to_device(
                 });
                 state
                     .devices
-                    .queue_to_device(target_user, &device_id, seq, &message)
+                    .queue_to_device_capped(
+                        target_user,
+                        &device_id,
+                        seq,
+                        &message,
+                        state.config.limits.to_device_per_device,
+                    )
                     .map_err(|error| MatrixError::internal(&error.to_string()))?;
             }
         }
