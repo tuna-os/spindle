@@ -128,6 +128,20 @@ const TABLE: &[Route] = &[
         path: "/_matrix/client/v1/rooms/{room_id}/timestamp_to_event",
         reach: Reach::Refused,
     },
+    // MSC4502's membership look-up answers for any room the server
+    // knows, which is exactly why it is gated: a caller without the
+    // is_joined scope who is not a server admin gets a 403, and a
+    // stranger is neither.
+    Route {
+        method: "GET",
+        path: "/_matrix/client/v3/rooms/{room_id}/is_joined",
+        reach: Reach::Refused,
+    },
+    Route {
+        method: "GET",
+        path: "/_matrix/client/unstable/io.element.msc4502/rooms/{room_id}/is_joined",
+        reach: Reach::Refused,
+    },
     // -- writes --
     Route {
         method: "PUT",

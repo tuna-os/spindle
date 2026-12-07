@@ -265,6 +265,20 @@ pub struct Policy {
     pub typed_confirmation: bool,
 }
 
+/// A policy change that removes a protection — a risk dropped from
+/// `approval_risks`, or typed confirmation turned off — recorded by one
+/// approver and waiting for a different approver to repeat it before it
+/// takes effect. One person, however trusted, does not lower the
+/// guardrails alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPolicy {
+    pub approval_risks: BTreeSet<Risk>,
+    pub typed_confirmation: bool,
+    /// The subject who proposed the change. The second approver must be
+    /// someone else.
+    pub proposed_by: String,
+}
+
 impl Policy {
     #[must_use]
     pub fn default_policy() -> Self {

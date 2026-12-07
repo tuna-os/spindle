@@ -627,6 +627,16 @@ pub struct LimitsConfig {
     /// One-time keys held for one device.
     #[serde(default = "default_one_time_keys_per_device")]
     pub one_time_keys_per_device: usize,
+    /// To-device messages queued for one device. A peer chooses when a
+    /// device syncs, and a device that never syncs never drains its queue,
+    /// so the queue itself is bounded: past the cap the oldest goes.
+    #[serde(default = "default_to_device_per_device")]
+    pub to_device_per_device: usize,
+    /// Devices kept for one remote user, from the list their server
+    /// answers `/user/devices` with. The list is the peer's to write, so
+    /// what this server keeps of it is bounded here.
+    #[serde(default = "default_devices_per_remote_user")]
+    pub devices_per_remote_user: usize,
     #[serde(default = "default_pushers_per_user")]
     pub pushers_per_user: usize,
     /// Argon2 computations (login, registration, password change) the
@@ -647,6 +657,8 @@ impl Default for LimitsConfig {
             filters_per_user: default_filters_per_user(),
             account_data_per_user: default_account_data_per_user(),
             one_time_keys_per_device: default_one_time_keys_per_device(),
+            to_device_per_device: default_to_device_per_device(),
+            devices_per_remote_user: default_devices_per_remote_user(),
             pushers_per_user: default_pushers_per_user(),
             password_hashes_at_once: default_password_hashes_at_once(),
             password_hashes_waiting: default_password_hashes_waiting(),
@@ -671,6 +683,24 @@ const fn default_account_data_per_user() -> usize {
 
 const fn default_one_time_keys_per_device() -> usize {
     DEFAULT_ONE_TIME_KEYS_PER_DEVICE
+}
+
+/// Queued to-device messages held for one device. Session keys arrive in
+/// bursts when a device comes back, and a few hundred is a long absence;
+/// a thousand is past any backlog a syncing device would thank us for.
+pub const DEFAULT_TO_DEVICE_PER_DEVICE: usize = 1_000;
+
+const fn default_to_device_per_device() -> usize {
+    DEFAULT_TO_DEVICE_PER_DEVICE
+}
+
+/// Devices kept for one remote user. A person with a hundred devices is
+/// an outlier; a peer answering with more than a thousand is not listing
+/// a person's devices any more.
+pub const DEFAULT_DEVICES_PER_REMOTE_USER: usize = 1_000;
+
+const fn default_devices_per_remote_user() -> usize {
+    DEFAULT_DEVICES_PER_REMOTE_USER
 }
 
 /// Pushers one account may register. A client registers one per device;

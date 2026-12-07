@@ -35,6 +35,12 @@ struct Node {
 
 impl Node {
     async fn start() -> Node {
+        Self::start_with("").await
+    }
+
+    /// A node whose configuration carries `extra` TOML after the shared
+    /// sections: a `[limits]` table, say, for a cap a test wants small.
+    async fn start_with(extra: &str) -> Node {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let direct = listener.local_addr().unwrap().to_string();
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -44,7 +50,7 @@ impl Node {
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n\
              [federation]\ninsecure_http = true\nallow_internal = [\"127.0.0.0/8\"]\n\
-             retry_base_ms = 50\n",
+             retry_base_ms = 50\n{extra}",
         ))
         .unwrap();
         let (app, state) = spindle_server::app_with_state(
@@ -605,5 +611,32 @@ async fn a_burst_of_fetch_notices_costs_one_refetch_off_the_transaction() {
             .contains_key(&device))
         .await,
         "the fetched list brought the device to this server"
+#[tokio::test]
+async fn a_fetched_device_list_is_kept_to_the_configured_count() {
+    let a = Node::start().await;
+    let b = Node::start_with("[limits]\ndevices_per_remote_user = 2\n").await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    // Three devices with keys on a; b may keep two of them.
+    let mut devices = Vec::new();
+    for _ in 0..3 {
+        devices.push(a.new_device("alice", &alice).await);
+    }
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    // No stream_id: the notice cannot be placed, so b refetches the whole
+    // list — and keeps only the configured count of what a serves.
+    a.send_edus(
+        &b,
+        "notice",
+        vec![json!({
+            "edu_type": "m.device_list_update",
+            "content": { "user_id": alice, "device_id": devices[0] },
+        })],
+    )
+    .await;
+    assert!(
+        eventually(|| b.state.devices.all_device_keys(&alice).unwrap().len() == 2).await,
+        "b keeps two of the three devices a serves: {:?}",
+        b.state.devices.all_device_keys(&alice).unwrap().keys()
     );
 }

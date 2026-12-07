@@ -92,6 +92,15 @@ jobs:
       - name: Check the MSC ledger against /versions, the router and the tests
         run: python3 scripts/msc-ledger.py --check
 
+      # The route-limit ledger says, for each route, which rate limit its
+      # handler spends, or `none` and why. A route that arrives with no row
+      # fails here, and so does a row that names a limit its handler does
+      # not reach (#953). The test holds the check to each of those cases.
+      - name: Check the route-limit ledger against the router and the limiter
+        run: |
+          python3 scripts/limits-ledger.py --check
+          python3 scripts/limits-ledger-test.py
+
       # The weekly upkeep report reads every hand-pinned upstream from the
       # file that uses it; a renamed variable would drop one silently.
       - name: Check every upstream pin can still be read
