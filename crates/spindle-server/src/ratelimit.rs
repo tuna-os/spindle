@@ -523,6 +523,20 @@ pub const EMAIL_PER_USER: Limit = Limit::new(5, Duration::from_secs(60 * 60));
 /// registers once per install, so twenty an hour covers a shared address.
 pub const OIDC_REGISTER_PER_SOURCE: Limit = Limit::new(20, Duration::from_secs(60 * 60));
 
+/// Device authorization requests per source address (MSC4341). The
+/// endpoint takes no credential and each call holds a pending grant in
+/// memory until it lapses, so the budget is what keeps one caller from
+/// filling that table; a person signs a device in once, not thirty
+/// times a minute.
+pub const DEVICE_CODE_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60));
+
+/// Failed user-code lookups at the device verification page, per
+/// account and per source address (MSC4341). A user code is short
+/// enough to type, so guessing is the attack the page has to price:
+/// thirty misses a minute against a space of 31^8 codes that each live
+/// ten minutes buys an attacker nothing.
+pub const DEVICE_CODE_VERIFY_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60));
+
 /// Forgot-password requests per source address (#608).
 pub const RESET_REQUEST_PER_SOURCE: Limit = Limit::new(5, Duration::from_secs(15 * 60));
 

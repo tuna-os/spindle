@@ -230,6 +230,10 @@ fn pkce(verifier: &str) -> String {
     out
 }
 
+/// The device grant's name at the token endpoint (RFC 8628, MSC4341).
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+const DEVICE_SCOPE: &str = "urn:matrix:client:api:* urn:matrix:client:device:DEVCODE01";
+
 const REDIRECT: &str = "https://element.example/callback";
 const STABLE_SCOPE: &str = "urn:matrix:client:api:* urn:matrix:client:device:TESTDEV01";
 const LEGACY_SCOPE: &str = "urn:matrix:org.matrix.msc2967.client:api:* \
@@ -256,6 +260,7 @@ async fn assert_discovery_is_valid(server: &Instance) {
         "token_endpoint",
         "revocation_endpoint",
         "registration_endpoint",
+        "device_authorization_endpoint",
     ] {
         assert!(metadata[field].is_string(), "{field}: {metadata}");
     }
@@ -265,6 +270,7 @@ async fn assert_discovery_is_valid(server: &Instance) {
         ("response_types_supported", "code"),
         ("grant_types_supported", "authorization_code"),
         ("grant_types_supported", "refresh_token"),
+        ("grant_types_supported", DEVICE_GRANT),
         ("code_challenge_methods_supported", "S256"),
     ] {
         assert!(
@@ -652,6 +658,282 @@ async fn a_configured_issuer_moves_every_advertised_url() {
     );
 }
 
+impl Instance {
+    /// Register a client for the device grant alone: no `redirect_uris`
+    /// at all, as MSC4341 and MAS allow — a device with no browser has
+    /// nowhere to be redirected to.
+    async fn register_device_client(&self) -> String {
+        let response = self
+            .client
+            .post(format!("http://{}/oauth2/registration", self.name))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "client_name": "Test CLI",
+                    "grant_types": [DEVICE_GRANT],
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 201, "device-only registration");
+        let body: Value = read_json(response).await;
+        assert!(
+            body["grant_types"]
+                .as_array()
+                .is_some_and(|grants| grants.iter().any(|grant| grant == DEVICE_GRANT)),
+            "the registration grants the device grant: {body}"
+        );
+        body["client_id"].as_str().unwrap().to_owned()
+    }
+
+    /// `POST` the device authorization endpoint (RFC 8628 §3.1).
+    async fn start_device_grant(&self, client_id: &str, scope: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("http://{}/oauth2/device_authorization", self.name))
+            .form(&[("client_id", client_id), ("scope", scope)])
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, read_json(response).await)
+    }
+
+    /// One poll of the token endpoint with a device code (RFC 8628 §3.4).
+    async fn poll_device(&self, client_id: &str, device_code: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("http://{}/oauth2/token", self.name))
+            .form(&[
+                ("grant_type", DEVICE_GRANT),
+                ("device_code", device_code),
+                ("client_id", client_id),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, read_json(response).await)
+    }
+
+    /// The human half of the device flow, driven the way a person drives
+    /// it: open the verification URI signed out, sign in, read the
+    /// confirmation page, answer it. The test client keeps no cookies,
+    /// so the browser session cookie is carried by hand.
+    async fn answer_device_code(&self, user_code: &str, decision: &str) {
+        let page = self
+            .client
+            .get(format!(
+                "http://{}/oauth2/device?user_code={}",
+                self.name,
+                urlencode(user_code)
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status().as_u16(), 200, "the verification page renders");
+        assert!(
+            page.text().await.unwrap().contains("Sign in"),
+            "a signed-out visitor is asked to sign in"
+        );
+
+        let response = self
+            .client
+            .post(format!("http://{}/oauth2/device", self.name))
+            .form(&[
+                ("username", "alice"),
+                ("password", "hunter2hunter2"),
+                ("user_code", user_code),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            303,
+            "sign-in hands over to the confirmation"
+        );
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next().map(str::to_owned))
+            .expect("sign-in starts a browser session");
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .to_owned();
+
+        let page = self
+            .client
+            .get(format!("http://{}{location}", self.name))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status().as_u16(), 200, "the confirmation page renders");
+        let html = page.text().await.unwrap();
+        assert!(html.contains("Test CLI"), "names the asking client: {html}");
+        assert!(html.contains("DEVCODE01"), "names the device: {html}");
+        let csrf = hidden_value(&html, "csrf").expect("the confirmation carries a csrf token");
+
+        let response = self
+            .client
+            .post(format!("http://{}/oauth2/device", self.name))
+            .header("cookie", &cookie)
+            .form(&[
+                ("user_code", user_code),
+                ("csrf", &csrf),
+                ("decision", decision),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "the answer is taken");
+    }
+}
+
+/// The value of a hidden field a page rendered, by field name.
+fn hidden_value(html: &str, name: &str) -> Option<String> {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = html.find(&marker)? + marker.len();
+    let end = html[start..].find('"')? + start;
+    Some(html[start..end].to_owned())
+}
+
+/// MSC4341: the whole device flow — a client with no browser registers
+/// for the device grant alone, a person approves on the verification
+/// page, and the polling client ends with a native session for the
+/// device its scope named.
+#[tokio::test]
+async fn the_device_grant_signs_a_device_in() {
+    let server = Instance::start(true).await;
+    server.register_user("alice").await;
+    assert_discovery_is_valid(&server).await;
+    let metadata: Value = read_json(
+        server
+            .client
+            .get(format!(
+                "http://{}/.well-known/openid-configuration",
+                server.name
+            ))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        metadata["device_authorization_endpoint"],
+        format!("http://{}/oauth2/device_authorization", server.name),
+        "{metadata}"
+    );
+
+    let client_id = server.register_device_client().await;
+    let (status, grant) = server.start_device_grant(&client_id, DEVICE_SCOPE).await;
+    assert_eq!(status, 200, "{grant}");
+    let device_code = grant["device_code"].as_str().unwrap().to_owned();
+    let user_code = grant["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(user_code.len(), 9, "four, a dash, four: {user_code}");
+    assert_eq!(&user_code[4..5], "-", "{user_code}");
+    assert_eq!(
+        grant["verification_uri"],
+        format!("http://{}/oauth2/device", server.name),
+        "{grant}"
+    );
+    assert_eq!(
+        grant["verification_uri_complete"],
+        format!(
+            "http://{}/oauth2/device?user_code={}",
+            server.name,
+            urlencode(&user_code)
+        ),
+        "{grant}"
+    );
+    assert_eq!(grant["expires_in"], 600, "{grant}");
+    assert_eq!(grant["interval"], 5, "{grant}");
+
+    // Polling before the person answers: pending, then slow_down for
+    // polling again inside the interval (RFC 8628 §3.5).
+    let (status, body) = server.poll_device(&client_id, &device_code).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "authorization_pending", "{body}");
+    let (status, body) = server.poll_device(&client_id, &device_code).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "slow_down", "{body}");
+
+    server.answer_device_code(&user_code, "approve").await;
+
+    let (status, body) = server.poll_device(&client_id, &device_code).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["token_type"], "Bearer", "{body}");
+    assert!(body["refresh_token"].is_string(), "{body}");
+    let (status, who) = server.whoami(body["access_token"].as_str().unwrap()).await;
+    assert_eq!(status, 200, "{who}");
+    assert_eq!(who["user_id"], format!("@alice:{}", server.name));
+    assert_eq!(who["device_id"], "DEVCODE01", "{who}");
+
+    // The device code redeemed once; a second poll finds nothing.
+    let (status, body) = server.poll_device(&client_id, &device_code).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "invalid_grant", "{body}");
+}
+
+/// A person who says no at the confirmation page ends the flow: the
+/// polling client is told `access_denied`, and no session exists.
+#[tokio::test]
+async fn a_denied_device_code_issues_nothing() {
+    let server = Instance::start(true).await;
+    server.register_user("alice").await;
+    let client_id = server.register_device_client().await;
+    let (status, grant) = server.start_device_grant(&client_id, DEVICE_SCOPE).await;
+    assert_eq!(status, 200, "{grant}");
+    let device_code = grant["device_code"].as_str().unwrap().to_owned();
+    let user_code = grant["user_code"].as_str().unwrap().to_owned();
+
+    server.answer_device_code(&user_code, "deny").await;
+
+    let (status, body) = server.poll_device(&client_id, &device_code).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "access_denied", "{body}");
+}
+
+/// The two grants keep to their own clients: a device-only client has
+/// no authorization-code grant to use, and a code client never asked
+/// for the device grant.
+#[tokio::test]
+async fn the_device_grant_refuses_the_other_grants_clients() {
+    let server = Instance::start(true).await;
+    server.register_user("alice").await;
+    let device_client = server.register_device_client().await;
+    let code_client = server.register_client(REDIRECT).await;
+
+    // The code client at the device authorization endpoint.
+    let (status, body) = server.start_device_grant(&code_client, DEVICE_SCOPE).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "unauthorized_client", "{body}");
+
+    // A client that does not exist at all.
+    let (status, body) = server.start_device_grant("oc_nope", DEVICE_SCOPE).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "invalid_client", "{body}");
+
+    // The device-only client at the authorization endpoint.
+    let authorize = format!(
+        "http://{}/oauth2/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge_method=S256&code_challenge={}",
+        server.name,
+        device_client,
+        urlencode(REDIRECT),
+        urlencode(DEVICE_SCOPE),
+        pkce("a-code-verifier-of-sufficient-length-for-rfc7636"),
+    );
+    let response = server.client.get(&authorize).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+}
+
 /// #609 behind a reverse proxy at a subpath: an issuer of
 /// `http://host/auth/` advertises every endpoint under `/auth`, answers
 /// there (a proxy passing the path through) and at the root (a proxy
@@ -856,4 +1138,99 @@ async fn revoking_a_refresh_token_ends_the_session() {
 
     // Unknown tokens still answer 200.
     assert_eq!(revoke("syr_never_issued".to_owned()).await, 200);
+}
+
+/// The state machine under the HTTP flow, driven with fabricated
+/// instants the way the token-expiry tests drive an expired code:
+/// pacing, the single redemption, denial and lapse, without waiting
+/// out a real interval or a ten-minute code.
+#[test]
+fn the_device_grant_state_machine_paces_polls_and_lapses() {
+    use spindle_server::oidc::{BuiltinOidc, DeviceDecide, DevicePoll};
+    use std::time::{Duration, Instant};
+
+    let oidc = BuiltinOidc::new();
+    let t0 = Instant::now();
+    let started = oidc.start_device_grant("oc_cli", DEVICE_SCOPE, "DEVCODE01", t0);
+    assert_eq!(started.expires_in, 600);
+    assert_eq!(started.interval, 5);
+
+    // Another client's poll changes nothing and learns nothing.
+    assert_eq!(
+        oidc.poll_device_grant(&started.device_code, "oc_other", t0),
+        DevicePoll::ClientMismatch
+    );
+    // A timely poll says pending; an early one is told to slow down,
+    // and the widened interval is the one that then applies.
+    assert_eq!(
+        oidc.poll_device_grant(&started.device_code, "oc_cli", t0),
+        DevicePoll::Pending
+    );
+    assert_eq!(
+        oidc.poll_device_grant(&started.device_code, "oc_cli", t0),
+        DevicePoll::TooFast
+    );
+    assert_eq!(
+        oidc.poll_device_grant(&started.device_code, "oc_cli", t0 + Duration::from_secs(5)),
+        DevicePoll::TooFast
+    );
+    assert_eq!(
+        oidc.poll_device_grant(&started.device_code, "oc_cli", t0 + Duration::from_secs(20)),
+        DevicePoll::Pending
+    );
+
+    // Approval binds the account that answered; redemption is once.
+    assert_eq!(
+        oidc.decide_device_grant(&started.user_code, "alice", true, t0),
+        DeviceDecide::Decided
+    );
+    assert_eq!(
+        oidc.decide_device_grant(&started.user_code, "alice", true, t0),
+        DeviceDecide::AlreadyDecided
+    );
+    match oidc.poll_device_grant(&started.device_code, "oc_cli", t0) {
+        DevicePoll::Approved {
+            localpart,
+            device_id,
+            ..
+        } => {
+            assert_eq!(localpart, "alice");
+            assert_eq!(device_id, "DEVCODE01");
+        }
+        other => panic!("expected approval, got {other:?}"),
+    }
+    assert_eq!(
+        oidc.poll_device_grant(&started.device_code, "oc_cli", t0),
+        DevicePoll::Unknown
+    );
+
+    // A grant nobody answers lapses, and then it is gone entirely.
+    let second = oidc.start_device_grant("oc_cli", DEVICE_SCOPE, "DEVCODE01", t0);
+    assert_eq!(
+        oidc.poll_device_grant(&second.device_code, "oc_cli", t0 + Duration::from_secs(601)),
+        DevicePoll::Expired
+    );
+    assert_eq!(
+        oidc.poll_device_grant(&second.device_code, "oc_cli", t0),
+        DevicePoll::Unknown
+    );
+    assert_eq!(
+        oidc.decide_device_grant(&second.user_code, "alice", true, t0),
+        DeviceDecide::Unknown
+    );
+
+    // Denial is reported exactly once.
+    let third = oidc.start_device_grant("oc_cli", DEVICE_SCOPE, "DEVCODE01", t0);
+    assert_eq!(
+        oidc.decide_device_grant(&third.user_code, "alice", false, t0),
+        DeviceDecide::Decided
+    );
+    assert_eq!(
+        oidc.poll_device_grant(&third.device_code, "oc_cli", t0),
+        DevicePoll::Denied
+    );
+    assert_eq!(
+        oidc.poll_device_grant(&third.device_code, "oc_cli", t0),
+        DevicePoll::Unknown
+    );
 }

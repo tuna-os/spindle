@@ -2277,15 +2277,21 @@ impl LoginResult {
 pub enum TokenGrant {
     AuthorizationCode,
     RefreshToken,
+    DeviceCode,
 }
 
 impl TokenGrant {
-    const ALL: [Self; 2] = [Self::AuthorizationCode, Self::RefreshToken];
+    const ALL: [Self; 3] = [
+        Self::AuthorizationCode,
+        Self::RefreshToken,
+        Self::DeviceCode,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::AuthorizationCode => "authorization_code",
             Self::RefreshToken => "refresh_token",
+            Self::DeviceCode => "device_code",
         }
     }
 }
@@ -2299,14 +2305,20 @@ pub enum GrantResult {
     InvalidGrant,
     /// A malformed request: a missing field.
     InvalidRequest,
+    /// The device grant's answer while the person has not answered yet
+    /// (RFC 8628): `authorization_pending`, or `slow_down` when the
+    /// client polls inside its interval. Neither is a failure — a
+    /// device sign-in polls through several on its way to success.
+    Pending,
     Error,
 }
 
 impl GrantResult {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Success,
         Self::InvalidGrant,
         Self::InvalidRequest,
+        Self::Pending,
         Self::Error,
     ];
 
@@ -2315,6 +2327,7 @@ impl GrantResult {
             Self::Success => "success",
             Self::InvalidGrant => "invalid_grant",
             Self::InvalidRequest => "invalid_request",
+            Self::Pending => "pending",
             Self::Error => "error",
         }
     }
@@ -2432,7 +2445,7 @@ impl PasswordRecoveryResult {
 #[derive(Debug, Default)]
 struct AuthCounters {
     logins: [[AtomicU64; 4]; 5],
-    grants: [[AtomicU64; 4]; 2],
+    grants: [[AtomicU64; 5]; 3],
     /// `[requested, completed]`.
     resets: [AtomicU64; 2],
     /// `[kind][sent, failed]`.

@@ -471,6 +471,9 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /health" = { none = "fixed" }
 "GET /oauth2/authorize" = { none = "open" }
 "POST /oauth2/authorize" = { spends = ["FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
+"GET /oauth2/device" = { none = "open" }
+"POST /oauth2/device" = { spends = ["DEVICE_CODE_VERIFY_PER_SOURCE", "FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
+"POST /oauth2/device_authorization" = { spends = ["DEVICE_CODE_PER_SOURCE"] }
 "POST /oauth2/registration" = { spends = ["OIDC_REGISTER_PER_SOURCE"] }
 "POST /oauth2/revoke" = { none = "capability" }
 "POST /oauth2/token" = { none = "capability" }
@@ -686,6 +689,7 @@ text = "A request with no account adds to it."
 "metrics.rs Metrics.federation_queue" = { caps = ["DESTINATION_CAP"], test = "the_federation_queue_gauge_caps_its_label_set" }
 "metrics.rs Metrics.http_requests" = { none = "stranger" }
 "oidc.rs BuiltinOidc.codes" = { caps = ["MAX_CODES_PER_ACCOUNT"], test = "an_account_keeps_only_its_newest_codes" }
+"oidc.rs BuiltinOidc.device_codes" = { caps = ["MAX_DEVICE_CODES_PER_CLIENT"], test = "a_client_keeps_only_its_newest_device_codes" }
 "passwords.rs PoolState.idle" = { caps = ["[limits] password_hashes_at_once"], test = "concurrent_hashes_never_exceed_the_pool" }
 "policy.rs TransactionLocks.locks" = { sweep = "enter", untested = true }
 "presence.rs Presence.live" = { sweep = "sweep", untested = true }

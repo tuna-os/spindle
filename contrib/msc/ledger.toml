@@ -136,6 +136,14 @@ evidence = ["crates/spindle-server/tests/delegated_auth.rs", "docs/delegated-aut
 notes = "Both ways: the built-in provider, or a real MAS through the /_synapse/mas/* surface."
 
 [[msc]]
+number = 4341
+title = "Device authorization grant for the built-in OAuth provider"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/builtin_oidc.rs"]
+notes = "RFC 8628 in the built-in provider only: device authorization endpoint, a verification page behind the browser session, polling with authorization_pending and slow_down, and device-only dynamic registration. A delegated deployment gets the grant from its MAS instead."
+
+[[msc]]
 number = 2965
 title = "OAuth 2.0 server metadata discovery"
 status = "served"
