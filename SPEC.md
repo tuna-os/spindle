@@ -374,9 +374,14 @@ root.
 `[storage] max_resident_rooms` (default 4096) drops the rooms untouched for
 longest when a load takes the open count past it. A room that something still
 holds, a partial-state room and a room with an unmerged fork are kept. Eviction
-drops the whole room, not "all but the root": while a room is resident its log
-index (`entries` and `positions`) is still held in full, so per-room memory is
-`O(events)`. Keeping only a tail window of the log index is not built (#816).
+drops the whole room, not "all but the root". While a room is resident, its
+entry index is a tail window: the newest `log_tail_window` entries stay in
+memory and older entries are read back from the store on demand. The
+event-to-position index (`positions`) is still held in full, because no stored
+index serves it -- the `EventIndex` keyspace holds event bodies, not
+positions -- so an event's position is the one thing the log itself must
+remember for every entry it has. Per-room memory is therefore one small
+position record per event, plus the windowed entries (#816).
 The snapshot window below is built, and loads use a chain checkpoint: the list
 at the end of this section says how.
 
@@ -405,13 +410,17 @@ Anything else is rehydrated from `state_nodes` by its root, which is `O(log n)`
 in the size of the state. The bound is asserted rather than assumed: a room
 whose resident count tracks its length has lost it.
 
-**Status.** The number of resident rooms is bounded. The number of events kept
-per resident room is not.
+**Status.** The number of resident rooms is bounded. The entry payloads kept
+per resident room are bounded by the tail window; the positions are not.
 
 - `[storage] max_resident_rooms` (default 4096, `0` for no limit) caps the
   open rooms. When a load or a new room takes the count past it, the rooms
   untouched for longest are dropped. The metrics are
   `spindle_rooms_resident` and `spindle_rooms_evicted_total`.
+- `[storage] log_tail_window` (default 8192, `0` for the whole log) caps the
+  entries a resident room's log keeps in memory. An entry past the window is
+  read from the store when something asks for it, and answers as a resident
+  one does.
 - A room is dropped only when nothing holds it: no reader, writer or
   federation task has its lock, no load is in flight for it, it is not
   mid-resync (partial state), and it has no unmerged fork. A busy room
@@ -419,9 +428,10 @@ per resident room is not.
 - A dropped room loads from the store like a restart. Every cache kept for
   it is cleared with it. Only `receipt_marks` and the extremity merge
   bookkeeping stay, because the store cannot rebuild them.
-- A resident room still keeps its whole log index in memory (`entries` and
-  `positions` in `RoomLog`). Memory per resident room is `O(events)`. A tail
-  window over `EventIndex` is not built.
+- A resident room keeps a tail window of its entry index in memory
+  (`entries` in `RoomLog`), not the whole index. `positions` is held in full:
+  no stored index maps an event to its position, so the log cannot read it
+  back. That is the part of #816 that remains.
 - Appends record the chain value every 1024 sequenced entries, in the same
   batch as the entry it belongs to. A load starts its chain check from the
   newest record and checks only the entries above it. If the record and the

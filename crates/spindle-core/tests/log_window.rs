@@ -1,0 +1,406 @@
+//! #816: the resident entry index is a tail window, not the room.
+//!
+//! A log backed by a [`LogReader`] keeps only its newest entries in
+//! memory and reads the rest back through the reader. These tests stand
+//! a fake store in for the persisted rows and assert the two halves of
+//! the bargain: the resident count stays at the window however long the
+//! room grows, and every answer the log gives -- point lookups, walks,
+//! state, forks, appends, truncation -- is the answer the unwindowed
+//! log gives.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::{Arc, Mutex};
+
+use spindle_core::{
+    EventId, EventInput, LogEntry, LogReader, MemStateKeyTable, RoomLog, StateKey, StateKeyTable,
+    StateRoot,
+};
+
+/// A room's persisted rows, in memory: what was committed to it, it
+/// serves back. The counters are the point -- a window that quietly
+/// scanned the whole store per read would pass every correctness test
+/// here and fail the reason the window exists.
+#[derive(Debug, Default)]
+struct FakeStore {
+    rows: BTreeMap<i64, LogEntry>,
+    point_reads: Mutex<usize>,
+    scanned_rows: Mutex<usize>,
+}
+
+impl FakeStore {
+    fn commit(&mut self, entry: &LogEntry) {
+        self.rows.insert(entry.li.get(), entry.clone());
+    }
+
+    fn point_reads(&self) -> usize {
+        *self.point_reads.lock().unwrap()
+    }
+
+    fn scanned_rows(&self) -> usize {
+        *self.scanned_rows.lock().unwrap()
+    }
+}
+
+impl LogReader for FakeStore {
+    fn entry_at(&self, li: i64) -> Option<LogEntry> {
+        *self.point_reads.lock().unwrap() += 1;
+        self.rows.get(&li).cloned()
+    }
+
+    fn entry_at_or_before(&self, li: i64) -> Option<LogEntry> {
+        *self.point_reads.lock().unwrap() += 1;
+        self.rows.range(..=li).next_back().map(|(_, e)| e.clone())
+    }
+
+    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry> {
+        let entries: Vec<LogEntry> = self.rows.range(range).map(|(_, e)| e.clone()).collect();
+        *self.scanned_rows.lock().unwrap() += entries.len();
+        entries
+    }
+}
+
+fn same(a: &LogEntry, b: &LogEntry) {
+    assert_eq!(a.li, b.li, "li");
+    assert_eq!(a.event_id, b.event_id, "event_id");
+    assert_eq!(a.prev_events, b.prev_events, "prev_events");
+    assert_eq!(a.depth, b.depth, "depth");
+    assert_eq!(a.state_key, b.state_key, "state_key");
+    assert_eq!(a.chain, b.chain, "chain");
+    assert_eq!(
+        a.state_root.as_bytes(),
+        b.state_root.as_bytes(),
+        "state_root"
+    );
+}
+
+/// A linear room of `events` message events over a create, and the fake
+/// store holding every entry, as the server's commits would have left it.
+///
+/// The table is the caller's to share: state roots are addressed within
+/// a table's id space, so two logs whose answers are compared must be
+/// built on the one table.
+fn room(events: usize, table: Arc<dyn StateKeyTable>) -> (RoomLog, Arc<FakeStore>) {
+    let mut log = RoomLog::new(table);
+    let mut store = FakeStore::default();
+    let create = log
+        .append_local("$create", Some(StateKey::new("m.room.create", "")))
+        .unwrap()
+        .clone();
+    store.commit(&create);
+    for number in 0..events {
+        let entry = log
+            .append_local(format!("$event-{number}"), None)
+            .unwrap()
+            .clone();
+        store.commit(&entry);
+    }
+    (log, Arc::new(store))
+}
+
+/// The window binds: however long the room, the resident index holds
+/// the newest `window` entries and no more.
+#[test]
+fn the_resident_index_stays_at_the_window() {
+    let (mut log, store) = room(500, MemStateKeyTable::shared());
+    log.attach_reader(store, 32);
+    assert_eq!(log.resident_index_len(), 32);
+    assert_eq!(log.len(), 501, "the log's length is not the window's");
+    assert!(!log.is_empty());
+}
+
+/// Entries outside the window answer exactly as resident ones do, by
+/// index and by event id, and the newest-at-or-before seek crosses the
+/// boundary without noticing it.
+#[test]
+fn non_resident_entries_answer_like_resident_ones() {
+    let table = MemStateKeyTable::shared();
+    let (mut windowed, store) = room(200, table.clone());
+    let (reference, _) = room(200, table);
+    windowed.attach_reader(store.clone(), 16);
+
+    for li in [1_i64, 2, 57, 100, 184, 185, 200, 201] {
+        let expected = reference.entry_at(li).unwrap();
+        let actual = windowed.entry_at(li).unwrap();
+        same(&actual, &expected);
+        let by_id = windowed.get(&expected.event_id).unwrap();
+        same(&by_id, &expected);
+    }
+    assert!(windowed.entry_at(202).is_none());
+    assert!(windowed.get(&EventId::new("$never")).is_none());
+
+    // At-or-before inside the cold stretch, at the boundary, and in the
+    // resident tail.
+    for probe in [1_i64, 90, 185, 186, 201, 10_000] {
+        let expected = reference.entry_at_or_before(probe);
+        let actual = windowed.entry_at_or_before(probe);
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => same(&actual, &expected),
+            (None, None) => {}
+            (actual, expected) => {
+                panic!("at-or-before {probe}: {actual:?} vs {expected:?}")
+            }
+        }
+    }
+    assert!(
+        store.point_reads() > 0,
+        "the cold answers came from the reader, not from memory"
+    );
+}
+
+/// A full walk, forward and backward, and bounded walks across the
+/// boundary, yield the whole log in order -- the same entries the
+/// unwindowed log yields.
+#[test]
+fn walks_cross_the_boundary_without_a_seam() {
+    let table = MemStateKeyTable::shared();
+    let (mut windowed, store) = room(120, table.clone());
+    let (reference, _) = room(120, table);
+    windowed.attach_reader(store, 10);
+
+    let forward: Vec<LogEntry> = windowed.entries().collect();
+    let expected: Vec<LogEntry> = reference.entries().collect();
+    assert_eq!(forward.len(), expected.len());
+    for (actual, expected) in forward.iter().zip(&expected) {
+        same(actual, expected);
+    }
+
+    let backward: Vec<LogEntry> = windowed.entries().rev().collect();
+    assert_eq!(backward.len(), expected.len());
+    for (actual, expected) in backward.iter().zip(expected.iter().rev()) {
+        same(actual, expected);
+    }
+
+    // A range straddling the boundary, walked both ways.
+    let straddle: Vec<LogEntry> = windowed.entries_in(100..115).collect();
+    let expected_straddle: Vec<LogEntry> = reference.entries_in(100..115).collect();
+    assert_eq!(straddle.len(), expected_straddle.len());
+    for (actual, expected) in straddle.iter().zip(&expected_straddle) {
+        same(actual, expected);
+    }
+    let straddle_back: Vec<LogEntry> = windowed.entries_in(100..115).rev().collect();
+    for (actual, expected) in straddle_back.iter().zip(expected_straddle.iter().rev()) {
+        same(actual, expected);
+    }
+
+    // A range wholly inside the cold stretch.
+    let cold: Vec<LogEntry> = windowed.entries_in(5..9).collect();
+    assert_eq!(cold.len(), 4);
+    assert_eq!(cold[0].li.get(), 5);
+}
+
+/// The hot walk -- recent history from the back, in small takes -- never
+/// scans the store: the reader is probed for its newest index in range
+/// and nothing more.
+#[test]
+fn a_backward_take_from_the_head_reads_no_rows() {
+    let (mut windowed, store) = room(300, MemStateKeyTable::shared());
+    windowed.attach_reader(store.clone(), 16);
+
+    let tail: Vec<LogEntry> = windowed.entries().rev().take(4).collect();
+    assert_eq!(tail.len(), 4);
+    assert_eq!(tail[0].li.get(), 301);
+    assert_eq!(
+        store.scanned_rows(),
+        0,
+        "a tail take must not scan the cold stretch"
+    );
+
+    // A page wholly inside the resident tail, from the back, the same.
+    let page: Vec<LogEntry> = windowed.entries_in(290..302).rev().collect();
+    assert_eq!(page.len(), 12);
+    assert_eq!(store.scanned_rows(), 0);
+}
+
+/// Appends after the window is attached keep appending: the index stays
+/// bounded, the chain continues unbroken, and a remote event naming a
+/// non-resident parent resolves its depth and state through the reader.
+#[test]
+fn appends_continue_across_the_boundary() {
+    let table = MemStateKeyTable::shared();
+    let (mut windowed, store) = room(100, table.clone());
+    let (mut reference, _) = room(100, table);
+    windowed.attach_reader(store, 8);
+
+    for number in 0..50 {
+        let id = format!("$more-{number}");
+        let entry = windowed.append_local(id.clone(), None).unwrap().clone();
+        reference.append_local(id, None).unwrap();
+        assert!(windowed.resident_index_len() <= 8);
+        same(&entry, &reference.entry_at(entry.li.get()).unwrap());
+    }
+    assert_eq!(windowed.len(), reference.len());
+    assert_eq!(windowed.head_chain(), reference.head_chain());
+
+    // A remote event on an old, non-resident parent: its depth comes
+    // from the parent's entry, read back, and its state from the
+    // parent's root.
+    let old = reference.entry_at(20).unwrap();
+    let placed = windowed
+        .append_remote(EventInput::new("$on-old", vec![old.event_id.clone()]))
+        .unwrap()
+        .clone();
+    assert_eq!(placed.depth, old.depth + 1);
+    assert_eq!(placed.state_root, old.state_root);
+}
+
+/// `state_before` for an event whose parent has fallen out of the index
+/// window: the parent's entry is read back, and the state it names is
+/// the state the unwindowed log computes.
+#[test]
+fn state_before_a_parent_outside_the_window() {
+    let table = MemStateKeyTable::shared();
+    let mut windowed = RoomLog::new(table.clone());
+    let mut reference = RoomLog::new(table);
+    let mut store = FakeStore::default();
+    for log in [&mut windowed, &mut reference] {
+        log.append_local("$create", Some(StateKey::new("m.room.create", "")))
+            .unwrap();
+    }
+    store.commit(&windowed.entry_at(1).unwrap());
+    for number in 0..80 {
+        let key = (number % 3 == 0).then(|| StateKey::new("m.room.topic", ""));
+        let id = format!("$event-{number}");
+        let entry = windowed
+            .append_local(id.clone(), key.clone())
+            .unwrap()
+            .clone();
+        reference.append_local(id, key).unwrap();
+        store.commit(&entry);
+    }
+    let store = Arc::new(store);
+    windowed.attach_reader(store, 8);
+
+    // Event 40's parent is entry 40, long out of the window; the state
+    // before it is the state after entry 40, whose snapshot residency is
+    // a separate window and still holds it.
+    let target = reference.entry_at(41).unwrap();
+    let load = &mut |_: &StateRoot| None;
+    let before = windowed
+        .state_before(&target.event_id, &mut spindle_core::Strict, load)
+        .unwrap();
+    let expected = reference
+        .state_before(
+            &target.event_id,
+            &mut spindle_core::Strict,
+            &mut |_: &StateRoot| None,
+        )
+        .unwrap();
+    assert_eq!(before.root(), expected.root());
+    assert_eq!(
+        before.get(&StateKey::new("m.room.create", "")),
+        Some("$create")
+    );
+}
+
+/// A fork whose divergent stretch is older than the window resolves to
+/// the same window -- ancestor, divergent events, visited count -- as
+/// the unwindowed log's.
+#[test]
+fn fork_window_over_non_resident_entries() {
+    let build = |windowed: bool| -> (RoomLog, Option<Arc<FakeStore>>) {
+        let mut log = RoomLog::new(MemStateKeyTable::shared());
+        let mut store = FakeStore::default();
+        let commit = |store: &mut FakeStore, entry: &LogEntry| store.commit(entry);
+        let create = log
+            .append_local("$create", Some(StateKey::new("m.room.create", "")))
+            .unwrap()
+            .clone();
+        commit(&mut store, &create);
+        let mut head_a = create.event_id.clone();
+        for number in 0..60 {
+            let entry = log
+                .append_remote(EventInput::new(
+                    format!("$a-{number}"),
+                    vec![head_a.clone()],
+                ))
+                .unwrap()
+                .clone();
+            head_a = entry.event_id.clone();
+            commit(&mut store, &entry);
+        }
+        let mut head_b = create.event_id.clone();
+        for number in 0..60 {
+            let entry = log
+                .append_remote(EventInput::new(
+                    format!("$b-{number}"),
+                    vec![head_b.clone()],
+                ))
+                .unwrap()
+                .clone();
+            head_b = entry.event_id.clone();
+            commit(&mut store, &entry);
+        }
+        if windowed {
+            let store = Arc::new(store);
+            log.attach_reader(store.clone(), 8);
+            (log, Some(store))
+        } else {
+            (log, None)
+        }
+    };
+
+    let (windowed, _) = build(true);
+    let (reference, _) = build(false);
+    let tips: Vec<EventId> = windowed.forward_extremities().iter().cloned().collect();
+    assert_eq!(tips.len(), 2);
+    let actual = windowed.fork_window(&tips, 1_000).unwrap();
+    let expected = reference.fork_window(&tips, 1_000).unwrap();
+    assert_eq!(
+        actual.nearest_common_ancestor,
+        expected.nearest_common_ancestor
+    );
+    assert_eq!(actual.events, expected.events);
+    assert_eq!(actual.visited, expected.visited);
+    assert_eq!(actual.events.len(), 120);
+}
+
+/// Truncation on a windowed log removes what the unwindowed log removes
+/// -- including entries only the store held -- keeps what it keeps, and
+/// the kept entries stay answerable below the floor afterwards, from
+/// the resident index the truncation left them in.
+#[test]
+fn truncation_matches_the_unwindowed_log() {
+    let table = MemStateKeyTable::shared();
+    let (mut windowed, store) = room(100, table.clone());
+    let (mut reference, _) = room(100, table);
+    windowed.attach_reader(store, 8);
+
+    let floor = 60;
+    let keep: std::collections::BTreeSet<spindle_core::LinearIndex> = [3, 41]
+        .into_iter()
+        .map(spindle_core::LinearIndex::from_raw)
+        .collect();
+    let chain_windowed = windowed.chain_before(floor);
+    let chain_reference = reference.chain_before(floor);
+    assert_eq!(chain_windowed, chain_reference);
+
+    let actual = windowed.truncate_below(floor, &keep).unwrap();
+    let expected = reference.truncate_below(floor, &keep).unwrap();
+    assert_eq!(actual.checkpoint, expected.checkpoint);
+    assert_eq!(actual.removed.len(), expected.removed.len());
+    for (a, e) in actual.removed.iter().zip(&expected.removed) {
+        same(a, e);
+    }
+    assert_eq!(actual.kept.len(), expected.kept.len());
+    for (a, e) in actual.kept.iter().zip(&expected.kept) {
+        same(a, e);
+    }
+
+    assert_eq!(windowed.len(), reference.len());
+    // Removed entries are gone by index and by id; kept ones still
+    // answer below the floor, and at-or-before seeks across the floor
+    // land on them.
+    for entry in &expected.removed {
+        assert!(windowed.entry_at(entry.li.get()).is_none());
+        assert!(windowed.get(&entry.event_id).is_none());
+    }
+    for entry in &expected.kept {
+        let held = windowed.entry_at(entry.li.get()).unwrap();
+        same(&held, entry);
+    }
+    let seek = windowed.entry_at_or_before(50).unwrap();
+    assert_eq!(seek.li.get(), 41);
+    let head = windowed.entry_at(101).unwrap();
+    assert_eq!(head.li.get(), 101);
+}

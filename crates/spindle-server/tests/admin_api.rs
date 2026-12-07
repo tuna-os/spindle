@@ -1498,7 +1498,7 @@ async fn state_gc_after_purge_and_deletion_keeps_every_room_readable() {
             .unwrap()
             .expect("the room is still stored");
         assert!(restored.unverified.is_empty(), "{room}");
-        assert!(restored.log.entries().len() > 3, "{room}");
+        assert!(restored.log.entries().count() > 3, "{room}");
     }
     for li in 1..=8 {
         let (status, body) = server

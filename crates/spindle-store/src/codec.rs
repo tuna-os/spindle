@@ -5,7 +5,9 @@
 //! reviewable, and stable across refactors of the in-memory types. A derived
 //! encoding silently changes shape when a field is reordered.
 
-use spindle_core::{EventId, LinearIndex, LogEntry, StateKey, keys::order_preserving};
+use spindle_core::{
+    ChainHash, EventId, LinearIndex, LogEntry, StateKey, StateRoot, keys::order_preserving,
+};
 
 /// Version of the record encodings below. Distinct from the key schema
 /// version: keys and values can evolve independently.
@@ -52,6 +54,21 @@ impl EntryRecord {
             }),
             state_root: *entry.state_root.as_bytes(),
             chain: entry.chain.map(|chain| *chain.as_bytes()),
+        }
+    }
+
+    /// The log entry this record describes, in the form the log keeps:
+    /// what a [`spindle_core::LogReader`] hands back for a stored row.
+    #[must_use]
+    pub fn to_log_entry(&self) -> LogEntry {
+        LogEntry {
+            li: self.linear_index(),
+            event_id: self.event(),
+            prev_events: self.parents(),
+            depth: self.depth,
+            state_key: self.slot(),
+            chain: self.chain.map(ChainHash::from_bytes),
+            state_root: StateRoot::from_bytes(self.state_root),
         }
     }
 

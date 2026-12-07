@@ -14,8 +14,9 @@ use spindle_core::{EventId, EventInput, LogEntry, MemStateKeyTable, RoomLog};
 /// ancestors common to all of them. O(room history), which is the cost the
 /// library version exists to avoid.
 fn exhaustive_window(room: &RoomLog, tips: &[EventId]) -> Option<(EventId, Vec<EventId>)> {
-    let by_id: HashMap<&str, &LogEntry> = room
-        .entries()
+    let owned: Vec<LogEntry> = room.entries().collect();
+    let by_id: HashMap<&str, &LogEntry> = owned
+        .iter()
         .map(|entry| (entry.event_id.as_str(), entry))
         .collect();
 

@@ -26,6 +26,7 @@ pub mod backup;
 pub mod codec;
 pub mod disk_guard;
 pub mod gc;
+pub mod log_reader;
 pub mod maintain;
 pub mod migrate;
 pub mod snapshots;
@@ -46,7 +47,7 @@ use fjall::{
     KeyspaceCreateOptions as PartitionCreateOptions, PersistMode, Readable,
 };
 use spindle_core::{
-    CONTENT_DIGEST_VERSION, ChainCheckpoint, EventId, LogRestore, MemStateKeyTable,
+    CONTENT_DIGEST_VERSION, ChainCheckpoint, EventId, LogReader, LogRestore, MemStateKeyTable,
     PeriodicChainCheckpoint, RestoreError, RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog,
     StateKeyTable, StateRoot, StateSnapshot,
     keys::{
@@ -804,6 +805,17 @@ pub fn encode_intern_rows(pairs: &[spindle_core::AllocRecord]) -> Vec<Record> {
 }
 
 impl FjallStore {
+    /// A [`LogReader`] over this store for one room: how a windowed
+    /// [`RoomLog`] reads back the entries its resident index no longer
+    /// holds (#816).
+    #[must_use]
+    pub fn log_reader(self: &Arc<Self>, room_id: &str) -> Arc<dyn LogReader> {
+        Arc::new(crate::log_reader::StoreLogReader::new(
+            Arc::clone(self),
+            room_id.to_owned(),
+        ))
+    }
+
     /// `(fsyncs performed, commits that rode somebody else's fsync)` in
     /// `Durability::Group`.
     ///
@@ -2139,10 +2151,14 @@ impl<'a, S: Store> RoomStore<'a, S> {
         // unchanged subtree keeps its content address, so the walk stops as
         // soon as it reaches something the previous state already held --
         // O(log n) nodes per state change rather than O(state).
-        let previous = log
-            .entries()
-            .rev()
-            .find(|candidate| candidate.li < entry.li)
+        // The entry before this one, sought rather than walked: on a
+        // windowed log the walk back from the head would read the cold
+        // entries it passes out of the store, per commit (#816).
+        let previous = entry
+            .li
+            .get()
+            .checked_sub(1)
+            .and_then(|before| log.entry_at_or_before(before))
             .and_then(|candidate| log.state_after(candidate.li));
         let state = log
             .state_after(entry.li)
@@ -2526,7 +2542,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
             // no entry record behind for the next open to trip over.
             self.check_state_table(state)?;
             let key = room_li(Keyspace::Log, &self.room_id, entry.li);
-            let mut writes = vec![(key, EntryRecord::from_entry(entry).encode())];
+            let mut writes = vec![(key, EntryRecord::from_entry(&entry).encode())];
             for (address, node) in state.delta_nodes(previous) {
                 writes.push((
                     content_addressed(Keyspace::StateNode, address.as_bytes()),

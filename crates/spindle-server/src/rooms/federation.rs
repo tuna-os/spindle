@@ -1801,6 +1801,7 @@ impl Rooms {
             self.index_membership(room_id, Some(&user), &event["content"], li)?;
         }
 
+        self.attach_log_reader(room_id, &mut log);
         open.insert(room_id.to_owned(), self.slot(Arc::new(RwLock::new(log))));
         drop(open);
         self.enforce_resident_budget();

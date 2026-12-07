@@ -317,7 +317,11 @@ impl Rooms {
 }
 
 /// A log entry as a [`ChainEntry`], when it carries a chain value.
-fn chain_entry(entry: &spindle_core::LogEntry) -> Option<ChainEntry> {
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "an adapter over the log's owned entries: `filter_map` hands it the entry, and the borrow would outlive nothing the caller keeps"
+)]
+fn chain_entry(entry: spindle_core::LogEntry) -> Option<ChainEntry> {
     entry.chain.map(|chain| ChainEntry {
         li: entry.li.get(),
         event_id: entry.event_id.as_str().to_owned(),

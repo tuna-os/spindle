@@ -220,6 +220,10 @@ pub struct Rooms {
     open: RwLock<HashMap<String, Slot>>,
     /// Most rooms to hold open; `0` is no limit ([`Self::enforce_resident_budget`]).
     resident_limit: std::sync::atomic::AtomicUsize,
+    /// How many of a room's newest entries its log keeps in memory
+    /// (#816); `0` keeps the whole log resident. Set before any room
+    /// loads, like the resident limit.
+    log_window: std::sync::atomic::AtomicUsize,
     /// Orders room touches for the eviction pick; see [`Slot`].
     touch_clock: std::sync::atomic::AtomicU64,
     /// Cold loads in flight, one per room: every other caller for a room
@@ -648,6 +652,7 @@ impl Rooms {
             metrics,
             open: RwLock::new(HashMap::new()),
             resident_limit: std::sync::atomic::AtomicUsize::new(0),
+            log_window: std::sync::atomic::AtomicUsize::new(0),
             touch_clock: std::sync::atomic::AtomicU64::new(0),
             loading: Mutex::new(HashMap::new()),
             unread_index: Mutex::new(HashMap::new()),
@@ -1330,6 +1335,7 @@ impl Rooms {
             )?;
         }
 
+        self.attach_log_reader(&room_id, &mut log);
         self.open
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3717,7 +3723,7 @@ impl Rooms {
                         for entry in log.entries_in(lower..upper).rev() {
                             // The next backward page starts just above the
                             // entry this one could not take.
-                            if !take(entry, entry.li.get() + 1) {
+                            if !take(&entry, entry.li.get() + 1) {
                                 break;
                             }
                         }
@@ -3729,7 +3735,7 @@ impl Rooms {
                     if lower < upper {
                         for entry in log.entries_in(lower..upper) {
                             // And the next forward page just below it.
-                            if !take(entry, entry.li.get()) {
+                            if !take(&entry, entry.li.get()) {
                                 break;
                             }
                         }
@@ -5987,6 +5993,10 @@ impl Rooms {
                 ),
             }
         }
+        // After the resolution, so the load above reads the log as the
+        // store built it; from here the window governs what stays in
+        // memory and the reader answers for the rest (#816).
+        self.attach_log_reader(room_id, &mut log);
         Ok((log, profile, started.elapsed()))
     }
 
@@ -6497,10 +6507,11 @@ impl Rooms {
         let mut rows = crate::search_index::body_of(json)
             .map(|body| crate::search_index::rows(room_id, entry.li, body))
             .unwrap_or_default();
-        let previous = log
-            .entries()
-            .rev()
-            .find(|candidate| candidate.li < entry.li)
+        let previous = entry
+            .li
+            .get()
+            .checked_sub(1)
+            .and_then(|before| log.entry_at_or_before(before))
             .map(|candidate| candidate.li.get());
         let current = crate::search_index::marker(self.store.as_ref(), room_id)?;
         if let Some(next) = crate::search_index::next_marker(current, previous, entry.li.get()) {
@@ -6515,6 +6526,29 @@ impl Rooms {
         self.resident_limit
             .store(limit, std::sync::atomic::Ordering::Relaxed);
         self.enforce_resident_budget();
+    }
+
+    /// Set how many of a room's newest entries its log keeps in memory
+    /// (#816); `0` keeps the whole log resident. Read as each room is
+    /// loaded or created, so it is set at startup, beside
+    /// [`Self::set_max_resident_rooms`].
+    pub fn set_log_tail_window(&self, window: usize) {
+        self.log_window
+            .store(window, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Back a room's log with the store and bound its resident index to
+    /// the configured tail window (#816).
+    ///
+    /// Called where a log's entries are all durable: a restore (the rows
+    /// were just read from this store), a creation and a federation join
+    /// (every append committed as it landed). With a window of `0` the
+    /// log is left as it is, wholly resident.
+    fn attach_log_reader(&self, room_id: &str, log: &mut RoomLog) {
+        let window = self.log_window.load(std::sync::atomic::Ordering::Relaxed);
+        if window > 0 {
+            log.attach_reader(self.store.log_reader(room_id), window);
+        }
     }
 
     /// A registry entry for a room just opened, as recently touched as
@@ -7048,7 +7082,7 @@ impl Rooms {
                 Some(id) => {
                     let id = EventId::new(id);
                     let body = self.read_event(room_id, &id)?;
-                    let li = log.get(&id).unwrap_or(entry).li.get();
+                    let li = log.get(&id).map_or(entry.li.get(), |held| held.li.get());
                     (body["content"].clone(), li)
                 }
                 None => (serde_json::json!({ "membership": "leave" }), entry.li.get()),

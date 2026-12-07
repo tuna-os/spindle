@@ -1954,6 +1954,16 @@ pub struct StorageConfig {
     /// means no limit.
     #[serde(default = "default_max_resident_rooms")]
     pub max_resident_rooms: usize,
+    /// How many of a room's newest entries its log keeps in memory
+    /// (#816). Older entries are read back from the store on demand, so
+    /// this bounds a room's resident index without bounding what the
+    /// room can answer. The count is in entries, not bytes: an entry is
+    /// an index row and its parents, a roughly uniform size, where a
+    /// byte budget would make the window's depth depend on how large
+    /// each room's events happen to be. `0` keeps the whole log
+    /// resident, the behaviour before the window existed.
+    #[serde(default = "default_log_tail_window")]
+    pub log_tail_window: usize,
     /// How hard a commit is made durable before it is acknowledged.
     /// `group` (the default) shares one fsync between concurrent commits.
     /// See [`DurabilityMode`] for what each mode does to security writes.
@@ -2040,6 +2050,10 @@ fn default_disk_refuse_free_bytes() -> u64 {
 
 fn default_max_resident_rooms() -> usize {
     4096
+}
+
+fn default_log_tail_window() -> usize {
+    spindle_core::DEFAULT_INDEX_WINDOW
 }
 
 fn default_warm_concurrency() -> usize {
@@ -2132,6 +2146,7 @@ impl Default for StorageConfig {
             s3: None,
             warm_concurrency: default_warm_concurrency(),
             max_resident_rooms: default_max_resident_rooms(),
+            log_tail_window: default_log_tail_window(),
             durability: DurabilityMode::default(),
             relaxed_sync_interval_ms: default_relaxed_sync_interval_ms(),
             exit_on_write_refused_secs: default_exit_on_write_refused_secs(),

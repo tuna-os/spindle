@@ -180,13 +180,13 @@ fn a_crash_loses_only_a_suffix_and_never_reorders_or_forks() {
     let indices: Vec<i64> = restored.log.entries().map(|entry| entry.li.get()).collect();
     assert_eq!(indices, (1..=37).collect::<Vec<_>>());
 
-    let names: Vec<&str> = restored
+    let names: Vec<String> = restored
         .log
         .entries()
-        .map(|entry| entry.event_id.as_str())
+        .map(|entry| entry.event_id.as_str().to_owned())
         .collect();
-    assert_eq!(names.first(), Some(&"$event-0"));
-    assert_eq!(names.last(), Some(&"$event-36"));
+    assert_eq!(names.first().map(String::as_str), Some("$event-0"));
+    assert_eq!(names.last().map(String::as_str), Some("$event-36"));
 
     // The counters agree with the surviving log, so the next append takes the
     // next index rather than reissuing one already used.
