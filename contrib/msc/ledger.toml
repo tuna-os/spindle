@@ -458,3 +458,11 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 2545
+title = "Image packs (emoticons and stickers)"
+status = "served"
+stable = "1.19"
+evidence = ["crates/spindle-server/tests/msc2545_image_packs.rs"]
+notes = "The MSC asks nothing of the server beyond storage. A user's pack and room list are account data (`m.image_pack`, `m.image_pack.rooms`). A room's packs are state events of type `m.image_pack`, keyed by pack name. Spindle stores that content unchanged and delivers it in `/sync`, as it does for the legacy `im.ponies.*` types. It adds no flag and no route."
