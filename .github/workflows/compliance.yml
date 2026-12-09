@@ -822,7 +822,7 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.rotation), 'element-call-e2e')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -850,6 +850,7 @@ jobs:
         with:
           node-version-file: tmp/element-call/.node-version
       - name: Run the suite against Spindle
+        timeout-minutes: 35
         env:
           SPINDLE_IMAGE: complement-spindle:latest
           ELEMENT_CALL_SRC: tmp/element-call
