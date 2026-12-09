@@ -265,8 +265,6 @@ async fn login(
         record_password_login(&state, LoginResult::BadPassword);
         return Err(MatrixError::forbidden("invalid username or password"));
     }
-    record_password_login(&state, LoginResult::Success);
-
     // A correct login is not the traffic being defended against, and counting
     // it would lock out the legitimate users of a busy shared address first.
     state.limiter.forget(&account_key);
@@ -279,7 +277,18 @@ async fn login(
             request.initial_device_display_name,
             request.refresh_token,
         )
-        .map_err(|error| internal(&error))?;
+        .map_err(|error| {
+            // Counted once the session exists, not before: a refused pending
+            // login is not a success.
+            let result = if matches!(error, AccountError::AwaitingApproval) {
+                LoginResult::AwaitingApproval
+            } else {
+                LoginResult::Error
+            };
+            record_password_login(&state, result);
+            internal(&error)
+        })?;
+    record_password_login(&state, LoginResult::Success);
 
     Ok(Json(session_body(&accounts.user_id(&localpart), &session)))
 }

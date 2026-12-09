@@ -674,6 +674,17 @@ impl<'a, S: Store> Accounts<'a, S> {
         }
     }
 
+    /// Whether the account exists and still awaits approval (MSC3866).
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn is_pending(&self, localpart: &str) -> Result<bool, AccountError> {
+        Ok(self
+            .account(localpart)?
+            .is_some_and(|account| account.pending_approval))
+    }
+
     /// Create a device and an access token for it.
     ///
     /// Returns the token in clear — the only time it exists in that form. What
