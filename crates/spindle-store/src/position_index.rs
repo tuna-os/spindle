@@ -17,8 +17,8 @@
 //! interrupted anywhere before the marker is repeated by the next
 //! load, and its rows rewrite the values they already hold.
 
+use crate::{Durability, ReadView, Record, Store, StoreError};
 use spindle_core::{RoomLog, keys};
-use spindle_store::{Durability, ReadView, Record, Store, StoreError};
 
 /// Rows per fill batch, the size the search index's rebuild uses: big
 /// enough that a large room is a handful of commits, small enough
@@ -34,6 +34,15 @@ pub fn row(room_id: &str, event_id: &str, li: i64) -> Record {
     )
 }
 
+/// Decode a position row's value: eight big-endian bytes. Anything
+/// else, a short or long row, is answered as no position. This is the
+/// one decoder; [`row`] and [`marker_row`] are the encoders.
+#[must_use]
+pub fn position(value: &[u8]) -> Option<i64> {
+    let raw: [u8; 8] = value.try_into().ok()?;
+    Some(i64::from_be_bytes(raw))
+}
+
 /// How far a room's position fill reached, if it reached the end.
 ///
 /// # Errors
@@ -42,8 +51,7 @@ pub fn row(room_id: &str, event_id: &str, li: i64) -> Record {
 pub fn marker<S: ReadView>(store: &S, room_id: &str) -> Result<Option<i64>, StoreError> {
     Ok(store
         .get(&keys::position_marker(room_id))?
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(i64::from_be_bytes))
+        .and_then(|bytes| position(&bytes)))
 }
 
 /// The marker row that records a room's index as filled through `li`.
