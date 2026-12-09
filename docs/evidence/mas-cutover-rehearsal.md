@@ -52,7 +52,7 @@ The rig made test sessions only for rig users (`spindle-mig-*` and
 
 ## Results
 
-**All 29 checks of the MAS gate script pass.**
+**The gate script for MAS passes all 29 of its checks.**
 
 - **Discovery.** Spindle serves the MAS metadata on `/v1/auth_metadata`
   and on the unstable MSC2965 path. Spindle answers legacy `/login` with

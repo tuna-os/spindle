@@ -1,17 +1,20 @@
 # Operating the v0.1 line
 
 Run one Spindle process against each store. The supported release line is
-v0.1.x. Use its newest patch release. Maintainers develop security fixes on main
+v0.1.x. Use its newest patch release. Maintainers write security fixes on main
 and release them in the next v0.1.x patch. There are no v0.0 backports.
 A format migration can need an offline maintenance window; see [lifecycle.md](lifecycle.md).
 
 Use [spindle.example.toml](../spindle.example.toml) as the complete setting
-reference. Choose the permanent server name before you register accounts.
+reference.
+
+Choose the permanent server name before you register accounts.
 Keep the client listener on loopback behind a TLS reverse proxy. Set
-`[server] trusted_proxies` to the proxy address, or every client shares one
-source limit. Use
+`[server] trusted_proxies` to the proxy address. If you do not, the limit for the source
+address covers all clients. Use
 federation HTTPS. Disable exceptions for outbound access to private addresses.
-Expose only the intended listeners; protect the configuration and signature
+
+Expose only the intended listeners. Protect the configuration and signature
 key.
 
 Container deployments must bind the server to `0.0.0.0:8008` inside the
@@ -27,7 +30,7 @@ The v0.1 deployment envelope needs these controls:
   through `POST /_spindle/admin/v1/registration_tokens/new`. Grant tokens only to accounts the operator
   can support. See [dashboard.md](dashboard.md) for the admin routes.
 - To ask new accounts to accept a policy, set `[registration] terms_url`. The server adds
-  the `m.login.terms` stage to registration. It warns at start-up when registration is open and
+  the `m.login.terms` stage to registration. At start-up it warns when registration allows anyone to sign up and
   the bind address is not loopback.
 - Left unset, `require_token` follows the bind: a bind that is not
   loopback needs a token, and a loopback bind does not. Set it in
@@ -49,8 +52,8 @@ The v0.1 deployment envelope needs these controls:
   Allow uploads up to the configured size. Do not
   blindly apply a short timeout to long polls for Matrix sync.
   The per-account write budgets (sends, joins, invites, room creation,
-  uploads) default to Synapse's numbers; a bot that is not an appservice
-  will meet them, so give it a registration with `rate_limited: false`,
+  uploads) default to Synapse's numbers. A bot that is not an appservice
+  will reach them. Give it a registration with `rate_limited: false`,
   make it an admin, or raise the budget in `[ratelimit]`. Setting
   `[media] max_bytes_per_user` bounds what each account's uploads may hold.
 - Set a process/container memory ceiling and a finite storage quota for

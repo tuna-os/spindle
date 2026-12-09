@@ -112,7 +112,7 @@ Both do four things:
 - They serve `/.well-known/matrix/server` with `host:443`. Spindle does not name a port there, and peers would try port 8448.
 - They set no short timeout on `/sync`. It is a long poll.
 - They allow uploads up to `[media] max_upload_bytes`.
-- They send events on without buffering.
+- They pass events on and do not buffer them.
 
 Federation also needs a valid certificate on the public host name.
 
