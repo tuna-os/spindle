@@ -123,7 +123,7 @@ Start in `crates/spindle-store/src/lib.rs`, which re-exports the public API:
 - `interface.rs` defines the `ReadView` and `Store` traits and their support
   types. It names no backend.
 - `fjall_store.rs` is the Fjall backend: `FjallStore`, `FjallCheckpoint` and
-  `SchemaMarker`. `group_commit.rs` holds its fsync coalescing.
+  `SchemaMarker`. `group_commit.rs` groups its fsync calls.
 - `room.rs` defines `RoomStore`, which persists one room's log through any
   `Store`. `error.rs` defines `StoreError`.
 - `codec.rs` defines the on-disk record representation and versioned record
