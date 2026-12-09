@@ -126,7 +126,7 @@ account can make the server *hold*.
 | What | Cap | Configured by | Refusal |
 |---|---|---|---|
 | Media upload body | 50 MiB by default | `[media] max_upload_bytes`; advertised by `/media/config` | 413 `M_TOO_LARGE` |
-| Media bytes held per account | none by default | `[media] max_bytes_per_user` | 403 `M_RESOURCE_LIMIT_EXCEEDED`, with `admin_contact` from `[server.support]` when set; checked before any byte is stored; deleting media gives its bytes back; appservice users and admins exempt as from the write budgets |
+| Media bytes held per account | none by default | `[media] max_bytes_per_user` | 403 `M_USER_LIMIT_EXCEEDED` (MSC4335), with `info_uri` from `[server.support]` or else the server's base URL, and `admin_contact` when support is set; checked before any byte is stored; deleting media gives its bytes back; appservice users and admins exempt as from the write budgets |
 | Cached remote media | kept until purged by default | `[media] remote_retention_days`; `POST /_synapse/admin/v1/purge_media_cache?before_ts=` | none; an hourly job removes cache entries older than the setting, and never quarantined or protected items or local uploads |
 | URL preview cache | 256 MiB by default | `[media] preview_cache_max_bytes` | not refused. The oldest previews are removed, each row with its re-hosted image, until the cache fits. Below 16 MiB is refused at startup |
 | Cached media from other servers | 2 GiB by default | `[media] remote_cache_max_bytes` | not refused. The oldest cached items are removed, record and bytes, until the cache fits. Quarantined items are never removed. An item bigger than the cap is refused with 413 `M_TOO_LARGE`. Zero is refused at startup |
