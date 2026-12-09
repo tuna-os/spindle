@@ -81,11 +81,11 @@ A feature flag can change whether a route exists. Keep the route table,
 
 ### Keep handler logic apart from `AppState`
 
-A handler that takes `State<AppState>` can only be tested with a whole
-server. Put the rules (input checks, "does this account exist") in plain
-functions that take only what they read, such as `&str` values or a
-store-backed type like `Accounts`. The handler then only extracts, calls
-and replies. `moderation_routes.rs` is the model: `check_reason`,
+A test for a handler that takes `State<AppState>` needs a whole server.
+Put the rules (input checks, "does this account exist") in plain
+functions. Give each function only the values it reads, such as `&str`
+values or a store-backed type like `Accounts`. The handler then only
+extracts, calls and replies. `moderation_routes.rs` is the model: `check_reason`,
 `check_score` and `is_local_account` have unit tests that need no
 `AppState`. Move one module at a time (#498), and prefer a narrow
 `FromRef` substate when a function needs several subsystems (#550).
