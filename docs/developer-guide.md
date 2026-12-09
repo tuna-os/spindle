@@ -79,6 +79,17 @@ the API family. Then check all of these boundaries:
 A feature flag can change whether a route exists. Keep the route table,
 `/versions` claims and tests aligned for each feature combination.
 
+### Keep handler logic apart from `AppState`
+
+A handler that takes `State<AppState>` can only be tested with a whole
+server. Put the rules (input checks, "does this account exist") in plain
+functions that take only what they read, such as `&str` values or a
+store-backed type like `Accounts`. The handler then only extracts, calls
+and replies. `moderation_routes.rs` is the model: `check_reason`,
+`check_score` and `is_local_account` have unit tests that need no
+`AppState`. Move one module at a time (#498), and prefer a narrow
+`FromRef` substate when a function needs several subsystems (#550).
+
 ### Fix an authentication or authorization bug
 
 Separate caller identity from event authorization:
