@@ -1,6 +1,6 @@
 # MLS: the go/no-go review
 
-**Decision refreshed on 2026-10-22: no-go.** The specification and client
+**Decision refreshed on 2026-12-09: no-go.** The specification and client
 gates remain closed. A feature- and runtime-gated hub implementation has
 landed, but [#22](https://github.com/tuna-os/spindle/issues/22) has not met
 its exit criteria. This page records the evidence, what the proposals ask
@@ -12,20 +12,24 @@ write code.
 ## The gates
 
 The exit criteria of #23 name four conditions. Only one passes today.
+The 2026-12-09 re-check of the primary sources (GitHub and GitLab APIs)
+changed no result. [#697](https://github.com/tuna-os/spindle/issues/697)
+asks for that re-check; the revision log at the end of this page lists
+what it found.
 
-| Gate | Result | Evidence on 2026-10-22 |
+| Gate | Result | Evidence on 2026-12-09 |
 |---|---|---|
 | Megolm compatibility is complete | Pass | The M2 row of [docs/dashboard.md](dashboard.md) is **Done**: E2EE transport, fallback keys, device lists, key backup and cross-signing. |
 | A stable specification | Fail | No MLS proposal has left review. The next table has the details. |
 | A maintained client | Fail | No client that people use speaks any of the proposals. The second table has the details. |
-| Hub mode is complete | Fail | [#628](https://github.com/tuna-os/spindle/pull/628) put the opt-in implementation on `main`, but #22 remains open for room-class transitions and the real-Synapse failover scenario. |
+| Hub mode is complete | Fail | [#628](https://github.com/tuna-os/spindle/pull/628) put the opt-in implementation on `main`, but #22 is still open on 2026-12-09 for room-class transitions and the real-Synapse failover scenario. |
 
 ### The proposals
 
 | Proposal | State | Last change | Summary |
 |---|---|---|---|
-| [MSC4244](https://github.com/matrix-org/matrix-spec-proposals/pull/4244) | Draft, `[WIP]` | 2025-02-03 | Plain RFC 9420 MLS. One server per room, the room creator, is the MLS Delivery Service (DS). The DS orders commits. All other traffic uses the full mesh. Joins, leaves, kicks, bans and the transfer of the DS role are still `TODO`. It has no unstable prefix. |
-| [MSC4256](https://github.com/matrix-org/matrix-spec-proposals/pull/4256) | Open, not a draft | 2026-09-29 | A new room version (`de.bwi.mls.v1` while unstable). The server sees almost no room state. A `federation.powers` list in each commit names the servers that can commit. The author says the next revision comes at the Matrix Conference. |
+| [MSC4244](https://github.com/matrix-org/matrix-spec-proposals/pull/4244) | Draft, `[WIP]` | Head commit 2024-12-24; no activity since 2025-02-03 | Plain RFC 9420 MLS. One server per room, the room creator, is the MLS Delivery Service (DS). The DS orders commits. All other traffic uses the full mesh. Joins, leaves, kicks, bans and the transfer of the DS role are still `TODO`. It has no unstable prefix. |
+| [MSC4256](https://github.com/matrix-org/matrix-spec-proposals/pull/4256) | Open, not a draft | Head commit 2025-03-07; last comment 2026-09-29 | A new room version (`de.bwi.mls.v1` while unstable). The server sees almost no room state. A `federation.powers` list in each commit names the servers that can commit. The author says the next revision comes at the Matrix Conference. |
 | [MSC4038](https://github.com/matrix-org/matrix-spec-proposals/pull/4038) | Draft | 2023-07-19 | Key backup for MLS. It targets the decentralised variant (MSC2883), not MSC4244 or MSC4256. |
 | [MSC2883](https://github.com/matrix-org/matrix-spec-proposals/pull/2883) | Draft, `[WIP]` | 2026-06-02 | Decentralised MLS (DMLS). Commits can fork, so devices keep old keys at each fork. |
 | [MSC4245](https://github.com/matrix-org/matrix-spec-proposals/pull/4245), [MSC4246](https://github.com/matrix-org/matrix-spec-proposals/pull/4246) | Open | 2025-02-18, 2024-12-21 | MSC4244 needs both. MSC4245 puts the encryption algorithm in the create event. MSC4246 lets a server send to-device messages. |
@@ -37,8 +41,8 @@ The exit criteria of #23 name four conditions. Only one passes today.
 | [synapse-mls](https://gitlab.opencode.de/bwi/bundesmessenger/mls/synapse-mls) | MSC4256, server | 2025-02-07 | A Synapse fork from BWI. No activity since the MSC opened. |
 | [mls-test-client](https://gitlab.opencode.de/bwi/bundesmessenger/mls/mls-test-client) | MSC4256, client | 2025-02-13 | Its own description calls it a "simplistic demo client". |
 | [matrix-dmls](https://gitlab.matrix.org/uhoreg/matrix-dmls) | MSC2883 | 2023-10-05 | Its README says "not ready for use". It pins a fork of OpenMLS. |
-| matrix-rust-sdk, matrix-js-sdk | — | — | A code search for `mls`, `dmls` and `openmls` found no MLS code in either SDK. Element, Element X and the other clients in the README use these SDKs. |
-| [OpenMLS](https://github.com/openmls/openmls) 0.9.0, [mls-rs](https://github.com/awslabs/mls-rs) 0.56.0 | RFC 9420 | August 2026 | Two maintained Rust MLS libraries. They are libraries, not Matrix clients, so they do not satisfy the client gate. They are the candidates for an interop test. |
+| matrix-rust-sdk, matrix-js-sdk | — | — | A re-run on 2026-12-09 found no `openmls` or `dmls` match in either SDK, no `mls` dependency in the matrix-rust-sdk `Cargo.toml` files and no MLS module name. Both SDKs are active (pushed 2026-12-09). Element, Element X and the other clients in the README use these SDKs. |
+| [OpenMLS](https://github.com/openmls/openmls) 0.9.0, [mls-rs](https://github.com/awslabs/mls-rs) 0.56.0 | RFC 9420 | OpenMLS: `openmls-v0.9.0` release 2026-08-25, `main` pushed 2026-12-08. mls-rs: tag 0.58.0, `main` pushed 2026-12-09 | Two maintained Rust MLS libraries. They are libraries, not Matrix clients, so they do not satisfy the client gate. They are the candidates for an interop test. |
 
 ## What the proposals ask of a server
 
@@ -137,3 +141,30 @@ prototype behind the `unstable-msc4244` or `unstable-msc4256` Cargo
 feature, off by default. Then add an interop test against a real client or
 against OpenMLS. Megolm rooms and Megolm clients must see no change. No
 MLS code turns on by default until the interop and recovery tests pass.
+
+## Revision log
+
+### 2026-12-09 (#697, gate 1): no-go
+
+The re-check used the GitHub and GitLab APIs, not search summaries.
+
+- **Specification gate: fail.** No named revision is stable or
+  implementation-ready.
+  - MSC4256 (head `d41c4d0`, 2025-03-07) is open and unmerged. Its last
+    thread comment, on 2026-09-29, says updates come at the Matrix
+    Conference. No revision has appeared since.
+  - MSC4244 (head `fd9844c`) is still a `[WIP]` draft. MSC4038
+    (`8f89667`) and MSC2883 (`9b50ef3`) are still drafts. MSC4245
+    (`a54e29a`) and MSC4246 (`73d1e27`) are open and unchanged.
+- **Client gate: fail.** The only Matrix-level implementations are the
+  BWI `synapse-mls` (last commit 2025-02-07), the BWI `mls-test-client`
+  (2025-02-13, "simplistic demo client") and `matrix-dmls` (2023-10-05).
+  None has had a commit in the last six months. OpenMLS and mls-rs are
+  well maintained, but they are libraries, so they cannot drive Matrix
+  interop alone.
+- **Hub gate: fail.** #22 is open.
+- **Decision.** No protocol path is selected. Do not start the
+  `unstable-msc4244` or `unstable-msc4256` prototype. Megolm stays the
+  default and no MLS code is added.
+- **Next check.** Run it after the Matrix Conference revision of MSC4256,
+  or when a trigger in the previous section fires.
