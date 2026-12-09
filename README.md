@@ -62,15 +62,9 @@ documentation before you decide.
   ([#693](https://github.com/tuna-os/spindle/issues/693)).
 - Most of your traffic is in very large public rooms that many servers
   share. Forks are frequent there, and the linear log then does the same
-  state resolution as each other server. Each open room also keeps its
-  index in memory ([#816](https://github.com/tuna-os/spindle/issues/816)).
-- You need open public registration. Spindle has registration tokens and
-  rate limits, but no CAPTCHA and no general storage quota for each account
-  ([#829](https://github.com/tuna-os/spindle/issues/829)).
-- You need message retention policies, LDAP or SAML, or third-party
-  invites. Spindle does not have them
-  ([#817](https://github.com/tuna-os/spindle/issues/817),
-  [docs/spec-gaps.md](docs/spec-gaps.md)).
+  state resolution as each other server.
+- You need LDAP or SAML, or third-party invites. Spindle does not have
+  them ([docs/spec-gaps.md](docs/spec-gaps.md)).
 - You need a long record of stable releases. Each Spindle release is a
   prerelease, and a format migration can need downtime.
 
@@ -272,13 +266,14 @@ Nine read endpoints served any room's contents to any account
 #268 exists because the finding rate was "however much someone happened to
 look".
 
-**The rigour of the room log does not yet cover everything beside it.** A
-review in 2026-11 found that writes of one key do not sync
-([#810](https://github.com/tuna-os/spindle/issues/810)), that a restore is not
-atomic ([#811](https://github.com/tuna-os/spindle/issues/811)), that clients do
+**The rigour of the room log did not cover everything beside it.** A
+review in 2026-11 found that writes of one key did not sync
+([#810](https://github.com/tuna-os/spindle/issues/810)), that a restore was not
+atomic ([#811](https://github.com/tuna-os/spindle/issues/811)), that clients did
 not get the state that fork resolution changed
 ([#819](https://github.com/tuna-os/spindle/issues/819)), and that open rooms
-stay in memory ([#816](https://github.com/tuna-os/spindle/issues/816)). The
+stayed in memory ([#816](https://github.com/tuna-os/spindle/issues/816)). All
+issues from that review closed by 2026-12-07. The
 [roadmap](ROADMAP.md#what-the-2026-11-review-found) has the full list.
 
 The risks that would invalidate the headline claim are enumerated in

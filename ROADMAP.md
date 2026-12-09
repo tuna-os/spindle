@@ -1,6 +1,6 @@
 # Spindle Roadmap
 
-**Last updated**: 2026-11-10 | **Status**: Prerelease. `v0.1.x` is the supported line, and one production deployment uses it
+**Last updated**: 2026-12-08 | **Status**: Prerelease. `v0.1.x` is the supported line, and one production deployment uses it
 
 Part of the [TunaOS](https://tunaos.org) ecosystem. One binary for Matrix
 chat, login and calls: a homeserver that stores rooms as a linear log, so
@@ -126,16 +126,17 @@ Recorded so that absence reads as a decision rather than an oversight:
 
 A review of the code and the documents on 2026-11-10 gave these work queues.
 They were the largest distances between Spindle and a server that a stranger
-can operate. Most of the issues closed on 2026-11-10. The "Still open" column
-gives the gaps that stay. The last column gives the issues that are closed.
+can operate. Most of the issues closed on 2026-11-10, and the rest closed by
+2026-12-07. The "Still open" column gives the gaps that stay. The last column
+gives the issues that are closed.
 
 | Area | Still open | Open issues | Closed issues |
 |---|---|---|---|
 | Durability outside the room log | Nothing | None | [#810](https://github.com/tuna-os/spindle/issues/810), [#811](https://github.com/tuna-os/spindle/issues/811), [#812](https://github.com/tuna-os/spindle/issues/812), [#813](https://github.com/tuna-os/spindle/issues/813), [#815](https://github.com/tuna-os/spindle/issues/815) |
-| Growth without a bound | Open rooms stay in memory. History has no retention. Garbage collection is offline | [#816](https://github.com/tuna-os/spindle/issues/816), [#817](https://github.com/tuna-os/spindle/issues/817), [#818](https://github.com/tuna-os/spindle/issues/818) | [#814](https://github.com/tuna-os/spindle/issues/814), [#821](https://github.com/tuna-os/spindle/issues/821), [#833](https://github.com/tuna-os/spindle/issues/833) |
-| Sync and federation correctness | Clients do not get state that fork resolution changed | [#819](https://github.com/tuna-os/spindle/issues/819) | [#820](https://github.com/tuna-os/spindle/issues/820), [#822](https://github.com/tuna-os/spindle/issues/822), [#823](https://github.com/tuna-os/spindle/issues/823) |
-| Moderation and abuse | No federation allow or deny list for the server, and no CAPTCHA | [#827](https://github.com/tuna-os/spindle/issues/827), [#829](https://github.com/tuna-os/spindle/issues/829) | [#828](https://github.com/tuna-os/spindle/issues/828), [#831](https://github.com/tuna-os/spindle/issues/831), [#832](https://github.com/tuna-os/spindle/issues/832) |
-| Deployment and product | Search has no index | [#830](https://github.com/tuna-os/spindle/issues/830) | [#825](https://github.com/tuna-os/spindle/issues/825), [#826](https://github.com/tuna-os/spindle/issues/826), [#824](https://github.com/tuna-os/spindle/issues/824), [#834](https://github.com/tuna-os/spindle/issues/834) |
+| Growth without a bound | Nothing | None | [#814](https://github.com/tuna-os/spindle/issues/814), [#816](https://github.com/tuna-os/spindle/issues/816), [#817](https://github.com/tuna-os/spindle/issues/817), [#818](https://github.com/tuna-os/spindle/issues/818), [#821](https://github.com/tuna-os/spindle/issues/821), [#833](https://github.com/tuna-os/spindle/issues/833) |
+| Sync and federation correctness | Nothing | None | [#819](https://github.com/tuna-os/spindle/issues/819), [#820](https://github.com/tuna-os/spindle/issues/820), [#822](https://github.com/tuna-os/spindle/issues/822), [#823](https://github.com/tuna-os/spindle/issues/823) |
+| Moderation and abuse | Nothing | None | [#827](https://github.com/tuna-os/spindle/issues/827), [#828](https://github.com/tuna-os/spindle/issues/828), [#829](https://github.com/tuna-os/spindle/issues/829), [#831](https://github.com/tuna-os/spindle/issues/831), [#832](https://github.com/tuna-os/spindle/issues/832) |
+| Deployment and product | Nothing | None | [#825](https://github.com/tuna-os/spindle/issues/825), [#826](https://github.com/tuna-os/spindle/issues/826), [#824](https://github.com/tuna-os/spindle/issues/824), [#830](https://github.com/tuna-os/spindle/issues/830), [#834](https://github.com/tuna-os/spindle/issues/834) |
 
 ## Risks to the headline claim
 
