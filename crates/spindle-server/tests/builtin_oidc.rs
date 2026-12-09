@@ -1234,3 +1234,35 @@ fn the_device_grant_state_machine_paces_polls_and_lapses() {
         DevicePoll::Unknown
     );
 }
+
+/// MSC3866: an account awaiting approval is told so at the sign-in form,
+/// with a 403, not sent through consent to a 500 at the token endpoint.
+#[tokio::test]
+async fn a_pending_account_is_refused_at_the_sign_in_form() {
+    let server = Instance::start_with(true, "\n[registration]\nrequire_approval = true\n").await;
+    server.register_user("alice").await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+
+    let response = server
+        .client
+        .post(format!("http://{}/oauth2/authorize", server.name))
+        .form(&[
+            ("username", "alice"),
+            ("password", "hunter2hunter2"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("scope", STABLE_SCOPE),
+            ("state", "st4te"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("response_mode", "query"),
+            ("response_type", "code"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let page = response.text().await.unwrap();
+    assert!(page.contains("awaiting administrator approval"), "{page}");
+}

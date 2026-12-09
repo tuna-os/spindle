@@ -499,6 +499,7 @@ impl<S: Store> Importer<'_, S> {
                 suspended: false,
                 erased: false,
                 service_owned: false,
+                pending_approval: false,
             }
         } else {
             if self.placeholder.is_none() {

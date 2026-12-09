@@ -26,12 +26,12 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**336 routes implemented; 0 known gaps in scope.**
+**342 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
 
-### Admin & moderation — 112 implemented, 0 planned
+### Admin & moderation — 118 implemented, 0 planned
 
 - `GET /_spindle/admin/ui`
 - `GET /_spindle/admin/ui/app.js`
@@ -57,6 +57,9 @@ neither implemented nor counted.
 - `GET /_spindle/admin/v1/registration_tokens`
 - `POST /_spindle/admin/v1/registration_tokens/new`
 - `GET/PUT/DELETE /_spindle/admin/v1/registration_tokens/{token}`
+- `GET /_spindle/admin/v1/registrations/pending`
+- `POST /_spindle/admin/v1/registrations/pending/{user_id}/approve`
+- `POST /_spindle/admin/v1/registrations/pending/{user_id}/reject`
 - `POST /_spindle/admin/v1/room/{room_id}/media/quarantine`
 - `GET /_spindle/admin/v1/rooms`
 - `GET/DELETE /_spindle/admin/v1/rooms/{room_id}`
@@ -108,6 +111,9 @@ neither implemented nor counted.
 - `GET /_synapse/admin/v1/registration_tokens`
 - `POST /_synapse/admin/v1/registration_tokens/new`
 - `GET/PUT/DELETE /_synapse/admin/v1/registration_tokens/{token}`
+- `GET /_synapse/admin/v1/registrations/pending`
+- `POST /_synapse/admin/v1/registrations/pending/{user_id}/approve`
+- `POST /_synapse/admin/v1/registrations/pending/{user_id}/reject`
 - `POST /_synapse/admin/v1/reset_password/{user_id}`
 - `POST /_synapse/admin/v1/room/{room_id}/media/quarantine`
 - `GET /_synapse/admin/v1/rooms`

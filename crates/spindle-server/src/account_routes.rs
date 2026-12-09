@@ -265,8 +265,6 @@ async fn login(
         record_password_login(&state, LoginResult::BadPassword);
         return Err(MatrixError::forbidden("invalid username or password"));
     }
-    record_password_login(&state, LoginResult::Success);
-
     // A correct login is not the traffic being defended against, and counting
     // it would lock out the legitimate users of a busy shared address first.
     state.limiter.forget(&account_key);
@@ -279,7 +277,18 @@ async fn login(
             request.initial_device_display_name,
             request.refresh_token,
         )
-        .map_err(|error| internal(&error))?;
+        .map_err(|error| {
+            // Counted once the session exists, not before: a refused pending
+            // login is not a success.
+            let result = if matches!(error, AccountError::AwaitingApproval) {
+                LoginResult::AwaitingApproval
+            } else {
+                LoginResult::Error
+            };
+            record_password_login(&state, result);
+            internal(&error)
+        })?;
+    record_password_login(&state, LoginResult::Success);
 
     Ok(Json(session_body(&accounts.user_id(&localpart), &session)))
 }
@@ -607,7 +616,12 @@ async fn register(
             Some(("M_UNAUTHORIZED", "the registration token is not valid")),
         ));
     }
-    if let Err(error) = accounts.register(username, password) {
+    let created = if state.config.registration.require_approval {
+        accounts.register_pending(username, password)
+    } else {
+        accounts.register(username, password)
+    };
+    if let Err(error) = created {
         if let Some(token) = &registration_token {
             tokens
                 .release(token)
@@ -625,7 +639,10 @@ async fn register(
     if let Some(address) = address {
         crate::email::bind(&state, username, &address)?;
     }
-    if request.inhibit_login {
+    // A pending account gets no session: the response is the one an
+    // `inhibit_login` registration gets, and the first login answers with
+    // the MSC3866 errcode.
+    if request.inhibit_login || state.config.registration.require_approval {
         return Ok((StatusCode::OK, Json(json!({ "user_id": user_id }))));
     }
 

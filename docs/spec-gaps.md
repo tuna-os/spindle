@@ -61,7 +61,7 @@ and the diff is the work the release brought.
 
 ## Served beyond the spec at this pin
 
-187 routes the pinned spec does not define: MSC surfaces under
+193 routes the pinned spec does not define: MSC surfaces under
 `unstable/`, the admin and MAS-compatibility APIs, and stable spellings
 newer than the pin. Each MSC route must be accounted for in
 `contrib/msc/ledger.toml`; `scripts/msc-ledger.py --check` enforces that.
@@ -124,6 +124,9 @@ newer than the pin. Each MSC route must be accounted for in
 - `/_spindle/admin/v1/registration_tokens`
 - `/_spindle/admin/v1/registration_tokens/new`
 - `/_spindle/admin/v1/registration_tokens/{}`
+- `/_spindle/admin/v1/registrations/pending`
+- `/_spindle/admin/v1/registrations/pending/{}/approve`
+- `/_spindle/admin/v1/registrations/pending/{}/reject`
 - `/_spindle/admin/v1/room/{}/media/quarantine`
 - `/_spindle/admin/v1/rooms`
 - `/_spindle/admin/v1/rooms/{}`
@@ -178,6 +181,9 @@ newer than the pin. Each MSC route must be accounted for in
 - `/_synapse/admin/v1/registration_tokens`
 - `/_synapse/admin/v1/registration_tokens/new`
 - `/_synapse/admin/v1/registration_tokens/{}`
+- `/_synapse/admin/v1/registrations/pending`
+- `/_synapse/admin/v1/registrations/pending/{}/approve`
+- `/_synapse/admin/v1/registrations/pending/{}/reject`
 - `/_synapse/admin/v1/reset_password/{}`
 - `/_synapse/admin/v1/room/{}/media/quarantine`
 - `/_synapse/admin/v1/rooms`

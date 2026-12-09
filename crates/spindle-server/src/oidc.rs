@@ -1376,6 +1376,26 @@ fn password_sign_in(
         )));
     }
     web::forget_password_attempts(state, &localpart, source);
+    // The password is right, but an account awaiting approval (MSC3866)
+    // gets no session. Say so here, where the human is, not after consent.
+    match accounts.is_pending(&localpart) {
+        Ok(false) => {}
+        Ok(true) => {
+            state
+                .metrics
+                .record_login(LoginMethod::Oidc, LoginResult::AwaitingApproval);
+            return Ok(Err((
+                StatusCode::FORBIDDEN,
+                "This account is awaiting administrator approval.",
+            )));
+        }
+        Err(error) => {
+            state
+                .metrics
+                .record_login(LoginMethod::Oidc, LoginResult::Error);
+            return Err(MatrixError::internal(&error.to_string()).into());
+        }
+    }
     state
         .metrics
         .record_login(LoginMethod::Oidc, LoginResult::Success);
@@ -1953,7 +1973,7 @@ fn grant_token(
             }
             let session = accounts
                 .create_session(&pending.localpart, Some(pending.device_id), None, true)
-                .map_err(|error| MatrixError::internal(&error.to_string()))?;
+                .map_err(session_error)?;
             Ok(Json(session_json(&session, Some(&pending.scope))))
         }
         "refresh_token" => {
@@ -2010,7 +2030,7 @@ fn grant_device_code(
         } => {
             let session = accounts
                 .create_session(&localpart, Some(device_id), None, true)
-                .map_err(|error| MatrixError::internal(&error.to_string()))?;
+                .map_err(session_error)?;
             Ok(Json(session_json(&session, Some(&scope))))
         }
         DevicePoll::Pending => Err(oauth_error(
@@ -2081,6 +2101,19 @@ async fn revoke(
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     crate::mas::end_local_session(&state, &accounts, &request.token)?;
     Ok(Json(json!({})))
+}
+
+/// A refused session at a token endpoint: a pending account (MSC3866) is
+/// `access_denied`, so a client can tell "wait" from "broken".
+fn session_error(error: crate::accounts::AccountError) -> OAuthError {
+    match error {
+        crate::accounts::AccountError::AwaitingApproval => oauth_error(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "the account is awaiting administrator approval",
+        ),
+        other => MatrixError::internal(&other.to_string()).into(),
+    }
 }
 
 fn oauth_error(status: StatusCode, code: &'static str, description: &str) -> OAuthError {

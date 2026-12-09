@@ -315,6 +315,9 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "DELETE /_spindle/admin/v1/registration_tokens/{token}" = { none = "admin" }
 "GET /_spindle/admin/v1/registration_tokens/{token}" = { none = "admin" }
 "PUT /_spindle/admin/v1/registration_tokens/{token}" = { none = "admin" }
+"GET /_spindle/admin/v1/registrations/pending" = { none = "admin" }
+"POST /_spindle/admin/v1/registrations/pending/{user_id}/approve" = { none = "admin" }
+"POST /_spindle/admin/v1/registrations/pending/{user_id}/reject" = { none = "admin" }
 "POST /_spindle/admin/v1/room/{room_id}/media/quarantine" = { none = "admin" }
 "GET /_spindle/admin/v1/rooms" = { none = "admin" }
 "DELETE /_spindle/admin/v1/rooms/{room_id}" = { none = "admin" }
@@ -383,6 +386,9 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "DELETE /_synapse/admin/v1/registration_tokens/{token}" = { none = "admin" }
 "GET /_synapse/admin/v1/registration_tokens/{token}" = { none = "admin" }
 "PUT /_synapse/admin/v1/registration_tokens/{token}" = { none = "admin" }
+"GET /_synapse/admin/v1/registrations/pending" = { none = "admin" }
+"POST /_synapse/admin/v1/registrations/pending/{user_id}/approve" = { none = "admin" }
+"POST /_synapse/admin/v1/registrations/pending/{user_id}/reject" = { none = "admin" }
 "POST /_synapse/admin/v1/reset_password/{user_id}" = { none = "admin" }
 "POST /_synapse/admin/v1/room/{room_id}/media/quarantine" = { none = "admin" }
 "GET /_synapse/admin/v1/rooms" = { none = "admin" }

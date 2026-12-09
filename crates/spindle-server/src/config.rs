@@ -370,6 +370,12 @@ pub struct RegistrationConfig {
     /// as written, including `false` on a public bind.
     #[serde(default)]
     pub require_token: Option<bool>,
+    /// Hold each new account until an administrator approves it (MSC3866).
+    /// The account exists once its registration stages finish, but it gets
+    /// no session and cannot log in until approved through the admin API
+    /// (`/registrations/pending`).
+    #[serde(default)]
+    pub require_approval: bool,
     /// Policy document a new account must accept (`m.login.terms`). Absent,
     /// registration asks for no acceptance. An `http` or `https` URL.
     #[serde(default)]

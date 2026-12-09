@@ -101,6 +101,12 @@ pub struct Account {
     /// Cleared when a password is set, since someone then holds one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub service_owned: bool,
+    /// Registered but not yet approved by an administrator (MSC3866).
+    /// The account holds its localpart and its password, and
+    /// [`Accounts::create_session`] refuses it, so no path mints a session
+    /// for it until an admin approves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
 }
 
 /// What a MAS password scheme adds to the plain hash (#797). MAS keeps it
@@ -238,6 +244,94 @@ impl<'a, S: Store> Accounts<'a, S> {
         self.register_with(localpart, password, false)
     }
 
+    /// Register an account that waits for an administrator (MSC3866).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::register`].
+    pub fn register_pending(
+        &self,
+        localpart: &str,
+        password: &str,
+    ) -> Result<Account, AccountError> {
+        validate_localpart(localpart)?;
+        if self.account(localpart)?.is_some() {
+            return Err(AccountError::UserInUse);
+        }
+        let account = Account {
+            localpart: localpart.to_owned(),
+            password_hash: hash_password(password)?,
+            password_scheme: None,
+            imported_hash_digest: None,
+            deactivated: false,
+            admin: false,
+            locked: false,
+            suspended: false,
+            erased: false,
+            service_owned: false,
+            pending_approval: true,
+        };
+        self.create_if_absent(&account)?;
+        Ok(account)
+    }
+
+    /// Approve a pending account. `Some(true)` when it was pending and now
+    /// is not; `Some(false)` when it exists and was not pending; `None`
+    /// for an unknown localpart. Done under the account lock, so an
+    /// approval and a rejection that race cannot both succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage or decoding error.
+    pub fn approve(&self, localpart: &str) -> Result<Option<bool>, AccountError> {
+        self.resolve_pending(localpart, false)
+    }
+
+    /// Reject a pending account: it is deactivated, and keeps its localpart
+    /// for the reason a deactivated account does. Return as [`Self::approve`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage or decoding error.
+    pub fn reject(&self, localpart: &str) -> Result<Option<bool>, AccountError> {
+        self.resolve_pending(localpart, true)
+    }
+
+    fn resolve_pending(
+        &self,
+        localpart: &str,
+        deactivate: bool,
+    ) -> Result<Option<bool>, AccountError> {
+        let _guard = ERASURE_POLICY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut account) = self.account(localpart)? else {
+            return Ok(None);
+        };
+        if !account.pending_approval {
+            return Ok(Some(false));
+        }
+        account.pending_approval = false;
+        account.deactivated |= deactivate;
+        self.store
+            .put(&account_key(localpart), &encode(&account)?)?;
+        self.durable()?;
+        Ok(Some(true))
+    }
+
+    /// Every account waiting for approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage or decoding error.
+    pub fn pending_accounts(&self) -> Result<Vec<Account>, AccountError> {
+        Ok(self
+            .all_accounts()?
+            .into_iter()
+            .filter(|account| account.pending_approval)
+            .collect())
+    }
+
     /// Register an account for a service's own identity (an appservice's
     /// sender or user, the server-notices account) with a password nobody
     /// holds, marked [`Account::service_owned`] so the service may later
@@ -274,6 +368,7 @@ impl<'a, S: Store> Accounts<'a, S> {
             suspended: false,
             erased: false,
             service_owned,
+            pending_approval: false,
         };
         self.create_if_absent(&account)?;
         Ok(account)
@@ -334,6 +429,7 @@ impl<'a, S: Store> Accounts<'a, S> {
             suspended: false,
             erased: false,
             service_owned: false,
+            pending_approval: false,
         };
         self.create_if_absent(&account)?;
         Ok(account)
@@ -578,6 +674,17 @@ impl<'a, S: Store> Accounts<'a, S> {
         }
     }
 
+    /// Whether the account exists and still awaits approval (MSC3866).
+    ///
+    /// # Errors
+    ///
+    /// A storage error.
+    pub fn is_pending(&self, localpart: &str) -> Result<bool, AccountError> {
+        Ok(self
+            .account(localpart)?
+            .is_some_and(|account| account.pending_approval))
+    }
+
     /// Create a device and an access token for it.
     ///
     /// Returns the token in clear — the only time it exists in that form. What
@@ -585,7 +692,8 @@ impl<'a, S: Store> Accounts<'a, S> {
     ///
     /// # Errors
     ///
-    /// Returns a storage error.
+    /// [`AccountError::AwaitingApproval`] for a pending account, or a storage
+    /// error.
     pub fn create_session(
         &self,
         localpart: &str,
@@ -593,6 +701,14 @@ impl<'a, S: Store> Accounts<'a, S> {
         display_name: Option<String>,
         with_refresh: bool,
     ) -> Result<Session, AccountError> {
+        // The one place a session is minted, so an account awaiting approval
+        // is refused here and no login path has to remember to ask.
+        if self
+            .account(localpart)?
+            .is_some_and(|account| account.pending_approval)
+        {
+            return Err(AccountError::AwaitingApproval);
+        }
         let device_id = device_id.unwrap_or_else(|| random_id("DEV"));
         let device = Device {
             localpart: localpart.to_owned(),
@@ -1485,6 +1601,8 @@ pub enum AccountError {
     /// Every password-hashing workspace is in use and the queue for them
     /// is full (#571). Answered 429 `M_LIMIT_EXCEEDED`.
     Busy,
+    /// The account is registered and waits for an administrator (MSC3866).
+    AwaitingApproval,
 }
 
 impl From<passwords::Busy> for AccountError {
@@ -1510,6 +1628,7 @@ impl std::fmt::Display for AccountError {
             Self::Codec(message) => write!(formatter, "unreadable record: {message}"),
             Self::Hashing(message) => write!(formatter, "password hashing: {message}"),
             Self::Busy => write!(formatter, "too many passwords being checked; try again"),
+            Self::AwaitingApproval => write!(formatter, "the account is awaiting approval"),
         }
     }
 }

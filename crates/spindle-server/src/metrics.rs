@@ -2251,14 +2251,17 @@ pub enum LoginResult {
     Success,
     BadPassword,
     RateLimited,
+    /// The password was right, but the account awaits approval (MSC3866).
+    AwaitingApproval,
     Error,
 }
 
 impl LoginResult {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Success,
         Self::BadPassword,
         Self::RateLimited,
+        Self::AwaitingApproval,
         Self::Error,
     ];
 
@@ -2267,6 +2270,7 @@ impl LoginResult {
             Self::Success => "success",
             Self::BadPassword => "bad_password",
             Self::RateLimited => "rate_limited",
+            Self::AwaitingApproval => "awaiting_approval",
             Self::Error => "error",
         }
     }
@@ -2444,7 +2448,7 @@ impl PasswordRecoveryResult {
 /// label value, which is both the cardinality rule and the privacy one.
 #[derive(Debug, Default)]
 struct AuthCounters {
-    logins: [[AtomicU64; 4]; 5],
+    logins: [[AtomicU64; 5]; 5],
     grants: [[AtomicU64; 5]; 3],
     /// `[requested, completed]`.
     resets: [AtomicU64; 2],
