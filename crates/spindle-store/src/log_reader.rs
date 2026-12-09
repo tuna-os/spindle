@@ -116,12 +116,11 @@ impl LogReader for StoreLogReader {
     }
 
     fn position_of(&self, event_id: &EventId) -> Option<i64> {
-        // The row is eight big-endian bytes, written with the entry and
-        // deleted with it. Anything else -- no row, a short row -- is
-        // answered as no position, as every read here answers failure
-        // as absence.
+        // The row is written with the entry and deleted with it, in the
+        // format `position_index` owns. Anything else -- no row, a short
+        // row -- is answered as no position, as every read here answers
+        // failure as absence.
         let bytes = self.store.get(&self.position_key(event_id)).ok()??;
-        let raw: [u8; 8] = bytes.as_slice().try_into().ok()?;
-        Some(i64::from_be_bytes(raw))
+        crate::position_index::position(&bytes)
     }
 }

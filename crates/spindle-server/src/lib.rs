@@ -59,7 +59,9 @@ pub mod netguard;
 pub mod oidc;
 pub mod openid;
 pub mod policy;
-pub mod position_index;
+/// Moved to `spindle-store`, beside the writes and the reader of its rows;
+/// re-exported so `spindle_server::position_index` keeps working.
+pub use spindle_store::position_index;
 pub mod presence;
 pub mod presence_routes;
 pub mod previews;

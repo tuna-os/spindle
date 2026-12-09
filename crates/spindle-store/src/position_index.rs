@@ -18,20 +18,32 @@
 //! load, and its rows rewrite the values they already hold.
 
 use spindle_core::{RoomLog, keys};
-use spindle_store::{Durability, ReadView, Record, Store, StoreError};
+
+use crate::{Durability, ReadView, Record, Store, StoreError};
 
 /// Rows per fill batch, the size the search index's rebuild uses: big
 /// enough that a large room is a handful of commits, small enough
 /// that an interrupted fill has little to repeat.
 const FILL_BATCH: usize = 2000;
 
-/// The position row for one entry of a room.
+/// The position row for one entry of a room: eight big-endian bytes.
+///
+/// The one encoder of the row. The store's entry writes and the fill
+/// below both build it here, and [`position`] is its one decoder, so
+/// the format cannot drift between the writer and the reader.
 #[must_use]
 pub fn row(room_id: &str, event_id: &str, li: i64) -> Record {
     (
         keys::event_position(room_id, event_id),
         li.to_be_bytes().to_vec(),
     )
+}
+
+/// The position a row's value holds, or `None` for a value that is not
+/// eight bytes.
+#[must_use]
+pub fn position(bytes: &[u8]) -> Option<i64> {
+    bytes.try_into().ok().map(i64::from_be_bytes)
 }
 
 /// How far a room's position fill reached, if it reached the end.
@@ -42,8 +54,7 @@ pub fn row(room_id: &str, event_id: &str, li: i64) -> Record {
 pub fn marker<S: ReadView>(store: &S, room_id: &str) -> Result<Option<i64>, StoreError> {
     Ok(store
         .get(&keys::position_marker(room_id))?
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(i64::from_be_bytes))
+        .and_then(|bytes| position(&bytes)))
 }
 
 /// The marker row that records a room's index as filled through `li`.
@@ -82,4 +93,23 @@ pub fn fill<S: Store>(store: &S, room_id: &str, log: &RoomLog) -> Result<bool, S
     }
     store.commit(&batch, Durability::Strict)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_decodes_to_the_position_it_was_written_with() {
+        let (_, value) = row("!room:example.org", "$event", -7);
+        assert_eq!(position(&value), Some(-7));
+        let (_, value) = marker_row("!room:example.org", 42);
+        assert_eq!(position(&value), Some(42));
+    }
+
+    #[test]
+    fn a_short_row_has_no_position() {
+        assert_eq!(position(&[0, 1, 2]), None);
+        assert_eq!(position(&[]), None);
+    }
 }
