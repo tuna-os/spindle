@@ -302,6 +302,9 @@ fn config_for(dir: &TempDir, issuer: &str, public_url: &str) -> Config {
 listen = "127.0.0.1:0"
 public_url = "{public_url}"
 data_dir = "{data}"
+# The tests reach the operator from loopback, as a proxy on the same
+# host does; a test that sends `X-Forwarded-For` speaks as that proxy.
+trusted_proxies = ["127.0.0.1"]
 
 [oidc]
 issuer = "{issuer}"
@@ -349,7 +352,16 @@ impl Operator {
             Arc::new(driver.clone()) as Arc<dyn Driver>,
         )]);
         let (engine, router) = spindle_operator::build(&config, drivers).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        // Served as `main` serves it, with the peer address attached, so
+        // the limits that are keyed by source see a real one.
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
         Operator {
             dir,
             base,
@@ -1834,4 +1846,50 @@ async fn logins_in_flight_from_one_address_are_capped() {
         .await
         .unwrap();
     assert_eq!(start.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// The cap counts an address, not a connection: a caller that opens a
+/// new connection for each login start has a new source port each time,
+/// and must still meet the cap.
+#[tokio::test]
+async fn the_login_cap_counts_an_address_across_connections() {
+    let operator = Operator::start().await;
+    let start = || async {
+        // A client of its own, so the request has a connection of its own.
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(format!("{}{PREFIX}/session/login", operator.base))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    for _ in 0..16 {
+        assert!(start().await.is_redirection());
+    }
+    assert_eq!(start().await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Behind a trusted proxy the cap counts the browser the proxy names,
+/// not the proxy: one address at its cap does not refuse another.
+#[tokio::test]
+async fn behind_a_trusted_proxy_the_login_cap_counts_the_browser() {
+    let operator = Operator::start().await;
+    let start = |browser: &'static str| {
+        let request = operator
+            .http
+            .get(format!("{}{PREFIX}/session/login", operator.base))
+            .header("x-forwarded-for", browser);
+        async move { request.send().await.unwrap().status() }
+    };
+    for _ in 0..16 {
+        assert!(start("198.51.100.1").await.is_redirection());
+    }
+    assert_eq!(start("198.51.100.1").await, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        start("198.51.100.2").await.is_redirection(),
+        "another browser behind the same proxy still signs in"
+    );
 }

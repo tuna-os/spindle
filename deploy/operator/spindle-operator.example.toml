@@ -5,6 +5,11 @@
 
 [operator]
 listen = "127.0.0.1:8090"
+# The reverse proxies in front of the listener, as addresses or CIDR
+# networks. The operator counts a request from one of them against the
+# address in its X-Forwarded-For header. Without this, every browser
+# behind the proxy shares one cap on logins in flight.
+# trusted_proxies = ["127.0.0.1", "::1"]
 # The origin browsers use. The OIDC redirect URI is
 # <public_url>/_spindle/operator/v1/session/callback.
 public_url = "https://operator.example.org"

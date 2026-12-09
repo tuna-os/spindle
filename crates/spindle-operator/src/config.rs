@@ -40,6 +40,14 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct OperatorConfig {
     pub listen: SocketAddr,
+    /// The reverse proxies in front of this listener, as addresses or
+    /// CIDR networks. A request from one of them is counted against the
+    /// address its `X-Forwarded-For` reports, not against the proxy:
+    /// without this every browser behind the proxy shares one login cap.
+    /// Empty by default, so a caller that reaches the listener itself
+    /// cannot choose its own address.
+    #[serde(default)]
+    pub trusted_proxies: Vec<crate::source::TrustedProxy>,
     /// The origin browsers use, e.g. `https://operator.example.org`. The
     /// OIDC redirect URI is built from it, and it is the only `Origin` an
     /// unsafe request may carry.
