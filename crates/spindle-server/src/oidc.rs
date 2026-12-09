@@ -1542,7 +1542,7 @@ fn signup_page_html(
     let captcha = state
         .captcha
         .as_ref()
-        .map_or(String::new(), crate::captcha::Verifier::widget_html);
+        .map_or(String::new(), |v| v.widget_html());
     let body = format!(
         "<form method=\"post\" action=\"/oauth2/register\">\
          <h1>Create an account on {server}</h1>\
