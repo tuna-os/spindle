@@ -150,21 +150,21 @@ The re-check used the GitHub and GitLab APIs, not search summaries.
 
 - **Specification gate: fail.** No named revision is stable or
   implementation-ready.
-  - MSC4256 (head `d41c4d0`, 2025-03-07) is open and unmerged. Its last
+  - MSC4256 (head `d41c4d0`, 2025-03-07) stays unmerged. Its last
     thread comment, on 2026-09-29, says updates come at the Matrix
     Conference. No revision has appeared since.
   - MSC4244 (head `fd9844c`) is still a `[WIP]` draft. MSC4038
     (`8f89667`) and MSC2883 (`9b50ef3`) are still drafts. MSC4245
     (`a54e29a`) and MSC4246 (`73d1e27`) are open and unchanged.
-- **Client gate: fail.** The only Matrix-level implementations are the
-  BWI `synapse-mls` (last commit 2025-02-07), the BWI `mls-test-client`
-  (2025-02-13, "simplistic demo client") and `matrix-dmls` (2023-10-05).
-  None has had a commit in the last six months. OpenMLS and mls-rs are
-  well maintained, but they are libraries, so they cannot drive Matrix
-  interop alone.
-- **Hub gate: fail.** #22 is open.
-- **Decision.** No protocol path is selected. Do not start the
+- **Client gate: fail.** Three Matrix-level implementations exist.
+  They are the BWI `synapse-mls` (last commit 2025-02-07), the BWI
+  `mls-test-client` (2025-02-13, "simplistic demo client") and
+  `matrix-dmls` (2023-10-05). None has had a commit in the last six
+  months. OpenMLS and mls-rs are well maintained libraries. A library
+  alone cannot give Matrix interop.
+- **Hub gate: fail.** #22 has no resolution.
+- **Decision.** The team selects no protocol path. Do not start the
   `unstable-msc4244` or `unstable-msc4256` prototype. Megolm stays the
-  default and no MLS code is added.
+  default. Do not add MLS code.
 - **Next check.** Run it after the Matrix Conference revision of MSC4256,
   or when a trigger in the previous section fires.
