@@ -656,6 +656,10 @@ fn presence_for(config: &Config, store: &Arc<FjallStore>) -> Arc<presence::Prese
 /// never across a request in flight, so a cancellation mid-send finds
 /// nothing to drop either. `delivery_loops.rs` pins both -- the router
 /// dropped while every loop is idle, and while each is mid-request.
+///
+/// `docs/delivery-loops.md` states what each sending loop reads, writes
+/// and promises.
+///
 /// The delayed-event fire loop, on its own spawn: it needs the server
 /// name as well as the stores, to judge a sender's standing when an
 /// event comes due.
