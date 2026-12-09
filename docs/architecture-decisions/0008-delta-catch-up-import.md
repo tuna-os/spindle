@@ -24,7 +24,7 @@ The importer today has these properties:
   fence from `notifications::begin`. It never claims the fence of the
   base import.
 - The room import seeds the head of a room from the source state
-  (`seeded_from_source`) when the replay cannot give the source head.
+  (`seeded_from_source`). It does this when the replay gives no source head.
   A source that still moves gives a different head on each read.
 - The importer collects redactions in the plan of a room and applies
   them at the end of the room (`finish_synapse_room`). A redaction that
@@ -56,8 +56,8 @@ row without a new row, so a diff by row identity is not complete.
 Room events are not on this list. The log of a room is append-only,
 so a catch-up reads only the events that the target does not hold.
 
-The code must show, in a test, that each listed phase gives the same
-end state after a catch-up as after a full run on the same final
+A test must show that each listed phase gives the same end state.
+The test compares a catch-up with a full run on the same final
 source. A domain that cannot show that stays on the list.
 
 ### Head seeding
@@ -73,19 +73,19 @@ as `needs_final` in the report and leaves its head alone.
 Add a catch-up mode with its own fence. The first catch-up reads the
 fence of the base import. It fails if the fence is missing or does not
 match the scope of the checkpoint. Notifications before the fence
-stand. The catch-up then proves that no notification before the fence
-moved: the stream position at the fence must equal the position that
-the base import recorded. A catch-up that cannot show that fails
-loudly. It does not create a new fence.
+stand. The catch-up then proves that no earlier notification moved. The
+stream position at the fence must equal the position that the base
+import recorded. A catch-up that cannot show this fails loudly and
+creates no new fence.
 
 ### Late redactions
 
 A late redaction fails the catch-up. This is the interim rule from
 #613 and it stays. The catch-up compares the redactions of the source
-with the redactions that the checkpoint recorded for each room. A
-redaction in the source for an event that the target already holds,
-and that the checkpoint did not record, stops the run with an error
-that names the room, the event and the redaction.
+with the redactions that the checkpoint recorded for each room. Take
+a redaction in the source for an event that the target already holds.
+If the checkpoint did not record it, the run stops with an error. The
+error names the room, the event and the redaction.
 
 This ADR does not allow a late redaction on an imported event. A
 redaction rewrites a signed event. The proof that it is safe needs a
@@ -115,18 +115,18 @@ cannot prove this fails and writes no state.
 
 ## Options that this decision rejects
 
-A catch-up cannot seed heads. A moving source gives a head that the
+A catch-up must not seed heads. A moving source gives a head that the
 final run then has to undo.
 
-A catch-up cannot create a new fence in a non-empty store. A new fence
-would hide notifications that the base import already served.
+A catch-up must not create a new fence in a non-empty store. A new
+fence would hide notifications that clients already received from the base import.
 
 A catch-up cannot apply a late redaction in silence. A silent rewrite
 of an imported event is a state error that nobody sees.
 
 ## What this design does not do
 
-This design does not decide how a late redaction is applied. It does
+This design does not decide how to handle a late redaction. It does
 not change a full run. It does not allow a catch-up on a store that
-has live writes from Spindle clients: the target must stay a rehearsal
+has live writes from Spindle clients. The target must stay a rehearsal
 target until the final run.
