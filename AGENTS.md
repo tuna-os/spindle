@@ -17,7 +17,7 @@ the design.
 |---|---|
 | `crates/spindle-core` | The log, the persistent state and the store keys (`keys.rs`). |
 | `crates/spindle-store` | The ordered-key store on fjall. |
-| `crates/spindle-server` | The HTTP surface, federation and the binary (`main.rs`). |
+| `crates/spindle-server` | The HTTP surface, federation and the binary (`main.rs` serves; `commands/` holds the offline commands). |
 | `crates/spindle-operator` | The operator service. |
 
 In `spindle-server/src`, `lib.rs` builds the app, `routes.rs` is the
