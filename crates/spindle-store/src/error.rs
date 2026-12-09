@@ -1,6 +1,5 @@
 //! [`StoreError`].
 
-use crate::DiskPressure;
 use crate::codec::CodecError;
 use crate::fjall_store::SchemaMarker;
 use spindle_core::RestoreError;

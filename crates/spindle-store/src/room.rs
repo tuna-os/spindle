@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::interface::{Durability, ReadView, Record, Store};
 use spindle_core::{
     ChainCheckpoint, EventId, LogRestore, PeriodicChainCheckpoint, RestoreError, RestoredEntry,
-    RestoredLog, RoomLog, RuntimeRestoredLog, StateRoot, StateSnapshot,
+    RestoredLog, RoomLog, RuntimeRestoredLog, StateRoot,
     keys::{Keyspace, content_addressed, room_li, room_prefix},
 };
 use std::sync::Arc;

@@ -66,7 +66,7 @@ pub enum Durability {
 }
 
 impl Durability {
-    const fn to_bits(self) -> u8 {
+    pub(crate) const fn to_bits(self) -> u8 {
         match self {
             Self::Strict => 0,
             Self::Group => 1,
@@ -74,7 +74,7 @@ impl Durability {
         }
     }
 
-    const fn from_bits(bits: u8) -> Self {
+    pub(crate) const fn from_bits(bits: u8) -> Self {
         match bits {
             0 => Self::Strict,
             2 => Self::Relaxed,
