@@ -174,7 +174,7 @@ mod tests {
             presence: "unavailable".to_owned(),
             status_msg: Some("lunch".to_owned()),
         };
-        put_presence(
+        let Json(body) = put_presence(
             State(state.clone()),
             caller("@alice:example.org"),
             Path("@alice:example.org".to_owned()),
@@ -182,6 +182,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(body, json!({}));
         let Json(status) = get_presence(
             State(state),
             caller("@alice:example.org"),
