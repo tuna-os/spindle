@@ -107,6 +107,18 @@ impl MatrixError {
         )
     }
 
+    /// MSC3866: the account is registered and an administrator has not yet
+    /// approved it. The unstable errcode, as Synapse spells it, because the
+    /// MSC has no stable one.
+    #[must_use]
+    pub fn awaiting_approval() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "ORG.MATRIX.MSC3866_USER_AWAITING_APPROVAL",
+            "This account is awaiting approval by an administrator of this server",
+        )
+    }
+
     #[must_use]
     pub fn user_in_use() -> Self {
         Self::new(

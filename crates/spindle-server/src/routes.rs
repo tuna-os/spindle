@@ -228,6 +228,9 @@ pub const MOUNTED: &[&str] = &[
     "/_spindle/admin/v1/registration_tokens",
     "/_spindle/admin/v1/registration_tokens/new",
     "/_spindle/admin/v1/registration_tokens/{token}",
+    "/_spindle/admin/v1/registrations/pending",
+    "/_spindle/admin/v1/registrations/pending/{user_id}/approve",
+    "/_spindle/admin/v1/registrations/pending/{user_id}/reject",
     "/_spindle/admin/v1/room/{room_id}/media/quarantine",
     "/_spindle/admin/v1/rooms",
     "/_spindle/admin/v1/rooms/{room_id}",
@@ -282,6 +285,9 @@ pub const MOUNTED: &[&str] = &[
     "/_synapse/admin/v1/registration_tokens",
     "/_synapse/admin/v1/registration_tokens/new",
     "/_synapse/admin/v1/registration_tokens/{token}",
+    "/_synapse/admin/v1/registrations/pending",
+    "/_synapse/admin/v1/registrations/pending/{user_id}/approve",
+    "/_synapse/admin/v1/registrations/pending/{user_id}/reject",
     "/_synapse/admin/v1/reset_password/{user_id}",
     "/_synapse/admin/v1/room/{room_id}/media/quarantine",
     "/_synapse/admin/v1/rooms",
@@ -700,6 +706,9 @@ pub(crate) fn localpart_of(user: &str) -> String {
 pub(crate) fn internal(error: &AccountError) -> MatrixError {
     match error {
         AccountError::Busy => MatrixError::limit_exceeded(crate::passwords::BUSY_RETRY_AFTER_MS),
+        // A pending account (MSC3866) is told so by every path that mints
+        // a session, so a client can tell "wait" from "wrong".
+        AccountError::AwaitingApproval => MatrixError::awaiting_approval(),
         _ => MatrixError::internal(&error.to_string()),
     }
 }

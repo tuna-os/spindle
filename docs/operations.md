@@ -35,6 +35,8 @@ The v0.1 deployment envelope needs these controls:
   `false` on a public bind opens registration, and the server warns
   at start-up. A CAPTCHA only slows bots. A token lets you choose
   who joins.
+- To hold new accounts for review, set `[registration] require_approval = true`. An account gets
+  no session until an admin approves it at `/_spindle/admin/v1/registrations/pending`.
 - To ask new accounts to solve a CAPTCHA, set `[registration.captcha]`. The provider is
   `recaptcha`, `hcaptcha` or `turnstile`. The server adds the `m.login.recaptcha` stage after
   the policy stage. It posts the client's token to the provider with a short timeout. If the

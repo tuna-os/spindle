@@ -873,6 +873,30 @@ still verify. Edits (`m.replace`) are aggregated at read time from the
 
 ---
 
+### 10.6 Registration approval (MSC3866)
+
+With `[registration] require_approval = true`, a registration that
+finishes its UIA stages creates the account with `pending_approval` set.
+Spindle follows the MSC where it says that the account exists and that a
+login answers with a dedicated errcode. It departs in these places:
+
+- **Errcode.** The MSC has no stable errcode, so a login answers 403
+  `ORG.MATRIX.MSC3866_USER_AWAITING_APPROVAL`, as Synapse does. The errcode
+  comes only after the right password, so it does not tell a stranger which
+  names exist.
+- **No session at registration.** The response carries `user_id` and no
+  `access_token`, as for `inhibit_login`. The one place that mints a session
+  (`Accounts::create_session`) refuses a pending account, so no login path
+  (password, login token, OIDC) can skip the check.
+- **Admin API.** Spindle uses its own routes, not the Synapse user PUT:
+  `GET /_spindle/admin/v1/registrations/pending` (also under `/_synapse/admin/v1`), and `POST` to
+  `.../pending/{user_id}/approve` and `.../reject`. Both actions are written
+  to the audit log. A rejection deactivates the account. The name stays
+  taken, as for any deactivation, because releasing it would let a stranger
+  inherit the identity.
+- **Not built.** The operator console page, and the `approval_notice_medium`
+  hint in the login error.
+
 ## 11. Federation: the Server-Server API
 
 Spindle implements the full S2S API. The linear log is projected into DAG form

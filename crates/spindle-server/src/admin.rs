@@ -142,6 +142,18 @@ pub fn routes() -> Router<AppState> {
                     .delete(delete_registration_token),
             )
             .route(
+                &format!("{prefix}/registrations/pending"),
+                get(list_pending_registrations),
+            )
+            .route(
+                &format!("{prefix}/registrations/pending/{{user_id}}/approve"),
+                post(approve_registration),
+            )
+            .route(
+                &format!("{prefix}/registrations/pending/{{user_id}}/reject"),
+                post(reject_registration),
+            )
+            .route(
                 &format!("{prefix}/send_server_notice"),
                 post(send_server_notice),
             )
@@ -673,7 +685,7 @@ fn user_json(state: &AppState, account: &Account) -> Value {
         "displayname": profile.displayname,
         "avatar_url": profile.avatar_url,
         "creation_ts": null,
-        "approved": true,
+        "approved": !account.pending_approval,
         "locked": account.locked,
         "suspended": account.suspended,
         "last_seen_ts": null,
@@ -2691,6 +2703,82 @@ async fn delete_registration_token(
         &json!({}),
     )?;
     Ok(Json(json!({})))
+}
+
+/// `GET /registrations/pending` (MSC3866): the accounts that finished
+/// registration and wait for an admin, oldest localpart first.
+async fn list_pending_registrations(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+) -> Result<Json<Value>, MatrixError> {
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let mut pending = accounts
+        .pending_accounts()
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    pending.sort_by(|a, b| a.localpart.cmp(&b.localpart));
+    let list: Vec<Value> = pending
+        .iter()
+        .map(|account| json!({ "user_id": accounts.user_id(&account.localpart) }))
+        .collect();
+    Ok(Json(json!({ "pending": list, "total": list.len() })))
+}
+
+/// `POST /registrations/pending/{user_id}/approve`
+async fn approve_registration(
+    State(state): State<AppState>,
+    actor: AdminActor,
+    Path(user): Path<String>,
+) -> Result<Json<Value>, MatrixError> {
+    resolve_registration(&state, &actor, &user, false)
+}
+
+/// `POST /registrations/pending/{user_id}/reject`: the account is
+/// deactivated, which keeps its name taken, as any deactivation does.
+async fn reject_registration(
+    State(state): State<AppState>,
+    actor: AdminActor,
+    Path(user): Path<String>,
+) -> Result<Json<Value>, MatrixError> {
+    resolve_registration(&state, &actor, &user, true)
+}
+
+fn resolve_registration(
+    state: &AppState,
+    actor: &AdminActor,
+    user: &str,
+    reject: bool,
+) -> Result<Json<Value>, MatrixError> {
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let localpart = user
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once(':'))
+        .map_or(user, |(localpart, _)| localpart);
+    let outcome = if reject {
+        accounts.reject(localpart)
+    } else {
+        accounts.approve(localpart)
+    }
+    .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    if outcome != Some(true) {
+        return Err(MatrixError::new(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "no such pending registration",
+        ));
+    }
+    let user_id = accounts.user_id(localpart);
+    audit(
+        state,
+        &actor.identity().user_id,
+        if reject {
+            "registration.reject"
+        } else {
+            "registration.approve"
+        },
+        &user_id,
+        &json!({}),
+    )?;
+    Ok(Json(json!({ "user_id": user_id })))
 }
 
 #[derive(Deserialize)]

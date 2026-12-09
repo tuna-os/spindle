@@ -607,7 +607,12 @@ async fn register(
             Some(("M_UNAUTHORIZED", "the registration token is not valid")),
         ));
     }
-    if let Err(error) = accounts.register(username, password) {
+    let created = if state.config.registration.require_approval {
+        accounts.register_pending(username, password)
+    } else {
+        accounts.register(username, password)
+    };
+    if let Err(error) = created {
         if let Some(token) = &registration_token {
             tokens
                 .release(token)
@@ -625,7 +630,10 @@ async fn register(
     if let Some(address) = address {
         crate::email::bind(&state, username, &address)?;
     }
-    if request.inhibit_login {
+    // A pending account gets no session: the response is the one an
+    // `inhibit_login` registration gets, and the first login answers with
+    // the MSC3866 errcode.
+    if request.inhibit_login || state.config.registration.require_approval {
         return Ok((StatusCode::OK, Json(json!({ "user_id": user_id }))));
     }
 
