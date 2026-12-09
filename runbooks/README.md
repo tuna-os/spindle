@@ -14,3 +14,10 @@ This directory contains operational runbooks for alert rules defined in `deploy/
 | `SpindleDown` | critical | Metrics listener unresponsive for 5m | [SpindleDown.md](SpindleDown.md) |
 | `SpindleServerErrors` | warning | HTTP 5xx error rate > 1% over 5m | [SpindleServerErrors.md](SpindleServerErrors.md) |
 | `SpindleBackupStale` | warning | Last online backup more than two days old | [SpindleBackupStale.md](SpindleBackupStale.md) |
+
+## Incident templates
+
+When an alert leads to an incident, use these pages:
+
+- [incident-template.md](incident-template.md) records the incident while it happens.
+- [postmortem-template.md](postmortem-template.md) is the blameless review after it ends.
