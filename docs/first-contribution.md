@@ -1,15 +1,15 @@
 # Your first contribution
 
 This page is the shortest path from a clone to a first merged pull request.
-[CONTRIBUTING.md](../CONTRIBUTING.md) has the rules for a change. The
+The [contribution guide](../CONTRIBUTING.md) has the rules. The
 [developer guide](developer-guide.md) maps the code. This page tells you
 what to read, in what order, and what to expect from a review.
 
 ## Read in this order
 
 1. [README.md](../README.md) says what Spindle is and where it stands.
-2. The "Workspace at a glance" and "Request and storage path" sections of
-   the [developer guide](developer-guide.md) show how a request reaches
+2. Read "Workspace at a glance" and "Request and storage path" in the
+   [developer guide](developer-guide.md). They show how a request reaches
    the store.
 3. [ADR 0001](architecture-decisions/0001-linear-storage-dag-overlay.md)
    explains why a room is a linear log with a DAG overlay. Most of the
@@ -21,8 +21,8 @@ what to read, in what order, and what to expect from a review.
 
 - A room is an append-only log. Events get a position in one linear order.
   Matrix ancestry (`prev_events`) is kept as a separate fact.
-- State is materialized from the log, so a read does not replay events.
-- The store is embedded (fjall). A test needs no database and no service.
+- The server builds state from the log, so a read does not replay events.
+- The store (fjall) runs inside the server process. A test needs no database and no service.
 - Federation uses the same log. Where parent states differ, the core asks
   for a state resolver, and `spindle-server` supplies it.
 
@@ -31,15 +31,15 @@ what to read, in what order, and what to expect from a review.
 These kinds of change are self-contained and have a clear test:
 
 - **A test for a case that has none.** Pick a handler in
-  `crates/spindle-server/src/`, find its test file in
-  `crates/spindle-server/tests/`, and add a case for an error path.
+  `crates/spindle-server/src/`. Find its test file in
+  `crates/spindle-server/tests/`. Add a case for an error path.
 - **A documentation fix.** A path, a command or a number that is wrong.
   Run the command on this page's list to prove that the fix is right.
-- **A small refactor with a counting test.** Move code, keep the
-  behavior, and show with a test that the behavior is the same.
+- **A small refactor with a test.** Move code and keep the behavior.
+  Show with a test that the behavior is the same.
 - **An item from an issue labelled `good first issue`.** These have a
-  design in the issue. If none is open, ask in a new issue and name the
-  area that interests you.
+  design in the issue. If there is no such issue, open a new issue and name
+  the area that interests you.
 
 Do not start with a new endpoint, a new MSC or a change to state
 resolution. Each has extra steps ([maintenance guide](maintenance.md)) and
@@ -47,7 +47,7 @@ needs more context.
 
 ## Before you open the pull request
 
-Run the gate from [CONTRIBUTING.md](../CONTRIBUTING.md):
+Run the gate that the [contribution guide](../CONTRIBUTING.md) lists:
 
 ```sh
 cargo fmt --all --check
