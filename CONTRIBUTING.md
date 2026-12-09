@@ -21,7 +21,7 @@ Never post account credentials or API keys in issues or pull requests.
 ## Build and test
 
 `rust-toolchain.toml` pins the compiler and rustup fetches it on its own.
-Storage is embedded, so there is nothing to provision.
+The server has embedded storage, so there is nothing to provision.
 
 ```sh
 cargo test --workspace --all-features
@@ -29,11 +29,12 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```
 
-`just lint` and `just test` run the same commands, and `just --list` names
-the rest: the generated pages (`just docs`) and the competitive benchmark
-sitting from a bare checkout (`just bench <group>`, or its three steps
-`bench-field`, `bench-build`, `bench-sitting`; docs/benchmarks.md says what
-each does and what the field is pinned to).
+`just lint` and `just test` run the same commands. `just --list` names
+the rest. These include the generated pages (`just docs`) and the
+competitive benchmark session from a bare checkout (`just bench <group>`).
+The benchmark has three steps: `bench-field`, `bench-build` and
+`bench-sitting`. docs/benchmarks.md says what each step does and which
+versions the field uses.
 
 Those three are the pull-request gate, with a few checks that keep
 generated and hand-copied things honest:
@@ -61,35 +62,36 @@ where it runs.
 ## What a change is expected to carry
 
 - **A test that would have failed before it.** For a bug, the test
-  reproduces the bug; for a feature, the test is the claim. Performance
-  work arrives with a counting assertion (allocations, bytes, comparisons)
-  rather than a timing, because timings do not fail deterministically.
-- **No stubs.** An endpoint that is routed works; one that is not answers
-  404. `tests/surface.rs` enforces that `/versions` advertises only what
+  reproduces the bug. For a feature, the test is the claim. Performance
+  work comes with an assertion that counts allocations, bytes or
+  comparisons. Do not use a timing, because timings do not fail the same
+  way each time.
+- **No stubs.** An endpoint that the router has works. An endpoint that it does
+  not have answers 404. `tests/surface.rs` enforces that `/versions` advertises only what
   is built. A placeholder that returns `{}` is worse than a 404, because
   a client cannot tell it from success.
-- **Honest numbers.** The dashboard, the README's counts and the
-  Complement allowlist are generated or gated. A claim about performance
+- **Honest numbers.** Tools generate or gate the dashboard, the counts in
+  the README and the Complement allowlist. A claim about performance
   links the benchmark that made it; a retracted claim stays retracted in
   the text.
-- **Comments that say why.** The code says what; a comment earns its place
-  by recording the reason, the alternative that was rejected, or the
-  failure that motivated it.
+- **Comments that say why.** The code says what. A comment must give the
+  reason, the alternative that you rejected, or the failure that caused
+  the change.
 
 ## Adding an endpoint or an MSC
 
 Both have a generated page CI holds to the code. A new route must
 appear in `docs/dashboard.md` and leave `docs/spec-gaps.md` (run `just
-regen`); a new MSC surface needs an entry in `contrib/msc/ledger.toml`
-naming the test that proves it, and the flag it advertises. The whole
+regen`). A new MSC surface needs an entry in `contrib/msc/ledger.toml`.
+The entry names the test that proves it and the flag that it advertises. The whole
 procedure, with the spec-release and pin-bump cases, is in
 [docs/maintenance.md](docs/maintenance.md).
 
 ## Finding something to do
 
-Issues labelled `good first issue` are self-contained with a design in the
-issue; `help wanted` marks work that needs something this repository does
-not have (a client, a bridge, a second homeserver). The milestone table in
+Issues labelled `good first issue` are self-contained and have a design
+in the issue. `help wanted` marks work that needs something this
+repository does not have (a client, a bridge, a second homeserver). The milestone table in
 the README is the roadmap in prose, and ROADMAP.md has the entry points
 for each track.
 
