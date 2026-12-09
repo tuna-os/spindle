@@ -68,7 +68,7 @@ reproductions of what the suite found.
 ## 3. The weekly upkeep report
 
 `upkeep.yml` runs on Mondays and edits one issue with the label `upkeep`.
-Locally, `just upkeep` prints the same four reports:
+Locally, `just upkeep` prints the same five reports:
 
 **Pins behind upstream** (`upstream-pins.py --upstream`). Every upstream
 this repository pins by hand, read from the file that uses it, against the
@@ -81,6 +81,17 @@ with its labels. Two findings matter. A *served* MSC that has landed
 upstream while the ledger records no `stable` version means the stable
 spelling exists and clients will start sending it — see §5. A *planned* MSC
 closed unmerged is one to stop planning for.
+
+**Newly merged MSCs** (`msc-ledger.py --discover`). The proposals that
+merged since the last run and that the ledger does not know yet, with a
+verdict for each: `homeserver`, `not-homeserver`, or `needs-triage`. The
+verdict reads the spec changelog first, then the proposal text: a MSC
+cited under a server part of the spec still has to ask the server for
+something in its own words. The workflow files one issue per `homeserver`
+verdict, labelled `msc`, and skips a MSC that already has an open issue.
+The rest stay in the report for a person to read — see §6. The first run
+after this lands is a backfill: dispatch the workflow by hand with a
+`since` date, or the weekly window files nothing and the backlog waits.
 
 **What a spec pin bump would bring** (`spec-drift.py` against matrix-spec
 `main`). The operations that differ between the pinned spec and today's
@@ -153,6 +164,14 @@ served, added in v1.N`. For each group:
 Spindle serves proposals ahead of the spec when a client it targets needs
 them: Element X's sliding sync, MatrixRTC's delayed and sticky events. Each
 one goes through the same life:
+
+New proposals reach the tracker on their own. Each Monday the upkeep run
+lists the MSCs that merged since the last run and that the ledger does not
+know, and files one issue per MSC that is a homeserver change. A MSC the
+run cannot judge stays in the report for a person to read. When an issue
+is triaged, add the ledger entry — `planned` if Spindle will build it,
+`declined` with the reason if not. The run stops asking then, because the
+ledger knows the MSC.
 
 1. **Add.** Serve it under the `unstable/org.matrix.mscNNNN` prefix the
    proposal names, advertise the flag in `surface::UNSTABLE_FEATURES` only
