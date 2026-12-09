@@ -109,7 +109,7 @@ org-wide contribution guidance is in
 Recorded so that absence reads as a decision rather than an oversight:
 
 - **Horizontal scale-out** — deferred until the single-node ceilings are
-  published ([#693](https://github.com/tuna-os/spindle/issues/693)); the design
+  published ([#693](https://github.com/tuna-os/spindle/issues/693), [gate](docs/scale-out-gate.md)); the design
   questions are [#694](https://github.com/tuna-os/spindle/issues/694) and
   [#695](https://github.com/tuna-os/spindle/issues/695)
 - **MLS** — evaluated after Megolm compatibility shipped, and a no-go until a
