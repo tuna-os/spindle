@@ -458,3 +458,11 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4319
+title = "Room member events for invite and knock rooms in the /sync response"
+status = "served"
+merged = true
+evidence = ["crates/spindle-server/tests/knocking.rs"]
+notes = "Rooms under `invite` and `knock` in `/sync` carry the full invite or knock `m.room.member` event (with `event_id` and `origin_server_ts`) under `org.matrix.msc4319.state`; the stripped copy stays in `invite_state` / `knock_state`. Not built: `unsigned.prev_content`, and the full event for a room this server holds no log for (the other server sent only stripped state). The inviter's member event was already in `invite_state`. Simplified sliding sync is not changed."

@@ -1393,6 +1393,46 @@ impl Rooms {
         Ok(domains.as_ref().clone())
     }
 
+    /// The `m.room.member` event behind an invite or a knock, in the full
+    /// client event format (MSC4319): the one event that says why the room
+    /// is in `invite` or `knock` at all, with its `event_id` and
+    /// `origin_server_ts`, which the stripped form does not carry.
+    ///
+    /// `None` for a room this server holds no log for: the invite or knock
+    /// is then the other server's stripped state, and the full event was
+    /// never handed to us. Inventing an ID and a timestamp would be worse
+    /// than leaving the key out, so the caller omits it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the state or the event body cannot be read.
+    pub fn membership_event(
+        &self,
+        room_id: &str,
+        user_id: &str,
+    ) -> Result<Option<Value>, RoomError> {
+        let key = spindle_core::StateKey::new("m.room.member", user_id);
+        let id = match self.with_room_read(room_id, |_, log| {
+            Ok(log
+                .current_state()
+                .and_then(|state| state.get(&key).map(str::to_owned)))
+        }) {
+            Ok(id) => id,
+            Err(RoomError::UnknownRoom(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(id) = id else { return Ok(None) };
+        let event = self.read_event(room_id, &EventId::new(id.as_str()))?;
+        Ok(Some(serde_json::json!({
+            "type": "m.room.member",
+            "state_key": user_id,
+            "sender": event["sender"],
+            "content": event["content"],
+            "event_id": id,
+            "origin_server_ts": event["origin_server_ts"],
+        })))
+    }
+
     /// The stripped state an invited user may see: enough to render the
     /// invite (what room, whose, how it admits), nothing they are not yet
     /// entitled to.
