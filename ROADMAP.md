@@ -99,6 +99,8 @@ Completed under [#306](https://github.com/tuna-os/spindle/issues/306):
   qualify — the labels exist and have never been used
 - GitHub milestones matching the dashboard's `M0`–`M7`, so the frontier is
   visible where a newcomer would look for it
+- A [first-contribution guide](docs/first-contribution.md) with a reading
+  order, starter changes and a reviewer walk-through
 
 Build and test commands are in the [README](README.md#building-and-contributing);
 org-wide contribution guidance is in
