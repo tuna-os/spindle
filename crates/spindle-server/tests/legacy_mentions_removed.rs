@@ -150,14 +150,6 @@ impl Harness {
                 .unwrap_or_else(|| panic!("no highlight count for {room_id}: {body}")),
         )
     }
-
-    async fn unread(&self, token: &str, room_id: &str) -> u64 {
-        let (status, body) = self.get("/_matrix/client/v3/sync", token).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body["rooms"]["join"][room_id]["unread_notifications"]["notification_count"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("no unread count for {room_id}: {body}"))
-    }
 }
 
 const REMOVED: [(&str, &str); 3] = [
