@@ -519,6 +519,24 @@ async fn login(
         ));
     }
     web::forget_password_attempts(&state, &localpart, &source);
+    // The password is right, but an account awaiting approval (MSC3866)
+    // gets no session, and a browser session is one: it changes the
+    // profile other people read, and the password.
+    if accounts
+        .is_pending(&localpart)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+    {
+        state
+            .metrics
+            .record_login(LoginMethod::Account, LoginResult::AwaitingApproval);
+        return Ok(render_login(
+            &state,
+            &headers,
+            StatusCode::FORBIDDEN,
+            &next,
+            Some("This account is awaiting administrator approval."),
+        ));
+    }
     state
         .metrics
         .record_login(LoginMethod::Account, LoginResult::Success);
