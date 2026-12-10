@@ -577,10 +577,11 @@ async fn send_join_admits_only_join_events() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+/// MSC4376 (spec v1.18) removed `/v1/send_join` and `/v1/send_leave`. The v2
+/// endpoints carry every room version, so a peer that still calls v1 must get
+/// a plain "no such route", not the old `[200, {...}]` envelope.
 #[tokio::test]
-async fn the_v1_send_join_answers_in_the_spec_fossil_envelope() {
-    // Same handshake, older peer: the v1 endpoint answers `[200, {...}]`,
-    // the array envelope the spec keeps for servers that predate v2.
+async fn msc4376_the_v1_send_join_and_send_leave_routes_are_gone() {
     let peer = Peer::start().await;
     let harness = Harness::new();
     let alice = harness.register("alice").await;
@@ -591,26 +592,30 @@ async fn the_v1_send_join_answers_in_the_spec_fossil_envelope() {
     let join = peer.sign_event(&body["event"]);
     let join_id = event_id_of(&join);
 
-    let uri = format!("/_matrix/federation/v1/send_join/{room}/{join_id}");
-    let header = peer.put_header(&uri, &join);
-    let (status, body) = harness
-        .call(
-            Request::builder()
-                .method("PUT")
-                .uri(&uri)
-                .header("authorization", header)
-                .header("content-type", "application/json")
-                .body(Body::from(join.to_string()))
-                .unwrap(),
-        )
-        .await;
+    for verb in ["send_join", "send_leave"] {
+        let uri = format!("/_matrix/federation/v1/{verb}/{room}/{join_id}");
+        let header = peer.put_header(&uri, &join);
+        let (status, body) = harness
+            .call(
+                Request::builder()
+                    .method("PUT")
+                    .uri(&uri)
+                    .header("authorization", header)
+                    .header("content-type", "application/json")
+                    .body(Body::from(join.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "v1 {verb} must be gone: {body}"
+        );
+    }
+
+    // The v2 endpoint still takes the same event.
+    let (status, body) = harness.send_join(&peer, &room, &join_id, &join).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let envelope = body.as_array().expect("a [200, body] array");
-    assert_eq!(envelope[0], json!(200), "{body}");
-    assert!(
-        envelope[1]["state"].is_array() && envelope[1]["auth_chain"].is_array(),
-        "the v2 body rides inside: {body}"
-    );
 }
 
 #[tokio::test]
