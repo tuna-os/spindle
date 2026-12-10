@@ -116,25 +116,6 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "{body}");
         body["event_id"].as_str().unwrap().to_owned()
     }
-
-    async fn report(
-        &self,
-        room: &str,
-        event: &str,
-        token: &str,
-        payload: &Value,
-    ) -> (StatusCode, Value) {
-        self.call(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/_matrix/client/v3/rooms/{room}/report/{event}"))
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .unwrap(),
-        )
-        .await
-    }
 }
 
 impl Harness {
