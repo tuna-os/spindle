@@ -110,7 +110,7 @@ impl Scenario {
     fn snapshot(entries: &[(&str, &str, &str)]) -> StateSnapshot {
         let mut state = StateSnapshot::new(MemStateKeyTable::shared());
         for (kind, key, id) in entries {
-            state = state.apply(&StateKey::new(*kind, *key), id);
+            state = state.apply(&StateKey::new(*kind, *key), *id);
         }
         state
     }
