@@ -71,17 +71,6 @@ impl Harness {
         )
     }
 
-    async fn get(&self, path: &str, token: &str) -> (StatusCode, Value) {
-        self.call(
-            Request::builder()
-                .uri(path)
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-    }
-
     async fn send(
         &self,
         method: &str,
