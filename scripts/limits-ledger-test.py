@@ -369,18 +369,31 @@ GOOD_STATE = {
         "Keyspace::Log": {"none": "history"},
         "Keyspace::Filter": {
             "caps": ["[limits] filters_per_user"],
+            "shared_by": "account",
+            "at_cap": "refuse",
             "test": "the_filter_cap_refuses",
         },
         "stores.rs Federation.negative": {
             "caps": ["MAX_ORIGINS"],
+            "shared_by": "all",
+            "at_cap": "refuse",
+            "per_writer": "MAX_ORIGINS",
             "test": "the_negative_cache_is_bounded",
         },
         "stores.rs Federation.codes": {"none": "follows"},
         "stores.rs Table.connections": {
             "sweep": "sweep_expired",
+            "shared_by": "device",
+            "at_cap": "expire",
             "test": "an_expired_connection_goes",
         },
-        "stores.rs CACHE": {"caps": ["MAX_ORIGINS"], "untested": True},
+        "stores.rs CACHE": {
+            "caps": ["MAX_ORIGINS"],
+            "shared_by": "all",
+            "at_cap": "evict",
+            "accepted": "A cache. A lost entry costs one fetch.",
+            "untested": True,
+        },
     },
 }
 
@@ -478,6 +491,47 @@ def test_a_state_row_says_one_thing() -> None:
     assert found == [f"`{row}` has an empty list of caps; write `none` and a reason"], found
     found = state_problems(lambda book: book["state"]["Keyspace::Log"].update({"test": "the_filter_cap_refuses"}))
     assert found == ["`Keyspace::Log` says `none`, so it can name no test"], found
+
+
+def test_a_cap_says_who_shares_it_and_what_happens_at_the_cap() -> None:
+    row = "Keyspace::Filter"
+    shared = f"`{row}` must say `shared_by`: one of {', '.join(sorted(ledger.SHARED_BY))}"
+    found = state_problems(lambda book: book["state"][row].pop("shared_by"))
+    assert found == [shared], found
+    found = state_problems(lambda book: book["state"][row].update({"shared_by": "everyone"}))
+    assert found == [shared], found
+    found = state_problems(lambda book: book["state"][row].pop("at_cap"))
+    assert found == [f"`{row}` must say `at_cap` = refuse or evict"], found
+    # A sweep expires; it has no count to refuse at.
+    found = state_problems(lambda book: book["state"][row].update({"at_cap": "expire"}))
+    assert found == [f"`{row}` must say `at_cap` = refuse or evict"], found
+    found = state_problems(lambda book: book["state"]["stores.rs Table.connections"].update({"at_cap": "refuse"}))
+    assert found == ["`stores.rs Table.connections` must say `at_cap` = expire"], found
+
+
+def test_a_cap_that_one_writer_can_use_up_names_its_per_writer_limit() -> None:
+    row = "stores.rs Federation.negative"
+    wanted = [
+        f"`{row}` is a cap shared by `all` that one writer can use up; "
+        "name the `per_writer` limit or give an `accepted` reason, one of them"
+    ]
+    found = state_problems(lambda book: book["state"][row].pop("per_writer"))
+    assert found == wanted, found
+    found = state_problems(lambda book: book["state"][row].update({"accepted": "A cache."}))
+    assert found == wanted, found
+    found = state_problems(lambda book: book["state"][row].update({"per_writer": "MAX_NOTHING"}))
+    assert len(found) == 1 and "names the per_writer limit MAX_NOTHING" in found[0], found
+    found = state_problems(lambda book: book["state"][row].update({"per_writer": "[limits] filters_per_user"}))
+    assert found == [], found
+    # Who shares the cap decides: a cap for each account needs neither.
+    found = state_problems(lambda book: book["state"][row].update({"shared_by": "account"}))
+    assert found == [f"`{row}` is not a cap that one writer can use up, so it needs no `per_writer` or `accepted`"], found
+    found = state_problems(lambda book: book["state"][row].update({"shared_by": "room", "per_writer": ""}))
+    assert len(found) == 1 and "names the per_writer limit " in found[0], found
+    found = state_problems(lambda book: book["state"]["stores.rs CACHE"].update({"accepted": " "}))
+    assert found == ["`stores.rs CACHE` has an empty `accepted` reason"], found
+    found = state_problems(lambda book: book["state"]["stores.rs CACHE"].pop("accepted"))
+    assert len(found) == 1 and "that one writer can use up" in found[0], found
 
 
 def test_a_state_reason_is_defined_cited_and_has_text() -> None:
