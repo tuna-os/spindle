@@ -442,3 +442,10 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/policy_servers.rs", "docs/policy-servers.md"]
 notes = "Homeserver participation: stable m.room.policy and MSC4284 compatibility, outbound signing, room-key verification, and live-event soft failure. Spindle consumes an external service; it does not host a policy service or publish policy-service discovery."
+
+[[msc]]
+number = 4210
+title = "Remove legacy mentions"
+status = "served"
+evidence = ["crates/spindle-server/tests/legacy_mentions_removed.rs", "crates/spindle-server/src/push_rules.rs"]
+notes = "The default ruleset has no `.m.rule.contains_user_name`, `.m.rule.contains_display_name` or `.m.rule.roomnotif`, and `with_defaults` drops all three from any stored ruleset (Synapse imports included), so a plaintext name or `@room` in the body no longer notifies; `m.mentions` still does. The `contains_display_name` condition is deprecated: no default rule uses it, and a custom rule that does still evaluates."

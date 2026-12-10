@@ -138,6 +138,23 @@ impl Harness {
         body["event_id"].as_str().unwrap().to_owned()
     }
 
+    /// A message that mentions `user_id` through `m.mentions`.
+    async fn mention(&self, room_id: &str, token: &str, user_id: &str, txn: &str) -> String {
+        let (status, body) = self
+            .put(
+                &format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn}"),
+                token,
+                &json!({
+                    "msgtype": "m.text",
+                    "body": "look at this",
+                    "m.mentions": { "user_ids": [user_id] },
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["event_id"].as_str().unwrap().to_owned()
+    }
+
     /// `(notification_count, highlight_count)` for one room, from `/sync`.
     async fn badge(&self, token: &str, room_id: &str) -> (u64, u64) {
         let (status, body) = self.get("/_matrix/client/v3/sync", token).await;
@@ -427,18 +444,20 @@ async fn a_message_that_names_you_is_a_highlight_until_you_read_it() {
 
     harness.say(&room_id, &alice, "hello", "a1").await;
     assert_eq!(harness.badge(&bob, &room_id).await, (1, 0));
-    // `.m.rule.contains_user_name`: the localpart, as a word.
+    // MSC4210: a name in the body is no mention; `m.mentions` is.
+    harness.say(&room_id, &alice, "bob, look", "a1b").await;
+    assert_eq!(harness.badge(&bob, &room_id).await, (2, 0));
     let mention = harness
-        .say(&room_id, &alice, "bob, look at this", "a2")
+        .mention(&room_id, &alice, "@bob:example.org", "a2")
         .await;
-    assert_eq!(harness.badge(&bob, &room_id).await, (2, 1));
+    assert_eq!(harness.badge(&bob, &room_id).await, (3, 1));
     // Scored on top of the tally, not counted again from the start.
     harness.say(&room_id, &alice, "and this", "a3").await;
-    assert_eq!(harness.badge(&bob, &room_id).await, (3, 1));
+    assert_eq!(harness.badge(&bob, &room_id).await, (4, 1));
 
     // Bob's own message, naming himself, is not a highlight for him.
     harness.say(&room_id, &bob, "bob here", "b1").await;
-    assert_eq!(harness.badge(&bob, &room_id).await, (3, 1));
+    assert_eq!(harness.badge(&bob, &room_id).await, (4, 1));
 
     // Reading past the mention clears it; the later message stays unread.
     let (status, body) = harness
@@ -452,13 +471,15 @@ async fn a_message_that_names_you_is_a_highlight_until_you_read_it() {
     assert_eq!(harness.badge(&bob, &room_id).await, (1, 0));
 
     // A fresh mention after the receipt counts from the new boundary.
-    harness.say(&room_id, &alice, "bob?", "a4").await;
+    harness
+        .mention(&room_id, &alice, "@bob:example.org", "a4")
+        .await;
     assert_eq!(harness.badge(&bob, &room_id).await, (2, 1));
 
     // Turning the rule off rescores what is unread under the new rules.
     let (status, body) = harness
         .put(
-            "/_matrix/client/v3/pushrules/global/content/.m.rule.contains_user_name/enabled",
+            "/_matrix/client/v3/pushrules/global/override/.m.rule.is_user_mention/enabled",
             &bob,
             &json!({ "enabled": false }),
         )
