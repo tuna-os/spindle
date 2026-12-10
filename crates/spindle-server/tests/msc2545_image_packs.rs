@@ -211,12 +211,14 @@ async fn msc2545_room_packs_are_state_keyed_by_pack_name() {
     assert_eq!(packs.len(), 2, "one event per pack name: {state}");
 
     let sync = harness.sync(&alice).await;
-    let in_sync = sync["rooms"]["join"][room.as_str()]["state"]["events"]
-        .as_array()
-        .or_else(|| sync["rooms"]["join"][room.as_str()]["timeline"]["events"].as_array())
-        .expect("the room appears in sync");
-    assert!(
-        in_sync.iter().any(|event| event["type"] == "m.image_pack"),
-        "the pack reaches clients through sync"
-    );
+    // An initial sync may carry the pack in either list, and `state.events` is
+    // present but empty when the pack landed in the timeline.
+    let joined = &sync["rooms"]["join"][room.as_str()];
+    assert!(joined.is_object(), "the room appears in sync: {sync}");
+    let in_sync = ["state", "timeline"].iter().any(|section| {
+        joined[section]["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event["type"] == "m.image_pack"))
+    });
+    assert!(in_sync, "the pack reaches clients through sync");
 }
