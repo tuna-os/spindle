@@ -734,6 +734,26 @@ async fn callback(
             ));
         }
     };
+    // The upstream vouched for the person, but an account awaiting
+    // approval (MSC3866) gets no session: not the browser session below,
+    // and not a login token the client API would refuse to redeem. A
+    // first sign-in under `require_approval` makes the account and
+    // stops here; so does every later one, until an admin answers.
+    if Accounts::new(state.store.as_ref(), &state.config.server.name)
+        .is_pending(&localpart)
+        .map_err(|error| crate::routes::internal(&error))?
+    {
+        state
+            .metrics
+            .record_login(LoginMethod::Upstream, LoginResult::AwaitingApproval);
+        return Ok(notice(
+            &state,
+            StatusCode::FORBIDDEN,
+            "Waiting for approval",
+            "Your account is awaiting administrator approval. Sign in again after an \
+             administrator approves it.",
+        ));
+    }
     state.limiter.forget(&budget);
     state
         .metrics
@@ -1065,7 +1085,16 @@ fn provision(
     {
         return Err(taken());
     }
-    match accounts.register(&wanted, &crate::accounts::unguessable_password()) {
+    // `require_approval` holds each new account, and a first sign-in
+    // through an upstream makes one: it waits for an admin like a
+    // registration does (MSC3866). The callback refuses it a session.
+    let password = crate::accounts::unguessable_password();
+    let created = if state.config.registration.require_approval {
+        accounts.register_pending(&wanted, &password)
+    } else {
+        accounts.register(&wanted, &password)
+    };
+    match created {
         Ok(_) => Ok(wanted),
         Err(AccountError::UserInUse) => Err(taken()),
         Err(AccountError::InvalidUsername) => Err(Failure::refused(

@@ -206,7 +206,9 @@ allow_private = []
 # [registration]
 # require_token = true
 # Hold each new account until an admin approves it (MSC3866). It gets no
-# session until then; see `/_spindle/admin/v1/registrations/pending`.
+# session until then; see `/_spindle/admin/v1/registrations/pending`. An
+# account that a first sign-in through an upstream provider makes waits
+# the same way.
 # require_approval = false
 # A policy new accounts must accept before they register (`m.login.terms`,
 # the legacy registration flow). The client shows the link and sends the
