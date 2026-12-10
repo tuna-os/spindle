@@ -156,7 +156,7 @@ The re-check used the GitHub and GitLab APIs, not search summaries.
   - MSC4244 (head `fd9844c`) is still a `[WIP]` draft. MSC4038
     (`8f89667`) and MSC2883 (`9b50ef3`) are still drafts. MSC4245
     (`a54e29a`) and MSC4246 (`73d1e27`) are open and unchanged.
-- **Client gate: fail.** Three Matrix-level implementations exist.
+- **Client gate: fail.** Matrix has three implementations at this level.
   They are the BWI `synapse-mls` (last commit 2025-02-07), the BWI
   `mls-test-client` (2025-02-13, "simplistic demo client") and
   `matrix-dmls` (2023-10-05). None has had a commit in the last six
