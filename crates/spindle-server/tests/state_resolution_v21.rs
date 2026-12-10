@@ -68,7 +68,11 @@ impl Scenario {
         scenario
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one PDU, spelled out")]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value,
+        reason = "one PDU, spelled out; callers hand over a fresh json! literal"
+    )]
     fn put(
         &mut self,
         id: &str,
