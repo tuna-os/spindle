@@ -450,26 +450,37 @@ def proposal_text(filename: str) -> str:
 
 
 def issue_body(candidate: dict) -> str:
-    """The body the workflow files for a homeserver verdict."""
+    """The body the workflow files for a homeserver verdict.
+
+    Written as an implementation task, not a triage question: the verdict
+    is the discovery run's, and the acceptance list is what a finished
+    implementation looks like in this repo. The issue is filed with the
+    `msc` label only; a person promotes it for hive pickup with the
+    stage and direction labels, because direction is a human grant.
+    """
     spec = f"spec v{candidate['spec_version']}" if candidate["spec_version"] else "merged, no spec release names it yet"
     lines = [
-        f"This MSC merged into the Matrix spec on {candidate['merged_at']} ({spec}).",
+        f"## Implement MSC{candidate['number']}: {candidate['title']}",
+        "",
+        f"This MSC merged into the Matrix spec on {candidate['merged_at']} ({spec}), and Spindle does not track it yet.",
         "",
         f"Proposal: https://github.com/{PROPOSALS}/pull/{candidate['number']}",
         "",
-        "Why it looks like a homeserver change:",
+        "Why the discovery run judged it a homeserver change:",
         "",
     ]
     lines += [f"- {reason}" for reason in candidate["reasons"]]
     lines += [
         "",
-        "Triage:",
+        "## Acceptance",
         "",
-        "- [ ] Read the proposal and confirm it asks the homeserver for something",
-        "- [ ] Add a ledger entry in `contrib/msc/ledger.toml` (`planned`, or `declined` with the reason)",
-        "- [ ] Build it, with a test that names the MSC",
+        "- [ ] The behaviour the proposal requires of a homeserver is implemented",
+        "- [ ] A ledger entry in `contrib/msc/ledger.toml` records the result (`served`, or `partial` with `notes` saying which part), with at least one evidence test that names the MSC",
+        "- [ ] `docs/mscs.md` is what `scripts/msc-ledger.py` renders from the ledger",
+        "- [ ] Any deliberate divergence from the proposal is recorded in `SPEC.md`",
         "",
-        "_Filed by the weekly MSC discovery run (`scripts/msc-ledger.py --discover`). "
+        "_Filed by the weekly MSC discovery run (`scripts/msc-ledger.py --discover`), labelled `msc` only. "
+        "A person promotes it for hive pickup with `stage/010-actionable` and `approved-direction`. "
         "Close it if the proposal turns out not to be ours._",
     ]
     return "\n".join(lines)

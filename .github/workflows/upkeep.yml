@@ -150,7 +150,10 @@ jobs:
       # One issue per newly merged MSC the discovery run judged a
       # homeserver change. The check is the title: an open issue named
       # `MSCNNNN: ...` means this MSC already has one, so a weekly run
-      # never files the same MSC twice. The triage verdicts stay in the
+      # never files the same MSC twice. The body is an implementation
+      # task with its acceptance list, filed with the `msc` label only:
+      # a person promotes it for hive pickup, because direction is a
+      # human grant, not the run's. The triage verdicts stay in the
       # upkeep report only, for a person to read.
       - name: File one issue per new homeserver MSC
         env:

@@ -168,10 +168,14 @@ one goes through the same life:
 New proposals reach the tracker on their own. Each Monday the upkeep run
 lists the MSCs that merged since the last run and that the ledger does not
 know, and files one issue per MSC that is a homeserver change. A MSC the
-run cannot judge stays in the report for a person to read. When an issue
-is triaged, add the ledger entry — `planned` if Spindle will build it,
-`declined` with the reason if not. The run stops asking then, because the
-ledger knows the MSC.
+run cannot judge stays in the report for a person to read. The filed issue
+is an implementation task with its acceptance list in the body, labelled
+`msc` only; a person promotes it for hive pickup with
+`stage/010-actionable` and `approved-direction`, and the ledger entry
+lands with the implementation — `served`, or `partial` with notes. If the
+answer is no, close the issue with the reason and add a `declined` entry
+instead. The run stops asking either way, because the ledger knows the
+MSC.
 
 1. **Add.** Serve it under the `unstable/org.matrix.mscNNNN` prefix the
    proposal names, advertise the flag in `surface::UNSTABLE_FEATURES` only
