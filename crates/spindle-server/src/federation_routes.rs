@@ -88,14 +88,6 @@ fn server_routes() -> Router<AppState> {
             axum::routing::put(federation_send_join),
         )
         .route(
-            "/_matrix/federation/v1/send_join/{room_id}/{event_id}",
-            axum::routing::put(federation_send_join_v1),
-        )
-        .route(
-            "/_matrix/federation/v1/send_leave/{room_id}/{event_id}",
-            axum::routing::put(federation_send_leave_v1),
-        )
-        .route(
             "/_matrix/federation/v1/make_knock/{room_id}/{user_id}",
             get(federation_make_knock),
         )
@@ -363,17 +355,6 @@ async fn federation_send_leave(
     crate::inbound::send_leave(state, headers, room_id, event_id, request).await
 }
 
-/// `PUT /_matrix/federation/v1/send_leave/{roomId}/{eventId}`
-/// Extractor shell; the handler is [`crate::inbound::send_leave_v1`].
-async fn federation_send_leave_v1(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
-    request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
-    crate::inbound::send_leave_v1(state, headers, room_id, event_id, request).await
-}
-
 /// `PUT /_matrix/federation/v2/send_join/{roomId}/{eventId}`
 /// Extractor shell; the handler is [`crate::inbound::send_join`].
 async fn federation_send_join(
@@ -383,17 +364,6 @@ async fn federation_send_join(
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
     crate::inbound::send_join(state, headers, room_id, event_id, request).await
-}
-
-/// `PUT /_matrix/federation/v1/send_join/{roomId}/{eventId}`
-/// Extractor shell; the handler is [`crate::inbound::send_join_v1`].
-async fn federation_send_join_v1(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
-    request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
-    crate::inbound::send_join_v1(state, headers, room_id, event_id, request).await
 }
 
 /// `PUT /_matrix/federation/v2/invite/{roomId}/{eventId}`

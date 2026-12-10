@@ -1234,21 +1234,6 @@ pub(crate) async fn send_leave(
         .map(Json)
 }
 
-/// `PUT /_matrix/federation/v1/send_leave/{roomId}/{eventId}`
-///
-/// The v1 `[200, {}]` envelope, same fossil rule as `send_join` v1.
-pub(crate) async fn send_leave_v1(
-    state: AppState,
-    headers: axum::http::HeaderMap,
-    room_id: String,
-    event_id: String,
-    request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
-    send_leave_common(state, headers, room_id, event_id, request)
-        .await
-        .map(|answer| Json(json!([200, answer])))
-}
-
 /// `PUT /_matrix/federation/v2/send_join/{roomId}/{eventId}`
 pub(crate) async fn send_join(
     state: AppState,
@@ -1260,23 +1245,6 @@ pub(crate) async fn send_join(
     send_join_common(state, headers, room_id, event_id, request)
         .await
         .map(Json)
-}
-
-/// `PUT /_matrix/federation/v1/send_join/{roomId}/{eventId}`
-///
-/// The v1 shape: the same answer inside a `[200, {...}]` envelope — a
-/// fossil the spec keeps for servers that predate v2, and cheap to serve
-/// since the body is the v2 body.
-pub(crate) async fn send_join_v1(
-    state: AppState,
-    headers: axum::http::HeaderMap,
-    room_id: String,
-    event_id: String,
-    request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
-    send_join_common(state, headers, room_id, event_id, request)
-        .await
-        .map(|answer| Json(json!([200, answer])))
 }
 
 /// `PUT /_matrix/federation/v2/invite/{roomId}/{eventId}`
