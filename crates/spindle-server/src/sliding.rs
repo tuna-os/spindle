@@ -219,6 +219,9 @@ impl SlidingRequest {
 #[serde(default)]
 pub struct Extensions {
     pub to_device: ToDeviceExtension,
+    // MSC4543 names the extension under its own unstable key until it is
+    // stable; both spellings switch the same extension on.
+    #[serde(alias = "org.matrix.msc4543.e2ee")]
     pub e2ee: Toggle,
     pub account_data: RoomExtension,
     pub receipts: RoomExtension,

@@ -1081,8 +1081,8 @@ fn e2ee_extension(
     position: u64,
 ) -> Result<(Value, bool, bool), MatrixError> {
     let updates = match since {
-        Some(since) => device_list_updates(state, identity, since, position, None)?,
-        None => DeviceListUpdates::default(),
+        Some(since) => Some(device_list_updates(state, identity, since, position, None)?),
+        None => None,
     };
     let key_counts = state
         .devices
@@ -1092,20 +1092,22 @@ fn e2ee_extension(
         .devices
         .unused_fallback_algorithms(&identity.user_id, &identity.device_id)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
-    let any = !updates.is_empty();
+    let any = updates.as_ref().is_some_and(|updates| !updates.is_empty());
     let holds_keys = !unused_fallback.is_empty()
         || key_counts
             .values()
             .any(|count| count.as_u64().is_some_and(|count| count > 0));
-    Ok((
-        json!({
-            "device_lists": { "changed": updates.changed, "left": updates.left },
-            "device_one_time_keys_count": key_counts,
-            "device_unused_fallback_key_types": unused_fallback,
-        }),
-        any,
-        holds_keys,
-    ))
+    let mut body = json!({
+        "device_one_time_keys_count": key_counts,
+        "device_unused_fallback_key_types": unused_fallback,
+    });
+    // MSC4543: a response to a request without `pos` carries no
+    // `device_lists`. The client has no earlier list to amend, and a window
+    // from the start of the stream would only be a long superset to ignore.
+    if let Some(updates) = updates {
+        body["device_lists"] = json!({ "changed": updates.changed, "left": updates.left });
+    }
+    Ok((body, any, holds_keys))
 }
 
 /// The account-data extension, and whether it says anything: the global
