@@ -70,8 +70,9 @@ jobs:
       - name: Newly merged MSCs, against the ledger
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SINCE: ${{ inputs.since }}
         run: |
-          since="${{ inputs.since }}"
+          since="$SINCE"
           if [ -n "$since" ]; then
             python3 scripts/msc-ledger.py --discover --since "$since" --json tmp/upkeep/discovered.json > tmp/upkeep/discovered.md
           else
