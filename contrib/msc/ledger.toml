@@ -383,6 +383,14 @@ merged = true
 evidence = ["crates/spindle-server/tests/push_rules.rs"]
 
 [[msc]]
+number = 4169
+title = "Backwards-compatible redaction sending using `/send`"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/redaction.rs"]
+notes = "`PUT /send/m.room.redaction/{txnId}` takes the target from `content.redacts` in every room version and takes the `/redact` path, so a v1-v10 room gets the top-level `redacts` and the redaction applies."
+
+[[msc]]
 number = 3706
 title = "Faster joins: partial state on send_join"
 status = "served"
