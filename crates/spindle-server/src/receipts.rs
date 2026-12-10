@@ -74,10 +74,10 @@ pub fn newest(
 /// `viewer`'s own rows, and everyone's rows on `events` (MSC4551's initial
 /// receipts: what a client draws beside the timeline it was just sent).
 #[must_use]
-pub fn on_timeline(
+pub fn on_timeline<S: std::hash::BuildHasher>(
     rows: impl IntoIterator<Item = ReceiptRow>,
     viewer: &str,
-    events: &std::collections::HashSet<&str>,
+    events: &std::collections::HashSet<&str, S>,
 ) -> Vec<ReceiptRow> {
     rows.into_iter()
         .filter(|row| row.0 == viewer || events.contains(row.2.as_str()))
@@ -86,9 +86,9 @@ pub fn on_timeline(
 
 /// Rows of `rows` on `events`, whoever set them.
 #[must_use]
-pub fn only_on(
+pub fn only_on<S: std::hash::BuildHasher>(
     rows: impl IntoIterator<Item = ReceiptRow>,
-    events: &std::collections::HashSet<&str>,
+    events: &std::collections::HashSet<&str, S>,
 ) -> Vec<ReceiptRow> {
     rows.into_iter()
         .filter(|row| events.contains(row.2.as_str()))
