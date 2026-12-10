@@ -93,8 +93,8 @@ path = "./data"
 # [media]
 # max_upload_bytes = 52428800 # 50 MiB default; 104857600 for 100 MiB
 # Total bytes one account's uploads may hold. Unset (the default) is no
-# quota. Over it, an upload is refused 403 M_RESOURCE_LIMIT_EXCEEDED before
-# any byte is stored, with `admin_contact` from [server.support] when set;
+# quota. Over it, an upload is refused 403 M_USER_LIMIT_EXCEEDED (MSC4335) before
+# any byte is stored, with `info_uri` from [server.support] or the base URL;
 # deleting media gives the bytes back. Appservice users and server admins
 # are exempt, as from the write rates below. Zero is refused at startup.
 # max_bytes_per_user = 10737418240 # 10 GiB
@@ -206,11 +206,14 @@ allow_private = []
 # [registration]
 # require_token = true
 # Hold each new account until an admin approves it (MSC3866). It gets no
-# session until then; see `/_spindle/admin/v1/registrations/pending`.
+# session until then; see `/_spindle/admin/v1/registrations/pending`. An
+# account that a first sign-in through an upstream provider makes waits
+# the same way.
 # require_approval = false
 # A policy new accounts must accept before they register (`m.login.terms`,
 # the legacy registration flow). The client shows the link and sends the
-# acceptance. Change `terms_version` when the policy changes.
+# acceptance. The built-in provider's sign-up page (`/oauth2/register`)
+# asks for it with a checkbox. Change `terms_version` when the policy changes.
 # terms_url = "https://example.org/terms"
 # terms_version = "1"
 # terms_name = "Terms of Service"
@@ -219,7 +222,8 @@ allow_private = []
 # shared_secret = "replace-with-a-long-random-secret"
 
 # A CAPTCHA every new account solves (`m.login.recaptcha`, the legacy
-# registration flow). `provider` is "recaptcha", "hcaptcha" or "turnstile".
+# registration flow, and the built-in provider's sign-up page, which shows
+# the provider's widget). `provider` is "recaptcha", "hcaptcha" or "turnstile".
 # Prefer `secret_key_file` to `secret_key`: set exactly one. The secret is
 # never logged. `verify_url` replaces the provider's endpoint, and
 # `allow_internal` lists CIDR ranges that URL may sit in if they are not

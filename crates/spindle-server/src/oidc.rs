@@ -560,6 +560,7 @@ pub fn routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(MAX_REGISTRATION_BODY)),
         )
         .route("/oauth2/authorize", get(authorize_page).post(authorize))
+        .route("/oauth2/register", get(signup_page).post(signup))
         .route("/oauth2/device_authorization", post(device_authorization))
         .route("/oauth2/device", get(device_page).post(device_submit))
         .route("/oauth2/token", post(token))
@@ -1157,13 +1158,15 @@ fn login_page(
          <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
          <input name=\"password\" type=\"password\" placeholder=\"Password\" \
          autocomplete=\"current-password\" required>\
-         <button type=\"submit\">Sign in</button></form>{upstream}{forgot}",
+         <button type=\"submit\">Sign in</button></form>{upstream}{forgot}\
+         <p><a href=\"/oauth2/register?{signup}\">Create an account</a></p>",
         server = escape(&state.config.server.name),
         client = escape(client_name),
         host = escape(&redirect_host(&params.redirect_uri)),
         notice = notice,
         fields = params.hidden_fields(),
         csrf = hidden("login_csrf", csrf),
+        signup = escape(&params.query(None)),
     );
     web::page(state, "Sign in", &body)
 }
@@ -1400,6 +1403,328 @@ fn password_sign_in(
         .metrics
         .record_login(LoginMethod::Oidc, LoginResult::Success);
     Ok(Ok(localpart))
+}
+
+// ---- Sign-up (#1024) -------------------------------------------------
+
+/// The sign-up form's fields: the authorization parameters spelled out,
+/// as [`AuthorizeForm`] does, then what a new account is asked for. The
+/// CAPTCHA widget names its own field, which differs by provider.
+#[derive(Deserialize)]
+struct SignupForm {
+    username: Option<String>,
+    password: Option<String>,
+    confirm: Option<String>,
+    registration_token: Option<String>,
+    accept_terms: Option<String>,
+    login_csrf: Option<String>,
+    #[serde(rename = "g-recaptcha-response")]
+    recaptcha: Option<String>,
+    #[serde(rename = "h-captcha-response")]
+    hcaptcha: Option<String>,
+    #[serde(rename = "cf-turnstile-response")]
+    turnstile: Option<String>,
+    client_id: String,
+    redirect_uri: String,
+    scope: String,
+    state: Option<String>,
+    code_challenge: String,
+    #[serde(default = "default_challenge_method")]
+    code_challenge_method: String,
+    #[serde(default = "default_response_mode")]
+    response_mode: String,
+    response_type: Option<String>,
+}
+
+impl SignupForm {
+    fn params(&self) -> AuthorizeParams {
+        AuthorizeParams {
+            client_id: self.client_id.clone(),
+            redirect_uri: self.redirect_uri.clone(),
+            scope: self.scope.clone(),
+            state: self.state.clone(),
+            code_challenge: self.code_challenge.clone(),
+            code_challenge_method: self.code_challenge_method.clone(),
+            response_mode: self.response_mode.clone(),
+            response_type: self.response_type.clone(),
+            prompt: None,
+        }
+    }
+
+    /// The token the CAPTCHA widget filled in, whichever provider it is.
+    fn captcha_response(&self) -> &str {
+        self.recaptcha
+            .as_deref()
+            .or(self.hcaptcha.as_deref())
+            .or(self.turnstile.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// `GET /oauth2/register` — the sign-up page, for the authorization
+/// request in its query: the same request the sign-in page carries, so
+/// a new account ends where a sign-in would.
+async fn signup_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<AuthorizeParams>,
+) -> Result<Response, OAuthError> {
+    provider(&state)?;
+    check_authorize(&state, &params)?;
+    let client_name = client_name(&state, &params.client_id)?;
+    Ok(signup_response(
+        &state,
+        &headers,
+        StatusCode::OK,
+        &params,
+        &client_name,
+        None,
+    ))
+}
+
+fn signup_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    status: StatusCode,
+    params: &AuthorizeParams,
+    client_name: &str,
+    error: Option<&str>,
+) -> Response {
+    let (csrf, set_csrf) = web::signed_out_csrf(state, headers);
+    let mut response = web::html(
+        status,
+        FormTargets::SelfOnly,
+        signup_page_html(state, params, client_name, error, &csrf),
+    );
+    if let Some(captcha) = &state.captcha {
+        web::allow_widget(&mut response, captcha.widget_csp());
+    }
+    match set_csrf {
+        Some(cookie) => web::with_cookie(response, &cookie),
+        None => response,
+    }
+}
+
+/// The form asks for exactly what `[registration]` asks of the client
+/// API's flow: a token when one is required, acceptance of the policy
+/// when there is one, a solved CAPTCHA when one is configured.
+fn signup_page_html(
+    state: &AppState,
+    params: &AuthorizeParams,
+    client_name: &str,
+    error: Option<&str>,
+    csrf: &str,
+) -> String {
+    let notice = error.map_or(String::new(), |message| {
+        format!("<p class=\"error\">{}</p>", escape(message))
+    });
+    let token = if state.config.registration.requires_token() {
+        "<input name=\"registration_token\" placeholder=\"Registration token\" \
+         autocomplete=\"off\" required>"
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let terms = state
+        .config
+        .registration
+        .terms_url
+        .as_deref()
+        .map_or(String::new(), |url| {
+            format!(
+                "<label class=\"check\"><input type=\"checkbox\" name=\"accept_terms\" \
+                 value=\"yes\" required> I accept the <a href=\"{}\" rel=\"noopener\" \
+                 target=\"_blank\">{}</a></label>",
+                escape(url),
+                escape(&state.config.registration.terms_name),
+            )
+        });
+    let captcha = state
+        .captcha
+        .as_ref()
+        .map_or(String::new(), |v| v.widget_html());
+    let body = format!(
+        "<form method=\"post\" action=\"/oauth2/register\">\
+         <h1>Create an account on {server}</h1>\
+         <p>{client} (<code>{host}</code>) will sign in as the new account.</p>{notice}\
+         {fields}{csrf}\
+         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
+         <input name=\"password\" type=\"password\" placeholder=\"Password\" \
+         autocomplete=\"new-password\" required>\
+         <input name=\"confirm\" type=\"password\" placeholder=\"Password again\" \
+         autocomplete=\"new-password\" required>{token}{terms}{captcha}\
+         <button type=\"submit\">Create account</button></form>\
+         <p><a href=\"/oauth2/authorize?{signin}\">I already have an account</a></p>",
+        server = escape(&state.config.server.name),
+        client = escape(client_name),
+        host = escape(&redirect_host(&params.redirect_uri)),
+        fields = params.hidden_fields(),
+        csrf = hidden("login_csrf", csrf),
+        signin = escape(&params.query(None)),
+    );
+    web::page(state, "Create an account", &body)
+}
+
+/// `POST /oauth2/register` — make the account the client API's
+/// `/register` would make, then send the browser on to the
+/// authorization request signed in as it.
+///
+/// Gated like that flow, in the same order: the per-source registration
+/// budget first (so a flood costs no CAPTCHA lookups or hashing), then
+/// the policy, the CAPTCHA, the token; the account itself goes through
+/// [`crate::account_routes::create_account`]. A page that stopped
+/// short of an account says why and keeps the request alive.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one refusal for each control the client API's registration has"
+)]
+async fn signup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    source: ClientAddr,
+    Form(form): Form<SignupForm>,
+) -> Result<Response, OAuthError> {
+    provider(&state)?;
+    let params = form.params();
+    check_authorize(&state, &params)?;
+    let client_name = client_name(&state, &params.client_id)?;
+    let again = |status: StatusCode, message: &str| {
+        signup_response(
+            &state,
+            &headers,
+            status,
+            &params,
+            &client_name,
+            Some(message),
+        )
+    };
+
+    // Unlike the sign-in form, this one is always CSRF-checked: it
+    // creates an account and spends a token whoever submits it.
+    if !web::signed_out_csrf_ok(&headers, form.login_csrf.as_deref()) {
+        return Ok(again(
+            StatusCode::FORBIDDEN,
+            "That form has expired. Please try again.",
+        ));
+    }
+    if state
+        .limiter
+        .check(
+            &format!("register:source:{source}"),
+            crate::ratelimit::REGISTER_PER_SOURCE,
+        )
+        .is_err()
+    {
+        return Ok(again(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts. Wait a few minutes and try again.",
+        ));
+    }
+    let (Some(username), Some(password)) = (form.username.as_deref(), form.password.as_deref())
+    else {
+        return Ok(again(
+            StatusCode::BAD_REQUEST,
+            "Enter a username and a password.",
+        ));
+    };
+    if password.is_empty() || form.confirm.as_deref() != Some(password) {
+        return Ok(again(
+            StatusCode::BAD_REQUEST,
+            "The two passwords did not match.",
+        ));
+    }
+    // The grammar of the localpart is the accounts layer's; a name the
+    // client API would refuse is refused here, before a CAPTCHA is spent.
+    let localpart = web::localpart_of(username);
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    match accounts.availability(&localpart) {
+        Ok(()) => {}
+        Err(crate::accounts::AccountError::UserInUse) => {
+            return Ok(again(StatusCode::CONFLICT, "That username is taken."));
+        }
+        Err(crate::accounts::AccountError::InvalidUsername) => {
+            return Ok(again(
+                StatusCode::BAD_REQUEST,
+                "That username is not valid.",
+            ));
+        }
+        Err(error) => return Err(MatrixError::internal(&error.to_string()).into()),
+    }
+    if crate::account_routes::refuse_reserved_localpart(&state, &localpart).is_err() {
+        return Ok(again(StatusCode::BAD_REQUEST, "That username is reserved."));
+    }
+    if crate::registration_terms::enabled(&state) && form.accept_terms.is_none() {
+        return Ok(again(
+            StatusCode::BAD_REQUEST,
+            "You must accept the terms to create an account.",
+        ));
+    }
+    if let Some(captcha) = &state.captcha
+        && !captcha
+            .verify(form.captcha_response(), Some(&source.to_string()))
+            .await
+    {
+        return Ok(again(
+            StatusCode::BAD_REQUEST,
+            "The CAPTCHA was not solved. Please try again.",
+        ));
+    }
+    let token = if state.config.registration.requires_token() {
+        let token = form
+            .registration_token
+            .as_deref()
+            .unwrap_or_default()
+            .trim();
+        let valid = crate::registration_tokens::RegistrationTokens::new(std::sync::Arc::clone(
+            &state.store,
+        ))
+        .is_valid(token)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        if !valid {
+            return Ok(again(
+                StatusCode::UNAUTHORIZED,
+                "The registration token is not valid.",
+            ));
+        }
+        Some(token.to_owned())
+    } else {
+        None
+    };
+    match crate::account_routes::create_account(&state, &localpart, password, token.as_deref()) {
+        Ok(crate::account_routes::Created::Done) => {}
+        Ok(crate::account_routes::Created::TokenRefused) => {
+            return Ok(again(
+                StatusCode::UNAUTHORIZED,
+                "The registration token is not valid.",
+            ));
+        }
+        // Lost a race for the name between the check and the insert.
+        Err(error) if error.errcode == "M_USER_IN_USE" => {
+            return Ok(again(StatusCode::CONFLICT, "That username is taken."));
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    if state.config.registration.require_approval {
+        // A pending account gets no session (MSC3866); say so where the
+        // human is, as the sign-in form does.
+        let body = format!(
+            "<h1>Account created</h1><p>Your account is awaiting administrator approval. \
+             You can sign in once it is approved.</p>\
+             <p><a href=\"/oauth2/authorize?{}\">Back to sign in</a></p>",
+            escape(&params.query(None))
+        );
+        return Ok(web::html(
+            StatusCode::OK,
+            FormTargets::SelfOnly,
+            web::page(&state, "Account created", &body),
+        ));
+    }
+    // Signed in as the new account, the authorization page offers it
+    // ("Continue as …"), which is the consent step a sign-in ends in.
+    let cookie = web::start_browser_session(&state, &localpart)?;
+    let response = web::see_other(&format!("/oauth2/authorize?{}", params.query(None)));
+    Ok(web::with_cookie(response, &cookie))
 }
 
 #[derive(Deserialize)]

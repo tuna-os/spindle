@@ -2009,3 +2009,58 @@ async fn registration_can_confirm_an_address() {
         "{body}"
     );
 }
+
+/// MSC3866: an account awaiting approval gets no browser session. The
+/// account pages are a sign-in of their own, and a session there
+/// changes the profile other people read.
+#[tokio::test]
+async fn a_pending_account_cannot_sign_in_to_the_account_pages() {
+    let server = Instance::start(
+        "[ratelimit]\nenabled = false\n[auth]\nbuiltin_oidc = true\n\
+         [registration]\nrequire_approval = true\n",
+    )
+    .await;
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/register",
+            None,
+            Some(json!({
+                "username": "pat", "password": PASSWORD,
+                "auth": { "type": "m.login.dummy", "session": "s" },
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("access_token").is_none(), "{body}");
+
+    let mut browser = Browser::default();
+    let page = browser.sign_in(&server, "pat", PASSWORD).await;
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert!(
+        page.body.contains("awaiting administrator approval"),
+        "{}",
+        page.body
+    );
+    assert!(
+        !browser.jar.contains_key("spindle_session"),
+        "a pending account was given a browser session"
+    );
+    let home = browser.get(&server, "/account/").await;
+    assert_eq!(home.status, 303, "{}", home.body);
+    assert!(home.location().starts_with("/account/login"));
+    assert_eq!(
+        server
+            .metrics
+            .login_count(LoginMethod::Account, LoginResult::AwaitingApproval),
+        1
+    );
+
+    // Approved, the same sign-in works.
+    spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name)
+        .approve("pat")
+        .unwrap();
+    let page = browser.sign_in(&server, "pat", PASSWORD).await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert!(browser.jar.contains_key("spindle_session"));
+}

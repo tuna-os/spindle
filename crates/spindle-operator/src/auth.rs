@@ -92,6 +92,9 @@ pub struct AppState {
     /// The credentials a connection may name, from the operator
     /// configuration. Fixed at startup; no API call extends it.
     pub credentials: std::collections::BTreeMap<String, crate::secret::SecretRef>,
+    /// The proxies whose `X-Forwarded-For` names the caller, from the
+    /// operator configuration.
+    pub trusted_proxies: Vec<crate::source::TrustedProxy>,
 }
 
 impl FromRef<AppState> for Arc<Engine> {
@@ -332,22 +335,38 @@ struct LoginQuery {
     return_to: Option<String>,
 }
 
-/// The address a request arrived from, read from the connection info
-/// the server attaches in `main`. A router served without it — the
-/// tests do — reports `unknown`, and every such request shares one
-/// bucket for the per-source cap.
+/// The address a request is from, for the per-source cap: the peer the
+/// server attaches in `main`, or the address a trusted proxy reports for
+/// it ([`crate::source`]). An address and never a socket address: the
+/// port is the caller's to change, one new connection at a time. A
+/// router served without connection info reports `unknown`, and every
+/// such request shares one bucket.
 struct SourceAddr(String);
 
 impl FromRequestParts<AppState> for SourceAddr {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map_or_else(|| "unknown".to_owned(), |info| info.0.to_string()),
-        ))
+    async fn from_request_parts(
+        parts: &mut Parts,
+        app: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(peer) = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        else {
+            return Ok(Self("unknown".to_owned()));
+        };
+        let forwarded: Vec<&str> = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        Ok(Self(crate::source::source_key(
+            peer.0.ip(),
+            &forwarded,
+            &app.trusted_proxies,
+        )))
     }
 }
 

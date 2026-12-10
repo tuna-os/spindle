@@ -1014,3 +1014,70 @@ async fn a_link_imported_from_mas_signs_in_to_the_account_mas_linked() {
     let home = browser.get(&server, &server.url("/account/")).await;
     assert!(home.body.contains(&server.user("olivia")), "{}", home.body);
 }
+
+/// MSC3866: `require_approval` holds each new account, and a first
+/// sign-in through an upstream makes one. It waits for an admin like a
+/// registration does: no browser session, no login token.
+#[tokio::test]
+async fn a_first_sign_in_waits_for_approval_when_new_accounts_are_held() {
+    let server = Instance::start_with(false, "\n[registration]\nrequire_approval = true\n").await;
+    let accounts = spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name);
+
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("subject-9", "Wanda")),
+    )
+    .await;
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert!(
+        page.body.contains("awaiting administrator approval"),
+        "{}",
+        page.body
+    );
+    assert!(
+        !browser.signed_in(),
+        "a held account was given a browser session"
+    );
+    assert!(
+        accounts.is_pending("wanda").unwrap(),
+        "the account exists and waits for an admin"
+    );
+
+    // The link is made, so the next sign-in finds the same account, and
+    // it is still refused: by the browser, and by the client API's SSO.
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("subject-9", "Wanda")),
+    )
+    .await;
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert!(!browser.signed_in());
+    let (_, page) = sign_in(
+        &server,
+        &mut Browser::default(),
+        "/_matrix/client/v3/login/sso/redirect/mock?redirectUrl=https%3A%2F%2Fclient.example%2F",
+        plain(person("subject-9", "Wanda")),
+    )
+    .await;
+    assert_eq!(page.status, 403, "{}", page.body);
+    assert!(!page.body.contains("loginToken"), "{}", page.body);
+
+    // Approved, the same person signs in.
+    assert_eq!(accounts.approve("wanda").unwrap(), Some(true));
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("subject-9", "Wanda")),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert!(browser.signed_in());
+}

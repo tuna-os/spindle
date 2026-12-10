@@ -95,6 +95,10 @@ repository does not have (a client, a bridge, a second homeserver). The mileston
 the README is the roadmap in prose, and ROADMAP.md has the entry points
 for each track.
 
+New here? [docs/first-contribution.md](docs/first-contribution.md) lists what
+to read first, the kinds of change that suit a first pull request, and
+what a review looks like.
+
 ## Pull requests
 
 One change per pull request, with the commit message saying what changed

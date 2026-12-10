@@ -99,6 +99,8 @@ Completed under [#306](https://github.com/tuna-os/spindle/issues/306):
   qualify — the labels exist and have never been used
 - GitHub milestones matching the dashboard's `M0`–`M7`, so the frontier is
   visible where a newcomer would look for it
+- A [first-contribution guide](docs/first-contribution.md) with a reading
+  order, starter changes and a reviewer walk-through
 
 Build and test commands are in the [README](README.md#building-and-contributing);
 org-wide contribution guidance is in
@@ -109,7 +111,7 @@ org-wide contribution guidance is in
 Recorded so that absence reads as a decision rather than an oversight:
 
 - **Horizontal scale-out** — deferred until the single-node ceilings are
-  published ([#693](https://github.com/tuna-os/spindle/issues/693)); the design
+  published ([#693](https://github.com/tuna-os/spindle/issues/693), [gate](docs/scale-out-gate.md)); the design
   questions are [#694](https://github.com/tuna-os/spindle/issues/694) and
   [#695](https://github.com/tuna-os/spindle/issues/695)
 - **MLS** — evaluated after Megolm compatibility shipped, and a no-go until a

@@ -475,7 +475,7 @@ fn reserved_by_service() -> MatrixError {
 
 /// Refuses a localpart a service identity or an exclusive appservice
 /// namespace holds.
-fn refuse_reserved_localpart(state: &AppState, name: &str) -> Result<(), MatrixError> {
+pub(crate) fn refuse_reserved_localpart(state: &AppState, name: &str) -> Result<(), MatrixError> {
     if crate::server_notices::is_reserved_localpart(state, name) {
         return Err(reserved_by_service());
     }
@@ -601,37 +601,14 @@ async fn register(
         .as_deref()
         .ok_or_else(|| MatrixError::bad_json("no password"))?;
 
-    // The use is taken before the account is made, so parallel requests
-    // cannot all pass the validity check and then all succeed on a one-use
-    // token. It is given back if the account is not created.
-    let tokens =
-        crate::registration_tokens::RegistrationTokens::new(std::sync::Arc::clone(&state.store));
-    if let Some(token) = &registration_token
-        && !tokens
-            .try_consume(token)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?
-    {
-        return Ok(registration_challenge(
-            &state,
-            Some(("M_UNAUTHORIZED", "the registration token is not valid")),
-        ));
-    }
-    let created = if state.config.registration.require_approval {
-        accounts.register_pending(username, password)
-    } else {
-        accounts.register(username, password)
-    };
-    if let Err(error) = created {
-        if let Some(token) = &registration_token {
-            tokens
-                .release(token)
-                .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    match create_account(&state, username, password, registration_token.as_deref())? {
+        Created::Done => {}
+        Created::TokenRefused => {
+            return Ok(registration_challenge(
+                &state,
+                Some(("M_UNAUTHORIZED", "the registration token is not valid")),
+            ));
         }
-        return Err(match error {
-            AccountError::UserInUse => MatrixError::user_in_use(),
-            AccountError::InvalidUsername => MatrixError::invalid_username(),
-            other => internal(&other),
-        });
     }
 
     spend_stage_session(&request);
@@ -655,6 +632,57 @@ async fn register(
         )
         .map_err(|error| internal(&error))?;
     Ok((StatusCode::OK, Json(session_body(&user_id, &session))))
+}
+
+/// What [`create_account`] did.
+pub(crate) enum Created {
+    Done,
+    /// The registration token had no use left by the time it was spent.
+    TokenRefused,
+}
+
+/// Make the account, spending `registration_token` if there is one. The
+/// one place a registration becomes an account, so the client API's
+/// `/register` and the provider's sign-up page (#1024) cannot drift: the
+/// same token accounting, the same approval hold and the same errors.
+///
+/// The use is taken before the account is made, so parallel requests
+/// cannot all pass the validity check and then all succeed on a one-use
+/// token. It is given back if the account is not created.
+pub(crate) fn create_account(
+    state: &AppState,
+    username: &str,
+    password: &str,
+    registration_token: Option<&str>,
+) -> Result<Created, MatrixError> {
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let tokens =
+        crate::registration_tokens::RegistrationTokens::new(std::sync::Arc::clone(&state.store));
+    if let Some(token) = registration_token
+        && !tokens
+            .try_consume(token)
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+    {
+        return Ok(Created::TokenRefused);
+    }
+    let created = if state.config.registration.require_approval {
+        accounts.register_pending(username, password)
+    } else {
+        accounts.register(username, password)
+    };
+    if let Err(error) = created {
+        if let Some(token) = registration_token {
+            tokens
+                .release(token)
+                .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        }
+        return Err(match error {
+            AccountError::UserInUse => MatrixError::user_in_use(),
+            AccountError::InvalidUsername => MatrixError::invalid_username(),
+            other => internal(&other),
+        });
+    }
+    Ok(Created::Done)
 }
 
 /// What completed registration's auth: `(token, address)` — the

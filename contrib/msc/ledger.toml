@@ -64,6 +64,7 @@ notes = "Named with MSC4242 as the phase-2 set; not started."
 number = 4354
 title = "Sticky events"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4354"]
 evidence = ["crates/spindle-server/tests/sticky_events.rs", "crates/spindle-server/tests/rtc_membership.rs"]
 notes = "sticky_duration_ms on a send, the key on the event, the sync section, federation push, and delayed+sticky. What MatrixRTC 2.0 makes m.rtc.member."
@@ -72,6 +73,7 @@ notes = "sticky_duration_ms on a send, the key on the event, the sync section, f
 number = 4143
 title = "MatrixRTC transport discovery (rtc/transports)"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4143"]
 evidence = ["crates/spindle-server/tests/rtc_transports.rs", "docs/matrix-rtc.md"]
 notes = "Served under the unstable and the v1 path; answers an empty list when no backend is configured. Absorbed MSC4158."
@@ -87,6 +89,7 @@ notes = "Absorbed into MSC4143."
 number = 4195
 title = "LiveKit as a MatrixRTC transport"
 status = "served"
+merged = true
 evidence = ["crates/spindle-server/tests/livekit_jwt.rs", "docs/matrix-rtc.md"]
 notes = "The built-in JWT service, or the OpenID round trip for an external one."
 
@@ -272,7 +275,7 @@ notes = "POST /login/get_token behind the password UIA stage, m.login.token on /
 number = 4191
 title = "Account management deep-linking"
 status = "served"
-stable = ""
+stable = "1.18"
 evidence = ["crates/spindle-server/tests/account_management.rs"]
 notes = "Built-in provider only: account_management_uri and account_management_actions_supported in the discovery document and auth_metadata, both the session_* and device_* action spellings, ?action= and device_id= deep links. Under delegation the provider (MAS) advertises its own."
 
@@ -304,6 +307,14 @@ title = "Room IDs as hashes of the create event (room v12)"
 status = "served"
 stable = "1.16"
 evidence = ["crates/spindle-server/tests/rooms.rs", "crates/spindle-server/tests/federation_remote_join.rs"]
+
+[[msc]]
+number = 4304
+title = "Room version 12"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/room_upgrade.rs", "crates/spindle-server/tests/rooms.rs"]
+notes = "The version itself: advertised in /capabilities, creatable and a target for room upgrade. The behaviour changes it bundles are MSC4289 and MSC4291, listed beside this entry."
 
 [[msc]]
 number = 4289
@@ -352,6 +363,7 @@ evidence = ["crates/spindle-server/tests/lazy_members.rs"]
 number = 4196
 title = "Push rule defaults"
 status = "served"
+merged = true
 evidence = ["crates/spindle-server/tests/push_rules.rs"]
 
 [[msc]]
@@ -445,3 +457,11 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/policy_servers.rs", "docs/policy-servers.md"]
 notes = "Homeserver participation: stable m.room.policy and MSC4284 compatibility, outbound signing, room-key verification, and live-event soft failure. Spindle consumes an external service; it does not host a policy service or publish policy-service discovery."
+
+[[msc]]
+number = 4335
+title = "M_USER_LIMIT_EXCEEDED error code"
+status = "partial"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
+notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."

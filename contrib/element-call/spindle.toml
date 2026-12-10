@@ -5,7 +5,7 @@
 # What their config enables and where it is here: msc3266 (room summary),
 # msc4222 (state_after), msc4140 (delayed events, 24h cap by default),
 # msc4143 (the transport below) and msc4354 (sticky events) are all served
-# and need no switch; registration needs a token here (see [registration]
+# and need no switch; registration is open here (see [registration]
 # below); the rate limiter is off because the suite registers and sends as
 # fast as a browser can.
 # msc4502 (membership look-up) and msc4512 (request proxying) are not
@@ -31,11 +31,12 @@ enabled = false
 registrations = ["/cfg/app-service.yaml"]
 
 [registration]
-# Registration requires a token, stated rather than left to the default:
-# the bind above is not loopback, so an unset require_token follows the
-# bind and requires a token anyway (#1025). Set it to false to open
-# registration deliberately.
-require_token = true
+# Open, because Element Call's SPA registers its users through the
+# homeserver's public register endpoint and the suite cannot spend a
+# token first. Left unset or true, a bind that is not loopback would
+# require one (#1025) and those specs would never get past sign-up
+# (#1038). This is a test rig and says so, like the rate limit above.
+require_token = false
 shared_secret = "test_shared_secret_for_local_dev_only"
 
 [federation]

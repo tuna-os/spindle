@@ -1266,3 +1266,282 @@ async fn a_pending_account_is_refused_at_the_sign_in_form() {
     let page = response.text().await.unwrap();
     assert!(page.contains("awaiting administrator approval"), "{page}");
 }
+
+// ---- Sign-up (#1024) ----------------------------------------------------
+
+/// What the sign-up page rendered, and the cookie header to post it with.
+struct SignupPage {
+    html: String,
+    csp: String,
+    cookie: String,
+}
+
+impl Instance {
+    async fn signup_page(&self, client_id: &str, challenge: &str) -> SignupPage {
+        let response = self
+            .client
+            .get(format!(
+                "http://{}/oauth2/register?response_type=code&client_id={client_id}&redirect_uri={}\
+                 &scope={}&state=st4te&code_challenge_method=S256&code_challenge={challenge}",
+                self.name,
+                urlencode(REDIRECT),
+                urlencode(STABLE_SCOPE),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "the sign-up page renders");
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .expect("a CSRF cookie")
+            .to_owned();
+        SignupPage {
+            html: response.text().await.unwrap(),
+            csp,
+            cookie,
+        }
+    }
+
+    /// Post the sign-up form with `extra` fields beside the standard ones.
+    async fn signup(
+        &self,
+        client_id: &str,
+        challenge: &str,
+        page: &SignupPage,
+        username: &str,
+        extra: &[(&str, &str)],
+    ) -> reqwest::Response {
+        let csrf = hidden_value(&page.html, "login_csrf").expect("a CSRF field");
+        let mut form = vec![
+            ("username", username),
+            ("password", "hunter2hunter2"),
+            ("confirm", "hunter2hunter2"),
+            ("login_csrf", csrf.as_str()),
+            ("client_id", client_id),
+            ("redirect_uri", REDIRECT),
+            ("scope", STABLE_SCOPE),
+            ("state", "st4te"),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+            ("response_mode", "query"),
+            ("response_type", "code"),
+        ];
+        form.extend_from_slice(extra);
+        self.client
+            .post(format!("http://{}/oauth2/register", self.name))
+            .header("cookie", &page.cookie)
+            .form(&form)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Whether `username` can sign in with the password the tests use.
+    async fn can_sign_in(&self, client_id: &str, challenge: &str, username: &str) -> bool {
+        let response = self
+            .client
+            .post(format!("http://{}/oauth2/authorize", self.name))
+            .form(&[
+                ("username", username),
+                ("password", "hunter2hunter2"),
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("scope", STABLE_SCOPE),
+                ("code_challenge", challenge),
+                ("code_challenge_method", "S256"),
+                ("response_mode", "query"),
+                ("response_type", "code"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        response.status().as_u16() == 303
+    }
+}
+
+/// The sign-in page links to sign-up, and an open server's sign-up page
+/// makes an account that signs in, ending at the authorization request.
+#[tokio::test]
+async fn the_sign_up_page_creates_an_account() {
+    let server = Instance::start(true).await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+
+    let login = server
+        .client
+        .get(format!(
+            "http://{}/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={}\
+             &scope={}&code_challenge_method=S256&code_challenge={challenge}",
+            server.name,
+            urlencode(REDIRECT),
+            urlencode(STABLE_SCOPE),
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(login.contains("/oauth2/register?"), "{login}");
+
+    let page = server.signup_page(&client_id, &challenge).await;
+    assert!(!page.html.contains("registration_token"), "open server");
+    assert!(!page.html.contains("accept_terms"), "no policy configured");
+    assert!(
+        !page.csp.contains("script-src"),
+        "no widget without a CAPTCHA"
+    );
+
+    let response = server
+        .signup(&client_id, &challenge, &page, "Bob", &[])
+        .await;
+    assert_eq!(response.status().as_u16(), 303);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    assert!(location.starts_with("/oauth2/authorize?"), "{location}");
+    assert!(response.headers().get("set-cookie").is_some(), "signed in");
+    assert!(server.can_sign_in(&client_id, &challenge, "bob").await);
+
+    // The name is taken now, and the page says so rather than failing.
+    let again = server
+        .signup(&client_id, &challenge, &page, "bob", &[])
+        .await;
+    assert_eq!(again.status().as_u16(), 409);
+    assert!(again.text().await.unwrap().contains("taken"));
+}
+
+/// A form without the double-submit token makes no account, however
+/// complete the rest of it is.
+#[tokio::test]
+async fn sign_up_needs_the_csrf_token() {
+    let server = Instance::start(true).await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let page = server.signup_page(&client_id, &challenge).await;
+    let forged = SignupPage {
+        html: page.html.clone(),
+        csp: page.csp.clone(),
+        cookie: format!("spindle_csrf={}", "0".repeat(64)),
+    };
+    let response = server
+        .signup(&client_id, &challenge, &forged, "mallory", &[])
+        .await;
+    assert_eq!(response.status().as_u16(), 403);
+    assert!(!server.can_sign_in(&client_id, &challenge, "mallory").await);
+}
+
+/// `terms_url` puts acceptance on the page, and an account is not made
+/// without it: the page honours the same `[registration]` controls as
+/// the client API's `m.login.terms` stage.
+#[tokio::test]
+async fn sign_up_asks_for_the_terms() {
+    let server = Instance::start_with(
+        true,
+        "\n[registration]\nterms_url = \"https://example.org/terms\"\n",
+    )
+    .await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let page = server.signup_page(&client_id, &challenge).await;
+    assert!(page.html.contains("accept_terms"));
+    assert!(page.html.contains("https://example.org/terms"));
+
+    let refused = server
+        .signup(&client_id, &challenge, &page, "carol", &[])
+        .await;
+    assert_eq!(refused.status().as_u16(), 400);
+    assert!(!server.can_sign_in(&client_id, &challenge, "carol").await);
+
+    let accepted = server
+        .signup(
+            &client_id,
+            &challenge,
+            &page,
+            "carol",
+            &[("accept_terms", "yes")],
+        )
+        .await;
+    assert_eq!(accepted.status().as_u16(), 303);
+    assert!(server.can_sign_in(&client_id, &challenge, "carol").await);
+}
+
+/// `require_token` puts a token field on the page, and a wrong token
+/// makes no account.
+#[tokio::test]
+async fn sign_up_asks_for_a_registration_token() {
+    let server = Instance::start_with(true, "\n[registration]\nrequire_token = true\n").await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let page = server.signup_page(&client_id, &challenge).await;
+    assert!(page.html.contains("registration_token"));
+
+    for extra in [&[][..], &[("registration_token", "not-a-token")][..]] {
+        let refused = server
+            .signup(&client_id, &challenge, &page, "dave", extra)
+            .await;
+        assert_eq!(refused.status().as_u16(), 401);
+    }
+    assert!(!server.can_sign_in(&client_id, &challenge, "dave").await);
+}
+
+/// A configured CAPTCHA puts the provider's widget on the page, and only
+/// the provider's origins in its policy; a form without a solved token,
+/// or one the provider cannot be asked about, makes no account.
+#[tokio::test]
+async fn sign_up_fails_closed_without_a_solved_captcha() {
+    let server = Instance::start_with(
+        true,
+        "\n[registration.captcha]\nprovider = \"turnstile\"\nsite_key = \"site-key\"\n\
+         secret_key = \"secret\"\nverify_url = \"http://127.0.0.1:9/siteverify\"\n",
+    )
+    .await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let page = server.signup_page(&client_id, &challenge).await;
+    assert!(page.html.contains("cf-turnstile"));
+    assert!(page.html.contains("data-sitekey=\"site-key\""));
+    assert!(
+        page.csp
+            .contains("script-src https://challenges.cloudflare.com")
+    );
+    assert!(page.csp.contains("default-src 'none'"), "{}", page.csp);
+
+    for extra in [&[][..], &[("cf-turnstile-response", "solved")][..]] {
+        let refused = server
+            .signup(&client_id, &challenge, &page, "erin", extra)
+            .await;
+        assert_eq!(refused.status().as_u16(), 400);
+    }
+    assert!(!server.can_sign_in(&client_id, &challenge, "erin").await);
+}
+
+/// With approval on, the account exists but gets no session and no
+/// redirect into consent; the page says it waits.
+#[tokio::test]
+async fn a_signed_up_account_waits_for_approval() {
+    let server = Instance::start_with(true, "\n[registration]\nrequire_approval = true\n").await;
+    let client_id = server.register_client(REDIRECT).await;
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let page = server.signup_page(&client_id, &challenge).await;
+    let response = server
+        .signup(&client_id, &challenge, &page, "frank", &[])
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(response.headers().get("set-cookie").is_none());
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("awaiting administrator approval")
+    );
+    assert!(!server.can_sign_in(&client_id, &challenge, "frank").await);
+}

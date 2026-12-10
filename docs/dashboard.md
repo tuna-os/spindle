@@ -26,7 +26,7 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**348 routes implemented; 0 known gaps in scope.**
+**349 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
@@ -152,7 +152,7 @@ neither implemented nor counted.
 - `GET /_synapse/admin/v2/users/{user_id}/devices`
 - `GET/PUT/DELETE /_synapse/admin/v2/users/{user_id}/devices/{device_id}`
 
-### Delegated auth & OIDC — 21 implemented, 0 planned
+### Delegated auth & OIDC — 22 implemented, 0 planned
 
 - `GET /.well-known/openid-configuration`
 - `GET /_matrix/client/unstable/org.matrix.msc2965/auth_metadata`
@@ -172,6 +172,7 @@ neither implemented nor counted.
 - `GET/POST /oauth2/authorize`
 - `GET/POST /oauth2/device`
 - `POST /oauth2/device_authorization`
+- `GET/POST /oauth2/register`
 - `POST /oauth2/registration`
 - `POST /oauth2/revoke`
 - `POST /oauth2/token`

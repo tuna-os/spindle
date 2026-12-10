@@ -115,6 +115,23 @@ pub(crate) fn secure_headers(headers: &mut HeaderMap, targets: FormTargets) {
     );
 }
 
+/// Let a page load one provider's widget: `extra` (directives for
+/// `script-src`, `frame-src` and the like) is added to the page's
+/// policy. Only the sign-up page does this, and only for the CAPTCHA the
+/// operator configured.
+pub(crate) fn allow_widget(response: &mut Response, extra: &str) {
+    let headers = response.headers_mut();
+    let Some(current) = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return;
+    };
+    if let Ok(value) = HeaderValue::from_str(&format!("{current}; {extra}")) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+}
+
 /// A 303 to a path on this server, with the page headers.
 pub(crate) fn see_other(location: &str) -> Response {
     let mut response = StatusCode::SEE_OTHER.into_response();
