@@ -93,8 +93,8 @@ path = "./data"
 # [media]
 # max_upload_bytes = 52428800 # 50 MiB default; 104857600 for 100 MiB
 # Total bytes one account's uploads may hold. Unset (the default) is no
-# quota. Over it, an upload is refused 403 M_RESOURCE_LIMIT_EXCEEDED before
-# any byte is stored, with `admin_contact` from [server.support] when set;
+# quota. Over it, an upload is refused 403 M_USER_LIMIT_EXCEEDED (MSC4335) before
+# any byte is stored, with `info_uri` from [server.support] or the base URL;
 # deleting media gives the bytes back. Appservice users and server admins
 # are exempt, as from the write rates below. Zero is refused at startup.
 # max_bytes_per_user = 10737418240 # 10 GiB

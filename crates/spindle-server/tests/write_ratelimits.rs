@@ -473,7 +473,7 @@ async fn server_admins_are_exempt() {
     assert_limited(&harness.upload(&alice, b"two").await);
 }
 
-/// Over quota is 403 `M_RESOURCE_LIMIT_EXCEEDED` with the contact the
+/// MSC4335: over quota is 403 `M_USER_LIMIT_EXCEEDED` with the contact the
 /// support config names, on both upload paths; the bytes held before
 /// the quota was configured count; deleting media gives its bytes back;
 /// an admin is not held to it.
@@ -502,7 +502,9 @@ async fn an_upload_past_the_quota_is_refused() {
     );
     let refused = Harness::upload_on(&quota, &alice, b"12345").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
-    assert_eq!(refused.body["errcode"], "M_RESOURCE_LIMIT_EXCEEDED");
+    assert_eq!(refused.body["errcode"], "M_USER_LIMIT_EXCEEDED");
+    assert_eq!(refused.body["info_uri"], "https://example.org/help");
+    assert_eq!(refused.body["can_upgrade"], false);
     assert_eq!(refused.body["admin_contact"], "https://example.org/help");
     assert_ok(&Harness::upload_on(&quota, &alice, b"1234").await);
 
@@ -533,7 +535,7 @@ async fn an_upload_past_the_quota_is_refused() {
     };
     let refused = fill().await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
-    assert_eq!(refused.body["errcode"], "M_RESOURCE_LIMIT_EXCEEDED");
+    assert_eq!(refused.body["errcode"], "M_USER_LIMIT_EXCEEDED");
 
     let deleted = Harness::call_on(
         &quota,
