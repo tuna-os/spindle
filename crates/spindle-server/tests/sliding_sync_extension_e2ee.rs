@@ -4,7 +4,7 @@
 //! response to a request without `pos` has key counts and fallback key
 //! types but no `device_lists`, because the client holds no earlier list to
 //! amend. `/keys/changes` takes a sliding-sync `pos` as `from` and `to`,
-//! and says M_UNKNOWN_POS about a token it cannot place.
+//! and says `M_UNKNOWN_POS` about a token it cannot place.
 
 use std::sync::Arc;
 
