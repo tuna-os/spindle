@@ -376,13 +376,13 @@ fn deactivate_view(session: &BrowserSession) -> String {
 
 /// MSC4191's `cross_signing_reset`: a client sends the user here when
 /// the server would demand approval before replacing their
-/// cross-signing keys. This server demands none — the upload is
-/// authenticated by the access token alone, as `/_synapse/mas/
-/// allow_cross_signing_reset` already records — so there is nothing to
-/// approve, and the page says so rather than inventing a step.
+/// cross-signing keys. With this built-in provider the session is a local
+/// one, so the app asks for the account password (MSC4312) and there is
+/// nothing to approve on this page. The page says so rather than
+/// inventing a step.
 fn cross_signing_view() -> String {
-    "<p>You can reset your identity (cross-signing keys) from your app now: this server \
-     does not need any further approval. Go back to your app and continue.</p>\
+    "<p>You do not need to approve anything on this page. Go back to your app and enter your \
+     account password when it asks for it.</p>\
      <p>Resetting means your other devices and the people who verified you will need to \
      verify you again.</p>"
         .to_owned()

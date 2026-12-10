@@ -277,6 +277,14 @@ evidence = ["crates/spindle-server/tests/account_management.rs"]
 notes = "Built-in provider only: account_management_uri and account_management_actions_supported in the discovery document and auth_metadata, both the session_* and device_* action spellings, ?action= and device_id= deep links. Under delegation the provider (MAS) advertises its own."
 
 [[msc]]
+number = 4312
+title = "Resetting cross-signing keys in the OAuth world"
+status = "served"
+stable = "v1.17"
+evidence = ["crates/spindle-server/tests/delegated_auth.rs"]
+notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. A local-auth session answers a replacement with the password stage (not covered by a test)."
+
+[[msc]]
 number = 2666
 title = "Mutual rooms"
 status = "served"
