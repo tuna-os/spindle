@@ -1223,15 +1223,12 @@ async fn record_held_join(
     if state.rooms.joined_member_ids(room_id).is_err() {
         return None;
     }
-    let state_events = response["state"].as_array().cloned().unwrap_or_default();
-    let auth_events = response["auth_chain"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if state
-        .rooms
-        .record_resident_join(room_id, join_id, join, &state_events, &auth_events, server)
-        .is_ok()
+    if let Some((state_events, auth_events)) =
+        verified_answer(state, room_id, server, response).await
+        && state
+            .rooms
+            .record_resident_join(room_id, join_id, join, &state_events, &auth_events, server)
+            .is_ok()
     {
         state.rooms.wake_sync_waiters();
         return Some(Ok(Json(json!({ "room_id": room_id }))));
@@ -1257,6 +1254,43 @@ async fn record_held_join(
             Err(error) => Err(room_error(error)),
         },
     )
+}
+
+/// The `state` and `auth_chain` of a `send_join` answer for a room this
+/// server holds, with every event's signatures checked, or `None` when
+/// one does not verify.
+///
+/// The room has history here, and the answering server is one the
+/// client named. An unchecked answer is that server's word alone on who
+/// is in the room and who may join it, so it could put a stranger into
+/// a private room this server still holds. The room's version is read
+/// from this server's copy, not from the answer.
+async fn verified_answer(
+    state: &AppState,
+    room_id: &str,
+    server: &str,
+    response: &Value,
+) -> Option<(Vec<Value>, Vec<Value>)> {
+    let version = state.rooms.room_version(room_id).ok()?;
+    let mut events = response["state"].as_array().cloned().unwrap_or_default();
+    let state_len = events.len();
+    events.extend(
+        response["auth_chain"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    match crate::inbound::verify_join_answer(state, room_id, &version, &events).await {
+        Ok(mut verified) => {
+            let auth_events = verified.split_off(state_len);
+            Some((verified, auth_events))
+        }
+        Err(error) => {
+            tracing::warn!(%error, %room_id, %server, "a send_join answer did not verify");
+            None
+        }
+    }
 }
 
 /// `POST /_matrix/client/v3/rooms/{room_id}/leave`
