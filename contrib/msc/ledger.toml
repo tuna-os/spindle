@@ -64,6 +64,7 @@ notes = "Named with MSC4242 as the phase-2 set; not started."
 number = 4354
 title = "Sticky events"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4354"]
 evidence = ["crates/spindle-server/tests/sticky_events.rs", "crates/spindle-server/tests/rtc_membership.rs"]
 notes = "sticky_duration_ms on a send, the key on the event, the sync section, federation push, and delayed+sticky. What MatrixRTC 2.0 makes m.rtc.member."
@@ -72,6 +73,7 @@ notes = "sticky_duration_ms on a send, the key on the event, the sync section, f
 number = 4143
 title = "MatrixRTC transport discovery (rtc/transports)"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4143"]
 evidence = ["crates/spindle-server/tests/rtc_transports.rs", "docs/matrix-rtc.md"]
 notes = "Served under the unstable and the v1 path; answers an empty list when no backend is configured. Absorbed MSC4158."
@@ -87,6 +89,7 @@ notes = "Absorbed into MSC4143."
 number = 4195
 title = "LiveKit as a MatrixRTC transport"
 status = "served"
+merged = true
 evidence = ["crates/spindle-server/tests/livekit_jwt.rs", "docs/matrix-rtc.md"]
 notes = "The built-in JWT service, or the OpenID round trip for an external one."
 
@@ -272,7 +275,7 @@ notes = "POST /login/get_token behind the password UIA stage, m.login.token on /
 number = 4191
 title = "Account management deep-linking"
 status = "served"
-stable = ""
+stable = "1.18"
 evidence = ["crates/spindle-server/tests/account_management.rs"]
 notes = "Built-in provider only: account_management_uri and account_management_actions_supported in the discovery document and auth_metadata, both the session_* and device_* action spellings, ?action= and device_id= deep links. Under delegation the provider (MAS) advertises its own."
 
@@ -352,6 +355,7 @@ evidence = ["crates/spindle-server/tests/lazy_members.rs"]
 number = 4196
 title = "Push rule defaults"
 status = "served"
+merged = true
 evidence = ["crates/spindle-server/tests/push_rules.rs"]
 
 [[msc]]
