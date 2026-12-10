@@ -453,6 +453,13 @@ evidence = ["crates/spindle-server/tests/rendezvous.rs"]
 notes = "Homeserver rendezvous mailbox with conditional reads and writes, expiry and capacity limits. OAuth device authorization and secure-channel negotiation belong to MAS and the clients; their integrated rehearsal is pending."
 
 [[msc]]
+number = 4388
+title = "Secure out-of-band channel for sign in with QR"
+status = "partial"
+evidence = ["crates/spindle-server/tests/rendezvous_msc4388.rs"]
+notes = "The rendezvous API only: create, discovery, compare-and-swap write with `txnId` replay, delete, a 120 s expiry and the 4096-byte cap, on `/_matrix/client/v1/rendezvous` and the `io.element.msc4388` prefix. Creation is open, and a bad access token is refused, not read as anonymous. There is no `/versions` flag (the MSC defines none) and no switch to turn the API off. The QR encoding and the HPKE secure channel are client-side."
+
+[[msc]]
 number = 4502
 title = "Targeted and unrestricted room member queries (is_joined)"
 status = "served"

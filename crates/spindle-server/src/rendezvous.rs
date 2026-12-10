@@ -26,6 +26,18 @@
 //! most 100 are kept: Synapse's limits. They are in memory, in this
 //! process: a session that outlives a restart would outlive its 60 seconds
 //! anyway, and the devices start over.
+//!
+//! # MSC4388
+//!
+//! The newer proposal replaces that mailbox with a JSON one and leaves the
+//! secure channel (HPKE) to the clients, so the server still stores opaque
+//! strings. It is a different wire shape, so it lives beside the 2024
+//! one: `/_matrix/client/v1/rendezvous` (and the same paths under
+//! `unstable/io.element.msc4388`) with a body `{"data"}`, a
+//! `sequence_token` for compare-and-swap writes and a client `txnId` that
+//! makes a retried write safe. Sessions live a fixed 120 seconds (the
+//! proposal allows 120 to 300), share the 4 KiB limit and the capacity
+//! of the other mailbox, and are created under the same per-source limit.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -33,13 +45,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{MatchedPath, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
+use crate::auth::MaybeAuthenticated;
 use crate::errors::MatrixError;
 use crate::routes::ClientAddr;
 
@@ -106,10 +120,45 @@ fn no_store(headers: &mut HeaderMap) {
     );
 }
 
+/// How long an MSC4388 session lives; the proposal allows 120 to 300 s.
+const EXCHANGE_TTL: Duration = Duration::from_secs(120);
+
+/// How many writes one MSC4388 session remembers by `txnId`. A write is
+/// at most 4 KiB, so this bounds what a session can make the server keep
+/// for its two minutes.
+const MAX_TXNS: usize = 256;
+
+/// An MSC4388 session. The clock is tokio's, so a test can run the two
+/// minutes without waiting them.
+struct Exchange {
+    data: String,
+    /// Counts up from one and is never reused, as the proposal requires.
+    sequence: u64,
+    created: tokio::time::Instant,
+    /// The `sequence_token` each accepted write answered with, by `txnId`.
+    txns: HashMap<String, String>,
+}
+
+impl Exchange {
+    fn live(&self, now: tokio::time::Instant) -> bool {
+        now < self.created + EXCHANGE_TTL
+    }
+
+    fn token(&self) -> String {
+        self.sequence.to_string()
+    }
+
+    fn expires_in_ms(&self, now: tokio::time::Instant) -> u64 {
+        let left = (self.created + EXCHANGE_TTL).saturating_duration_since(now);
+        u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
 /// The live rendezvous sessions.
 #[derive(Default)]
 pub struct Rendezvous {
     sessions: Mutex<HashMap<String, Session>>,
+    exchanges: Mutex<HashMap<String, Exchange>>,
 }
 
 impl Rendezvous {
@@ -120,6 +169,12 @@ impl Rendezvous {
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
         self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn exchanges(&self) -> std::sync::MutexGuard<'_, HashMap<String, Exchange>> {
+        self.exchanges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -135,6 +190,222 @@ pub fn routes() -> Router<AppState> {
             "/_synapse/client/rendezvous/{session_id}",
             axum::routing::get(read).put(write).delete(remove),
         )
+        .merge(msc4388_routes())
+}
+
+/// Where the unstable spelling lives.
+const UNSTABLE_PREFIX: &str = "/_matrix/client/unstable/io.element.msc4388/rendezvous";
+
+fn msc4388_routes() -> Router<AppState> {
+    use axum::routing::{get, put};
+    // Spelled out, not looped: the route gates read these paths from the
+    // source text.
+    Router::new()
+        .route(
+            "/_matrix/client/v1/rendezvous",
+            get(x_discover).post(x_create),
+        )
+        .route(
+            "/_matrix/client/v1/rendezvous/{id}",
+            get(x_read).delete(x_remove),
+        )
+        .route("/_matrix/client/v1/rendezvous/{id}/{txn_id}", put(x_write))
+        .route(
+            "/_matrix/client/unstable/io.element.msc4388/rendezvous",
+            get(x_discover).post(x_create),
+        )
+        .route(
+            "/_matrix/client/unstable/io.element.msc4388/rendezvous/{id}",
+            get(x_read).delete(x_remove),
+        )
+        .route(
+            "/_matrix/client/unstable/io.element.msc4388/rendezvous/{id}/{txn_id}",
+            put(x_write),
+        )
+}
+
+/// The conflict errcode: the proposal's own on the stable prefix, the
+/// prefixed one under `unstable/`.
+fn conflict_errcode(path: &MatchedPath) -> &'static str {
+    if path.as_str().starts_with(UNSTABLE_PREFIX) {
+        "IO_ELEMENT_MSC4388_CONCURRENT_WRITE"
+    } else {
+        "M_CONCURRENT_WRITE"
+    }
+}
+
+fn too_large() -> MatrixError {
+    MatrixError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "M_TOO_LARGE",
+        "a rendezvous message holds at most 4096 bytes",
+    )
+}
+
+fn x_not_found() -> Response {
+    MatrixError::new(
+        StatusCode::NOT_FOUND,
+        "M_NOT_FOUND",
+        "no such rendezvous session",
+    )
+    .into_response()
+}
+
+/// Parse a JSON body by hand: an oversized body must answer 413 and a
+/// malformed one 400 `M_BAD_JSON`, not the extractor's plain-text errors.
+fn x_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, MatrixError> {
+    // JSON framing around `data` is small; a body far past the cap is
+    // refused before it is parsed.
+    if body.len() > MAX_BODY + 1024 {
+        return Err(too_large());
+    }
+    serde_json::from_slice(body).map_err(|error| {
+        MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_BAD_JSON",
+            format!("not a valid rendezvous body: {error}"),
+        )
+    })
+}
+
+/// `GET /_matrix/client/v1/rendezvous`: whether this caller may create a
+/// session. Creation is open to everyone, as the new device has no token.
+async fn x_discover(_auth: MaybeAuthenticated) -> Response {
+    axum::Json(json!({ "create_available": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateBody {
+    data: String,
+}
+
+/// `POST /_matrix/client/v1/rendezvous`
+async fn x_create(
+    State(state): State<AppState>,
+    // A token that is present and wrong fails here with the usual error;
+    // it is never treated as no token.
+    _auth: MaybeAuthenticated,
+    source: ClientAddr,
+    body: Bytes,
+) -> Response {
+    if let Err(retry) = state.limiter.check(
+        &format!("rendezvous:source:{source}"),
+        crate::ratelimit::RENDEZVOUS_PER_SOURCE,
+    ) {
+        return MatrixError::limit_exceeded(retry.as_millis()).into_response();
+    }
+    let parsed: CreateBody = match x_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.into_response(),
+    };
+    if parsed.data.len() > MAX_BODY {
+        return too_large().into_response();
+    }
+    let now = tokio::time::Instant::now();
+    let id = session_id();
+    let exchange = Exchange {
+        data: parsed.data,
+        sequence: 1,
+        created: now,
+        txns: HashMap::new(),
+    };
+    let response = axum::Json(json!({
+        "id": id,
+        "sequence_token": exchange.token(),
+        "expires_in_ms": exchange.expires_in_ms(now),
+    }))
+    .into_response();
+    let mut exchanges = state.rendezvous.exchanges();
+    exchanges.retain(|_, exchange| exchange.live(now));
+    while exchanges.len() >= CAPACITY {
+        let Some(oldest) = exchanges
+            .iter()
+            .min_by_key(|(_, exchange)| exchange.created)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        exchanges.remove(&oldest);
+    }
+    exchanges.insert(id, exchange);
+    response
+}
+
+/// `GET /_matrix/client/v1/rendezvous/{id}`
+async fn x_read(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let now = tokio::time::Instant::now();
+    let mut exchanges = state.rendezvous.exchanges();
+    let Some(exchange) = exchanges.get(&id).filter(|exchange| exchange.live(now)) else {
+        exchanges.remove(&id);
+        return x_not_found();
+    };
+    let mut response = axum::Json(json!({
+        "data": exchange.data,
+        "sequence_token": exchange.token(),
+        "expires_in_ms": exchange.expires_in_ms(now),
+    }))
+    .into_response();
+    no_store(response.headers_mut());
+    response
+}
+
+#[derive(Deserialize)]
+struct WriteBody {
+    sequence_token: String,
+    data: String,
+}
+
+/// `PUT /_matrix/client/v1/rendezvous/{id}/{txnId}`: a compare-and-swap on
+/// the sequence token. A `txnId` that already succeeded answers what it
+/// answered then and changes nothing, so a client that lost the reply can
+/// ask again.
+async fn x_write(
+    State(state): State<AppState>,
+    path: MatchedPath,
+    Path((id, txn_id)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let parsed: WriteBody = match x_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.into_response(),
+    };
+    if parsed.data.len() > MAX_BODY {
+        return too_large().into_response();
+    }
+    let now = tokio::time::Instant::now();
+    let mut exchanges = state.rendezvous.exchanges();
+    let Some(exchange) = exchanges.get_mut(&id).filter(|exchange| exchange.live(now)) else {
+        exchanges.remove(&id);
+        return x_not_found();
+    };
+    if let Some(token) = exchange.txns.get(&txn_id) {
+        return axum::Json(json!({ "sequence_token": token })).into_response();
+    }
+    if parsed.sequence_token != exchange.token() {
+        return MatrixError::new(
+            StatusCode::CONFLICT,
+            conflict_errcode(&path),
+            "the sequence token is stale",
+        )
+        .into_response();
+    }
+    if exchange.txns.len() >= MAX_TXNS {
+        return MatrixError::limit_exceeded(1000).into_response();
+    }
+    exchange.data = parsed.data;
+    exchange.sequence += 1;
+    let token = exchange.token();
+    exchange.txns.insert(txn_id, token.clone());
+    axum::Json(json!({ "sequence_token": token })).into_response()
+}
+
+/// `DELETE /_matrix/client/v1/rendezvous/{id}`
+async fn x_remove(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let now = tokio::time::Instant::now();
+    match state.rendezvous.exchanges().remove(&id) {
+        Some(exchange) if exchange.live(now) => axum::Json(json!({})).into_response(),
+        _ => x_not_found(),
+    }
 }
 
 /// The content a create or a write carries, checked the way Synapse checks
