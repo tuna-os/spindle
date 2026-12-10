@@ -480,6 +480,8 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /oauth2/device" = { none = "open" }
 "POST /oauth2/device" = { spends = ["DEVICE_CODE_VERIFY_PER_SOURCE", "FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
 "POST /oauth2/device_authorization" = { spends = ["DEVICE_CODE_PER_SOURCE"] }
+"GET /oauth2/register" = { none = "open" }
+"POST /oauth2/register" = { spends = ["REGISTER_PER_SOURCE"] }
 "POST /oauth2/registration" = { spends = ["OIDC_REGISTER_PER_SOURCE"] }
 "POST /oauth2/revoke" = { none = "capability" }
 "POST /oauth2/token" = { none = "capability" }

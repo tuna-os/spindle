@@ -15,11 +15,21 @@ use std::time::Duration;
 use reqwest::Url;
 use serde_json::Value;
 
-use crate::config::CaptchaConfig;
+use crate::config::{CaptchaConfig, CaptchaProvider};
 use crate::netguard::{Cidr, VettingResolver, parse_allow_list, permits, redirect_policy};
 
 /// A provider that has not answered by now is treated as refusing.
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The form field each provider's widget fills with the solved token.
+/// (`serde` needs the names as literals, so `oidc.rs` repeats these.)
+const fn response_field(provider: CaptchaProvider) -> &'static str {
+    match provider {
+        CaptchaProvider::Recaptcha => "g-recaptcha-response",
+        CaptchaProvider::Hcaptcha => "h-captcha-response",
+        CaptchaProvider::Turnstile => "cf-turnstile-response",
+    }
+}
 
 pub const STAGE: &str = "m.login.recaptcha";
 
@@ -29,6 +39,7 @@ pub struct Verifier {
     url: String,
     secret: String,
     site_key: String,
+    provider: CaptchaProvider,
 }
 
 impl Verifier {
@@ -61,6 +72,7 @@ impl Verifier {
                 .unwrap_or_else(|| config.provider.verify_url().to_owned()),
             secret,
             site_key: config.site_key.clone(),
+            provider: config.provider,
         })
     }
 
@@ -68,6 +80,57 @@ impl Verifier {
     #[must_use]
     pub fn params(&self) -> Value {
         serde_json::json!({ "public_key": self.site_key })
+    }
+
+    /// The widget for a page that has no client to draw it (the provider's
+    /// sign-up page, #1024): the provider's script and the element it
+    /// fills in. The widget puts the solved token in a form field named
+    /// [`Self::response_field`] on its own.
+    #[must_use]
+    pub fn widget_html(&self) -> String {
+        let (script, class) = match self.provider {
+            CaptchaProvider::Recaptcha => {
+                ("https://www.google.com/recaptcha/api.js", "g-recaptcha")
+            }
+            CaptchaProvider::Hcaptcha => ("https://js.hcaptcha.com/1/api.js", "h-captcha"),
+            CaptchaProvider::Turnstile => (
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                "cf-turnstile",
+            ),
+        };
+        format!(
+            "<script src=\"{script}\" async defer></script>\
+             <div class=\"{class}\" data-sitekey=\"{}\"></div>",
+            crate::web::escape(&self.site_key)
+        )
+    }
+
+    /// The form field the widget fills with the solved token.
+    #[must_use]
+    pub fn response_field(&self) -> &'static str {
+        response_field(self.provider)
+    }
+
+    /// The origins the widget needs on a page whose policy is otherwise
+    /// `default-src 'none'`: where its script comes from, what it frames
+    /// and what it talks to.
+    #[must_use]
+    pub fn widget_csp(&self) -> &'static str {
+        match self.provider {
+            CaptchaProvider::Recaptcha => {
+                "script-src https://www.google.com https://www.gstatic.com; \
+                 frame-src https://www.google.com"
+            }
+            CaptchaProvider::Hcaptcha => {
+                "script-src https://hcaptcha.com https://*.hcaptcha.com; \
+                 frame-src https://hcaptcha.com https://*.hcaptcha.com; \
+                 connect-src https://hcaptcha.com https://*.hcaptcha.com"
+            }
+            CaptchaProvider::Turnstile => {
+                "script-src https://challenges.cloudflare.com; \
+                 frame-src https://challenges.cloudflare.com"
+            }
+        }
     }
 
     /// Whether the provider accepts `token`. Any failure to ask or to

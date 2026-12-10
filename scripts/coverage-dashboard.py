@@ -247,6 +247,7 @@ MOUNTED_EXCLUSIONS = {
     "/account/recover": "[auth] builtin_oidc",
     "/oauth2/authorize": "[auth] builtin_oidc",
     "/oauth2/device": "[auth] builtin_oidc",
+    "/oauth2/register": "[auth] builtin_oidc",
     # The provider's mail flows: they need `[email]` on top of the
     # provider itself.
     "/account/3pid/validate": "[email]",

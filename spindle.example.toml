@@ -212,7 +212,8 @@ allow_private = []
 # require_approval = false
 # A policy new accounts must accept before they register (`m.login.terms`,
 # the legacy registration flow). The client shows the link and sends the
-# acceptance. Change `terms_version` when the policy changes.
+# acceptance. The built-in provider's sign-up page (`/oauth2/register`)
+# asks for it with a checkbox. Change `terms_version` when the policy changes.
 # terms_url = "https://example.org/terms"
 # terms_version = "1"
 # terms_name = "Terms of Service"
@@ -221,7 +222,8 @@ allow_private = []
 # shared_secret = "replace-with-a-long-random-secret"
 
 # A CAPTCHA every new account solves (`m.login.recaptcha`, the legacy
-# registration flow). `provider` is "recaptcha", "hcaptcha" or "turnstile".
+# registration flow, and the built-in provider's sign-up page, which shows
+# the provider's widget). `provider` is "recaptcha", "hcaptcha" or "turnstile".
 # Prefer `secret_key_file` to `secret_key`: set exactly one. The secret is
 # never logged. `verify_url` replaces the provider's endpoint, and
 # `allow_internal` lists CIDR ranges that URL may sit in if they are not

@@ -61,7 +61,7 @@ and the diff is the work the release brought.
 
 ## Served beyond the spec at this pin
 
-193 routes the pinned spec does not define: MSC surfaces under
+194 routes the pinned spec does not define: MSC surfaces under
 `unstable/`, the admin and MAS-compatibility APIs, and stable spellings
 newer than the pin. Each MSC route must be accounted for in
 `contrib/msc/ledger.toml`; `scripts/msc-ledger.py --check` enforces that.
@@ -253,6 +253,7 @@ newer than the pin. Each MSC route must be accounted for in
 - `/oauth2/authorize`
 - `/oauth2/device`
 - `/oauth2/device_authorization`
+- `/oauth2/register`
 - `/oauth2/registration`
 - `/oauth2/revoke`
 - `/oauth2/token`
