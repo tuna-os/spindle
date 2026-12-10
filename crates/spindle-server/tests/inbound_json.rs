@@ -17,6 +17,7 @@
 #[path = "support/federation_auth.rs"]
 mod federation_auth;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
