@@ -221,7 +221,7 @@ async fn a_sync_token_pages_messages_in_both_directions_and_bounds_it() {
         harness
             .messages(&room, &token, &format!("dir=f&from={first}&to={second}"))
             .await,
-        [m3.clone()]
+        std::slice::from_ref(&m3)
     );
     assert_eq!(
         harness
@@ -288,11 +288,11 @@ async fn a_sync_token_pages_relations_and_bounds_them() {
     let bounded = harness
         .relations(&room, &token, &target, &format!("from={first}&to={second}"))
         .await;
-    assert_eq!(Harness::ids(&bounded), [r2.clone()]);
+    assert_eq!(Harness::ids(&bounded), std::slice::from_ref(&r2));
     let before = harness
         .relations(&room, &token, &target, &format!("to={first}"))
         .await;
-    assert_eq!(Harness::ids(&before), [r1.clone()]);
+    assert_eq!(Harness::ids(&before), std::slice::from_ref(&r1));
 
     // The response carries both ends, and either is a token for the room.
     let all = harness.relations(&room, &token, &target, "").await;
