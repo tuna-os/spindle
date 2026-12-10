@@ -101,6 +101,18 @@ impl Harness {
         room
     }
 
+    async fn say(&self, room: &str, token: &str, text: &str, txn: &str) {
+        let (status, body) = self
+            .request(
+                "PUT",
+                &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}"),
+                token,
+                &json!({ "msgtype": "m.text", "body": text }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     async fn invite(&self, room: &str, token: &str, username: &str) {
         let (status, body) = self
             .request(
