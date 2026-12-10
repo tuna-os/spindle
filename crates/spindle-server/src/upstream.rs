@@ -116,6 +116,8 @@ struct Metadata {
     jwks_uri: String,
     #[serde(default)]
     userinfo_endpoint: Option<String>,
+    #[serde(default)]
+    prompt_values_supported: Vec<String>,
 }
 
 /// A JWKS, its keys left raw so one this server cannot read is skipped.
@@ -514,13 +516,26 @@ async fn authorize(
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
     let next = safe_next(query.next.as_deref());
-    begin(&state, &id, Target::Page { next }).await
+    begin(&state, &id, Target::Page { next }, false).await
 }
 
 #[derive(Deserialize)]
 struct SsoQuery {
     #[serde(rename = "redirectUrl")]
     redirect_url: Option<String>,
+    /// MSC3824 (spec v1.18): `register` says the person wants a new
+    /// account, `login` an existing one. Any other value is ignored, as the
+    /// MSC lets a server do.
+    action: Option<String>,
+    #[serde(rename = "org.matrix.msc3824.action")]
+    unstable_action: Option<String>,
+}
+
+impl SsoQuery {
+    /// Whether the client asked to register. The stable name wins.
+    fn registering(&self) -> bool {
+        self.action.as_deref().or(self.unstable_action.as_deref()) == Some("register")
+    }
 }
 
 /// The client URL a login token may be handed to: an absolute URI with a
@@ -571,18 +586,30 @@ async fn sso_redirect(
         return Err(not_configured());
     }
     let upstream = state.upstream.clone().ok_or_else(not_configured)?;
+    let registering = query.registering();
     let redirect_url = check_redirect_url(query.redirect_url)?;
     if let [only] = upstream.providers.as_slice() {
-        return begin(&state, &only.config.id, Target::Sso { redirect_url }).await;
+        return begin(
+            &state,
+            &only.config.id,
+            Target::Sso { redirect_url },
+            registering,
+        )
+        .await;
     }
     let mut list = String::new();
     for provider in &upstream.providers {
         let _ = write!(
             list,
-            "<p><a href=\"/_matrix/client/v3/login/sso/redirect/{id}?redirectUrl={url}\">\
+            "<p><a href=\"/_matrix/client/v3/login/sso/redirect/{id}?redirectUrl={url}{action}\">\
              Sign in with {name}</a></p>",
             id = escape(&urlencode(&provider.config.id)),
             url = escape(&urlencode(&redirect_url)),
+            action = if registering {
+                "&amp;action=register"
+            } else {
+                ""
+            },
             name = escape(label(&provider.config)),
         );
     }
@@ -606,14 +633,20 @@ async fn sso_redirect_to(
     if state.delegated.is_some() {
         return Err(not_configured());
     }
+    let registering = query.registering();
     let redirect_url = check_redirect_url(query.redirect_url)?;
-    begin(&state, &idp_id, Target::Sso { redirect_url }).await
+    begin(&state, &idp_id, Target::Sso { redirect_url }, registering).await
 }
 
 /// Open a flow and send the browser upstream. Nothing is stored: the flow
 /// is sealed into the binding cookie, so starting one is free for the
 /// server and cannot fill anything up.
-async fn begin(state: &AppState, id: &str, target: Target) -> Result<Response, MatrixError> {
+async fn begin(
+    state: &AppState,
+    id: &str,
+    target: Target,
+    registering: bool,
+) -> Result<Response, MatrixError> {
     let upstream = state.upstream.clone().ok_or_else(not_configured)?;
     let Some(provider) = upstream.provider(id) else {
         return Err(MatrixError::new(
@@ -658,6 +691,17 @@ async fn begin(state: &AppState, id: &str, target: Target) -> Result<Response, M
         .append_pair("nonce", &flow.nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
+    // MSC3824: OIDC's `prompt=create` opens the provider's sign-up page.
+    // Sent only when discovery lists it: a provider that does not know the
+    // value may refuse the whole request.
+    if registering
+        && metadata
+            .prompt_values_supported
+            .iter()
+            .any(|value| value == "create")
+    {
+        query.append_pair("prompt", "create");
+    }
     let separator = if metadata.authorization_endpoint.contains('?') {
         '&'
     } else {

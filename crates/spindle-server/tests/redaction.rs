@@ -579,3 +579,63 @@ async fn a_moderator_can_redact_another_members_event() {
     let event = harness.event_body(&room, &alice, &target).await;
     assert_eq!(event["content"], json!({}), "{event}");
 }
+
+/// MSC4169: `/send/m.room.redaction` takes the target in `content.redacts`
+/// for every room version, so one client code path works on v10 and v11.
+#[tokio::test]
+async fn msc4169_send_redaction_redacts_in_v10_and_v11_rooms() {
+    let harness = Harness::new();
+    let token = harness.register("alice").await;
+    for (version, txn) in [("10", "a"), ("11", "b")] {
+        let room = harness.room_at_version(&token, Some(version)).await;
+        // A transaction id is scoped to the device, not the room, so each
+        // room needs its own or the second `say` replays the first room's event.
+        let say_txn = format!("say-{txn}");
+        let target = harness.say(&room, &token, "doomed", &say_txn).await;
+        let path = format!("/_matrix/client/v3/rooms/{room}/send/m.room.redaction/{txn}");
+        let content = json!({ "redacts": target, "reason": "off topic" });
+
+        let (status, body) = harness.put(&path, &token, &content).await;
+        assert_eq!(status, StatusCode::OK, "v{version}: {body}");
+        let redaction = body["event_id"].as_str().unwrap().to_owned();
+
+        // A retried transaction answers with the same event.
+        let (_, again) = harness.put(&path, &token, &content).await;
+        assert_eq!(again["event_id"], redaction, "v{version}");
+
+        let (_, event) = harness
+            .get(
+                &format!("/_matrix/client/v3/rooms/{room}/event/{target}"),
+                &token,
+            )
+            .await;
+        assert_eq!(event["content"], json!({}), "v{version}: {event}");
+
+        let (_, stored) = harness
+            .get(
+                &format!("/_matrix/client/v3/rooms/{room}/event/{redaction}"),
+                &token,
+            )
+            .await;
+        if version == "10" {
+            assert_eq!(stored["redacts"], target, "{stored}");
+        } else {
+            assert_eq!(stored["content"]["redacts"], target, "{stored}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn msc4169_send_redaction_without_a_target_is_refused() {
+    let harness = Harness::new();
+    let token = harness.register("alice").await;
+    let room = harness.room(&token).await;
+    let (status, body) = harness
+        .put(
+            &format!("/_matrix/client/v3/rooms/{room}/send/m.room.redaction/x"),
+            &token,
+            &json!({ "reason": "no target" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}

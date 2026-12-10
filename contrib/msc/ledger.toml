@@ -146,12 +146,28 @@ evidence = ["crates/spindle-server/tests/delegated_auth.rs", "docs/delegated-aut
 notes = "Both ways: the built-in provider, or a real MAS through the /_synapse/mas/* surface."
 
 [[msc]]
+number = 4376
+title = "Remove /v1/send_join and /v1/send_leave"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/federation_join.rs"]
+notes = "The v1 routes are gone; a call answers 404. The v2 routes serve every room version."
+
+[[msc]]
 number = 4341
 title = "Device authorization grant for the built-in OAuth provider"
 status = "served"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/builtin_oidc.rs"]
 notes = "RFC 8628 in the built-in provider only: device authorization endpoint, a verification page behind the browser session, polling with authorization_pending and slow_down, and device-only dynamic registration. A delegated deployment gets the grant from its MAS instead."
+
+[[msc]]
+number = 3824
+title = "OAuth 2.0 API aware clients"
+status = "partial"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/upstream_oidc.rs"]
+notes = "The `action` query parameter (and `org.matrix.msc3824.action`) on `/login/sso/redirect` is read; `register` becomes `prompt=create` at an upstream provider whose discovery lists it. Not built: `oauth_aware_preferred` on the `m.login.sso` flow. Spindle never offers the legacy SSO flow and the OAuth 2.0 API together, so there is no deployment where it would be true."
 
 [[msc]]
 number = 2965
@@ -367,6 +383,14 @@ merged = true
 evidence = ["crates/spindle-server/tests/push_rules.rs"]
 
 [[msc]]
+number = 4169
+title = "Backwards-compatible redaction sending using `/send`"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/redaction.rs"]
+notes = "`PUT /send/m.room.redaction/{txnId}` takes the target from `content.redacts` in every room version and takes the `/redact` path, so a v1-v10 room gets the top-level `redacts` and the redaction applies."
+
+[[msc]]
 number = 3706
 title = "Faster joins: partial state on send_join"
 status = "served"
@@ -435,6 +459,14 @@ status = "served"
 unstable = ["io.element.msc4502"]
 evidence = ["crates/spindle-server/tests/appservice_proxy.rs"]
 notes = "`/rooms/{roomId}/is_joined` for one user or one server, to an application service whose registration grants the scope (`io.element.msc4502.scopes`) and to server admins. What lk-jwt-service 0.7 and later ask before minting a token."
+
+[[msc]]
+number = 4508
+title = "Sliding Sync Extensions: Common format and Typing"
+status = "served"
+unstable = ["org.matrix.msc4508"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_typing.rs"]
+notes = "The `org.matrix.msc4508.typing` request key, answered under the same key with a bare `{\"user_ids\": [...]}` per room; the unprefixed `typing` key keeps the wrapped `m.typing` shape. A missing `lists`/`rooms` is all, an empty array is none, and `\"*\"` is only a name. Unknown extension keys are ignored. Only the unstable flag is advertised."
 
 [[msc]]
 number = 4512

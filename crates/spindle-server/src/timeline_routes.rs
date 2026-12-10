@@ -642,6 +642,33 @@ async fn send_event(
         device_id: &identity.device_id,
         txn_id: &txn_id,
     };
+    // MSC4169: a redaction sent through `/send` names its target in
+    // `content.redacts`, whatever the room version. It takes the same path as
+    // `/redact`, which builds the event in the room's own shape and applies
+    // the redaction; appending the raw content would store an event that
+    // redacts nothing in a v1-v10 room.
+    if event_type == "m.room.redaction" && query.sticky.is_none() {
+        let target = content
+            .get("redacts")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MatrixError::missing_param("content.redacts must be an event ID"))?;
+        let reason = content.get("reason").and_then(Value::as_str);
+        return with_transaction(&state, &transaction, || async {
+            state
+                .rooms
+                .redact_checked(
+                    &room_id,
+                    &identity.user_id,
+                    state.key.pair(),
+                    target,
+                    reason,
+                    Some(&transaction),
+                )
+                .await
+                .map_err(room_error)
+        })
+        .await;
+    }
     let response = with_transaction(&state, &transaction, || async {
         state
             .rooms

@@ -508,6 +508,36 @@ class Defined:
         return cls(sources, tests)
 
 
+SHARED_BY = {"source", "account", "device", "room", "origin", "client", "recipient", "all"}
+# A cap shared by these lets one writer use it up for the others.
+OPEN_TO_ONE = {"all", "room", "recipient"}
+
+
+def shared_problems(store: str, row: dict, defined: Defined) -> list[str]:
+    """What a cap or a sweep row says about who shares it and what happens at the cap."""
+    problems = []
+    shared, at_cap = row.get("shared_by"), row.get("at_cap")
+    if shared not in SHARED_BY:
+        problems.append(f"`{store}` must say `shared_by`: one of {', '.join(sorted(SHARED_BY))}")
+    allowed = ("expire",) if "sweep" in row else ("refuse", "evict")
+    if at_cap not in allowed:
+        problems.append(f"`{store}` must say `at_cap` = {' or '.join(allowed)}")
+    writer, accepted = row.get("per_writer"), row.get("accepted")
+    if shared in OPEN_TO_ONE and at_cap != "expire":
+        if (writer is None) == (accepted is None):
+            problems.append(
+                f"`{store}` is a cap shared by `{shared}` that one writer can use up; "
+                "name the `per_writer` limit or give an `accepted` reason, one of them"
+            )
+    elif writer is not None or accepted is not None:
+        problems.append(f"`{store}` is not a cap that one writer can use up, so it needs no `per_writer` or `accepted`")
+    if writer is not None and writer not in defined.constants and writer not in defined.settings:
+        problems.append(f"`{store}` names the per_writer limit {writer}, which is no constant of the crates and no setting")
+    if accepted is not None and not (isinstance(accepted, str) and accepted.strip()):
+        problems.append(f"`{store}` has an empty `accepted` reason")
+    return problems
+
+
 def state_problems(ledger: dict, stores: set[str], defined: Defined) -> list[str]:
     rows = ledger.get("state", {})
     reasons = ledger.get("state-reasons", {})
@@ -521,7 +551,9 @@ def state_problems(ledger: dict, stores: set[str], defined: Defined) -> list[str
     for store in sorted(set(rows) & stores):
         row = rows[store]
         bound = sorted(set(row) & {"caps", "sweep", "none"})
-        if len(bound) != 1 or set(row) - {"caps", "sweep", "none", "test", "untested"}:
+        if len(bound) != 1 or set(row) - {
+            "caps", "sweep", "none", "test", "untested", "shared_by", "at_cap", "per_writer", "accepted",
+        }:
             problems.append(f"`{store}` must have `caps`, `sweep` or `none`, and only one of them")
             continue
         if "none" in row:
@@ -530,6 +562,7 @@ def state_problems(ledger: dict, stores: set[str], defined: Defined) -> list[str
             elif row["none"] not in reasons:
                 problems.append(f"`{store}` gives the reason {row['none']!r}, which `[state-reasons]` does not define")
             continue
+        problems.extend(shared_problems(store, row, defined))
         if "caps" in row and not row["caps"]:
             problems.append(f"`{store}` has an empty list of caps; write `none` and a reason")
         for cap in row.get("caps", []):

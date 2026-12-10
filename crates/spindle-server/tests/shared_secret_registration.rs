@@ -176,3 +176,40 @@ async fn every_nonce_is_single_use_even_after_a_bad_mac() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["errcode"], "M_FORBIDDEN");
 }
+
+/// One source cannot keep the shared store of nonces full (#1103). The cap
+/// of the store is for everybody and refuses at the cap, so a source with no
+/// budget of its own could lock every operator out of the route.
+#[tokio::test]
+async fn one_source_cannot_use_up_the_nonces_of_everybody() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let config = spindle_server::Config::parse(&format!(
+        "[server]\nname = \"example.org\"\n[registration]\nshared_secret = {SECRET:?}\n"
+    ))
+    .unwrap();
+    let app = spindle_server::app(config, store).unwrap();
+    let get = |peer: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::builder().uri(PATH).body(Body::empty()).unwrap();
+            let peer: SocketAddr = peer.parse().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+
+    // `NONCE_PER_SOURCE` allows this many in its window.
+    for _ in 0..10 {
+        assert_eq!(get("198.51.100.1:4000").await, StatusCode::OK);
+    }
+    assert_eq!(
+        get("198.51.100.1:4000").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Another source is not affected.
+    assert_eq!(get("198.51.100.2:4000").await, StatusCode::OK);
+}
