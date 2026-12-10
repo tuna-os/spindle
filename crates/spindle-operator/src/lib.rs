@@ -16,6 +16,7 @@
 //!   connection's admin credential so the browser never holds one.
 //! - [`console`]: the browser console (#458), static files over the API.
 //! - [`secret`]: secrets by reference, and the redaction on every exit.
+//! - [`source`]: the address a request is from, for the login cap.
 
 pub mod api;
 pub mod auth;
@@ -28,6 +29,7 @@ pub mod homeserver;
 pub mod journal;
 pub mod model;
 pub mod secret;
+pub mod source;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -122,6 +124,7 @@ pub fn build(
         engine: Arc::clone(&engine),
         auth,
         credentials: config.credentials.clone(),
+        trusted_proxies: config.operator.trusted_proxies.clone(),
     };
     let router = Router::new()
         .merge(auth::routes())
