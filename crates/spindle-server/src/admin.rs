@@ -560,7 +560,6 @@ pub(crate) fn file_event_report(
     event_id: &str,
     sender: Option<&str>,
     reason: Option<&str>,
-    score: Option<i64>,
 ) -> Result<u64, MatrixError> {
     file_report(
         state,
@@ -569,7 +568,6 @@ pub(crate) fn file_event_report(
         Some(event_id),
         sender,
         reason,
-        score,
     )
 }
 
@@ -584,7 +582,6 @@ pub(crate) fn file_report(
     event_id: Option<&str>,
     sender: Option<&str>,
     reason: Option<&str>,
-    score: Option<i64>,
 ) -> Result<u64, MatrixError> {
     let stream_write = state.rooms.reserve_stream_id();
     let seq = stream_write.id();
@@ -596,7 +593,9 @@ pub(crate) fn file_report(
         "user_id": reporter,
         "sender": sender,
         "reason": reason,
-        "score": score,
+        // MSC4277 dropped the score from the client API. The key stays,
+        // null, so the Synapse-shaped admin listing keeps its fields.
+        "score": null,
     });
     Store::put(
         state.store.as_ref(),
