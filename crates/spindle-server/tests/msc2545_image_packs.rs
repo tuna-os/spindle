@@ -143,6 +143,16 @@ fn pack() -> Value {
     })
 }
 
+/// The `content` stored under `event_type`, or `None` if the events block has
+/// no such type.
+fn from_events(events: &Value, event_type: &str) -> Option<Value> {
+    events
+        .as_array()?
+        .iter()
+        .find(|event| event["type"] == event_type)
+        .map(|event| event["content"].clone())
+}
+
 #[tokio::test]
 async fn msc2545_user_pack_and_room_list_round_trip_as_account_data() {
     let harness = Harness::new();
