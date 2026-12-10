@@ -99,11 +99,10 @@ impl Harness {
     }
 }
 
-/// The `content` stored under `event_type`, or `None` if the events block has
-/// no such type.
-
 const PATH: &str = "/_matrix/client/v3/user/@alice:example.org/account_data/m.key_backup";
 
+/// The `content` stored under `event_type`, or `None` if the events block has
+/// no such type.
 fn from_events(events: &Value, event_type: &str) -> Option<Value> {
     events
         .as_array()?
