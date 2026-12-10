@@ -1,6 +1,6 @@
 # Scale-out entry gate (#693)
 
-Spindle is a single-node server. Horizontal scale-out is deferred
+Spindle is a single-node server. Horizontal scale-out is not a goal now
 ([ROADMAP](../ROADMAP.md#deliberately-not-now)). This page is the gate for
 that work. It records what the single-node evidence shows today, what it
 does not show, and what must exist before anyone starts a distributed design.
@@ -42,7 +42,7 @@ one lock. The report names that resource and records the rate.
 
 ## What a target operator must supply
 
-An operator report is accepted when it has a number for each line. A range
+The project accepts an operator report when it has a number for each line. A range
 or a word like "high" is not a number.
 
 - **Availability objective.** The fraction of time the service must
@@ -60,8 +60,8 @@ or a word like "high" is not a number.
 
 Today's recovery tools for one node are in [operations.md](operations.md)
 and [../runbooks](../runbooks). The report should say if they already meet
-the recovery objectives. A scale-out design is justified only for an
-objective that one node cannot meet.
+the recovery objectives. Design scale-out only for an objective that one
+node is unable to reach.
 
 ## How to measure a ceiling
 
