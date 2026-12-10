@@ -328,7 +328,7 @@ neither implemented nor counted.
 ### Profiles & presence — 5 implemented, 0 planned
 
 - `GET/PUT /_matrix/client/v3/presence/{user_id}/status`
-- `GET /_matrix/client/v3/profile/{user_id}`
+- `GET/PUT /_matrix/client/v3/profile/{user_id}`
 - `GET/PUT /_matrix/client/v3/profile/{user_id}/avatar_url`
 - `GET/PUT /_matrix/client/v3/profile/{user_id}/displayname`
 - `GET/PUT/DELETE /_matrix/client/v3/profile/{user_id}/{key}`
@@ -356,11 +356,12 @@ neither implemented nor counted.
 - `GET /_matrix/client/v3/register/available`
 - `POST /_matrix/client/v3/register/email/requestToken`
 
-### Server, discovery & operations — 60 implemented, 0 planned
+### Server, discovery & operations — 61 implemented, 0 planned
 
 - `GET /.well-known/matrix/client`
 - `GET /.well-known/matrix/server`
 - `GET /.well-known/matrix/support`
+- `PUT /_matrix/client/unstable/com.beeper.msc4437/profile/{user_id}`
 - `POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave`
 - `POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token`
 - `GET /_matrix/client/unstable/io.element.msc4502/rooms/{room_id}/is_joined`
