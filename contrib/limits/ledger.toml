@@ -263,9 +263,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/federation/v1/query/profile" = { none = "peer" }
 "POST /_matrix/federation/v1/rtc/livekit/get_token" = { spends = ["LIVEKIT_TOKEN_PER_REMOTE_SERVER", "LIVEKIT_TOKEN_PER_USER"] }
 "PUT /_matrix/federation/v1/send/{txn_id}" = { none = "peer" }
-"PUT /_matrix/federation/v1/send_join/{room_id}/{event_id}" = { none = "peer" }
 "PUT /_matrix/federation/v1/send_knock/{room_id}/{event_id}" = { none = "peer" }
-"PUT /_matrix/federation/v1/send_leave/{room_id}/{event_id}" = { none = "peer" }
 "GET /_matrix/federation/v1/state/{room_id}" = { none = "peer" }
 "GET /_matrix/federation/v1/state_ids/{room_id}" = { none = "peer" }
 "GET /_matrix/federation/v1/timestamp_to_event/{room_id}" = { none = "peer" }
