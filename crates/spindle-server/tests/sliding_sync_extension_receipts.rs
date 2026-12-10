@@ -18,7 +18,6 @@ use tower::ServiceExt;
 struct Harness {
     _dir: TempDir,
     app: axum::Router,
-    store: Arc<FjallStore>,
 }
 
 impl Harness {
@@ -31,11 +30,7 @@ impl Harness {
         .unwrap();
         let app =
             spindle_server::app(config, Arc::clone(&store)).expect("a signing key is established");
-        Self {
-            _dir: dir,
-            app,
-            store,
-        }
+        Self { _dir: dir, app }
     }
 
     async fn call(&self, request: Request<Body>) -> (StatusCode, Value) {
@@ -106,18 +101,6 @@ impl Harness {
         )
         .await;
         room
-    }
-
-    async fn say(&self, room: &str, token: &str, text: &str, txn: &str) {
-        let (status, body) = self
-            .request(
-                "PUT",
-                &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}"),
-                token,
-                &json!({ "msgtype": "m.text", "body": text }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     async fn invite(&self, room: &str, token: &str, username: &str) {
