@@ -39,6 +39,9 @@ extend-ignore-re = [
 # The SMTP greeting verb (RFC 5321 4.1.1.1), answered by the fake mail
 # server in the email tests alongside `EHLO`. A protocol word, not `HELLO`.
 "helo" = "helo"
+# Recovery time objective, the standard acronym, in docs/scale-out-gate.md.
+# `typos` reads it as a misspelling of `TO`. Not a typo.
+"RTO" = "RTO"
 
 [default.extend-identifiers]
 # A CSS class in the comparisons page's animation: the pulsing ring.
