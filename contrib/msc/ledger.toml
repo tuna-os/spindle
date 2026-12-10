@@ -154,6 +154,14 @@ evidence = ["crates/spindle-server/tests/builtin_oidc.rs"]
 notes = "RFC 8628 in the built-in provider only: device authorization endpoint, a verification page behind the browser session, polling with authorization_pending and slow_down, and device-only dynamic registration. A delegated deployment gets the grant from its MAS instead."
 
 [[msc]]
+number = 3824
+title = "OAuth 2.0 API aware clients"
+status = "partial"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/upstream_oidc.rs"]
+notes = "The `action` query parameter (and `org.matrix.msc3824.action`) on `/login/sso/redirect` is read; `register` becomes `prompt=create` at an upstream provider whose discovery lists it. Not built: `oauth_aware_preferred` on the `m.login.sso` flow. Spindle never offers the legacy SSO flow and the OAuth 2.0 API together, so there is no deployment where it would be true."
+
+[[msc]]
 number = 2965
 title = "OAuth 2.0 server metadata discovery"
 status = "served"

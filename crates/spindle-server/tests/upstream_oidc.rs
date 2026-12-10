@@ -12,6 +12,7 @@
 //! is refused without an account or a session coming of it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Form, State};
@@ -138,6 +139,7 @@ struct Idp {
     rsa_jwk: Value,
     grants: Mutex<HashMap<String, Grant>>,
     userinfo: Mutex<HashMap<String, Value>>,
+    prompt_create: AtomicBool,
 }
 
 impl Idp {
@@ -192,6 +194,11 @@ async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
         "token_endpoint": format!("{issuer}/token"),
         "jwks_uri": format!("{issuer}/jwks"),
         "userinfo_endpoint": format!("{issuer}/userinfo"),
+        "prompt_values_supported": if idp.prompt_create.load(Ordering::SeqCst) {
+            json!(["login", "create"])
+        } else {
+            json!(["login"])
+        },
     }))
 }
 
@@ -290,6 +297,7 @@ async fn start_idp() -> Arc<Idp> {
         rsa_jwk,
         grants: Mutex::new(HashMap::new()),
         userinfo: Mutex::new(HashMap::new()),
+        prompt_create: AtomicBool::new(true),
     });
     let app = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -1080,4 +1088,55 @@ async fn a_first_sign_in_waits_for_approval_when_new_accounts_are_held() {
     .await;
     assert_eq!(page.status, 303, "{}", page.body);
     assert!(browser.signed_in());
+}
+
+/// MSC3824: `action=register` (or the unstable spelling) reaches the
+/// upstream as `prompt=create`, and only when the provider lists that value.
+#[tokio::test]
+async fn msc3824_register_action_becomes_prompt_create_when_the_provider_lists_it() {
+    let server = Instance::start().await;
+    let start = |query: &str| {
+        format!(
+            "/_matrix/client/v3/login/sso/redirect/mock?redirectUrl=https%3A%2F%2Fapp.example%2Fdone{query}"
+        )
+    };
+    let prompt = |location: &str| -> Option<String> {
+        form_urlencoded::parse(location.split_once('?').unwrap().1.as_bytes())
+            .find(|(name, _)| name == "prompt")
+            .map(|(_, value)| value.into_owned())
+    };
+    for (query, expected) in [
+        ("&action=register", Some("create")),
+        ("&org.matrix.msc3824.action=register", Some("create")),
+        ("&action=login", None),
+        ("&action=nonsense", None),
+        ("", None),
+    ] {
+        let page = Browser::default()
+            .get(&server, &server.url(&start(query)))
+            .await;
+        assert_eq!(page.status, 303, "{query}: {}", page.body);
+        assert_eq!(prompt(&page.location).as_deref(), expected, "{query}");
+    }
+
+    // The chooser page keeps the request when several providers exist.
+    let page = Browser::default()
+        .get(
+            &server,
+            &server.url("/_matrix/client/v3/login/sso/redirect?redirectUrl=https%3A%2F%2Fapp.example%2Fdone&action=register"),
+        )
+        .await;
+    assert!(page.body.contains("&amp;action=register"), "{}", page.body);
+
+    // A provider that does not list `create` is not sent it. Discovery is
+    // cached for each provider, so this one has not been read yet.
+    server.idp.prompt_create.store(false, Ordering::SeqCst);
+    let page = Browser::default()
+        .get(
+            &server,
+            &server.url("/_matrix/client/v3/login/sso/redirect/trusting?redirectUrl=https%3A%2F%2Fapp.example%2Fdone&action=register"),
+        )
+        .await;
+    assert_eq!(page.status, 303);
+    assert_eq!(prompt(&page.location), None);
 }
