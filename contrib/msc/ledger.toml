@@ -458,3 +458,12 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4380
+title = "Invite blocking"
+status = "served"
+stable = "1.18"
+unstable = ["org.matrix.msc4380", "org.matrix.msc4380.stable"]
+evidence = ["crates/spindle-server/tests/invite_blocking.rs"]
+notes = "A user whose global `m.invite_permission_config` (or the unstable `org.matrix.msc4380.invite_permission_config`) has `default_action: \"block\"` is refused with 403 `M_INVITE_BLOCKED` on the client invite, createRoom's invite list, a member-invite state PUT, and the federation invite (before it is co-signed or recorded). Invites already stored are left out of `/sync` and MSC4186 while the block holds and return when it lifts. The error code is always the stable one. Application service transactions and room state reads are unaffected, as the MSC says."

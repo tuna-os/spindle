@@ -339,6 +339,9 @@ async fn invite_user(
         return Err(MatrixError::bad_json(format!("{target} is not a user ID")));
     };
     if domain == state.config.server.name {
+        if state.account_data.invites_blocked(target) {
+            return Err(MatrixError::invite_blocked());
+        }
         // An invite is the event that most often names a ghost that does
         // not exist yet; the user query gives its service the chance to
         // provision before the membership is written. The verdict is
@@ -1848,6 +1851,16 @@ async fn set_room_state(
     Json(content): Json<Value>,
 ) -> Result<Json<Value>, MatrixError> {
     limit_write(&state, Budget::Message, &identity.user_id)?;
+    // An invite written as a bare state event is an invite all the same.
+    if event_type == "m.room.member"
+        && content["membership"] == "invite"
+        && state_key
+            .split_once(':')
+            .is_some_and(|(_, domain)| domain == state.config.server.name)
+        && state.account_data.invites_blocked(&state_key)
+    {
+        return Err(MatrixError::invite_blocked());
+    }
     if let Some(delay_ms) = query.delay {
         if !state
             .rooms
