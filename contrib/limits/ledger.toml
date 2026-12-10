@@ -661,6 +661,7 @@ text = "A request with no account adds to it."
 "delayed.rs Delayed.restarts" = { none = "follows" }
 "delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true }
 "delegated.rs Delegated.verdicts" = { none = "account" }
+"devices.rs Devices.reset_approvals" = { sweep = "approve_cross_signing_reset", untested = true }
 "devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true }
 "email.rs MemoryMailer.sent" = { none = "operator" }
 "federation.rs Discovery.destinations" = { sweep = "destination", untested = true }
