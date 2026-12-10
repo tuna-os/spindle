@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use spindle_server::authorize::StoredEvent;
 
-fn event(room: &str, kind: &str, key: &str, content: Value, auth: Value) -> Value {
+fn event(room: &str, kind: &str, key: &str, content: &Value, auth: &Value) -> Value {
     json!({"room_id":room, "type":kind, "sender":"@owner:example.org",
         "state_key":key, "origin_server_ts":1, "prev_events":[],
         "auth_events":auth, "content":content})
@@ -17,8 +17,8 @@ fn an_auth_event_from_another_room_is_refused() {
             room,
             "m.room.create",
             "",
-            json!({"creator":"@owner:example.org", "room_version":"11"}),
-            json!([]),
+            &json!({"creator":"@owner:example.org", "room_version":"11"}),
+            &json!([]),
         )
     };
     let here = create("!here:example.org");
@@ -27,8 +27,8 @@ fn an_auth_event_from_another_room_is_refused() {
         "!here:example.org",
         "m.room.member",
         "@owner:example.org",
-        json!({"membership":"join"}),
-        json!(["$create"]),
+        &json!({"membership":"join"}),
+        &json!(["$create"]),
     );
     let candidate = StoredEvent::parse("$member", &member).unwrap();
     let check = |create_body: &Value| {
