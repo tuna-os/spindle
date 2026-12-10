@@ -2426,7 +2426,7 @@ fn sync_account_data(
 /// `org.matrix.msc4319.state`, beside the stripped copy that older clients
 /// still read from `invite_state` / `knock_state`.
 fn add_membership_state(state: &AppState, room_id: &str, user_id: &str, entry: &mut Value) {
-    if let Ok(Some(event)) = state.rooms.membership_event(room_id, user_id) {
+    if let Ok(Some(event)) = state.rooms.full_membership_event(room_id, user_id) {
         entry["org.matrix.msc4319.state"] = json!({ "events": [event] });
     }
 }

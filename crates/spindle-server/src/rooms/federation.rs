@@ -1406,7 +1406,7 @@ impl Rooms {
     /// # Errors
     ///
     /// Returns [`RoomError`] if the state or the event body cannot be read.
-    pub fn membership_event(
+    pub fn full_membership_event(
         &self,
         room_id: &str,
         user_id: &str,
