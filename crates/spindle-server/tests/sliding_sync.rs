@@ -1819,7 +1819,7 @@ async fn an_extension_speaks_only_about_the_lists_and_rooms_it_names() {
         "extensions": {
             "typing": { "enabled": true, "lists": ["first"], "rooms": [] },
             "receipts": { "enabled": true, "lists": ["second"], "rooms": [] },
-            "account_data": { "enabled": true, "lists": [], "rooms": ["*"] },
+            "account_data": { "enabled": true, "lists": [], "rooms": [&two] },
         },
     });
     let keys = |response: &Value, extension: &str| -> Vec<String> {

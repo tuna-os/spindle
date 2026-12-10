@@ -176,6 +176,9 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // beside the unstable ones: this is the MSC's own flag for "use them"
     // until a spec version that contains it is advertised.
     ("org.matrix.msc4140.stable", true),
+    // MSC4508's common extension format and typing extension for sliding
+    // sync. Only the unstable flag: the MSC has not merged, so no `.stable`.
+    ("org.matrix.msc4508", true),
     // MSC4143's MatrixRTC discovery. Advertised unconditionally, because
     // the flag answers "does this server serve /rtc/transports", not "does
     // it have a backend to name": the endpoint is served either way and

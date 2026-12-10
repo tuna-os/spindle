@@ -223,6 +223,12 @@ pub struct Extensions {
     pub account_data: RoomExtension,
     pub receipts: RoomExtension,
     pub typing: RoomExtension,
+    /// MSC4508's spelling of the typing extension. Kept apart from `typing`
+    /// because a client that uses it expects the bare per-room shape back
+    /// under the same key, which the wrapped `m.typing` shape of the
+    /// unprefixed key is not.
+    #[serde(rename = "org.matrix.msc4508.typing")]
+    pub typing_msc4508: RoomExtension,
 }
 
 /// One extension's switch. Absent is off.
@@ -241,9 +247,10 @@ impl Toggle {
 
 /// A room extension's switch and its scope (MSC3575's extension `lists` and
 /// `rooms`): the lists whose windows it speaks about and the subscriptions.
-/// `"*"` in either is all of them, and a field left out is `["*"]`, which
-/// is how Synapse reads it too -- an extension that names no scope applies
-/// to every room in view.
+/// A field left out is all of them, as Synapse reads it too -- an extension
+/// that names no scope applies to every room in view -- and an empty array is
+/// none. MSC4508 removed the `"*"` wildcard, so it is just a name that
+/// matches nothing.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct RoomExtension {
@@ -275,10 +282,7 @@ impl RoomExtension {
         subscribed: &'a [String],
     ) -> BTreeSet<&'a str> {
         let mut scope = BTreeSet::new();
-        let every_list = self
-            .lists
-            .as_ref()
-            .is_none_or(|names| names.iter().any(|name| name == "*"));
+        let every_list = self.lists.is_none();
         for (name, rooms) in windows {
             let named = || {
                 self.lists
@@ -289,10 +293,7 @@ impl RoomExtension {
                 scope.extend(rooms.iter().map(String::as_str));
             }
         }
-        let every_room = self
-            .rooms
-            .as_ref()
-            .is_none_or(|rooms| rooms.iter().any(|room| room == "*"));
+        let every_room = self.rooms.is_none();
         for room_id in subscribed {
             let named = || {
                 self.rooms
@@ -334,6 +335,19 @@ impl Extensions {
             || self.account_data.on()
             || self.receipts.on()
             || self.typing.on()
+            || self.typing_msc4508.on()
+    }
+
+    /// The typing extension the request uses, and whether it spelled it the
+    /// MSC4508 way. The prefixed key wins once a request has set it, so a
+    /// client that turns it off is not answered through the old key.
+    #[must_use]
+    pub fn typing_config(&self) -> (&RoomExtension, bool) {
+        if self.typing_msc4508.enabled.is_some() {
+            (&self.typing_msc4508, true)
+        } else {
+            (&self.typing, false)
+        }
     }
 
     /// The request's configs over the connection's previous ones. The
@@ -351,6 +365,7 @@ impl Extensions {
             account_data: self.account_data.merged(&previous.account_data),
             receipts: self.receipts.merged(&previous.receipts),
             typing: self.typing.merged(&previous.typing),
+            typing_msc4508: self.typing_msc4508.merged(&previous.typing_msc4508),
         }
     }
 }
@@ -1576,9 +1591,9 @@ mod tests {
             vec!["!e:x"],
             "a room no subscription names is not in scope"
         );
-        assert_eq!(
-            scope(json!({ "lists": ["*"], "rooms": [] })),
-            vec!["!a:x", "!b:x", "!c:x"]
+        assert!(
+            scope(json!({ "lists": ["*"], "rooms": ["*"] })).is_empty(),
+            "MSC4508 removed the wildcard: `*` is a name that matches nothing"
         );
     }
 
