@@ -71,6 +71,30 @@ pub fn newest(
     kept
 }
 
+/// `viewer`'s own rows, and everyone's rows on `events` (MSC4551's initial
+/// receipts: what a client draws beside the timeline it was just sent).
+#[must_use]
+pub fn on_timeline(
+    rows: impl IntoIterator<Item = ReceiptRow>,
+    viewer: &str,
+    events: &std::collections::HashSet<&str>,
+) -> Vec<ReceiptRow> {
+    rows.into_iter()
+        .filter(|row| row.0 == viewer || events.contains(row.2.as_str()))
+        .collect()
+}
+
+/// Rows of `rows` on `events`, whoever set them.
+#[must_use]
+pub fn only_on(
+    rows: impl IntoIterator<Item = ReceiptRow>,
+    events: &std::collections::HashSet<&str>,
+) -> Vec<ReceiptRow> {
+    rows.into_iter()
+        .filter(|row| events.contains(row.2.as_str()))
+        .collect()
+}
+
 /// The content of an `m.receipt` ephemeral event for `viewer`:
 /// `event -> type -> user -> {ts, thread_id?}`, as the client-server spec
 /// shapes it. Rows `viewer` may not see are left out.
