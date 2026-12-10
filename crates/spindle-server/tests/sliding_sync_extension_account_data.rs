@@ -125,18 +125,6 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    async fn join(&self, room: &str, token: &str) {
-        let (status, body) = self
-            .request(
-                "POST",
-                &format!("/_matrix/client/v3/rooms/{room}/join"),
-                token,
-                &json!({}),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
-
     async fn leave(&self, room: &str, token: &str) {
         let (status, body) = self
             .request(
