@@ -142,19 +142,34 @@ fn appservice_identity(
             "an appservice may only act as users of this server",
         ));
     };
-    // MSC3202 device masquerading: `?org.matrix.msc3202.device_id=` names
-    // which of the masqueraded user's devices this request acts as, which
-    // is what lets a bridge upload E2E keys for a ghost's device through
-    // the ordinary `/keys/upload`. Absent, the stable synthetic ID stands.
-    let device_id = parts
+    // MSC4326 device masquerading (spec v1.17): `?device_id=` names which
+    // of the masqueraded user's devices this request acts as, which is what
+    // lets a bridge upload E2E keys for a ghost's device through the
+    // ordinary `/keys/upload`. MSC3202's `org.matrix.msc3202.device_id` is
+    // the unstable spelling and stays accepted; the stable one wins when a
+    // request carries both. Absent, the stable synthetic ID stands.
+    let query: Vec<(String, String)> = parts
         .uri
         .query()
-        .and_then(|query| {
+        .map(|query| {
             form_urlencoded::parse(query.as_bytes())
-                .find(|(key, _)| key == "org.matrix.msc3202.device_id")
-                .map(|(_, value)| value.into_owned())
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect()
         })
-        .unwrap_or_else(|| format!("appservice_{}", registration.id));
+        .unwrap_or_default();
+    let lookup = |name: &str| {
+        query
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let (asserted, unknown_device_code) = match lookup("device_id") {
+        Some(device) => (Some(device), "M_UNKNOWN_DEVICE"),
+        None => (
+            lookup("org.matrix.msc3202.device_id"),
+            "ORG.MATRIX.MSC4326.M_UNKNOWN_DEVICE",
+        ),
+    };
     let accounts = Accounts::new(state.store.as_ref(), server_name);
     let existing = accounts
         .account(localpart)
@@ -188,12 +203,28 @@ fn appservice_identity(
         }
         Some(_) => {}
     }
+    // A device that the user does not have is refused rather than acted
+    // as: keys uploaded under an invented ID would sit beside no device.
+    // The check follows provisioning, so a ghost's first request that
+    // names a device reports the device missing, not the user.
+    if let Some(device) = &asserted
+        && accounts
+            .device(localpart, device)
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .is_none()
+    {
+        return Err(MatrixError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            unknown_device_code,
+            format!("{user_id} has no device {device}"),
+        ));
+    }
     Ok(Identity {
         user_id,
-        // Without MSC3202's masquerade above, a stable synthetic ID keeps
+        // Without an asserted device, a stable synthetic ID keeps
         // everything keyed by device (transaction replay, to-device)
         // coherent.
-        device_id,
+        device_id: asserted.unwrap_or_else(|| format!("appservice_{}", registration.id)),
     })
 }
 

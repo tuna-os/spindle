@@ -219,6 +219,14 @@ status = "served"
 evidence = ["crates/spindle-server/tests/appservice_transactions.rs", "crates/spindle-server/tests/appservice_key_proxy.rs"]
 
 [[msc]]
+number = 4326
+title = "Device masquerading for appservices"
+status = "served"
+stable = "1.17"
+evidence = ["crates/spindle-server/tests/appservice_device_masquerade.rs"]
+notes = "An appservice request that asserts a user may also assert `device_id`; the unstable `org.matrix.msc3202.device_id` stays accepted and stable wins when both appear. A device the user does not have is refused with 400 `M_UNKNOWN_DEVICE` (`ORG.MATRIX.MSC4326.M_UNKNOWN_DEVICE` under the unstable spelling). With no user asserted the service's sender is the user."
+
+[[msc]]
 number = 4190
 title = "Appservice device management"
 status = "served"
