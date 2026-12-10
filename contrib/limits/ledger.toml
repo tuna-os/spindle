@@ -379,7 +379,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_synapse/admin/v1/media/{server_name}/{media_id}" = { none = "admin" }
 "POST /_synapse/admin/v1/purge_history/{room_id}" = { none = "admin" }
 "POST /_synapse/admin/v1/purge_media_cache" = { none = "admin" }
-"GET /_synapse/admin/v1/register" = { none = "open" }
+"GET /_synapse/admin/v1/register" = { spends = ["NONCE_PER_SOURCE"] }
 "POST /_synapse/admin/v1/register" = { spends = ["REGISTER_PER_SOURCE"] }
 "GET /_synapse/admin/v1/registration_tokens" = { none = "admin" }
 "POST /_synapse/admin/v1/registration_tokens/new" = { none = "admin" }
@@ -510,6 +510,20 @@ text = "It needs no account. It serves only media that this server holds; the fe
 #           who adds to the store or what it follows. It does not say
 #           that no bound is right.
 #
+# A row with `caps` or `sweep` also says who shares the bound and what
+# happens at it (#1103):
+#
+# shared_by:  who draws from one cap: `source`, `account`, `device`,
+#             `origin`, `client`, `room`, `recipient` or `all`.
+# at_cap:     `refuse` (a new entry is refused) or `evict` (an old one
+#             goes) for a cap; `expire` for a sweep.
+# per_writer: for a cap shared by `all`, a `room` or a `recipient`, which
+#             one writer can use up for the others: the limit that stops
+#             that, as a `Limit` constant or a setting.
+# accepted:   in place of `per_writer`, why it does not matter: a cache
+#             that costs one fetch, or a cap that harms one room only.
+#             A cap of this kind has one of the two, not both.
+#
 # A collection is named `file Struct.field`, or `file NAME` for a static.
 #
 # What the check cannot see: whether the cap is on the path of every
@@ -566,21 +580,21 @@ text = "A request with no account adds to it."
 "Keyspace::Forgotten" = { none = "one-per" }
 "Keyspace::AccountData" = { none = "account" }
 "Keyspace::Alias" = { none = "account" }
-"Keyspace::Filter" = { caps = ["[limits] filters_per_user"], test = "the_filter_store_is_capped_per_user" }
+"Keyspace::Filter" = { caps = ["[limits] filters_per_user"], test = "the_filter_store_is_capped_per_user", shared_by = "account", at_cap = "refuse" }
 "Keyspace::Media" = { none = "account" }
 "Keyspace::Transaction" = { none = "peer" }
-"Keyspace::DeviceKeys" = { caps = ["[limits] devices_per_remote_user"], test = "a_fetched_device_list_is_kept_to_the_configured_count" }
-"Keyspace::OneTimeKeys" = { caps = ["[limits] one_time_keys_per_device"], test = "one_time_keys_are_capped_per_device" }
-"Keyspace::ToDevice" = { caps = ["[limits] to_device_per_device"], test = "to_device_queue_is_capped_per_device" }
+"Keyspace::DeviceKeys" = { caps = ["[limits] devices_per_remote_user"], test = "a_fetched_device_list_is_kept_to_the_configured_count", shared_by = "account", at_cap = "evict" }
+"Keyspace::OneTimeKeys" = { caps = ["[limits] one_time_keys_per_device"], test = "one_time_keys_are_capped_per_device", shared_by = "device", at_cap = "refuse" }
+"Keyspace::ToDevice" = { caps = ["[limits] to_device_per_device"], test = "to_device_queue_is_capped_per_device", shared_by = "recipient", at_cap = "evict", accepted = "A sender fills the queue of the recipient device and the oldest message goes. The route is for an account that is signed in, and the write budget of that account (`messages`) and the signature of a peer bound how fast a sender can push the queue over." }
 "Keyspace::FallbackKeys" = { none = "account" }
 "Keyspace::DeviceListChange" = { none = "one-per" }
 "Keyspace::KeyBackup" = { none = "account" }
 "Keyspace::KeyBackupData" = { none = "account" }
 "Keyspace::CrossSigning" = { none = "one-per" }
-"Keyspace::UrlPreview" = { caps = ["[media] preview_cache_max_bytes"], test = "the_preview_cache_stays_under_its_cap_and_evicts_the_oldest_first" }
+"Keyspace::UrlPreview" = { caps = ["[media] preview_cache_max_bytes"], test = "the_preview_cache_stays_under_its_cap_and_evicts_the_oldest_first", shared_by = "all", at_cap = "evict", accepted = "A cache of public pages. An evicted preview is fetched again, and a fetch is a request of a signed-in account." }
 "Keyspace::ServerKeys" = { none = "stranger" }
-"Keyspace::FederationTxn" = { sweep = "sweep_origin", test = "rows_do_not_pile_up_while_one_origin_keeps_sending" }
-"Keyspace::FederationOutbox" = { caps = ["MAX_QUEUED_PER_DESTINATION"], test = "a_full_queue_drops_the_oldest_and_counts_them" }
+"Keyspace::FederationTxn" = { sweep = "sweep_origin", test = "rows_do_not_pile_up_while_one_origin_keeps_sending", shared_by = "origin", at_cap = "expire" }
+"Keyspace::FederationOutbox" = { caps = ["MAX_QUEUED_PER_DESTINATION"], test = "a_full_queue_drops_the_oldest_and_counts_them", shared_by = "origin", at_cap = "evict" }
 "Keyspace::EventRoom" = { none = "history" }
 "Keyspace::PendingInvite" = { none = "peer" }
 "Keyspace::Profile" = { none = "one-per" }
@@ -591,20 +605,20 @@ text = "A request with no account adds to it."
 "Keyspace::RoomBlock" = { none = "admin" }
 "Keyspace::PublishedRoom" = { none = "one-per" }
 "Keyspace::RoomStream" = { none = "history" }
-"Keyspace::DelayedEvent" = { caps = ["[delayed_events] max_per_room", "[delayed_events] max_per_user"], test = "one_sender_cannot_hold_unbounded_delays_in_one_room" }
-"Keyspace::DelayedEventById" = { caps = ["[delayed_events] max_per_room", "[delayed_events] max_per_user"], test = "one_sender_cannot_hold_unbounded_delays_in_one_room" }
-"Keyspace::FinalisedDelay" = { caps = ["DEFAULT_MAX_FINALISED_PER_USER"], untested = true }
+"Keyspace::DelayedEvent" = { caps = ["[delayed_events] max_per_room", "[delayed_events] max_per_user"], test = "one_sender_cannot_hold_unbounded_delays_in_one_room", shared_by = "room", at_cap = "refuse", per_writer = "[delayed_events] max_per_user" }
+"Keyspace::DelayedEventById" = { caps = ["[delayed_events] max_per_room", "[delayed_events] max_per_user"], test = "one_sender_cannot_hold_unbounded_delays_in_one_room", shared_by = "room", at_cap = "refuse", per_writer = "[delayed_events] max_per_user" }
+"Keyspace::FinalisedDelay" = { caps = ["DEFAULT_MAX_FINALISED_PER_USER"], untested = true, shared_by = "account", at_cap = "evict" }
 "Keyspace::Presence" = { none = "one-per" }
-"Keyspace::Pusher" = { caps = ["[limits] pushers_per_user"], test = "the_cap_is_the_one_the_operator_set_and_a_replacement_is_free" }
+"Keyspace::Pusher" = { caps = ["[limits] pushers_per_user"], test = "the_cap_is_the_one_the_operator_set_and_a_replacement_is_free", shared_by = "account", at_cap = "refuse" }
 "Keyspace::MemberHistory" = { none = "history" }
 "Keyspace::PushCursor" = { none = "fixed" }
 "Keyspace::PendingKnock" = { none = "account" }
-"Keyspace::OpenIdToken" = { sweep = "evict_expired", test = "minting_sweeps_what_has_expired_and_keeps_what_has_not" }
-"Keyspace::Sticky" = { sweep = "sticky_events", untested = true }
+"Keyspace::OpenIdToken" = { sweep = "evict_expired", test = "minting_sweeps_what_has_expired_and_keeps_what_has_not", shared_by = "account", at_cap = "expire" }
+"Keyspace::Sticky" = { sweep = "sticky_events", untested = true, shared_by = "room", at_cap = "expire" }
 "Keyspace::EventReport" = { none = "account" }
 "Keyspace::DehydratedDevice" = { none = "one-per" }
 "Keyspace::TransactionEcho" = { none = "history" }
-"Keyspace::MediaReservation" = { caps = ["MAX_PENDING_UPLOADS"], untested = true }
+"Keyspace::MediaReservation" = { caps = ["MAX_PENDING_UPLOADS"], untested = true, shared_by = "account", at_cap = "refuse" }
 "Keyspace::LoginToken" = { none = "account" }
 "Keyspace::RegistrationToken" = { none = "admin" }
 "Keyspace::ServerNoticeRoom" = { none = "one-per" }
@@ -617,7 +631,7 @@ text = "A request with no account adds to it."
 "Keyspace::StateKeyIntern" = { none = "history" }
 "Keyspace::StreamCheckpoint" = { none = "fixed" }
 "Keyspace::EduOutbox" = { none = "account" }
-"Keyspace::PushPending" = { caps = ["QUEUE_CAP"], untested = true }
+"Keyspace::PushPending" = { caps = ["QUEUE_CAP"], untested = true, shared_by = "recipient", at_cap = "evict", accepted = "One queue holds the notifications for one push gateway URL, and its events are the ones the push rules of the recipient chose. A sender adds only by sending events that those rules accept, which the write budgets of the room bound." }
 "Keyspace::PresenceStream" = { none = "one-per" }
 "Keyspace::PartialStateRoom" = { none = "one-per" }
 "Keyspace::PartialStateResynced" = { none = "one-per" }
@@ -625,24 +639,24 @@ text = "A request with no account adds to it."
 "Keyspace::CurrentState" = { none = "one-per" }
 "Keyspace::DestinationRetry" = { none = "peer" }
 "Keyspace::RoomStateDelta" = { none = "history" }
-"Keyspace::FederationGapEvent" = { caps = ["[federation] gap_backfill_max_events"], untested = true }
-"Keyspace::FederationGapPosition" = { caps = ["[federation] gap_backfill_max_events"], untested = true }
+"Keyspace::FederationGapEvent" = { caps = ["[federation] gap_backfill_max_events"], untested = true, shared_by = "room", at_cap = "refuse", accepted = "Only a signed peer reports a gap. The cap is for one room, so a full room costs that room alone." }
+"Keyspace::FederationGapPosition" = { caps = ["[federation] gap_backfill_max_events"], untested = true, shared_by = "room", at_cap = "refuse", accepted = "Only a signed peer reports a gap. The cap is for one room, so a full room costs that room alone." }
 "Keyspace::FederationGapSpan" = { none = "one-per" }
 "Keyspace::PendingRedaction" = { none = "history" }
 "Keyspace::UpstreamLink" = { none = "one-per" }
-"Keyspace::OwedEvent" = { caps = ["MAX_OWED_PER_ROOM"], untested = true }
-"Keyspace::SlidingConnection" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
-"Keyspace::SlidingConnectionUsed" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
+"Keyspace::OwedEvent" = { caps = ["MAX_OWED_PER_ROOM"], untested = true, shared_by = "room", at_cap = "refuse", accepted = "A signed peer adds them. The cap is for one room, so a full room costs only that room its owed events." }
+"Keyspace::SlidingConnection" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
+"Keyspace::SlidingConnectionUsed" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
 "Keyspace::SynapsePosition" = { none = "history" }
 "Keyspace::SynapseTopologicalPosition" = { none = "history" }
 "Keyspace::ErasurePolicy" = { none = "fixed" }
-"Keyspace::BrowserSession" = { sweep = "start_browser_session", untested = true }
-"Keyspace::EmailToken" = { sweep = "drop_tokens", untested = true }
+"Keyspace::BrowserSession" = { sweep = "start_browser_session", untested = true, shared_by = "all", at_cap = "expire" }
+"Keyspace::EmailToken" = { sweep = "drop_tokens", untested = true, shared_by = "all", at_cap = "expire" }
 "Keyspace::UserEmail" = { none = "account" }
 "Keyspace::EmailOwner" = { none = "account" }
 "Keyspace::RecoveryCodes" = { none = "one-per" }
 "Keyspace::AdminTask" = { none = "admin" }
-"Keyspace::FinalisedDelayById" = { caps = ["DEFAULT_MAX_FINALISED_PER_USER"], untested = true }
+"Keyspace::FinalisedDelayById" = { caps = ["DEFAULT_MAX_FINALISED_PER_USER"], untested = true, shared_by = "account", at_cap = "evict" }
 "Keyspace::DelayEcho" = { none = "history" }
 "Keyspace::DeviceListOutbound" = { none = "one-per" }
 "Keyspace::DeviceListInbound" = { none = "one-per" }
@@ -659,21 +673,21 @@ text = "A request with no account adds to it."
 "delayed.rs Counts.per_room" = { none = "follows" }
 "delayed.rs Counts.per_user" = { none = "follows" }
 "delayed.rs Delayed.restarts" = { none = "follows" }
-"delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true }
+"delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "A cache that only saves requests. A token that is not remembered costs one more check, and a live entry is never evicted." }
 "delegated.rs Delegated.verdicts" = { none = "account" }
-"devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true }
+"devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true, shared_by = "account", at_cap = "expire" }
 "email.rs MemoryMailer.sent" = { none = "operator" }
-"federation.rs Discovery.destinations" = { sweep = "destination", untested = true }
+"federation.rs Discovery.destinations" = { sweep = "destination", untested = true, shared_by = "origin", at_cap = "expire" }
 "federation.rs Federation.added_deny" = { none = "follows" }
 "federation.rs Federation.delivery" = { none = "peer" }
-"federation.rs Federation.delivery_resets" = { sweep = "take_delivery_resets", untested = true }
-"federation.rs Federation.destinations" = { sweep = "destination", untested = true }
-"federation.rs Federation.edu_queue" = { sweep = "take_edus", untested = true }
-"federation.rs Federation.fetched" = { caps = ["MAX_KEY_FETCH_ORIGINS"], untested = true }
-"federation.rs Federation.hierarchy_cache" = { caps = ["HIERARCHY_CACHE_MAX"], untested = true }
-"federation.rs Federation.negative" = { caps = ["MAX_KEY_FETCH_ORIGINS"], test = "saturated_origin_cache_and_fetch_slots_refuse_before_network_io" }
-"federation.rs Federation.notary_asked" = { sweep = "notary_turn", untested = true }
-"federation.rs Federation.receipt_queue" = { sweep = "take_edus", untested = true }
+"federation.rs Federation.delivery_resets" = { sweep = "take_delivery_resets", untested = true, shared_by = "origin", at_cap = "expire" }
+"federation.rs Federation.destinations" = { sweep = "destination", untested = true, shared_by = "origin", at_cap = "expire" }
+"federation.rs Federation.edu_queue" = { sweep = "take_edus", untested = true, shared_by = "origin", at_cap = "expire" }
+"federation.rs Federation.fetched" = { caps = ["MAX_KEY_FETCH_ORIGINS"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "Refusing a new origin at the cap is the design: it keeps a live throttle from being evicted, and a semaphore bounds the fetches that a miss makes." }
+"federation.rs Federation.hierarchy_cache" = { caps = ["HIERARCHY_CACHE_MAX"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache of a remote hierarchy. A miss costs one more fetch, which a signed-in account asked for." }
+"federation.rs Federation.negative" = { caps = ["MAX_KEY_FETCH_ORIGINS"], test = "saturated_origin_cache_and_fetch_slots_refuse_before_network_io", shared_by = "all", at_cap = "refuse", accepted = "Refusing a new origin at the cap is the design: it keeps a live throttle from being evicted, and a semaphore bounds the fetches that a miss makes." }
+"federation.rs Federation.notary_asked" = { sweep = "notary_turn", untested = true, shared_by = "origin", at_cap = "expire" }
+"federation.rs Federation.receipt_queue" = { sweep = "take_edus", untested = true, shared_by = "origin", at_cap = "expire" }
 "federation/edu_outbox.rs EduOutbox.queues" = { none = "peer" }
 "federation/outbox.rs State.queues" = { none = "follows" }
 "federation/outbox.rs State.shedding" = { none = "follows" }
@@ -683,33 +697,33 @@ text = "A request with no account adds to it."
 "hub/mod.rs Hub.cosigned" = { none = "peer" }
 "hub/mod.rs Hub.highest" = { none = "one-per" }
 "hub/mod.rs Hub.unreachable" = { none = "in-flight" }
-"inbound/backfill.rs GapBackfill.asked" = { sweep = "note", untested = true }
-"inbound/backfill.rs GapBackfill.stuck" = { sweep = "keep_stuck", untested = true }
-"inbound/backfill.rs GapBackfill.wanted" = { sweep = "next_due", untested = true }
-"inbound/recovery.rs RecoveryGate.cooldowns" = { sweep = "cool", untested = true }
-"inbound/recovery.rs RecoveryGate.failed" = { caps = ["MAX_FAILED_DEPENDENCIES"], test = "the_cache_is_bounded_and_drops_the_oldest_entry" }
-"inbound/recovery.rs RecoveryGate.gap_admissions" = { caps = ["[federation] gap_acceptances_per_room"], test = "gap_acceptances_are_capped_per_room_and_per_origin" }
-"inbound/recovery.rs RecoveryGate.inflight" = { caps = ["MAX_ROOM_RECOVERIES"], test = "a_room_holds_two_recoveries_and_a_retry_joins_its_own" }
-"inbound/recovery.rs RecoveryGate.rooms" = { sweep = "enter", untested = true }
-"livekit.rs Minter.unreachable" = { caps = ["MAX_UNREACHABLE"], untested = true }
-"media.rs Media.decode_failures" = { caps = ["DECODE_FAILURE_CAP"], untested = true }
+"inbound/backfill.rs GapBackfill.asked" = { sweep = "note", untested = true, shared_by = "room", at_cap = "expire" }
+"inbound/backfill.rs GapBackfill.stuck" = { sweep = "keep_stuck", untested = true, shared_by = "room", at_cap = "expire" }
+"inbound/backfill.rs GapBackfill.wanted" = { sweep = "next_due", untested = true, shared_by = "room", at_cap = "expire" }
+"inbound/recovery.rs RecoveryGate.cooldowns" = { sweep = "cool", untested = true, shared_by = "room", at_cap = "expire" }
+"inbound/recovery.rs RecoveryGate.failed" = { caps = ["MAX_FAILED_DEPENDENCIES"], test = "the_cache_is_bounded_and_drops_the_oldest_entry", shared_by = "all", at_cap = "evict", accepted = "A cache of failed lookups. The oldest goes, and a lost entry costs one more try." }
+"inbound/recovery.rs RecoveryGate.gap_admissions" = { caps = ["[federation] gap_acceptances_per_room"], test = "gap_acceptances_are_capped_per_room_and_per_origin", shared_by = "room", at_cap = "refuse", accepted = "A cap for each origin inside the room also holds (test `gap_acceptances_are_capped_per_room_and_per_origin`)." }
+"inbound/recovery.rs RecoveryGate.inflight" = { caps = ["MAX_ROOM_RECOVERIES"], test = "a_room_holds_two_recoveries_and_a_retry_joins_its_own", shared_by = "room", at_cap = "refuse", accepted = "The cap is for one room, so a full room costs only that room a recovery." }
+"inbound/recovery.rs RecoveryGate.rooms" = { sweep = "enter", untested = true, shared_by = "room", at_cap = "expire" }
+"livekit.rs Minter.unreachable" = { caps = ["MAX_UNREACHABLE"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "A cache of servers that did not answer. An entry only skips a retry, and a live entry is never evicted." }
+"media.rs Media.decode_failures" = { caps = ["DECODE_FAILURE_CAP"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache. A lost entry costs one more decode attempt." }
 "media.rs Media.usage" = { none = "one-per" }
-"metrics.rs Metrics.federation_queue" = { caps = ["DESTINATION_CAP"], test = "the_federation_queue_gauge_caps_its_label_set" }
+"metrics.rs Metrics.federation_queue" = { caps = ["DESTINATION_CAP"], test = "the_federation_queue_gauge_caps_its_label_set", shared_by = "all", at_cap = "evict", accepted = "A cap on the labels of a gauge. A destination past the cap folds into one row, and no caller loses state." }
 "metrics.rs Metrics.http_requests" = { none = "stranger" }
-"oidc.rs BuiltinOidc.codes" = { caps = ["MAX_CODES_PER_ACCOUNT"], test = "an_account_keeps_only_its_newest_codes" }
-"oidc.rs BuiltinOidc.device_codes" = { caps = ["MAX_DEVICE_CODES_PER_CLIENT"], test = "a_client_keeps_only_its_newest_device_codes" }
-"passwords.rs PoolState.idle" = { caps = ["[limits] password_hashes_at_once"], test = "concurrent_hashes_never_exceed_the_pool" }
-"policy.rs TransactionLocks.locks" = { sweep = "enter", untested = true }
-"presence.rs Presence.live" = { sweep = "sweep", untested = true }
+"oidc.rs BuiltinOidc.codes" = { caps = ["MAX_CODES_PER_ACCOUNT"], test = "an_account_keeps_only_its_newest_codes", shared_by = "account", at_cap = "evict" }
+"oidc.rs BuiltinOidc.device_codes" = { caps = ["MAX_DEVICE_CODES_PER_CLIENT"], test = "a_client_keeps_only_its_newest_device_codes", shared_by = "client", at_cap = "evict" }
+"passwords.rs PoolState.idle" = { caps = ["[limits] password_hashes_at_once"], test = "concurrent_hashes_never_exceed_the_pool", shared_by = "all", at_cap = "refuse", accepted = "The pool holds scratch memory for hashes. At the cap a caller gets `Busy` and tries again; no caller loses a stored row." }
+"policy.rs TransactionLocks.locks" = { sweep = "enter", untested = true, shared_by = "origin", at_cap = "expire" }
+"presence.rs Presence.live" = { sweep = "sweep", untested = true, shared_by = "account", at_cap = "expire" }
 "presence.rs Presence.syncing" = { none = "one-per" }
-"push_rules.rs CACHE" = { caps = ["DEFAULTS_CACHE_CAP"], untested = true }
-"ratelimit.rs RateLimiter.buckets" = { caps = ["MAX_TRACKED_KEYS"], test = "bucket_flood_cannot_reset_live_budgets" }
-"ratelimit.rs RateLimiter.windows" = { caps = ["MAX_TRACKED_KEYS"], test = "identifier_flood_cannot_allocate_or_reset_live_budgets" }
-"remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true }
-"registration_stages.rs SPENT" = { caps = ["MAX_SPENT_SESSIONS"], test = "a_completed_session_registers_one_account_only" }
-"rendezvous.rs Rendezvous.sessions" = { caps = ["CAPACITY"], test = "limits_refuse_bad_messages_and_evict_the_oldest_mailbox" }
-"rooms/extremities.rs Tracker.attempts" = { sweep = "claim", test = "expired_claims_are_forgotten" }
-"rooms/extremities.rs Tracker.forked" = { sweep = "take_forked", test = "forked_rooms_are_taken_once" }
+"push_rules.rs CACHE" = { caps = ["DEFAULTS_CACHE_CAP"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache of the default rules of an account. A lost entry is built again from the defaults." }
+"ratelimit.rs RateLimiter.buckets" = { caps = ["MAX_TRACKED_KEYS"], test = "bucket_flood_cannot_reset_live_budgets", shared_by = "all", at_cap = "refuse", accepted = "The limiter judges a key it cannot track as over its limit, so a flood of keys cannot reset a live budget (test `bucket_flood_cannot_reset_live_budgets`). A flood can make new keys wait, which is the safe side." }
+"ratelimit.rs RateLimiter.windows" = { caps = ["MAX_TRACKED_KEYS"], test = "identifier_flood_cannot_allocate_or_reset_live_budgets", shared_by = "all", at_cap = "refuse", accepted = "The limiter judges a key it cannot track as over its limit, so a flood of keys cannot reset a live budget (test `identifier_flood_cannot_allocate_or_reset_live_budgets`). A flood can make new keys wait, which is the safe side." }
+"remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A short-lived result of a hierarchy fetch that a signed-in account asked for. A lost snapshot is fetched again." }
+"registration_stages.rs SPENT" = { caps = ["MAX_SPENT_SESSIONS"], test = "a_completed_session_registers_one_account_only", shared_by = "all", at_cap = "evict", per_writer = "REGISTER_PER_SOURCE" }
+"rendezvous.rs Rendezvous.sessions" = { caps = ["CAPACITY"], test = "limits_refuse_bad_messages_and_evict_the_oldest_mailbox", shared_by = "all", at_cap = "evict", per_writer = "RENDEZVOUS_PER_SOURCE" }
+"rooms/extremities.rs Tracker.attempts" = { sweep = "claim", test = "expired_claims_are_forgotten", shared_by = "room", at_cap = "expire" }
+"rooms/extremities.rs Tracker.forked" = { sweep = "take_forked", test = "forked_rooms_are_taken_once", shared_by = "room", at_cap = "expire" }
 "rooms/mod.rs Rooms.auth_graphs" = { none = "follows" }
 "rooms/mod.rs Rooms.bump_stamps" = { none = "follows" }
 "rooms/mod.rs Rooms.departures" = { none = "one-per" }
@@ -718,7 +732,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.last_activity" = { none = "follows" }
 "rooms/mod.rs Rooms.loading" = { none = "in-flight" }
 "rooms/mod.rs Rooms.member_ids" = { none = "follows" }
-"rooms/mod.rs Rooms.open" = { caps = ["[storage] max_resident_rooms"], test = "resident_rooms_stay_within_the_budget_and_each_reloads_exactly" }
+"rooms/mod.rs Rooms.open" = { caps = ["[storage] max_resident_rooms"], test = "resident_rooms_stay_within_the_budget_and_each_reloads_exactly", shared_by = "all", at_cap = "evict", accepted = "The cap is on rooms held in memory. A room that goes reloads exactly (test), and the cost is one reload." }
 "rooms/mod.rs Rooms.participants" = { none = "follows" }
 "rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
 "rooms/mod.rs Rooms.room_versions" = { none = "follows" }
@@ -727,18 +741,18 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.unread_index" = { none = "follows" }
 "rooms/partial.rs PartialRooms.resynced" = { none = "one-per" }
 "rooms/partial.rs PartialRooms.rooms" = { none = "in-flight" }
-"shared_secret_registration.rs RegistrationNonces.live" = { caps = ["MAX_NONCES"], test = "outstanding_nonces_are_capped" }
-"sliding.rs Connections.stored" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections" }
-"sliding.rs Table.connections" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_holds_a_bounded_number_of_connections" }
+"shared_secret_registration.rs RegistrationNonces.live" = { caps = ["MAX_NONCES"], test = "outstanding_nonces_are_capped", shared_by = "all", at_cap = "refuse", per_writer = "NONCE_PER_SOURCE" }
+"sliding.rs Connections.stored" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
+"sliding.rs Table.connections" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_holds_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
 "sliding.rs Table.dirty" = { none = "follows" }
 "sliding.rs Table.gone" = { none = "follows" }
 "state_res.rs AuthGraph.index" = { none = "follows" }
 "state_res.rs AuthGraph.missing" = { none = "follows" }
 "state_res.rs AuthGraph.nodes" = { none = "follows" }
-"state_res.rs CacheEntries.map" = { caps = ["RESOLUTION_CACHE_CAPACITY"], test = "a_resolution_in_use_survives_a_full_cache" }
+"state_res.rs CacheEntries.map" = { caps = ["RESOLUTION_CACHE_CAPACITY"], test = "a_resolution_in_use_survives_a_full_cache", shared_by = "all", at_cap = "evict", accepted = "A cache of resolutions. One in use survives a full cache (test `a_resolution_in_use_survives_a_full_cache`)." }
 "stream.rs Inner.ahead" = { none = "in-flight" }
-"threepid.rs Sessions.by_sid" = { caps = ["MAX_SESSIONS"], untested = true }
-"txn_replay.rs LAST" = { caps = ["TRACKED_ORIGINS"], untested = true }
+"threepid.rs Sessions.by_sid" = { caps = ["MAX_SESSIONS"], untested = true, shared_by = "all", at_cap = "refuse", per_writer = "RESET_REQUEST_PER_SOURCE" }
+"txn_replay.rs LAST" = { caps = ["TRACKED_ORIGINS"], untested = true, shared_by = "all", at_cap = "evict", accepted = "The map only spaces out the sweeps of the rows of one origin. A cleared map costs one extra sweep." }
 "typing.rs Typing.active" = { none = "one-per" }
 "upstream.rs Provider.keys" = { none = "fixed" }
-"upstream.rs Upstream.spent" = { caps = ["MAX_SPENT"], untested = true }
+"upstream.rs Upstream.spent" = { caps = ["MAX_SPENT"], untested = true, shared_by = "all", at_cap = "evict", accepted = "The entry nearest to its end goes. A replay of it would need the upstream provider to redeem a code twice, which a provider refuses." }

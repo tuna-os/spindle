@@ -472,6 +472,14 @@ pub const FAILED_LOGIN_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60
 /// cheap way to make the server do work.
 pub const REGISTER_PER_SOURCE: Limit = Limit::new(5, Duration::from_secs(300));
 
+/// Shared-secret registration nonces per source address (#1103).
+///
+/// The nonce store holds `MAX_NONCES` for everybody and refuses at the cap,
+/// and the route that mints them needs no account. Without a budget for each
+/// source, about 17 requests a second keep the store full and no operator
+/// gets a nonce. At ten a minute, one address holds ten of the 1,024 slots.
+pub const NONCE_PER_SOURCE: Limit = Limit::new(10, Duration::from_secs(60));
+
 /// Outbound directory lookups per source address: a local alias is a
 /// table read and stays free, but a miss this server carries onward —
 /// to an appservice, or as a signed query to the alias's home server —

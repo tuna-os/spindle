@@ -207,8 +207,19 @@ fn synapse_spellings() -> Router<AppState> {
 }
 
 /// `GET /_synapse/admin/v1/register` — one short-lived registration nonce.
-async fn shared_secret_nonce(State(state): State<AppState>) -> Result<Json<Value>, MatrixError> {
+async fn shared_secret_nonce(
+    State(state): State<AppState>,
+    source: ClientAddr,
+) -> Result<Json<Value>, MatrixError> {
     shared_registration_secret(&state)?;
+    // The store of nonces is one cap for everybody and refuses at the cap, so
+    // a source with no budget of its own could keep it full (#1103).
+    if let Err(retry) = state.limiter.check(
+        &format!("register-nonce:source:{source}"),
+        crate::ratelimit::NONCE_PER_SOURCE,
+    ) {
+        return Err(MatrixError::limit_exceeded(retry.as_millis()));
+    }
     let nonce = state
         .registration_nonces
         .issue()

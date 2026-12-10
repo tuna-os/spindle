@@ -223,3 +223,12 @@ the sweep and the test that proves it, or it says `none` and gives a
 reason. `python3 scripts/limits-ledger.py --check` fails when a store has
 no row, and when a row names a cap or a test that the source does not
 have.
+
+A row with a cap or a sweep also says who shares the cap (`shared_by`) and
+what happens at it (`at_cap`: `refuse`, `evict` or, for a sweep, `expire`).
+A cap that `all` callers, one room or one recipient share can be used up by
+one caller, so its row names the limit that stops that (`per_writer`) or
+says why it does not matter (`accepted`). The check fails for a row that
+has neither (#1103). The shared-secret registration nonces were the first
+case: a cap of 1,024 for everybody that refuses at the cap, and a route
+with no account. `NONCE_PER_SOURCE` gives each source 10 a minute.
