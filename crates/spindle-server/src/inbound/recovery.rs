@@ -608,6 +608,39 @@ pub(super) async fn verify(
     Ok(VerifiedPdu { id, body })
 }
 
+/// Check the signatures on the events a resident answered `send_join`
+/// with, and hand back the bodies as they verified: in the same order,
+/// and redacted where a content hash did not match.
+///
+/// The answer is the word of one server, and the client names that
+/// server (`server_name`). Recorded unchecked, an answer can put events
+/// into a room this server holds that no member's server ever signed --
+/// a join rule, a membership -- and the join is then judged on them.
+/// One event that does not verify refuses the whole answer: the state a
+/// join is recorded on is not something to take in part.
+///
+/// # Errors
+///
+/// The first event that does not verify, and why.
+pub(crate) async fn verify_join_answer(
+    state: &AppState,
+    room_id: &str,
+    version: &RoomVersionId,
+    events: &[Value],
+) -> Result<Vec<Value>, String> {
+    let peers = Peers::of(state);
+    let mut keys = HashMap::new();
+    let mut verified = Vec::with_capacity(events.len());
+    for body in events {
+        verified.push(
+            verify(&peers, room_id, version, body, None, &mut keys)
+                .await?
+                .body,
+        );
+    }
+    Ok(verified)
+}
+
 /// The canonical form of a body read off the wire and the ID it hashes to
 /// under `version`. The reference hash is the costly part of reading an
 /// event, so a caller that must know the ID before deciding to verify
