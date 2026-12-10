@@ -588,7 +588,9 @@ async fn msc4169_send_redaction_redacts_in_v10_and_v11_rooms() {
     let token = harness.register("alice").await;
     for (version, txn) in [("10", "a"), ("11", "b")] {
         let room = harness.room_at_version(&token, Some(version)).await;
-        let target = harness.say(&room, &token, "doomed", "t1").await;
+        // A transaction id is scoped to the device, not the room, so each
+        // room needs its own or the second `say` replays the first room's event.
+        let target = harness.say(&room, &token, "doomed", &format!("say-{txn}")).await;
         let path = format!("/_matrix/client/v3/rooms/{room}/send/m.room.redaction/{txn}");
         let content = json!({ "redacts": target, "reason": "off topic" });
 
