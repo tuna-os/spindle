@@ -154,16 +154,28 @@ fn upload_quota(state: &AppState, user_id: &str) -> Result<crate::media::Quota, 
     Ok(crate::media::Quota::Enforced)
 }
 
-/// [`media_error`], with the `admin_contact` the spec requires on
-/// `M_RESOURCE_LIMIT_EXCEEDED` when `[server.support]` names someone: the
-/// one thing a user over quota can usefully do is ask for more.
+/// [`media_error`], with the fields MSC4335 (spec v1.18) requires on
+/// `M_USER_LIMIT_EXCEEDED`: `info_uri` is a MUST, so a server with no
+/// `[server.support]` contact falls back to its own base URL. `can_upgrade`
+/// is false because Spindle has no account tiers. `admin_contact` stays for
+/// clients that read the older `M_RESOURCE_LIMIT_EXCEEDED` shape.
 fn upload_error(state: &AppState, error: &crate::media::MediaError) -> MatrixError {
     let mut refusal = media_error(error);
-    if matches!(error, crate::media::MediaError::QuotaExceeded { .. })
-        && let Some(contact) = admin_contact(state)
-    {
+    if matches!(error, crate::media::MediaError::QuotaExceeded { .. }) {
+        let contact = admin_contact(state);
         let mut extra = serde_json::Map::new();
-        extra.insert("admin_contact".to_owned(), Value::String(contact));
+        extra.insert(
+            "info_uri".to_owned(),
+            Value::String(
+                contact
+                    .clone()
+                    .unwrap_or_else(|| state.config.client_base_url()),
+            ),
+        );
+        extra.insert("can_upgrade".to_owned(), Value::Bool(false));
+        if let Some(contact) = contact {
+            extra.insert("admin_contact".to_owned(), Value::String(contact));
+        }
         refusal.extra = Some(Box::new(extra));
     }
     refusal
@@ -685,12 +697,12 @@ fn media_error(error: &crate::media::MediaError) -> MatrixError {
         // quota for uploaded content" under 403 -- not 413 `M_TOO_LARGE`,
         // which says *this file* is too big and sends a client to
         // `/media/config` to learn a limit the file is already under.
-        // `M_RESOURCE_LIMIT_EXCEEDED` rather than plain `M_FORBIDDEN` so a
-        // client can tell "over quota" from "not allowed", and because it
-        // is the code Synapse's `media_upload_limits` refuses with.
+        // `M_USER_LIMIT_EXCEEDED` (MSC4335, spec v1.18) rather than plain
+        // `M_FORBIDDEN` so a client can tell "over quota" from "not allowed";
+        // the quota is per account, not a server-wide resource.
         Error::QuotaExceeded { .. } => MatrixError::new(
             StatusCode::FORBIDDEN,
-            "M_RESOURCE_LIMIT_EXCEEDED",
+            "M_USER_LIMIT_EXCEEDED",
             error.to_string(),
         ),
         // The spec's own code for "this cannot be thumbnailed". Unreadable
