@@ -458,3 +458,10 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4492
+title = "Clarify that pagination tokens are directionless"
+status = "served"
+evidence = ["crates/spindle-server/tests/directionless_pagination_tokens.rs"]
+notes = "A `/sync` `next_batch` token resolves through the room's stream index and pages `/messages` and `/relations` in either direction, as `from` or `to`. `t{li}` tokens from `/messages`, `/relations`, `/context` and search results work on both endpoints. `/relations` gains `to` and `prev_batch`. `/sync` `since` still takes only sync tokens."
