@@ -859,7 +859,20 @@ pub(crate) fn record_invite(
         .into_iter()
         .flatten()
         .filter(|event| !(event["type"] == "m.room.member" && event["state_key"] == target))
-        .cloned()
+        // Clients get stripped state only (MSC4311 keeps the client API as
+        // it was), while a federated invite may now carry full PDUs.
+        .map(|event| {
+            let mut stripped = json!({
+                "type": event["type"],
+                "state_key": event["state_key"],
+                "sender": event["sender"],
+                "content": event["content"],
+            });
+            if event["state_key"].is_null() {
+                stripped.as_object_mut().map(|o| o.remove("state_key"));
+            }
+            stripped
+        })
         .collect();
     invite_state.push(json!({
         "type": "m.room.member",
