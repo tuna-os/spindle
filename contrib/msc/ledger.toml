@@ -309,6 +309,14 @@ stable = "1.16"
 evidence = ["crates/spindle-server/tests/rooms.rs", "crates/spindle-server/tests/federation_remote_join.rs"]
 
 [[msc]]
+number = 4304
+title = "Room version 12"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/room_upgrade.rs", "crates/spindle-server/tests/rooms.rs"]
+notes = "The version itself: advertised in /capabilities, creatable and a target for room upgrade. The behaviour changes it bundles are MSC4289 and MSC4291, listed beside this entry."
+
+[[msc]]
 number = 4289
 title = "Explicitly privilege room creators (room v12)"
 status = "served"
@@ -450,3 +458,11 @@ status = "served"
 merged = true
 evidence = ["crates/spindle-server/tests/inbound_json.rs"]
 notes = "Spindle parses federation JSON into a value and hashes, signs and verifies only the Canonical JSON of that value. A repeated key keeps its last value; a float, an exponent, an out-of-range integer and an unpaired surrogate are refused. The proposal defines no /versions flag."
+
+[[msc]]
+number = 4335
+title = "M_USER_LIMIT_EXCEEDED error code"
+status = "partial"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
+notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
