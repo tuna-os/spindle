@@ -458,3 +458,11 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4538
+title = "Sliding Sync Extensions: To-Device messages"
+status = "served"
+unstable = ["org.matrix.msc4538"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_to_device.rs"]
+notes = "The extension under `org.matrix.msc4538.to_device`: messages under `messages`, a positive-integer `limit` (`M_BAD_JSON` otherwise), and a `since` this server did not issue refused with `M_INVALID_PARAM`. The unprefixed `to_device` extension and classic sync are unchanged."
