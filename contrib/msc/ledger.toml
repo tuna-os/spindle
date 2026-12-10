@@ -461,6 +461,14 @@ evidence = ["crates/spindle-server/tests/appservice_proxy.rs"]
 notes = "`/rooms/{roomId}/is_joined` for one user or one server, to an application service whose registration grants the scope (`io.element.msc4502.scopes`) and to server admins. What lk-jwt-service 0.7 and later ask before minting a token."
 
 [[msc]]
+number = 4508
+title = "Sliding Sync Extensions: Common format and Typing"
+status = "served"
+unstable = ["org.matrix.msc4508"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_typing.rs"]
+notes = "The `org.matrix.msc4508.typing` request key, answered under the same key with a bare `{\"user_ids\": [...]}` per room; the unprefixed `typing` key keeps the wrapped `m.typing` shape. A missing `lists`/`rooms` is all, an empty array is none, and `\"*\"` is only a name. Unknown extension keys are ignored. Only the unstable flag is advertised."
+
+[[msc]]
 number = 4512
 title = "Delegating parts of the C-S and S-S API to application services"
 status = "served"
