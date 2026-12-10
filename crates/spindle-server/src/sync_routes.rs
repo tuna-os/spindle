@@ -338,7 +338,7 @@ async fn sliding_sync(
     // timeout on purpose is not latency anybody should be paged about.
     let long_poll = since.is_some() && timeout_ms > 0;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    let typing_wakes = params.extensions.typing.on();
+    let typing_wakes = params.extensions.typing_config().0.on();
     let to_device_since = request.extensions.to_device.since;
     let txn_id = request.txn_id;
     let identity = std::sync::Arc::new(identity);
@@ -975,7 +975,8 @@ fn sliding_extensions(
         out.insert("receipts".to_owned(), receipts);
         current.receipts = scope.into_iter().map(str::to_owned).collect();
     }
-    if extensions.typing.on() {
+    let (typing_extension, msc4508) = extensions.typing_config();
+    if typing_extension.on() {
         // A room goes out when who is typing in it differs from what the
         // connection holds, as Synapse sends it: so a room whose last
         // typist stopped goes out once with `user_ids: []`, which is how a
@@ -983,9 +984,7 @@ fn sliding_extensions(
         // is not sent again.
         let mut rooms = serde_json::Map::new();
         for room_id in joined_only(
-            extensions
-                .typing
-                .scope(&selection.windows, &selection.subscribed),
+            typing_extension.scope(&selection.windows, &selection.subscribed),
             invited,
         ) {
             let users = state.typing.active(room_id);
@@ -993,15 +992,23 @@ fn sliding_extensions(
                 .and_then(|held| held.get(room_id))
                 .map_or(&[][..], Vec::as_slice);
             if users != held {
-                rooms.insert(
-                    room_id.to_owned(),
-                    json!({ "type": "m.typing", "content": { "user_ids": users } }),
-                );
+                // MSC4508 dropped the event wrapper: the value is the content.
+                let value = if msc4508 {
+                    json!({ "user_ids": users })
+                } else {
+                    json!({ "type": "m.typing", "content": { "user_ids": users } })
+                };
+                rooms.insert(room_id.to_owned(), value);
             }
             current.typing.push((room_id.to_owned(), users));
         }
         news.news |= !rooms.is_empty();
-        out.insert("typing".to_owned(), json!({ "rooms": rooms }));
+        let key = if msc4508 {
+            "org.matrix.msc4508.typing"
+        } else {
+            "typing"
+        };
+        out.insert(key.to_owned(), json!({ "rooms": rooms }));
     }
 
     Ok((Value::Object(out), current, news))
