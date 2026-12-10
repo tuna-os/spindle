@@ -306,6 +306,14 @@ stable = "1.16"
 evidence = ["crates/spindle-server/tests/rooms.rs", "crates/spindle-server/tests/federation_remote_join.rs"]
 
 [[msc]]
+number = 4304
+title = "Room version 12"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/room_upgrade.rs", "crates/spindle-server/tests/rooms.rs"]
+notes = "The version itself: advertised in /capabilities, creatable and a target for room upgrade. The behaviour changes it bundles are MSC4289 and MSC4291, listed beside this entry."
+
+[[msc]]
 number = 4289
 title = "Explicitly privilege room creators (room v12)"
 status = "served"
