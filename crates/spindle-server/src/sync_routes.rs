@@ -534,6 +534,7 @@ fn sliding_answer(
             position,
             to_device_since,
             selection: &without_departed(&selection, departed),
+            account_selection: &selection,
             invited,
             receipts: previous.map(|held| &held.receipts),
             account_data: previous.map(|held| &held.account_data),
@@ -873,6 +874,11 @@ struct ExtensionInputs<'a> {
     /// The to-device extension's token, from the request itself.
     to_device_since: Option<&'a str>,
     selection: &'a crate::sliding::Selection,
+    /// `selection` with the rooms the user is out of kept in. Account data
+    /// is the user's own whatever their membership (MSC4548), so unlike
+    /// receipts and typing its extension is not narrowed to the rooms
+    /// they are in.
+    account_selection: &'a crate::sliding::Selection,
     /// The rooms the user is only invited to. Receipts and typing in them
     /// belong to the members; an invitee sees stripped state and no more.
     invited: &'a std::collections::HashSet<String>,
@@ -921,6 +927,7 @@ fn sliding_extensions(
         position,
         to_device_since,
         selection,
+        account_selection,
         invited,
         receipts,
         account_data,
@@ -954,7 +961,7 @@ fn sliding_extensions(
     if extensions.account_data.on() {
         let scope = extensions
             .account_data
-            .scope(&selection.windows, &selection.subscribed);
+            .scope(&account_selection.windows, &account_selection.subscribed);
         let (body, any) = account_data_extension(state, identity, &scope, account_data, position)?;
         news.news |= any;
         out.insert("account_data".to_owned(), body);
