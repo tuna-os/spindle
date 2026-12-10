@@ -490,6 +490,7 @@ fn sliding_answer(
         params,
         position,
         to_device_since,
+        msc4538_since,
     } = inputs;
     state
         .rooms
@@ -537,6 +538,7 @@ fn sliding_answer(
             since: previous.map(|held| held.stream),
             position,
             to_device_since,
+            msc4538_since,
             selection: &without_departed(&selection, departed),
             invited,
             receipts: previous.map(|held| &held.receipts),
