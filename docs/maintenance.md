@@ -82,16 +82,20 @@ upstream while the ledger records no `stable` version means the stable
 spelling exists and clients will start sending it — see §5. A *planned* MSC
 closed unmerged is one to stop planning for.
 
-**Newly merged MSCs** (`msc-ledger.py --discover`). The proposals that
-merged since the last run and that the ledger does not know yet, with a
-verdict for each: `homeserver`, `not-homeserver`, or `needs-triage`. The
-verdict reads the spec changelog first, then the proposal text: a MSC
-cited under a server part of the spec still has to ask the server for
-something in its own words. The workflow files one issue per `homeserver`
-verdict, labelled `msc`, and skips a MSC that already has an open issue.
-The rest stay in the report for a person to read — see §6. The first run
-after this lands is a backfill: dispatch the workflow by hand with a
-`since` date, or the weekly window files nothing and the backlog waits.
+**Newly merged MSCs** (`msc-ledger.py --discover`). This lists the
+proposals that merged since the last run and that the ledger does not know
+yet. Each one has a verdict: `homeserver`, `not-homeserver`, or
+`needs-triage`. The verdict reads the spec changelog first, then the
+proposal text. A MSC cited under a server part of the spec must also ask
+the server for something in its own words.
+
+For each `homeserver` verdict, the workflow opens one issue with the label
+`msc`. It skips a MSC that already has an open issue. The rest stay in the
+report for a person to read (see §6).
+
+The first run after this lands is a backfill. Dispatch the workflow by
+hand with a `since` date. Without it, the weekly window files nothing and
+the backlog waits.
 
 **What a spec pin bump would bring** (`spec-drift.py` against matrix-spec
 `main`). The operations that differ between the pinned spec and today's
@@ -166,16 +170,16 @@ them: Element X's sliding sync, MatrixRTC's delayed and sticky events. Each
 one goes through the same life:
 
 New proposals reach the tracker on their own. Each Monday the upkeep run
-lists the MSCs that merged since the last run and that the ledger does not
-know, and files one issue per MSC that is a homeserver change. A MSC the
-run cannot judge stays in the report for a person to read. The filed issue
-is an implementation task with its acceptance list in the body, labelled
-`msc` only; a person promotes it for hive pickup with
-`stage/010-actionable` and `approved-direction`, and the ledger entry
-lands with the implementation — `served`, or `partial` with notes. If the
-answer is no, close the issue with the reason and add a `declined` entry
-instead. The run stops asking either way, because the ledger knows the
-MSC.
+lists the MSCs that merged since the last run and are not in the ledger.
+It opens one issue for each MSC that is a homeserver change. If the run
+cannot judge a MSC, the MSC stays in the report for a person to read.
+
+The issue is an implementation task. Its body has the acceptance list, and
+its only label is `msc`. A person adds `stage/010-actionable` and
+`approved-direction` to release it for hive pickup. The ledger entry
+arrives with the implementation: `served`, or `partial` with notes. If the
+answer is no, close the issue with the reason and add a `declined` entry.
+The run then stops asking, because the ledger knows the MSC.
 
 1. **Add.** Serve it under the `unstable/org.matrix.mscNNNN` prefix the
    proposal names, advertise the flag in `surface::UNSTABLE_FEATURES` only
