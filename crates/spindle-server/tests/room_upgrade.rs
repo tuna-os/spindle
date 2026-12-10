@@ -296,3 +296,41 @@ async fn an_outsider_cannot_upgrade_a_room() {
         "the refused upgrade still created a replacement room"
     );
 }
+
+/// MSC4304: room version 12 is offered as a stable version, a room can be
+/// created at it, and its ID is the hash of the create event.
+#[tokio::test]
+async fn msc4304_room_version_12_is_offered_and_creatable() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+
+    let (status, caps) = harness
+        .call(
+            Request::builder()
+                .uri("/_matrix/client/v3/capabilities")
+                .header("authorization", format!("Bearer {alice}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    assert_eq!(
+        caps["capabilities"]["m.room_versions"]["available"]["12"], "stable",
+        "v12 is a stable version since spec 1.16: {caps}"
+    );
+
+    let room = harness
+        .create_room(&alice, &json!({ "room_version": "12" }))
+        .await;
+    assert!(
+        !room.contains(':'),
+        "a v12 room ID is a bare hash with no server name: {room}"
+    );
+    let state = harness.state(&room, &alice).await;
+    let create = Harness::find(&state, "m.room.create").unwrap();
+    assert_eq!(create["content"]["room_version"], "12");
+    assert!(
+        create["content"].get("creator").is_none(),
+        "v12 drops the creator field: {create}"
+    );
+}
