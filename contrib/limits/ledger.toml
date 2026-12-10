@@ -87,6 +87,11 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/unstable/org.matrix.msc3916/media/preview_url" = { spends = ["Budget::UrlPreview"] }
 "GET /_matrix/client/unstable/org.matrix.msc3916/media/thumbnail/{server_name}/{media_id}" = { spends = ["Budget::RemoteMedia"] }
 "POST /_matrix/client/unstable/org.matrix.msc4108/rendezvous" = { spends = ["RENDEZVOUS_PER_SOURCE"] }
+"GET /_matrix/client/unstable/io.element.msc4388/rendezvous" = { none = "fixed" }
+"POST /_matrix/client/unstable/io.element.msc4388/rendezvous" = { spends = ["RENDEZVOUS_PER_SOURCE"] }
+"DELETE /_matrix/client/unstable/io.element.msc4388/rendezvous/{id}" = { none = "capability" }
+"GET /_matrix/client/unstable/io.element.msc4388/rendezvous/{id}" = { none = "capability" }
+"PUT /_matrix/client/unstable/io.element.msc4388/rendezvous/{id}/{txn_id}" = { none = "capability" }
 "GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events" = { none = "account-read" }
 "GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}" = { none = "account-read" }
 "POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}" = { none = "account-write" }
@@ -99,6 +104,11 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/v1/admin/suspend/{user_id}" = { none = "account-read" }
 "PUT /_matrix/client/v1/admin/suspend/{user_id}" = { none = "account-write" }
 "POST /_matrix/client/v1/appservice/fed_proxy" = { none = "service" }
+"GET /_matrix/client/v1/rendezvous" = { none = "fixed" }
+"POST /_matrix/client/v1/rendezvous" = { spends = ["RENDEZVOUS_PER_SOURCE"] }
+"DELETE /_matrix/client/v1/rendezvous/{id}" = { none = "capability" }
+"GET /_matrix/client/v1/rendezvous/{id}" = { none = "capability" }
+"PUT /_matrix/client/v1/rendezvous/{id}/{txn_id}" = { none = "capability" }
 "POST /_matrix/client/v1/appservice/{appservice_id}/ping" = { none = "service" }
 "GET /_matrix/client/v1/auth_metadata" = { none = "fixed" }
 "GET /_matrix/client/v1/delayed_events/{delay_id}" = { none = "account-read" }
@@ -708,6 +718,7 @@ text = "A request with no account adds to it."
 "remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true }
 "registration_stages.rs SPENT" = { caps = ["MAX_SPENT_SESSIONS"], test = "a_completed_session_registers_one_account_only" }
 "rendezvous.rs Rendezvous.sessions" = { caps = ["CAPACITY"], test = "limits_refuse_bad_messages_and_evict_the_oldest_mailbox" }
+"rendezvous.rs Rendezvous.exchanges" = { caps = ["CAPACITY"], test = "msc4388_session_capacity_evicts_the_oldest" }
 "rooms/extremities.rs Tracker.attempts" = { sweep = "claim", test = "expired_claims_are_forgotten" }
 "rooms/extremities.rs Tracker.forked" = { sweep = "take_forked", test = "forked_rooms_are_taken_once" }
 "rooms/mod.rs Rooms.auth_graphs" = { none = "follows" }

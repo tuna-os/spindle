@@ -26,7 +26,7 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**342 routes implemented; 0 known gaps in scope.**
+**348 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
@@ -355,13 +355,16 @@ neither implemented nor counted.
 - `GET /_matrix/client/v3/register/available`
 - `POST /_matrix/client/v3/register/email/requestToken`
 
-### Server, discovery & operations — 60 implemented, 0 planned
+### Server, discovery & operations — 66 implemented, 0 planned
 
 - `GET /.well-known/matrix/client`
 - `GET /.well-known/matrix/server`
 - `GET /.well-known/matrix/support`
 - `POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave`
 - `POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token`
+- `GET/POST /_matrix/client/unstable/io.element.msc4388/rendezvous`
+- `GET/DELETE /_matrix/client/unstable/io.element.msc4388/rendezvous/{id}`
+- `PUT /_matrix/client/unstable/io.element.msc4388/rendezvous/{id}/{txn_id}`
 - `GET /_matrix/client/unstable/io.element.msc4502/rooms/{room_id}/is_joined`
 - `POST /_matrix/client/unstable/io.element.msc4512/appservice/fed_proxy`
 - `GET/PUT/DELETE /_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`
@@ -379,6 +382,9 @@ neither implemented nor counted.
 - `POST /_matrix/client/v1/login/get_token`
 - `GET /_matrix/client/v1/mutual_rooms`
 - `GET /_matrix/client/v1/register/m.login.registration_token/validity`
+- `GET/POST /_matrix/client/v1/rendezvous`
+- `GET/DELETE /_matrix/client/v1/rendezvous/{id}`
+- `PUT /_matrix/client/v1/rendezvous/{id}/{txn_id}`
 - `GET /_matrix/client/v1/rooms/{room_id}/hierarchy`
 - `GET /_matrix/client/v1/rooms/{room_id}/threads`
 - `GET /_matrix/client/v1/rooms/{room_id}/timestamp_to_event`

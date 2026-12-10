@@ -61,7 +61,7 @@ and the diff is the work the release brought.
 
 ## Served beyond the spec at this pin
 
-193 routes the pinned spec does not define: MSC surfaces under
+199 routes the pinned spec does not define: MSC surfaces under
 `unstable/`, the admin and MAS-compatibility APIs, and stable spellings
 newer than the pin. Each MSC route must be accounted for in
 `contrib/msc/ledger.toml`; `scripts/msc-ledger.py --check` enforces that.
@@ -70,6 +70,9 @@ newer than the pin. Each MSC route must be accounted for in
 - `/_matrix/client/unstable/im.nheko.summary/rooms/{}/summary`
 - `/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave`
 - `/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token`
+- `/_matrix/client/unstable/io.element.msc4388/rendezvous`
+- `/_matrix/client/unstable/io.element.msc4388/rendezvous/{}`
+- `/_matrix/client/unstable/io.element.msc4388/rendezvous/{}/{}`
 - `/_matrix/client/unstable/io.element.msc4502/rooms/{}/is_joined`
 - `/_matrix/client/unstable/io.element.msc4512/appservice/fed_proxy`
 - `/_matrix/client/unstable/org.matrix.msc2965/auth_metadata`
@@ -90,6 +93,9 @@ newer than the pin. Each MSC route must be accounted for in
 - `/_matrix/client/v1/appservice/fed_proxy`
 - `/_matrix/client/v1/delayed_events/{}`
 - `/_matrix/client/v1/delayed_events/{}/{}`
+- `/_matrix/client/v1/rendezvous`
+- `/_matrix/client/v1/rendezvous/{}`
+- `/_matrix/client/v1/rendezvous/{}/{}`
 - `/_matrix/client/v1/rtc/transports`
 - `/_matrix/client/v3/rooms/{}/delayed_event/{}/{}`
 - `/_matrix/client/v3/rooms/{}/is_joined`
