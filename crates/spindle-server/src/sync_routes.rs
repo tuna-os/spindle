@@ -1248,18 +1248,17 @@ fn sliding_room_order(
     // to show one: there is no separate section, the way classic sync has.
     // The entry differs -- stripped state, no timeline -- so which rooms
     // are invites is remembered for the render below.
-    let invited: std::collections::HashSet<String> =
-        if state.account_data.invites_blocked(&identity.user_id) {
-            // MSC4380: blocked invites are not served over MSC4186 either.
-            std::collections::HashSet::new()
-        } else {
-            state
-                .rooms
-                .invited(&identity.user_id)
-                .map_err(room_error)?
-                .into_iter()
-                .collect()
-        };
+    let mut invited: std::collections::HashSet<String> = state
+        .rooms
+        .invited(&identity.user_id)
+        .map_err(room_error)?
+        .into_iter()
+        .collect();
+    // MSC4380: blocked invites are not served over MSC4186 either. Checked
+    // only when there are invites, to keep the read budget flat.
+    if !invited.is_empty() && state.account_data.invites_blocked(&identity.user_id) {
+        invited.clear();
+    }
     let mut ordered: Vec<(String, i64)> = Vec::with_capacity(joined.len() + invited.len());
     for room_id in joined {
         let activity = state.rooms.last_activity(&room_id).map_err(room_error)?;
@@ -2437,7 +2436,9 @@ fn sync_invite(
     let mut invite = serde_json::Map::new();
     // MSC4380: invites that arrived before the block stay stored but unseen,
     // so lifting the block can show them again.
-    if state.account_data.invites_blocked(&identity.user_id) {
+    // Checked only when there is an invite to hide, so a sync without
+    // invites costs no extra reads.
+    if !invited.is_empty() && state.account_data.invites_blocked(&identity.user_id) {
         return invite;
     }
     for room_id in invited {
