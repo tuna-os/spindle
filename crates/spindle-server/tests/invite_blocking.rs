@@ -153,7 +153,7 @@ async fn msc4380_blocked_user_cannot_be_invited_by_any_client_route() {
     assert!(
         sync["rooms"]["invite"]
             .as_object()
-            .is_none_or(|m| m.is_empty())
+            .is_none_or(serde_json::Map::is_empty)
     );
 }
 
