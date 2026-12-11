@@ -2429,6 +2429,15 @@ fn sync_account_data(
     ))
 }
 
+/// MSC4319: the full invite or knock member event under
+/// `org.matrix.msc4319.state`, beside the stripped copy that older clients
+/// still read from `invite_state` / `knock_state`.
+fn add_membership_state(state: &AppState, room_id: &str, user_id: &str, entry: &mut Value) {
+    if let Ok(Some(event)) = state.rooms.full_membership_event(room_id, user_id) {
+        entry["org.matrix.msc4319.state"] = json!({ "events": [event] });
+    }
+}
+
 fn sync_invite(
     state: &AppState,
     identity: &crate::accounts::Identity,
@@ -2448,7 +2457,9 @@ fn sync_invite(
             .rooms
             .stripped_state(&room_id, &identity.user_id)
             .unwrap_or_default();
-        invite.insert(room_id, json!({ "invite_state": { "events": events } }));
+        let mut entry = json!({ "invite_state": { "events": events } });
+        add_membership_state(state, &room_id, &identity.user_id, &mut entry);
+        invite.insert(room_id, entry);
     }
     invite
 }
@@ -2478,7 +2489,9 @@ fn sync_knock(
             .rooms
             .stripped_state(&room_id, &identity.user_id)
             .unwrap_or_default();
-        knock.insert(room_id, json!({ "knock_state": { "events": events } }));
+        let mut entry = json!({ "knock_state": { "events": events } });
+        add_membership_state(state, &room_id, &identity.user_id, &mut entry);
+        knock.insert(room_id, entry);
     }
     knock
 }
