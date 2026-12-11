@@ -520,3 +520,12 @@ status = "served"
 stable = "1.16"
 evidence = ["crates/spindle-server/tests/profiles.rs", "crates/spindle-server/src/profiles.rs"]
 notes = "`m.tz` is a profile field set, read and deleted through the v1.16 profile field endpoints. A value that is not shaped like an IANA time zone name (path segments of letters, digits and `_+-`, at most 64 bytes) is refused with `M_INVALID_PARAM`. The check is on shape only, because the MSC allows loose validation across time zone database versions."
+
+[[msc]]
+number = 4437
+title = "Endpoint to replace entire profile"
+status = "served"
+merged = true
+unstable = ["com.beeper.msc4437"]
+evidence = ["crates/spindle-server/tests/profile_replace.rs"]
+notes = "PUT on the profile itself, under /_matrix/client/v3/profile/{userId} and /_matrix/client/unstable/com.beeper.msc4437/profile/{userId}, replaces the whole profile: fields the body omits are deleted. Every field is held to the per-field PUT's rules before one store write, so a refusal changes nothing. Member events are sent only when displayname or avatar_url changed, one per joined room. Spindle has no field a user may not change, so the MSC's locked-field refusal has nothing to apply to."

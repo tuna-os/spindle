@@ -152,6 +152,55 @@ impl Profiles {
         Ok(Ok(profile))
     }
 
+    /// Replace the whole profile with `fields` (MSC4437): what the body
+    /// omits is deleted. Each field is held to the rules of
+    /// [`Profiles::set_field`], and the candidate is built and checked in
+    /// full before the one store write, so a refusal leaves the stored
+    /// profile as it was. Returns the profile before and after.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`FieldRefusal`] in the outer `Ok` for the first field
+    /// that fails, and [`StoreError`] if the store cannot be read or
+    /// written.
+    pub fn replace(
+        &self,
+        user_id: &str,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Result<(Profile, Profile), FieldRefusal>, StoreError> {
+        let before = self.get(user_id)?;
+        let mut after = Profile::default();
+        for (key, value) in fields {
+            if key.len() > MAX_KEY_BYTES {
+                return Ok(Err(FieldRefusal::KeyTooLarge));
+            }
+            match key.as_str() {
+                "displayname" | "avatar_url" => {
+                    let text = match value {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(text) => Some(text),
+                        _ => return Ok(Err(FieldRefusal::NotAString)),
+                    };
+                    if key == "displayname" {
+                        after.displayname = text;
+                    } else {
+                        after.avatar_url = text;
+                    }
+                }
+                _ => {
+                    after.extra.insert(key, value);
+                }
+            }
+        }
+        let encoded =
+            serde_json::to_vec(&after).map_err(|error| StoreError::Backend(error.to_string()))?;
+        if encoded.len() > MAX_PROFILE_BYTES {
+            return Ok(Err(FieldRefusal::ProfileTooLarge));
+        }
+        Store::put(self.store.as_ref(), &keys::profile(user_id), &encoded)?;
+        Ok(Ok((before, after)))
+    }
+
     /// Set one field, keeping the other.
     ///
     /// # Errors
