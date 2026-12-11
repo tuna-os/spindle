@@ -38,6 +38,7 @@ pub const MOUNTED: &[&str] = &[
     "/_matrix/client/unstable/io.element.msc4388/rendezvous/{id}/{txn_id}",
     "/_matrix/client/unstable/io.element.msc4502/rooms/{room_id}/is_joined",
     "/_matrix/client/unstable/io.element.msc4512/appservice/fed_proxy",
+    "/_matrix/client/unstable/com.beeper.msc4437/profile/{user_id}",
     "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device",
     "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device/{device_id}/events",
     "/_matrix/client/unstable/org.matrix.msc3916/media/config",

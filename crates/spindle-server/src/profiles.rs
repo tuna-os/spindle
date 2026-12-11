@@ -43,6 +43,29 @@ pub enum FieldRefusal {
     ProfileTooLarge,
     /// `displayname` and `avatar_url` are strings, or absent.
     NotAString,
+    /// `m.tz` (MSC4175) is not shaped like an IANA time zone name.
+    BadTimeZone,
+}
+
+/// The profile key for a user's time zone (MSC4175).
+pub const TIME_ZONE_KEY: &str = "m.tz";
+
+/// Whether `value` is shaped like an IANA time zone name.
+///
+/// The MSC lets a server validate loosely, because servers and clients carry
+/// different versions of the time zone database. So this checks the shape
+/// (non-empty ASCII path segments of letters, digits and `_+-`) and not
+/// membership in a list that would go stale.
+#[must_use]
+pub fn is_time_zone_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        })
 }
 
 /// The server's profile store.
@@ -100,6 +123,17 @@ impl Profiles {
                     profile.avatar_url = text;
                 }
             }
+            TIME_ZONE_KEY => match value {
+                None | Some(serde_json::Value::Null) => {
+                    profile.extra.remove(key);
+                }
+                Some(serde_json::Value::String(name)) if is_time_zone_name(&name) => {
+                    profile
+                        .extra
+                        .insert(key.to_owned(), serde_json::Value::String(name));
+                }
+                Some(_) => return Ok(Err(FieldRefusal::BadTimeZone)),
+            },
             _ => match value {
                 Some(value) => {
                     profile.extra.insert(key.to_owned(), value);
@@ -116,6 +150,62 @@ impl Profiles {
         }
         Store::put(self.store.as_ref(), &keys::profile(user_id), &encoded)?;
         Ok(Ok(profile))
+    }
+
+    /// Replace the whole profile with `fields` (MSC4437): what the body
+    /// omits is deleted. Each field is held to the rules of
+    /// [`Profiles::set_field`], and the candidate is built and checked in
+    /// full before the one store write, so a refusal leaves the stored
+    /// profile as it was. Returns the profile before and after.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`FieldRefusal`] in the outer `Ok` for the first field
+    /// that fails, and [`StoreError`] if the store cannot be read or
+    /// written.
+    pub fn replace(
+        &self,
+        user_id: &str,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Result<(Profile, Profile), FieldRefusal>, StoreError> {
+        let before = self.get(user_id)?;
+        let mut after = Profile::default();
+        for (key, value) in fields {
+            if key.len() > MAX_KEY_BYTES {
+                return Ok(Err(FieldRefusal::KeyTooLarge));
+            }
+            match key.as_str() {
+                "displayname" | "avatar_url" => {
+                    let text = match value {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(text) => Some(text),
+                        _ => return Ok(Err(FieldRefusal::NotAString)),
+                    };
+                    if key == "displayname" {
+                        after.displayname = text;
+                    } else {
+                        after.avatar_url = text;
+                    }
+                }
+                TIME_ZONE_KEY => match value {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(name) if is_time_zone_name(&name) => {
+                        after.extra.insert(key, serde_json::Value::String(name));
+                    }
+                    _ => return Ok(Err(FieldRefusal::BadTimeZone)),
+                },
+                _ => {
+                    after.extra.insert(key, value);
+                }
+            }
+        }
+        let encoded =
+            serde_json::to_vec(&after).map_err(|error| StoreError::Backend(error.to_string()))?;
+        if encoded.len() > MAX_PROFILE_BYTES {
+            return Ok(Err(FieldRefusal::ProfileTooLarge));
+        }
+        Store::put(self.store.as_ref(), &keys::profile(user_id), &encoded)?;
+        Ok(Ok((before, after)))
     }
 
     /// Set one field, keeping the other.
