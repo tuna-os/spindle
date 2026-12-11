@@ -992,8 +992,7 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     let work = TempDir::new().unwrap();
     let stderr_path = work.path().join("spindle-stderr.log");
     let client = reqwest::Client::new();
-    let (name, config_path, mut child) =
-        spawn_first(&work, &as_url, &client, &stderr_path).await;
+    let (name, config_path, mut child) = spawn_first(&work, &as_url, &client, &stderr_path).await;
 
     // One ghost message; every delivery attempt fails, so the cursor
     // never advances.
