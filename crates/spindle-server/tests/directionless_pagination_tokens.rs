@@ -348,7 +348,7 @@ async fn tokens_from_context_and_search_page_messages() {
         harness
             .messages(&room, &token, &format!("dir=b&limit=1&from={start}"))
             .await,
-        [m1]
+        std::slice::from_ref(&m1)
     );
 
     let (status, found) = harness
@@ -363,12 +363,38 @@ async fn tokens_from_context_and_search_page_messages() {
         .await;
     assert_eq!(status, StatusCode::OK, "{found}");
     let hit = &found["search_categories"]["room_events"]["results"][0]["context"];
+    // `after_limit: 1` already put m3 in the window, and `end` is the
+    // position after the window's newest event (MSC4492: the token names a
+    // position, `dir` picks the way). Paging forward from it must not hand
+    // m3 back a second time; paging backward from the same token does.
+    let after: Vec<&str> = hit["events_after"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["event_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(after, [m3.as_str()]);
     let end = hit["end"].as_str().unwrap();
     assert!(
         harness
             .messages(&room, &token, &format!("dir=f&from={end}"))
             .await
-            .contains(&m3)
+            .is_empty()
+    );
+    assert_eq!(
+        harness
+            .messages(&room, &token, &format!("dir=b&limit=1&from={end}"))
+            .await,
+        [m3]
+    );
+    // Likewise `start` is the position before the window's oldest event:
+    // forward from it replays that event, which `before_limit: 1` included.
+    let start = hit["start"].as_str().unwrap();
+    assert_eq!(
+        harness
+            .messages(&room, &token, &format!("dir=f&limit=1&from={start}"))
+            .await,
+        [m1]
     );
 }
 
