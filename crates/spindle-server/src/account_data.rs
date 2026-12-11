@@ -17,6 +17,10 @@ use serde_json::Value;
 use spindle_core::keys;
 use spindle_store::{Durability, FjallStore, ReadView, Store, StoreError};
 
+/// MSC4380's account data type, stable and unstable spelling.
+pub const INVITE_PERMISSION_CONFIG: &str = "m.invite_permission_config";
+pub const INVITE_PERMISSION_CONFIG_UNSTABLE: &str = "org.matrix.msc4380.invite_permission_config";
+
 /// Reads and writes one user's account data.
 pub struct AccountData {
     store: Arc<FjallStore>,
@@ -100,6 +104,20 @@ impl AccountData {
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| AccountDataError::Corrupt(format!("{event_type}: {error}")))
+    }
+
+    /// Whether `user_id` has turned invites off (MSC4380): their global
+    /// `m.invite_permission_config` says `default_action: "block"`.
+    ///
+    /// The stable type wins over the unstable one when both are set. A
+    /// missing, unreadable or unknown value means invites are welcome, as
+    /// the MSC asks, so a damaged entry never locks a user out of invites.
+    #[must_use]
+    pub fn invites_blocked(&self, user_id: &str) -> bool {
+        [INVITE_PERMISSION_CONFIG, INVITE_PERMISSION_CONFIG_UNSTABLE]
+            .iter()
+            .find_map(|kind| self.get(user_id, "", kind).ok().flatten())
+            .is_some_and(|content| content["default_action"] == "block")
     }
 
     /// Every entry of one kind, as `/sync` wants them: `{type, content}`.

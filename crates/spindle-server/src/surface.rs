@@ -179,6 +179,11 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // MSC4508's common extension format and typing extension for sliding
     // sync. Only the unstable flag: the MSC has not merged, so no `.stable`.
     ("org.matrix.msc4508", true),
+    // MSC4380's invite blocking, merged in spec v1.18. Both flags: the
+    // account data type is read under either spelling, and the error is the
+    // stable `M_INVITE_BLOCKED`.
+    ("org.matrix.msc4380", true),
+    ("org.matrix.msc4380.stable", true),
     // MSC4143's MatrixRTC discovery. Advertised unconditionally, because
     // the flag answers "does this server serve /rtc/transports", not "does
     // it have a backend to name": the endpoint is served either way and

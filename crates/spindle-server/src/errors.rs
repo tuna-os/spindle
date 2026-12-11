@@ -73,6 +73,18 @@ impl MatrixError {
         }
     }
 
+    /// The invitee has turned invites off (MSC4380). The stable code: a
+    /// client that asked for the unstable spelling reads the flag
+    /// `org.matrix.msc4380.stable` in `/versions` and gets this one.
+    #[must_use]
+    pub fn invite_blocked() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "M_INVITE_BLOCKED",
+            "the user does not accept invites",
+        )
+    }
+
     #[must_use]
     pub fn forbidden(error: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "M_FORBIDDEN", error)

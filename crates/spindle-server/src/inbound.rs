@@ -1321,6 +1321,10 @@ pub(crate) async fn invite(
         return Err(MatrixError::forbidden("no such user on this server"));
     }
     let target = target.to_owned();
+    // MSC4380: refused before this server co-signs or records anything.
+    if state.account_data.invites_blocked(&target) {
+        return Err(MatrixError::invite_blocked());
+    }
     // The invitee's budget (#741) is one budget whoever invites, so a
     // stream of invites from another server spends it like local ones do:
     // refused before this server co-signs or records anything, as Synapse's
