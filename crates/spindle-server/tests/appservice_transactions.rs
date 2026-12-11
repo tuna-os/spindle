@@ -823,11 +823,16 @@ fn subprocess_config(work: &TempDir, as_url: &str, name: &str) -> std::path::Pat
     )
     .unwrap();
     let config_path = work.path().join("spindle.toml");
+    // The disk-pressure guard is off, like the rate limit: a CI runner
+    // with under 2 GiB free refused the signing-key write and the
+    // child exited before coming up (2026-12-11, three branches).
+    // The guard has its own tests; this test is about redelivery.
     std::fs::write(
         &config_path,
         format!(
             "[server]\nname = \"{name}\"\nbind = \"{name}\"\n\
-             [storage]\npath = \"{}\"\n[ratelimit]\nenabled = false\n\
+             [storage]\npath = \"{}\"\ndisk_warn_free_bytes = 0\n\
+             disk_refuse_free_bytes = 0\n[ratelimit]\nenabled = false\n\
              [federation]\nretry_base_ms = 50\n\
              [appservices]\nregistrations = [\"{}\"]\n",
             work.path().join("data").display(),
