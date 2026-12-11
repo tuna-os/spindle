@@ -505,3 +505,19 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4323
+title = "User suspension & locking endpoints"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/spec_wave1.rs"]
+notes = "GET and PUT /_matrix/client/v1/admin/{lock,suspend}/{userId}, server admins only. Authorization is checked before the target is looked up. A user of another server is M_INVALID_PARAM, a missing or deactivated one M_NOT_FOUND, and a change to oneself or another administrator is M_FORBIDDEN. The `m.account_moderation` capability goes to administrators only. The unstable `uk.timedout.msc4323` prefix is not served, since the stable routes exist."
+
+[[msc]]
+number = 4307
+title = "Validate that `auth_events` are in the correct room"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
+notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
