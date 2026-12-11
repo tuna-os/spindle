@@ -838,16 +838,39 @@ fn subprocess_config(work: &TempDir, as_url: &str, name: &str) -> std::path::Pat
     config_path
 }
 
-fn spawn_spindle(config_path: &std::path::Path) -> std::process::Child {
+fn spawn_spindle(
+    config_path: &std::path::Path,
+    stderr_path: &std::path::Path,
+) -> std::process::Child {
+    // The child's stderr goes to a file, not the void. When a spawn
+    // exits before coming up — as loaded CI runners produced on
+    // 2026-12-11, on three unrelated branches — the panic must carry
+    // the server's own reason, or the failure is undiagnosable.
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(stderr_path)
+        .unwrap();
     std::process::Command::new(env!("CARGO_BIN_EXE_spindle"))
         .arg(config_path)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(stderr)
         .spawn()
         .unwrap()
 }
 
-async fn wait_up(client: &reqwest::Client, name: &str, child: &mut std::process::Child) {
+fn stderr_tail(stderr_path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(stderr_path).unwrap_or_default();
+    let tail: Vec<&str> = text.lines().rev().take(20).collect();
+    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+}
+
+async fn wait_up(
+    client: &reqwest::Client,
+    name: &str,
+    child: &mut std::process::Child,
+    stderr_path: &std::path::Path,
+) -> Result<(), String> {
     // Poll the versions endpoint — the readiness the test goes on to
     // use — against a wall-clock deadline, the shape the subprocess
     // waits in metrics_listener.rs and shutdown.rs already use. The
@@ -876,14 +899,20 @@ async fn wait_up(client: &reqwest::Client, name: &str, child: &mut std::process:
             .await
             .is_ok()
         {
-            return;
+            return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
-            panic!("spindle exited ({status}) before coming up on {name}");
+            return Err(format!(
+                "spindle exited ({status}) before coming up on {name}:\n{}",
+                stderr_tail(stderr_path)
+            ));
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
-            panic!("spindle never came up on {name} within {budget:?}");
+            return Err(format!(
+                "spindle never came up on {name} within {budget:?}:\n{}",
+                stderr_tail(stderr_path)
+            ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -905,15 +934,31 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     // A real spindle process over a durable store, so the restart is a
     // process death, not a polite shutdown.
     let work = TempDir::new().unwrap();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let name = format!("127.0.0.1:{port}");
-    let config_path = subprocess_config(&work, &as_url, &name);
+    let stderr_path = work.path().join("spindle-stderr.log");
     let client = reqwest::Client::new();
-    let mut child = spawn_spindle(&config_path);
-    wait_up(&client, &name, &mut child).await;
+    // The port is probed, dropped, and then bound by the child, so a
+    // parallel test can take it in between and the child exits on the
+    // bind. That race is the harness's, not the server's: retry the
+    // spawn on a fresh port. A child that keeps exiting still fails
+    // the test, with its stderr in the panic.
+    let mut attempt = 0;
+    let (name, config_path, mut child) = loop {
+        attempt += 1;
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let name = format!("127.0.0.1:{port}");
+        let config_path = subprocess_config(&work, &as_url, &name);
+        let mut child = spawn_spindle(&config_path, &stderr_path);
+        match wait_up(&client, &name, &mut child, &stderr_path).await {
+            Ok(()) => break (name, config_path, child),
+            Err(error) if attempt < 3 => {
+                eprintln!("spawn attempt {attempt} failed, retrying: {error}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
 
     // One ghost message; every delivery attempt fails, so the cursor
     // never advances.
@@ -986,8 +1031,21 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     child.kill().unwrap();
     child.wait().unwrap();
     bridge.fail_next(0);
-    let mut child = spawn_spindle(&config_path);
-    wait_up(&client, &name, &mut child).await;
+    // The name and port are baked into the room and ghost IDs by now,
+    // so a retry here reuses the same config. The bind can still race
+    // the killed child's sockets draining.
+    let mut attempt = 0;
+    let mut child = loop {
+        attempt += 1;
+        let mut child = spawn_spindle(&config_path, &stderr_path);
+        match wait_up(&client, &name, &mut child, &stderr_path).await {
+            Ok(()) => break child,
+            Err(error) if attempt < 3 => {
+                eprintln!("respawn attempt {attempt} failed, retrying: {error}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
 
     assert!(
         eventually(|| {
