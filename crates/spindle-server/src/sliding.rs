@@ -220,6 +220,8 @@ impl SlidingRequest {
 pub struct Extensions {
     pub to_device: ToDeviceExtension,
     pub e2ee: Toggle,
+    // MSC4548's prefixed key is the same extension.
+    #[serde(alias = "org.matrix.msc4548.account_data")]
     pub account_data: RoomExtension,
     pub receipts: RoomExtension,
     /// MSC4551's spelling of `receipts`: the same extension, answered under

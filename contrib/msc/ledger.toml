@@ -513,3 +513,11 @@ status = "served"
 unstable = ["org.matrix.msc4551"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_receipts.rs"]
 notes = "The receipts extension under `org.matrix.msc4551.receipts`: each room's value is the bare `m.receipt` content map. A room's first receipts are the user's own plus everyone's on the timeline events sent with it, and a room sent `initial` or `expanded_timeline` repeats the receipts on its timeline. The unprefixed `receipts` key keeps the wrapped event for existing clients."
+
+[[msc]]
+number = 4548
+title = "Sliding Sync Extensions: Account data"
+status = "served"
+unstable = ["org.matrix.msc4548"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_account_data.rs"]
+notes = "The `account_data` extension also answers to `org.matrix.msc4548.account_data`. Room account data is the user's own and is sent for any membership, a left room included; receipts and typing still leave out rooms the user is out of."
