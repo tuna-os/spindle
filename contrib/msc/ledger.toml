@@ -506,6 +506,13 @@ evidence = ["crates/spindle-server/tests/state_resolution_v21.rs"]
 notes = "Room version 12 resolves with state resolution v2.1: the first phase of iterative auth checks starts from an empty state map and the full conflicted set holds the conflicted state subgraph, both gated by the version's own resolution flags (`vendor/ruma-state-res`, `RoomResolver::difference_and_subgraph`). Room versions 1 to 11 keep v1 and v2. The test runs the chained-promotion and stale-join-rule scenarios under v12, under v12 with v2.0 flags, and under v11."
 
 [[msc]]
+number = 4452
+title = "Preview URL capabilities API"
+status = "served"
+evidence = ["crates/spindle-server/tests/preview_url_capability.rs"]
+notes = "`m.preview_url.enabled` in `/capabilities`, and its unstable twin, follow the `[previews] enabled` setting for every user. A disabled `preview_url` endpoint answers 403 `M_FORBIDDEN`. No `/versions` flag: the capability is the advertisement."
+
+[[msc]]
 number = 4335
 title = "M_USER_LIMIT_EXCEEDED error code"
 status = "partial"
