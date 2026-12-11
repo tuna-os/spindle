@@ -340,6 +340,7 @@ async fn sliding_sync(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let typing_wakes = params.extensions.typing_config().0.on();
     let to_device_since = request.extensions.to_device.since;
+    let msc4538_since = request.extensions.to_device_msc4538.since;
     let txn_id = request.txn_id;
     let identity = std::sync::Arc::new(identity);
 
@@ -352,6 +353,7 @@ async fn sliding_sync(
         let previous = previous.clone();
         let params = params.clone();
         let to_device_since = to_device_since.clone();
+        let msc4538_since = msc4538_since.clone();
         crate::blocking::offload(
             std::sync::Arc::clone(&state.metrics),
             crate::metrics::BlockingTask::SlidingSync,
@@ -364,6 +366,7 @@ async fn sliding_sync(
                         params,
                         position,
                         to_device_since: to_device_since.as_deref(),
+                        msc4538_since: msc4538_since.as_deref(),
                     },
                 )
             },
@@ -456,6 +459,7 @@ struct SlidingInputs<'a> {
     params: crate::sliding::Params,
     position: u64,
     to_device_since: Option<&'a str>,
+    msc4538_since: Option<&'a str>,
 }
 
 /// The body of a sliding-sync response, assembled synchronously, without
@@ -486,6 +490,7 @@ fn sliding_answer(
         params,
         position,
         to_device_since,
+        msc4538_since,
     } = inputs;
     state
         .rooms
@@ -534,6 +539,7 @@ fn sliding_answer(
             since: previous.map(|held| held.stream),
             position,
             to_device_since,
+            msc4538_since,
             selection: &without_departed(&selection, departed),
             account_selection: &selection,
             invited,
@@ -874,6 +880,8 @@ struct ExtensionInputs<'a> {
     position: u64,
     /// The to-device extension's token, from the request itself.
     to_device_since: Option<&'a str>,
+    /// The same, for MSC4538's extension.
+    msc4538_since: Option<&'a str>,
     selection: &'a crate::sliding::Selection,
     /// `selection` with the rooms the user is out of kept in. Account data
     /// is the user's own whatever their membership (MSC4548), so unlike
@@ -928,6 +936,7 @@ fn sliding_extensions(
         since,
         position,
         to_device_since,
+        msc4538_since,
         selection,
         account_selection,
         invited,
@@ -953,6 +962,17 @@ fn sliding_extensions(
         )?;
         news.news |= delivered;
         out.insert("to_device".to_owned(), to_device);
+    }
+    if extensions.to_device_msc4538.on() {
+        let (to_device, delivered) = to_device_msc4538_extension(
+            state,
+            identity,
+            msc4538_since,
+            extensions.to_device_msc4538.limit.as_ref(),
+            position,
+        )?;
+        news.news |= delivered;
+        out.insert("org.matrix.msc4538.to_device".to_owned(), to_device);
     }
     if extensions.e2ee.on() {
         let (e2ee, changed, holds_keys) = e2ee_extension(state, identity, since, position)?;
@@ -1085,7 +1105,8 @@ fn to_device_extension(
             &identity.device_id,
             acknowledged,
             position,
-            limit,
+            // The unprefixed extension never refused a zero `limit`.
+            limit.map(|limit| limit.max(1)),
         )
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let any = !events.is_empty();
@@ -1093,6 +1114,61 @@ fn to_device_extension(
         json!({
             "next_batch": crate::tokens::Sync(delivered_until).to_string(),
             "events": events,
+        }),
+        any,
+    ))
+}
+
+/// MSC4538's to-device extension: the same queue and acknowledgement as
+/// [`to_device_extension`], answered under `messages`, and strict where
+/// that one is lenient. `limit` must be a positive integer, and a `since`
+/// this server could not have issued is `M_INVALID_PARAM` rather than a
+/// restart from the start of the queue.
+fn to_device_msc4538_extension(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    since: Option<&str>,
+    limit: Option<&Value>,
+    position: u64,
+) -> Result<(Value, bool), MatrixError> {
+    let limit = match limit {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                return Err(MatrixError::bad_json(
+                    "limit must be a positive integer".to_owned(),
+                ));
+            }
+        },
+    };
+    let invalid = || {
+        MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "since is not a to-device token this server issued",
+        )
+    };
+    let acknowledged = match crate::tokens::Sync::resume(since) {
+        Ok(crate::tokens::Resume::Start) => None,
+        Ok(crate::tokens::Resume::From(at)) if at <= position => Some(at),
+        Ok(_) | Err(_) => return Err(invalid()),
+    };
+    let (messages, delivered_until) = state
+        .devices
+        .take_pending_until(
+            &identity.user_id,
+            &identity.device_id,
+            acknowledged,
+            position,
+            Some(limit.unwrap_or(100)),
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    let any = !messages.is_empty();
+    Ok((
+        json!({
+            "next_batch": crate::tokens::Sync(delivered_until).to_string(),
+            "messages": messages,
         }),
         any,
     ))

@@ -216,6 +216,9 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // Element X builds its client with at login -- reads exactly this flag,
     // and without it refuses the server as having no sliding sync at all.
     ("org.matrix.simplified_msc3575", true),
+    // MSC4538's to-device extension for sliding sync, under its unstable
+    // key. Not `.stable`: the MSC is not merged.
+    ("org.matrix.msc4538", true),
 ];
 
 #[must_use]

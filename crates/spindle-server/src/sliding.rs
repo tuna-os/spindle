@@ -219,6 +219,10 @@ impl SlidingRequest {
 #[serde(default)]
 pub struct Extensions {
     pub to_device: ToDeviceExtension,
+    /// MSC4538's to-device extension, under its unstable key. A separate
+    /// section from `to_device`: its answer says `messages`, not `events`.
+    #[serde(rename = "org.matrix.msc4538.to_device")]
+    pub to_device_msc4538: ToDeviceMsc4538,
     // MSC4543 names the extension under its own unstable key until it is
     // stable; both spellings switch the same extension on.
     #[serde(alias = "org.matrix.msc4543.e2ee")]
@@ -334,12 +338,31 @@ impl ToDeviceExtension {
     }
 }
 
+/// MSC4538's to-device extension. `limit` stays a raw JSON value so that
+/// zero, a negative number and a non-integer reach validation and are
+/// refused with `M_BAD_JSON`, rather than failing to deserialize.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct ToDeviceMsc4538 {
+    pub enabled: Option<bool>,
+    pub since: Option<String>,
+    pub limit: Option<serde_json::Value>,
+}
+
+impl ToDeviceMsc4538 {
+    #[must_use]
+    pub fn on(&self) -> bool {
+        self.enabled == Some(true)
+    }
+}
+
 impl Extensions {
     /// Whether any extension is on, so a response can stay `{}` when none
     /// is.
     #[must_use]
     pub fn any(&self) -> bool {
         self.to_device.on()
+            || self.to_device_msc4538.on()
             || self.e2ee.on()
             || self.account_data.on()
             || self.receipts.on()
@@ -368,6 +391,18 @@ impl Extensions {
                 enabled: self.to_device.enabled.or(previous.to_device.enabled),
                 since: None,
                 limit: self.to_device.limit.or(previous.to_device.limit),
+            },
+            to_device_msc4538: ToDeviceMsc4538 {
+                enabled: self
+                    .to_device_msc4538
+                    .enabled
+                    .or(previous.to_device_msc4538.enabled),
+                since: None,
+                limit: self
+                    .to_device_msc4538
+                    .limit
+                    .clone()
+                    .or_else(|| previous.to_device_msc4538.limit.clone()),
             },
             e2ee: Toggle {
                 enabled: self.e2ee.enabled.or(previous.e2ee.enabled),

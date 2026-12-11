@@ -529,3 +529,11 @@ status = "served"
 unstable = ["org.matrix.msc4548"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_account_data.rs"]
 notes = "The `account_data` extension also answers to `org.matrix.msc4548.account_data`. Room account data is the user's own and is sent for any membership, a left room included; receipts and typing still leave out rooms the user is out of."
+
+[[msc]]
+number = 4538
+title = "Sliding Sync Extensions: To-Device messages"
+status = "served"
+unstable = ["org.matrix.msc4538"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_to_device.rs"]
+notes = "The extension under `org.matrix.msc4538.to_device`: messages under `messages`, a positive-integer `limit` (`M_BAD_JSON` otherwise), and a `since` this server did not issue refused with `M_INVALID_PARAM`. The unprefixed `to_device` extension and classic sync are unchanged."
