@@ -498,6 +498,14 @@ evidence = ["crates/spindle-server/tests/room_directory_order.rs"]
 notes = "Spindle lists the directory in room-ID order, not by joined member count, which the MSC makes a valid choice. `directory_page` serves all four `publicRooms` endpoints from one sorted, deduplicated list, so a `since` / `next_batch` walk returns every published room once. No `/versions` flag: the MSC defines none."
 
 [[msc]]
+number = 4297
+title = "State Resolution v2.1"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/state_resolution_v21.rs"]
+notes = "Room version 12 resolves with state resolution v2.1: the first phase of iterative auth checks starts from an empty state map and the full conflicted set holds the conflicted state subgraph, both gated by the version's own resolution flags (`vendor/ruma-state-res`, `RoomResolver::difference_and_subgraph`). Room versions 1 to 11 keep v1 and v2. The test runs the chained-promotion and stale-join-rule scenarios under v12, under v12 with v2.0 flags, and under v11."
+
+[[msc]]
 number = 4335
 title = "M_USER_LIMIT_EXCEEDED error code"
 status = "partial"
