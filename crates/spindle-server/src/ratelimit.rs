@@ -486,6 +486,11 @@ pub const NONCE_PER_SOURCE: Limit = Limit::new(10, Duration::from_secs(60));
 /// is work a stranger can make this server do in a loop.
 pub const DIRECTORY_LOOKUP_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60));
 
+/// Outbound room-summary fetches per source address (MSC3266). A summary
+/// for a room this server holds is a local read and stays free; one that
+/// needs a peer spends this budget, like a directory lookup.
+pub const REMOTE_SUMMARY_PER_SOURCE: Limit = Limit::new(30, Duration::from_secs(60));
+
 /// Rendezvous sessions created per source address. A session is a
 /// mailbox held for a day; the store is capped as a whole, and this
 /// keeps one source from being most of it.

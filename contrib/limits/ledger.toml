@@ -71,7 +71,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /.well-known/matrix/server" = { none = "fixed" }
 "GET /.well-known/matrix/support" = { none = "fixed" }
 "GET /.well-known/openid-configuration" = { none = "fixed" }
-"GET /_matrix/client/unstable/im.nheko.summary/rooms/{room_id_or_alias}/summary" = { none = "open" }
+"GET /_matrix/client/unstable/im.nheko.summary/rooms/{room_id_or_alias}/summary" = { spends = ["REMOTE_SUMMARY_PER_SOURCE"] }
 "POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave" = { none = "account-write" }
 "POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token" = { spends = ["LIVEKIT_TOKEN_PER_USER"] }
 "GET /_matrix/client/unstable/io.element.msc4502/rooms/{room_id}/is_joined" = { none = "account-read" }
@@ -121,7 +121,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/v1/media/thumbnail/{server_name}/{media_id}" = { spends = ["Budget::RemoteMedia"] }
 "GET /_matrix/client/v1/mutual_rooms" = { none = "account-read" }
 "GET /_matrix/client/v1/register/m.login.registration_token/validity" = { spends = ["REGISTER_PER_SOURCE"] }
-"GET /_matrix/client/v1/room_summary/{room_id_or_alias}" = { none = "open" }
+"GET /_matrix/client/v1/room_summary/{room_id_or_alias}" = { spends = ["REMOTE_SUMMARY_PER_SOURCE"] }
 "GET /_matrix/client/v1/rooms/{room_id}/hierarchy" = { none = "account-read" }
 "GET /_matrix/client/v1/rooms/{room_id}/relations/{event_id}" = { none = "account-read" }
 "GET /_matrix/client/v1/rooms/{room_id}/relations/{event_id}/{rel_type}" = { none = "account-read" }

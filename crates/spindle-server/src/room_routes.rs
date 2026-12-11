@@ -1645,18 +1645,32 @@ async fn set_typing(
 async fn room_summary(
     State(state): State<AppState>,
     crate::auth::MaybeAuthenticated(viewer): crate::auth::MaybeAuthenticated,
+    source: crate::routes::ClientAddr,
     axum::extract::Path(room_id_or_alias): axum::extract::Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Result<Json<Value>, MatrixError> {
+    // Summaries that need a peer spend the same per-source budget as a
+    // directory lookup; a room held locally is answered below for free.
+    let charge = || {
+        state
+            .limiter
+            .check(
+                &format!("room-summary:source:{source}"),
+                crate::ratelimit::REMOTE_SUMMARY_PER_SOURCE,
+            )
+            .map_err(|retry| MatrixError::limit_exceeded(retry.as_millis()))
+    };
     let mut servers = server_name_params(query.as_deref());
     let room_id = if room_id_or_alias.starts_with('#') {
         let local = state
             .directory
             .resolve(&room_id_or_alias)
             .map_err(|error| directory_error(&error))?;
-        match local {
-            Some(record) => record.room_id,
-            None => resolve_remote_alias(&state, &room_id_or_alias, &mut servers).await?,
+        if let Some(record) = local {
+            record.room_id
+        } else {
+            charge()?;
+            resolve_remote_alias(&state, &room_id_or_alias, &mut servers).await?
         }
     } else {
         room_id_or_alias
@@ -1665,6 +1679,7 @@ async fn room_summary(
     let summary = match state.rooms.summary(&room_id) {
         Ok(summary) => summary,
         Err(error) => {
+            charge()?;
             let viewer_id = viewer.as_ref().map(|identity| identity.user_id.as_str());
             return match remote_summary(&state, &room_id, &servers, viewer_id).await {
                 Some(body) => Ok(Json(body)),
