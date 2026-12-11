@@ -505,3 +505,11 @@ status = "served"
 merged = true
 evidence = ["crates/spindle-server/tests/knocking.rs"]
 notes = "Rooms under `invite` and `knock` in `/sync` carry the full invite or knock `m.room.member` event (with `event_id` and `origin_server_ts`) under `org.matrix.msc4319.state`; the stripped copy stays in `invite_state` / `knock_state`. Not built: `unsigned.prev_content`, and the full event for a room this server holds no log for (the other server sent only stripped state). The inviter's member event was already in `invite_state`. Simplified sliding sync is not changed."
+
+[[msc]]
+number = 4551
+title = "Sliding Sync Extensions: Receipts"
+status = "served"
+unstable = ["org.matrix.msc4551"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_receipts.rs"]
+notes = "The receipts extension under `org.matrix.msc4551.receipts`: each room's value is the bare `m.receipt` content map. A room's first receipts are the user's own plus everyone's on the timeline events sent with it, and a room sent `initial` or `expanded_timeline` repeats the receipts on its timeline. The unprefixed `receipts` key keeps the wrapped event for existing clients."

@@ -194,6 +194,9 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // MSC4502's membership look-up, which lk-jwt-service asks as an
     // application service before it mints a token for a room.
     ("io.element.msc4502", true),
+    // MSC4551's receipts extension for sliding sync, under its unstable key.
+    // Not `.stable`: the proposal is not merged.
+    ("org.matrix.msc4551", true),
     // MSC3814's dehydrated devices. Element X checks this flag before it
     // offers to keep room keys across the last device being lost.
     ("org.matrix.msc3814", true),

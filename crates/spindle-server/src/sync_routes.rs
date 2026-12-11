@@ -529,6 +529,7 @@ fn sliding_answer(
         state,
         identity,
         &params.extensions,
+        &rooms_out,
         ExtensionInputs {
             since: previous.map(|held| held.stream),
             position,
@@ -914,6 +915,7 @@ fn sliding_extensions(
     state: &AppState,
     identity: &crate::accounts::Identity,
     extensions: &crate::sliding::Extensions,
+    rooms_out: &serde_json::Map<String, Value>,
     inputs: ExtensionInputs<'_>,
 ) -> Result<(Value, HeldCurrent, ExtensionNews), MatrixError> {
     let ExtensionInputs {
@@ -963,16 +965,28 @@ fn sliding_extensions(
             .map(str::to_owned)
             .collect();
     }
-    if extensions.receipts.on() {
+    if extensions.receipts.on() || extensions.receipts_msc4551.on() {
+        // MSC4551's key wins when both are on: one connection holds one
+        // receipts position per room, so the two cannot differ in scope.
+        let bare = extensions.receipts_msc4551.on();
+        let config = if bare {
+            &extensions.receipts_msc4551
+        } else {
+            &extensions.receipts
+        };
         let scope = joined_only(
-            extensions
-                .receipts
-                .scope(&selection.windows, &selection.subscribed),
+            config.scope(&selection.windows, &selection.subscribed),
             invited,
         );
-        let (receipts, any) = receipts_extension(state, identity, &scope, receipts, position)?;
+        let (receipts, any) =
+            receipts_extension(state, identity, &scope, receipts, position, rooms_out, bare)?;
         news.news |= any;
-        out.insert("receipts".to_owned(), receipts);
+        let key = if bare {
+            "org.matrix.msc4551.receipts"
+        } else {
+            "receipts"
+        };
+        out.insert(key.to_owned(), receipts);
         current.receipts = scope.into_iter().map(str::to_owned).collect();
     }
     let (typing_extension, msc4508) = extensions.typing_config();
@@ -1165,12 +1179,20 @@ fn account_data_extension(
 /// that, the receipts of readers who moved since the client was last
 /// current for that room, which for a room back in scope after an absence
 /// is further back than the previous request.
+///
+/// MSC4551 changes the first answer: a room new to the scope gets the
+/// caller's own receipts and everyone's on the events of the timeline this
+/// response carries for it, and a room whose entry is `initial` or
+/// `expanded_timeline` gets those timeline receipts on top of any change.
+/// `bare` is that proposal's key: the room's value is the content map alone.
 fn receipts_extension(
     state: &AppState,
     identity: &crate::accounts::Identity,
     scope: &std::collections::BTreeSet<&str>,
     held: Option<&std::collections::HashMap<String, u64>>,
     position: u64,
+    rooms_out: &serde_json::Map<String, Value>,
+    bare: bool,
 ) -> Result<(Value, bool), MatrixError> {
     let mut by_since: std::collections::BTreeMap<u64, Vec<&str>> =
         std::collections::BTreeMap::new();
@@ -1185,24 +1207,46 @@ fn receipts_extension(
     }
     let mut rooms = serde_json::Map::new();
     for &room_id in scope {
+        let entry = rooms_out.get(room_id);
+        let timeline: std::collections::HashSet<&str> = entry
+            .and_then(|entry| entry.get("timeline"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|event| event.get("event_id").and_then(Value::as_str))
+            .collect();
+        let resent = entry.is_some_and(|entry| {
+            ["initial", "expanded_timeline"]
+                .iter()
+                .any(|flag| entry.get(flag).and_then(Value::as_bool) == Some(true))
+        });
         let rows = if held.is_some_and(|held| held.contains_key(room_id)) {
-            let Some(readers) = moved.get(room_id) else {
-                continue;
+            let mut rows = match moved.get(room_id) {
+                Some(readers) => readers_receipts(state, room_id, readers)?,
+                None => Vec::new(),
             };
-            readers_receipts(state, room_id, readers)?
+            if resent && !timeline.is_empty() {
+                rows.extend(crate::receipts::only_on(
+                    state.rooms.room_receipts(room_id).map_err(room_error)?,
+                    &timeline,
+                ));
+            }
+            rows
         } else {
-            crate::receipts::newest(
+            crate::receipts::on_timeline(
                 state.rooms.room_receipts(room_id).map_err(room_error)?,
                 &identity.user_id,
-                crate::receipts::MAX_INITIAL_RECEIPTS,
+                &timeline,
             )
         };
         let content = crate::receipts::event_content(rows, &identity.user_id);
         if !content.is_empty() {
-            rooms.insert(
-                room_id.to_owned(),
-                json!({ "type": "m.receipt", "content": content }),
-            );
+            let value = if bare {
+                Value::Object(content)
+            } else {
+                json!({ "type": "m.receipt", "content": content })
+            };
+            rooms.insert(room_id.to_owned(), value);
         }
     }
     let any = !rooms.is_empty();

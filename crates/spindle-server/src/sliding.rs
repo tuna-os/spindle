@@ -222,6 +222,10 @@ pub struct Extensions {
     pub e2ee: Toggle,
     pub account_data: RoomExtension,
     pub receipts: RoomExtension,
+    /// MSC4551's spelling of `receipts`: the same extension, answered under
+    /// this key with each room's value the bare `m.receipt` content.
+    #[serde(rename = "org.matrix.msc4551.receipts")]
+    pub receipts_msc4551: RoomExtension,
     pub typing: RoomExtension,
     /// MSC4508's spelling of the typing extension. Kept apart from `typing`
     /// because a client that uses it expects the bare per-room shape back
@@ -334,6 +338,7 @@ impl Extensions {
             || self.e2ee.on()
             || self.account_data.on()
             || self.receipts.on()
+            || self.receipts_msc4551.on()
             || self.typing.on()
             || self.typing_msc4508.on()
     }
@@ -364,6 +369,7 @@ impl Extensions {
             },
             account_data: self.account_data.merged(&previous.account_data),
             receipts: self.receipts.merged(&previous.receipts),
+            receipts_msc4551: self.receipts_msc4551.merged(&previous.receipts_msc4551),
             typing: self.typing.merged(&previous.typing),
             typing_msc4508: self.typing_msc4508.merged(&previous.typing_msc4508),
         }
