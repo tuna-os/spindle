@@ -446,7 +446,7 @@ fn msc4458_vectors_20_to_23_strings() {
     );
 }
 
-/// serde_json keeps the last of a repeated key. Pinned so a dependency
+/// `serde_json` keeps the last of a repeated key. Pinned so a dependency
 /// change that began to keep the first, or to keep both, fails here.
 #[test]
 fn duplicate_keys_collapse_to_the_last_value_before_encoding() {
