@@ -36,8 +36,8 @@
   candidates as a report section and, with --json, writes the same
   candidates with a ready issue body, so the workflow files one issue
   per homeserver verdict and nothing else. The ledger is the dedup for
-  what Spindle already tracks; the workflow checks the tracker for an
-  open issue before it files one.
+  what Spindle already tracks; the workflow checks the tracker for any
+  issue, open or closed, before it files one.
 """
 
 from __future__ import annotations

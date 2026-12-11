@@ -149,10 +149,11 @@ jobs:
             gh issue create --title "Upkeep: what moved upstream" --label upkeep --body-file tmp/upkeep/report.md
           fi
       # One issue per newly merged MSC the discovery run judged a
-      # homeserver change. The check is the title: an open issue named
-      # `MSCNNNN: ...` means this MSC already has one, so a weekly run
-      # never files the same MSC twice. The body is an implementation
-      # task with its acceptance list, filed with the `msc` label only:
+      # homeserver change. The check is the title: an issue named
+      # `MSCNNNN: ...`, open or closed, means this MSC already has
+      # one, so a closed issue is never filed again the next week.
+      # The body is an implementation task with its acceptance list,
+      # filed with the `msc` label only:
       # a person promotes it for hive pickup, because direction is a
       # human grant, not the run's. The triage verdicts stay in the
       # upkeep report only, for a person to read.
@@ -162,12 +163,12 @@ jobs:
         run: |
           set -euo pipefail
           gh label create msc --description "A Matrix spec proposal to track for homeserver support" --color 1D76DB --force >/dev/null 2>&1 || true
-          open_titles=$(gh issue list --label msc --state open --limit 100 --json title --jq '.[].title')
+          known_titles=$(gh issue list --label msc --state all --limit 100 --json title --jq '.[].title')
           jq -c '.[] | select(.verdict == "homeserver")' tmp/upkeep/discovered.json | while read -r candidate; do
             number=$(echo "$candidate" | jq -r '.number')
             title=$(echo "$candidate" | jq -r '.title')
-            if printf '%s\n' "$open_titles" | grep -qx "MSC${number}: .*"; then
-              echo "MSC${number} already has an open issue; skipping"
+            if printf '%s\n' "$known_titles" | grep -qx "MSC${number}: .*"; then
+              echo "MSC${number} already has an issue; skipping"
               continue
             fi
             echo "$candidate" | jq -r '.issue_body' > tmp/upkeep/issue-body.md

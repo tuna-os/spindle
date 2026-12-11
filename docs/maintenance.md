@@ -90,7 +90,7 @@ proposal text. A MSC cited under a server part of the spec must also ask
 the server for something in its own words.
 
 For each `homeserver` verdict, the workflow opens one issue with the label
-`msc`. It skips a MSC that already has an open issue. The rest stay in the
+`msc`. It skips a MSC that already has an issue. The rest stay in the
 report for a person to read (see §6).
 
 The first run after this lands is a backfill. Dispatch the workflow by
@@ -179,7 +179,8 @@ its only label is `msc`. A person adds `stage/010-actionable` and
 `approved-direction` to release it for hive pickup. The ledger entry
 arrives with the implementation: `served`, or `partial` with notes. If the
 answer is no, close the issue with the reason and add a `declined` entry.
-The run then stops asking, because the ledger knows the MSC.
+The run then stops asking: the closed issue and the ledger both
+count as known.
 
 1. **Add.** Serve it under the `unstable/org.matrix.mscNNNN` prefix the
    proposal names, advertise the flag in `surface::UNSTABLE_FEATURES` only
