@@ -515,6 +515,28 @@ evidence = ["crates/spindle-server/tests/inbound_json.rs"]
 notes = "Spindle parses federation JSON into a value and hashes, signs and verifies only the Canonical JSON of that value. A repeated key keeps its last value; a float, an exponent, an out-of-range integer and an unpaired surrogate are refused. The proposal defines no /versions flag."
 
 [[msc]]
+number = 4423
+title = "Undefine order of room directory"
+status = "served"
+evidence = ["crates/spindle-server/tests/room_directory_order.rs"]
+notes = "Spindle lists the directory in room-ID order, not by joined member count, which the MSC makes a valid choice. `directory_page` serves all four `publicRooms` endpoints from one sorted, deduplicated list, so a `since` / `next_batch` walk returns every published room once. No `/versions` flag: the MSC defines none."
+
+[[msc]]
+number = 4297
+title = "State Resolution v2.1"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/state_resolution_v21.rs"]
+notes = "Room version 12 resolves with state resolution v2.1: the first phase of iterative auth checks starts from an empty state map and the full conflicted set holds the conflicted state subgraph, both gated by the version's own resolution flags (`vendor/ruma-state-res`, `RoomResolver::difference_and_subgraph`). Room versions 1 to 11 keep v1 and v2. The test runs the chained-promotion and stale-join-rule scenarios under v12, under v12 with v2.0 flags, and under v11."
+
+[[msc]]
+number = 4452
+title = "Preview URL capabilities API"
+status = "served"
+evidence = ["crates/spindle-server/tests/preview_url_capability.rs"]
+notes = "`m.preview_url.enabled` in `/capabilities`, and its unstable twin, follow the `[previews] enabled` setting for every user. A disabled `preview_url` endpoint answers 403 `M_FORBIDDEN`. No `/versions` flag: the capability is the advertisement."
+
+[[msc]]
 number = 4335
 title = "M_USER_LIMIT_EXCEEDED error code"
 status = "partial"
@@ -529,3 +551,36 @@ status = "served"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/reporting_harmonization.rs"]
 notes = "The room, event and user report endpoints answer `200 {}` whether or not the subject exists and file nothing for one that does not, so none of them enumerates rooms, events or users. `score` in an event report is ignored: not range-checked, not stored."
+
+[[msc]]
+number = 2545
+title = "Image packs (emoticons and stickers)"
+status = "served"
+stable = "1.19"
+evidence = ["crates/spindle-server/tests/msc2545_image_packs.rs"]
+notes = "The MSC asks nothing of the server beyond storage. A user's pack and room list are account data (`m.image_pack`, `m.image_pack.rooms`). A room's packs are state events of type `m.image_pack`, keyed by pack name. Spindle stores that content unchanged and delivers it in `/sync`, as it does for the legacy `im.ponies.*` types. It adds no flag and no route."
+
+[[msc]]
+number = 4175
+title = "Profile field for user time zone"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/profiles.rs", "crates/spindle-server/src/profiles.rs"]
+notes = "`m.tz` is a profile field set, read and deleted through the v1.16 profile field endpoints. A value that is not shaped like an IANA time zone name (path segments of letters, digits and `_+-`, at most 64 bytes) is refused with `M_INVALID_PARAM`. The check is on shape only, because the MSC allows loose validation across time zone database versions."
+
+[[msc]]
+number = 4437
+title = "Endpoint to replace entire profile"
+status = "served"
+merged = true
+unstable = ["com.beeper.msc4437"]
+evidence = ["crates/spindle-server/tests/profile_replace.rs"]
+notes = "PUT on the profile itself, under /_matrix/client/v3/profile/{userId} and /_matrix/client/unstable/com.beeper.msc4437/profile/{userId}, replaces the whole profile: fields the body omits are deleted. Every field is held to the per-field PUT's rules before one store write, so a refusal changes nothing. Member events are sent only when displayname or avatar_url changed, one per joined room. Spindle has no field a user may not change, so the MSC's locked-field refusal has nothing to apply to."
+
+[[msc]]
+number = 4287
+title = "Sharing key backup preference between clients"
+status = "served"
+stable = "1.19"
+evidence = ["crates/spindle-server/tests/key_backup_preference.rs"]
+notes = "The global account-data type m.key_backup, {\"enabled\": bool}, is stored and returned as any other type, and appears in /sync. Spindle does not check the value and it has no effect on the server-side key backup."
