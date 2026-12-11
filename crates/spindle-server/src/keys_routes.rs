@@ -391,6 +391,19 @@ async fn upload_cross_signing(
         ("self_signing", &request.self_signing_key),
         ("user_signing", &request.user_signing_key),
     ];
+    // Validate ownership before any UIA stage is spent: the body's claim
+    // must match the authenticated caller, or any account could plant a
+    // master key on another's identity and own every verification derived
+    // from it. Checking here also means a malformed body does not consume
+    // a provider approval (MSC4312) the user would have to re-obtain.
+    for (_, key) in uploads {
+        let Some(key) = key else { continue };
+        if key["user_id"].as_str() != Some(identity.user_id.as_str()) {
+            return Err(MatrixError::forbidden(
+                "cross-signing keys must belong to the uploading user",
+            ));
+        }
+    }
     // Planting keys on a user with none is free; replacing keys that exist
     // is the step a stolen token must not be enough for, so it needs UIA.
     let mut replaces = false;
@@ -438,14 +451,6 @@ async fn upload_cross_signing(
     }
     for (key_type, key) in uploads {
         let Some(key) = key else { continue };
-        // The same rule as /keys/upload: the body's claim must match the
-        // authenticated caller, or any account could plant a master key on
-        // another's identity and own every verification derived from it.
-        if key["user_id"].as_str() != Some(identity.user_id.as_str()) {
-            return Err(MatrixError::forbidden(
-                "cross-signing keys must belong to the uploading user",
-            ));
-        }
         state
             .devices
             .upload_cross_signing(&identity.user_id, key_type, key)

@@ -1229,6 +1229,19 @@ async fn msc4312_replacing_cross_signing_keys_needs_the_providers_approval() {
         )
         .await;
     assert_eq!(status, 200, "{body}");
+    // A body naming another user is refused without spending the approval:
+    // validation runs before the approval is taken, so the good upload
+    // below still completes on the same approval.
+    let mut bad = master("second");
+    bad["master_key"]["user_id"] = json!(format!("@bob:{}", server.name));
+    let (status, body) = post(
+        &server,
+        path,
+        MAS_TOKEN,
+        &with_auth(bad, "m.oauth", &session),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
     let (status, body) = post(
         &server,
         path,

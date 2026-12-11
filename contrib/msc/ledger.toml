@@ -299,9 +299,9 @@ notes = "Built-in provider only: account_management_uri and account_management_a
 number = 4312
 title = "Resetting cross-signing keys in the OAuth world"
 status = "served"
-stable = "v1.17"
-evidence = ["crates/spindle-server/tests/delegated_auth.rs"]
-notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. A local-auth session answers a replacement with the password stage (not covered by a test)."
+stable = "1.17"
+evidence = ["crates/spindle-server/tests/delegated_auth.rs", "crates/spindle-server/tests/key_backup.rs"]
+notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. A local-auth session answers a replacement with the password stage."
 
 [[msc]]
 number = 2666
@@ -505,6 +505,7 @@ status = "served"
 stable = "1.16"
 evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
 notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
+
 [[msc]]
 number = 4458
 title = "Handling incoming JSON in the server-server API"
