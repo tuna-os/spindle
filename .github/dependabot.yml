@@ -23,6 +23,11 @@
 # watching. `rust-toolchain.toml` remains unautomated; Dependabot has no
 # ecosystem for it, and the MSRV moves deliberately (#193) rather than on a
 # schedule.
+# CI load (2026-12-11): the org shares one pool of 60 hosted-runner jobs
+# and was pinned at the cap. Every ecosystem below runs Sunday 07:00 UTC,
+# the quietest slot of the week (busiest is 17:00-03:00 UTC, Wed-Sat), with
+# at most three open pull requests each and minor/patch updates grouped.
+# Security updates are not affected: Dependabot opens those as alerts land.
 version: 2
 
 updates:
@@ -30,7 +35,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+      day: sunday
+      time: "07:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 3
     # `go.mod`/`Cargo.lock` drift is a known failure mode here: a bump that
     # leaves the previous version's hashes in the lockfile passes `cargo
     # build` and `cargo test`, then the release job's own tidy rewrites the
@@ -59,7 +67,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+      day: sunday
+      time: "07:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 3
     groups:
       actions:
         patterns: ["*"]
@@ -77,6 +88,9 @@ updates:
     directories: ["/", "/complement"]
     schedule:
       interval: weekly
+      day: sunday
+      time: "07:00"
+      timezone: Etc/UTC
     open-pull-requests-limit: 3
     groups:
       base-images:
@@ -98,6 +112,9 @@ updates:
       - /scripts/synapse-full-import
     schedule:
       interval: weekly
+      day: sunday
+      time: "07:00"
+      timezone: Etc/UTC
     open-pull-requests-limit: 3
     ignore:
       - dependency-name: "*"
@@ -112,6 +129,13 @@ updates:
     directory: /evidence/mautrix-echo
     schedule:
       interval: weekly
+      day: sunday
+      time: "07:00"
+      timezone: Etc/UTC
     open-pull-requests-limit: 3
+    groups:
+      go-dependencies:
+        patterns: ["*"]
+        update-types: [minor, patch]
     cooldown:
       default-days: 7
