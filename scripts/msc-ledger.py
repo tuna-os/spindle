@@ -19,11 +19,32 @@
   entry has no `stable` version is the one worth acting on: the stable
   spelling exists and clients will start sending it. A closed, unmerged
   proposal marked planned is one to stop planning for.
+
+--discover, run weekly by upkeep.yml (same token):
+  the proposals merged since --since that the ledger does not know yet,
+  judged on whether a homeserver serves them. A merged proposal is a new
+  MSC only when it adds a file named after its own number: most merged
+  pull requests amend an old MSC instead. Relevance is read from the spec
+  changelog first -- a MSC cited under Client-Server, Server-Server,
+  Application Service, Push Gateway or Room Versions in a release is a
+  candidate, and one cited under Identity Service is not. The candidate
+  still has to ask the server for something in its own text, because
+  those sections also hold client rules and content flags. A merged
+  proposal no release cites yet is judged the same way, with its area
+  labels as the first word instead. Either signal alone is a guess, and
+  no signal at all is a human read, not a filing. The run prints the
+  candidates as a report section and, with --json, writes the same
+  candidates with a ready issue body, so the workflow files one issue
+  per homeserver verdict and nothing else. The ledger is the dedup for
+  what Spindle already tracks; the workflow checks the tracker for any
+  issue, open or closed, before it files one.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import datetime
 import importlib
 import json
 import os
@@ -45,6 +66,49 @@ OUT = REPO / "docs" / "mscs.md"
 STATUSES = ("served", "partial", "planned", "design", "superseded", "declined")
 BUILT = ("served", "partial")
 PROPOSALS = "matrix-org/matrix-spec-proposals"
+SPEC = "matrix-org/matrix-spec"
+
+# Changelog sections a homeserver serves, and the one it does not. Any
+# other section -- an encryption appendix, an internal change -- is not
+# decided here; the candidate goes to a human instead.
+HS_SECTIONS = (
+    "Client-Server API",
+    "Server-Server API",
+    "Application Service API",
+    "Push Gateway API",
+    "Room Versions",
+)
+NON_HS_SECTIONS = ("Identity Service API", "Appendices", "Internal Changes")
+
+# Area labels on the proposals repository. Labels are a maintainer's
+# first guess, and they are sometimes wrong or missing, so they never
+# decide alone: for an unreleased MSC they must agree with the text.
+HS_AREA_LABELS = (
+    "A-Client Server",
+    "A-Federation",
+    "A-Application Services",
+    "A-Push",
+    "A-Room Spec",
+)
+NON_HS_AREA_LABELS = (
+    "A-Identity Service",
+    "A-Widgets",
+    "A-Tools",
+    "A-Integrations",
+    "A-Process",
+)
+# Server endpoints a proposal text names when it asks the homeserver
+# for something, rather than telling a client how to render, and the
+# normative words for what the server itself must do. The group is
+# non-capturing so findall returns the whole match, not one part. The
+# bare word "homeserver" is not a signal: a client-side proposal can
+# mention the homeserver in passing (MSC4153 does), while a real server
+# change can name no endpoint at all (MSC4436, server ACLs) -- those go
+# to a human, and that is the point of the triage verdict.
+BODY_PATHS = re.compile(
+    r"/_matrix/(?:client|federation|app/v1|push)/|/sync|/capabilities|room version|server (?:must|should)",
+    re.IGNORECASE,
+)
 
 
 def load() -> list[dict]:
@@ -242,12 +306,291 @@ def upstream(entries: list[dict]) -> int:
     return 1 if unread and len(unread) == len(entries) else 0
 
 
+def is_new_proposal(files: list[dict], number: int) -> bool:
+    """True when the pull request adds the file of its own MSC number.
+
+    A merged pull request is usually an amendment to an old MSC, not a
+    new one. The number is the test: a new proposal adds exactly one
+    file, `proposals/NNNN-....md`, and the number is the PR number. A
+    move can add a file of another number (MSC4519's text moved out of
+    MSC4143), so the file's number must match the PR's.
+    """
+    wanted = f"proposals/{number}-"
+    return any(
+        file.get("status") == "added"
+        and file.get("filename", "").startswith(wanted)
+        and file["filename"].endswith(".md")
+        for file in files
+    )
+
+
+def parse_changelog(releases: list[dict]) -> dict[int, tuple[str, str]]:
+    """Map each MSC a spec release cites to its version and section.
+
+    Release bodies group MSCs under `## <section>` headings, so the
+    section is the relevance verdict for a released MSC. A release can
+    cite an old MSC in a clarification; the map keeps the newest
+    release that cites it, which is the version that names it.
+    """
+    found: dict[int, tuple[str, str]] = {}
+    for release in releases:
+        version = str(release.get("tag_name", "")).lstrip("v")
+        section = ""
+        for line in str(release.get("body") or "").splitlines():
+            if line.startswith("## "):
+                section = line[3:].strip()
+                continue
+            if not section:
+                continue
+            for match in re.finditer(r"MSC(\d{4,})", line):
+                number = int(match.group(1))
+                if number not in found:
+                    found[number] = (version, section)
+    return found
+
+
+def classify(
+    labels: list[str], changelog: tuple[str, str] | None, body: str
+) -> tuple[str, list[str]]:
+    """Judge whether a merged MSC is a homeserver change.
+
+    Returns the verdict -- `homeserver`, `not-homeserver` or
+    `needs-triage` -- and the reasons in plain words. The changelog
+    section is the first word, not the last: a MSC cited under a
+    server section still has to ask the server for something in its
+    own text, because that section also holds client rules (MSC4313,
+    an HTML rendering rule) and content flags (MSC4230). A MSC no
+    release cites yet is judged the same way, with its area labels as
+    the first word instead. Either signal alone is a guess, and no
+    signal at all is a human read, not a filing.
+    """
+    area = sorted(label for label in labels if label.startswith("A-"))
+    if changelog is not None:
+        version, section = changelog
+        if section in HS_SECTIONS:
+            paths = sorted({match.lower() for match in BODY_PATHS.findall(body)})
+            if paths:
+                return "homeserver", [
+                    f"Cited under {section} in spec v{version}",
+                    f"Proposal names {', '.join(paths)}",
+                ]
+            return "needs-triage", [
+                f"Cited under {section} in spec v{version}, but the proposal names no server endpoint"
+            ]
+        if section in NON_HS_SECTIONS:
+            return "not-homeserver", [f"Cited under {section} in spec v{version}; no homeserver serves that part"]
+        return "needs-triage", [f"Cited under {section} in spec v{version}; that section settles nothing here"]
+    named = sorted(set(label for label in labels if label in HS_AREA_LABELS))
+    only_other = bool(area) and all(label in NON_HS_AREA_LABELS for label in area)
+    paths = sorted({match.lower() for match in BODY_PATHS.findall(body)})
+    if only_other:
+        return "not-homeserver", [f"Labelled only {', '.join(area)}"]
+    if named and paths:
+        return "homeserver", [
+            f"Labelled {', '.join(named)}",
+            f"Proposal names {', '.join(paths)}",
+        ]
+    if named:
+        return "needs-triage", [f"Labelled {', '.join(named)} but the proposal names no server endpoint"]
+    if area:
+        return "needs-triage", [f"Labelled {', '.join(area)}; the proposal needs a human read"]
+    return "needs-triage", ["No area label and no release cites it yet; the proposal needs a human read"]
+
+
+def github_pages(path: str, stop) -> list[dict] | None:
+    """GET every page of a list endpoint, until `stop` says enough.
+
+    The pulls list is sorted by update time, so a weekly run stops
+    after the first page with nothing new. Returns None when a page
+    cannot be read at all, so the caller can say so instead of
+    reporting that nothing changed.
+    """
+    items: list[dict] = []
+    url = f"https://api.github.com/{path}"
+    while url:
+        request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if token:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                page = json.load(response)
+                link = response.headers.get("Link", "")
+        except urllib.error.HTTPError as error:
+            print(f"msc-ledger: GET {url}: HTTP {error.code}", file=sys.stderr)
+            return None
+        time.sleep(0.5)
+        if not isinstance(page, list):
+            return None
+        items.extend(page)
+        if stop(page):
+            break
+        next_url = ""
+        for part in link.split(","):
+            if 'rel="next"' in part:
+                next_url = part.split(";")[0].strip().strip("<>")
+        url = next_url
+    return items
+
+
+def proposal_text(filename: str) -> str:
+    """The proposal file as it stands on the proposals main branch.
+
+    A merged pull request can be a move, so the file is re-read from
+    main rather than trusted from the pull request. An empty string
+    means it could not be read, and the candidate goes to triage.
+    """
+    data = github(f"repos/{PROPOSALS}/contents/{filename}?ref=main")
+    if not data or "content" not in data:
+        return ""
+    try:
+        return base64.b64decode(data["content"]).decode("utf-8", "replace")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def issue_body(candidate: dict) -> str:
+    """The body the workflow files for a homeserver verdict.
+
+    Written as an implementation task, not a triage question: the verdict
+    is the discovery run's, and the acceptance list is what a finished
+    implementation looks like in this repo. The issue is filed with the
+    `msc` label only; a person promotes it for hive pickup with the
+    stage and direction labels, because direction is a human grant.
+    """
+    spec = f"spec v{candidate['spec_version']}" if candidate["spec_version"] else "merged, no spec release names it yet"
+    lines = [
+        f"## Implement MSC{candidate['number']}: {candidate['title']}",
+        "",
+        f"This MSC merged into the Matrix spec on {candidate['merged_at']} ({spec}), and Spindle does not track it yet.",
+        "",
+        f"Proposal: https://github.com/{PROPOSALS}/pull/{candidate['number']}",
+        "",
+        "Why the discovery run judged it a homeserver change:",
+        "",
+    ]
+    lines += [f"- {reason}" for reason in candidate["reasons"]]
+    lines += [
+        "",
+        "## Acceptance",
+        "",
+        "- [ ] The behaviour the proposal requires of a homeserver is implemented",
+        "- [ ] A ledger entry in `contrib/msc/ledger.toml` records the result (`served`, or `partial` with `notes` saying which part), with at least one evidence test that names the MSC",
+        "- [ ] `docs/mscs.md` is what `scripts/msc-ledger.py` renders from the ledger",
+        "- [ ] Any deliberate divergence from the proposal is recorded in `SPEC.md`",
+        "",
+        "_Filed by the weekly MSC discovery run (`scripts/msc-ledger.py --discover`), labelled `msc` only. "
+        "A person promotes it for hive pickup with `stage/010-actionable` and `approved-direction`. "
+        "Close it if the proposal turns out not to be ours._",
+    ]
+    return "\n".join(lines)
+
+
+def discover(entries: list[dict], since: str, json_path: str | None) -> int:
+    """Find merged MSCs the ledger does not know, and judge each one."""
+    known = {entry["number"] for entry in entries}
+    releases = github_pages(f"repos/{SPEC}/releases?per_page=100", lambda page: False)
+    if releases is None:
+        print("msc-ledger: could not read the spec releases", file=sys.stderr)
+        return 1
+    changelog = parse_changelog(releases)
+    pulls = github_pages(
+        f"repos/{PROPOSALS}/pulls?state=closed&sort=updated&direction=desc&per_page=100",
+        lambda page: not any(str(item.get("updated_at", ""))[:10] >= since for item in page),
+    )
+    if pulls is None:
+        print("msc-ledger: could not read the merged proposals", file=sys.stderr)
+        return 1
+    merged = [
+        pr
+        for pr in pulls
+        # The list endpoint carries no `merged` flag, only `merged_at`:
+        # a date there means the pull request merged.
+        if pr.get("merged_at") and str(pr.get("merged_at", ""))[:10] >= since
+    ]
+    candidates = []
+    already_known = 0
+    unread = []
+    for pr in sorted(merged, key=lambda item: item["number"]):
+        number = pr["number"]
+        files = github(f"repos/{PROPOSALS}/pulls/{number}/files?per_page=100")
+        if files is None:
+            unread.append(number)
+            continue
+        if not is_new_proposal(files, number):
+            continue
+        if number in known:
+            already_known += 1
+            continue
+        added = next(
+            file["filename"]
+            for file in files
+            if file.get("status") == "added" and file.get("filename", "").startswith(f"proposals/{number}-")
+        )
+        cited = changelog.get(number)
+        labels = sorted(label["name"] for label in pr.get("labels", []))
+        # The text is read for every candidate, released or not: the
+        # changelog section alone cannot tell a server change from a
+        # client rule in the same section (MSC4313, MSC4230).
+        body = proposal_text(added)
+        verdict, reasons = classify(labels, cited, body)
+        candidate = {
+            "number": number,
+            "title": str(pr.get("title", "")).removeprefix(f"MSC{number}:").strip()
+            or f"MSC{number}",
+            "url": pr.get("html_url", f"https://github.com/{PROPOSALS}/pull/{number}"),
+            "merged_at": str(pr.get("merged_at", ""))[:10],
+            "spec_version": cited[0] if cited else "",
+            "section": cited[1] if cited else "",
+            "verdict": verdict,
+            "reasons": reasons,
+        }
+        candidate["issue_body"] = issue_body(candidate)
+        candidates.append(candidate)
+    if unread:
+        print(f"msc-ledger: could not read the files of {len(unread)} merged proposals: "
+              + ", ".join(f"MSC{n}" for n in unread), file=sys.stderr)
+        print(f"Could not read the files of {len(unread)} merged proposals; "
+              "they are not in the table above.")
+    counts = {
+        verdict: sum(1 for c in candidates if c["verdict"] == verdict)
+        for verdict in ("homeserver", "not-homeserver", "needs-triage")
+    }
+    print(f"Merged since {since}: {len(merged)} pull requests, {len(candidates)} new MSCs, "
+          f"{already_known} already in the ledger.")
+    print()
+    print("| MSC | Merged | Spec | Verdict | Why |")
+    print("|---|---|---|---|---|")
+    for candidate in candidates:
+        link = f"[MSC{candidate['number']}]({candidate['url']})"
+        spec = f"v{candidate['spec_version']}" if candidate["spec_version"] else "unreleased"
+        print(f"| {link} | {candidate['merged_at']} | {spec} | {candidate['verdict']} | "
+              f"{'; '.join(candidate['reasons'])} |")
+    print()
+    print(f"File an issue for each `homeserver` verdict ({counts['homeserver']}); "
+          f"{counts['not-homeserver']} are not homeserver changes and "
+          f"{counts['needs-triage']} need a human read first.")
+    if json_path:
+        pathlib.Path(json_path).write_text(json.dumps(candidates, indent=2) + "\n")
+        print(f"msc-ledger: wrote {len(candidates)} candidates to {json_path}")
+    return 1 if unread and len(unread) == len(merged) else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--upstream", action="store_true")
+    parser.add_argument("--discover", action="store_true")
+    parser.add_argument(
+        "--since",
+        default=(datetime.date.today() - datetime.timedelta(days=14)).isoformat(),
+        help="merged on or after this date (default: 14 days ago)",
+    )
+    parser.add_argument("--json", default=None, help="write the discovered candidates to this file")
     args = parser.parse_args()
     entries = load()
+    if args.discover:
+        return discover(entries, args.since, args.json)
     if args.upstream:
         return upstream(entries)
     if args.check:

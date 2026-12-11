@@ -13,7 +13,16 @@ use serde_json::{Value, json};
 /// The global-profile surface: read anyone's, write your own.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/_matrix/client/v3/profile/{user_id}", get(get_profile))
+        .route(
+            "/_matrix/client/v3/profile/{user_id}",
+            get(get_profile).put(put_profile),
+        )
+        // MSC4437 is merged but not released, so the unstable spelling is
+        // served beside the one the spec will name.
+        .route(
+            "/_matrix/client/unstable/com.beeper.msc4437/profile/{user_id}",
+            axum::routing::put(put_profile),
+        )
         .route(
             "/_matrix/client/v3/profile/{user_id}/displayname",
             get(get_profile_displayname).put(put_profile_displayname),
@@ -183,10 +192,39 @@ fn field_refusal(refusal: crate::profiles::FieldRefusal) -> MatrixError {
                 crate::profiles::MAX_PROFILE_BYTES
             ),
         ),
+        crate::profiles::FieldRefusal::BadTimeZone => MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "m.tz is an IANA time zone name, such as Europe/Paris",
+        ),
         crate::profiles::FieldRefusal::NotAString => {
             MatrixError::bad_json("displayname and avatar_url are strings")
         }
     }
+}
+
+/// `PUT /_matrix/client/v3/profile/{userId}` (MSC4437)
+///
+/// Replaces the whole profile with the body, so bridges and bots set it in
+/// one request. Every field is checked before anything is written, and a
+/// member event is propagated only when `displayname` or `avatar_url`
+/// changed, once per room however many of the two changed.
+async fn put_profile(
+    State(state): State<AppState>,
+    Authenticated(identity): Authenticated,
+    axum::extract::Path(user_id): axum::extract::Path<String>,
+    Json(request): Json<serde_json::Map<String, Value>>,
+) -> Result<Json<Value>, MatrixError> {
+    may_edit_profile(&state, &identity.user_id, &user_id)?;
+    let (before, after) = state
+        .profiles
+        .replace(&user_id, request)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(field_refusal)?;
+    if before.displayname != after.displayname || before.avatar_url != after.avatar_url {
+        propagate_profile(&state, &user_id).await?;
+    }
+    Ok(Json(json!({})))
 }
 
 /// `PUT /_matrix/client/v3/profile/{userId}/{keyName}` (spec v1.16)

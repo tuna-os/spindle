@@ -255,3 +255,56 @@ async fn a_remote_users_profile_is_answered_by_their_server() {
         .await;
     assert_eq!(status, 404, "{body}");
 }
+
+/// MSC4175: `m.tz` is a profile field that holds an IANA time zone name.
+#[tokio::test]
+async fn msc4175_time_zone_field_is_set_read_and_validated() {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let path = format!("/_matrix/client/v3/profile/@alice:{}/m.tz", server.name);
+
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &path,
+            Some(&alice),
+            Some(&json!({ "m.tz": "America/New_York" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = server
+        .request(reqwest::Method::GET, &path, None, None)
+        .await;
+    assert_eq!(body, json!({ "m.tz": "America/New_York" }));
+    let (_, body) = server
+        .request(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/profile/@alice:{}", server.name),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(body["m.tz"], "America/New_York");
+
+    for bad in [json!("not a zone"), json!(""), json!(3), json!("a//b")] {
+        let (status, body) = server
+            .request(
+                reqwest::Method::PUT,
+                &path,
+                Some(&alice),
+                Some(&json!({ "m.tz": bad })),
+            )
+            .await;
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["errcode"], "M_INVALID_PARAM");
+    }
+
+    let (status, _) = server
+        .request(reqwest::Method::DELETE, &path, Some(&alice), None)
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = server
+        .request(reqwest::Method::GET, &path, None, None)
+        .await;
+    assert_eq!(status, 404);
+}

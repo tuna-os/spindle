@@ -147,6 +147,8 @@ pub const ROOM_VERSION_REQUIRES: &[&str] = &[
 
 /// Unstable features. Same rule: nothing here that is not built.
 pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
+    // MSC4437's whole-profile replacement, served under its unstable path.
+    ("com.beeper.msc4437", true),
     // MSC4108 rendezvous for linking a new device through MAS.
     ("org.matrix.msc4108", true),
     // MSC3916's authenticated media, under the MSC's flag for the *stable*

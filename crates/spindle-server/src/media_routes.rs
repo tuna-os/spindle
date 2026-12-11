@@ -228,10 +228,9 @@ async fn preview_url(
     axum::extract::Query(query): axum::extract::Query<PreviewQuery>,
 ) -> Result<Json<Value>, MatrixError> {
     if !state.config.previews.enabled {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_UNRECOGNIZED",
-            "URL previews are disabled on this server".to_owned(),
+        // MSC4452: a disabled endpoint is a refusal, not a missing route.
+        return Err(MatrixError::forbidden(
+            "URL previews are disabled on this server",
         ));
     }
     // Before the cache lookup and the fetch: this is the only point where

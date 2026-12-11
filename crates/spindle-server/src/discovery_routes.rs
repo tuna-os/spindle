@@ -84,6 +84,12 @@ async fn capabilities(
             json!({ "suspend": true, "lock": true }),
         );
     }
+    // MSC4452: whether the preview endpoint will answer, so a client does
+    // not send URLs to an endpoint that refuses them. The same value for
+    // every user, under the stable name and the unstable one.
+    let preview = json!({ "enabled": state.config.previews.enabled });
+    capabilities.insert("m.preview_url".to_owned(), preview.clone());
+    capabilities.insert("io.element.msc4452.preview_url".to_owned(), preview);
     Json(json!({ "capabilities": Value::Object(capabilities) }))
 }
 
