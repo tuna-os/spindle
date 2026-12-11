@@ -353,21 +353,24 @@ async fn msc4423_client_post_walk_lists_every_room_once() {
     let server = &server;
     let reader = server.register("reader").await;
 
-    let walked = walk(|since| async move {
-        let mut request = json!({ "limit": PAGE });
-        if let Some(since) = since {
-            request["since"] = json!(since);
+    let walked = walk(|since| {
+        let reader = reader.clone();
+        async move {
+            let mut request = json!({ "limit": PAGE });
+            if let Some(since) = since {
+                request["since"] = json!(since);
+            }
+            let (status, body) = server
+                .send(
+                    "POST",
+                    "/_matrix/client/v3/publicRooms",
+                    Some(&reader),
+                    Some(&request),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
         }
-        let (status, body) = server
-            .send(
-                "POST",
-                "/_matrix/client/v3/publicRooms",
-                Some(&reader),
-                Some(&request),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        body
     })
     .await;
     assert_eq!(walked, by_id);
