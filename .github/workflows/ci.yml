@@ -17,8 +17,48 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # `Rust quality gate` is a required check, so this workflow keeps no
+  # `paths:` filter: a filtered-out run would leave it pending forever. This
+  # job decides instead, the way scripts/compliance-plan.sh does for the
+  # compliance rigs: a pull request whose every changed path is prose skips
+  # the jobs below (a skipped job satisfies a required check). An empty or
+  # unreadable list is not "docs only": when in doubt, everything runs. A
+  # push to main or a dispatch always runs everything.
+  changes:
+    name: Changes
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - name: Is every changed path prose?
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$EVENT" = pull_request ] && files=$(gh pr diff "$PR" --repo "$REPO" --name-only) && [ -n "$files" ]; then
+            code=false
+            while IFS= read -r path; do
+              case $path in
+                *.md | *.mdx | docs/* | .ste-budget) ;;
+                *) code=true; break ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   rust:
     name: Rust quality gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     # 20 was marginal: main's own runs took 12-19 min, and the integration
     # suite keeps growing. A timeout cancels the job instead of failing a
@@ -232,6 +272,8 @@ jobs:
   # their own tool, on the runner's preinstalled copies (#825).
   deploy:
     name: Deployment files
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -259,6 +301,8 @@ jobs:
   # merged tree is still smoke-tested after every merge.
   deploy-smoke:
     name: Deployment smoke test
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -293,6 +337,8 @@ jobs:
   # must always run), so the first step decides whether this job has work.
   packages:
     name: Packages
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -344,6 +390,8 @@ jobs:
   # Builds the Nix flake (#825).
   nix-build:
     name: Nix flake
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
