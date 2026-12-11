@@ -352,9 +352,22 @@ async fn key_changes(
     // cannot place: as `from` it widens the window to everything, which
     // costs the client a few key downloads and loses no change; as `to` it
     // is now (#568).
+    //
+    // MSC4543 lets either end be a sliding-sync `pos` (`s{stream}.{number}`),
+    // which names the same stream; a token that is neither is M_UNKNOWN_POS,
+    // the error a client answers by dropping the token.
     let resume = |token: &str| {
-        crate::tokens::Sync::resume(Some(token))
-            .map_err(|error| MatrixError::bad_json(error.to_string()))
+        let stream = match token.split_once('.') {
+            Some((stream, number)) if number.parse::<u64>().is_ok() => stream,
+            _ => token,
+        };
+        crate::tokens::Sync::resume(Some(stream)).map_err(|error| {
+            MatrixError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "M_UNKNOWN_POS",
+                error.to_string(),
+            )
+        })
     };
     let from = resume(&query.from)?.position().unwrap_or(0);
     let to = resume(&query.to)?

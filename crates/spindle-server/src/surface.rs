@@ -151,6 +151,9 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // key, with room account data for rooms of any membership. Only the
     // unstable flag: the MSC has no stable spelling yet.
     ("org.matrix.msc4548", true),
+    // MSC4543's sliding-sync E2EE extension: the unstable `e2ee` key and
+    // `/keys/changes` taking a sliding-sync `pos`. Never the `.stable` flag.
+    ("org.matrix.msc4543", true),
     // MSC4108 rendezvous for linking a new device through MAS.
     ("org.matrix.msc4108", true),
     // MSC3916's authenticated media, under the MSC's flag for the *stable*

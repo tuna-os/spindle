@@ -1308,7 +1308,8 @@ async fn the_e2ee_extension_reports_key_counts_and_changed_devices() {
         json!(["signed_curve25519"]),
         "{response}"
     );
-    assert_eq!(e2ee["device_lists"]["changed"], json!([]), "{response}");
+    // MSC4543: no `device_lists` in an answer to a request without `pos`.
+    assert!(e2ee.get("device_lists").is_none(), "{response}");
     let pos = response["pos"].as_str().unwrap().to_owned();
 
     // Alice, who shares a room with bob, announces a device: bob's next

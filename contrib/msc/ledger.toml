@@ -483,6 +483,14 @@ evidence = ["crates/spindle-server/tests/appservice_proxy.rs"]
 notes = "A registration's `io.element.msc4512.proxy_prefix` / `proxy_url` claims a prefix under both APIs; requests there are authenticated and forwarded with the hs_token and X-Matrix-User-Identifier / X-Matrix-Origin, and `fed_proxy` sends the federation twin under the service's own prefix. How lk-jwt-service runs as the homeserver's sidecar and serves MSC4195's homeserver endpoints."
 
 [[msc]]
+number = 4543
+title = "Sliding Sync Extensions: End-to-end encryption"
+status = "served"
+unstable = ["org.matrix.msc4543"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_e2ee.rs"]
+notes = "The `org.matrix.msc4543.e2ee` key is an alias of `e2ee`. A response to a request without `pos` has key counts and fallback key types but no `device_lists`. `/keys/changes` takes a sliding-sync `pos` as `from` and `to`, and answers a token it cannot place with M_UNKNOWN_POS."
+
+[[msc]]
 number = 4284
 title = "Policy servers"
 status = "partial"
