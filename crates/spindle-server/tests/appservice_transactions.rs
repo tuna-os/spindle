@@ -842,19 +842,22 @@ fn spawn_spindle(
     config_path: &std::path::Path,
     stderr_path: &std::path::Path,
 ) -> std::process::Child {
-    // The child's stderr goes to a file, not the void. When a spawn
+    // The child's output goes to a file, not the void. When a spawn
     // exits before coming up — as loaded CI runners produced on
     // 2026-12-11, on three unrelated branches — the panic must carry
-    // the server's own reason, or the failure is undiagnosable.
-    let stderr = std::fs::OpenOptions::new()
+    // the server's own reason, or the failure is undiagnosable. Both
+    // streams: the tracing layer writes to stdout, and only the
+    // pre-logging config error goes to stderr.
+    let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(stderr_path)
         .unwrap();
+    let log_stdout = log.try_clone().unwrap();
     std::process::Command::new(env!("CARGO_BIN_EXE_spindle"))
         .arg(config_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(stderr)
+        .stdout(log_stdout)
+        .stderr(log)
         .spawn()
         .unwrap()
 }
