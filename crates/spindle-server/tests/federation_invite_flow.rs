@@ -1064,3 +1064,151 @@ async fn an_invite_that_fails_ingest_shows_a_stranger_nothing_of_a_held_room() {
         );
     }
 }
+
+/// A v12 create event signed by `inviter`, with the room ID it hashes to.
+fn v12_room(inviter: &ForeignInviter) -> (String, Value) {
+    let version = ruma::RoomVersionId::V12;
+    let mut create = canonical(&json!({
+        "type": "m.room.create",
+        "sender": format!("@alice:{}", inviter.name),
+        "state_key": "",
+        "content": { "room_version": "12" },
+        "origin_server_ts": 1_700_000_000_000_u64,
+        "depth": 1,
+        "auth_events": [],
+        "prev_events": [],
+    }));
+    spindle_core::version::hash_and_sign(&inviter.name, inviter.key.pair(), &mut create, &version)
+        .unwrap();
+    let hash = spindle_core::version::reference_hash(&create, &version).unwrap();
+    (format!("!{hash}"), serde_json::to_value(&create).unwrap())
+}
+
+/// Send `inviter`'s invite of `bob_id` to a v12 room with `state` as the
+/// stripped state, and return what `local` answered.
+async fn invite_v12(
+    inviter: &ForeignInviter,
+    local: &Instance,
+    room: &str,
+    bob_id: &str,
+    state: Value,
+) -> (u16, Value) {
+    let event = spindle_core::Pdu::sign(
+        ruma::RoomVersionId::V12,
+        canonical(&json!({
+            "type": "m.room.member",
+            "room_id": room,
+            "sender": format!("@alice:{}", inviter.name),
+            "state_key": bob_id,
+            "content": { "membership": "invite" },
+            "origin_server_ts": 1_700_000_000_001_u64,
+            "depth": 2,
+            "auth_events": [],
+            "prev_events": [],
+        })),
+        &inviter.name,
+        inviter.key.pair(),
+    )
+    .unwrap();
+    let event_id = event.event_id().as_str().to_owned();
+    let body = json!({
+        "room_version": "12",
+        "event": serde_json::to_value(event.canonical()).unwrap(),
+        "invite_room_state": state,
+    });
+    inviter
+        .put(
+            &local.name,
+            &format!("/_matrix/federation/v2/invite/{room}/{event_id}"),
+            &body,
+        )
+        .await
+}
+
+/// MSC4311: in a v12 room the create event is the only thing that says
+/// which room an invite is for, so an invite without it as a PDU that
+/// hashes to the room ID is refused with `M_MISSING_PARAM`.
+#[tokio::test]
+async fn msc4311_a_v12_invite_needs_the_create_event_as_a_pdu_for_its_room() {
+    let inviter = ForeignInviter::start().await;
+    let local = Instance::start().await;
+    let bob = local.register("bob").await;
+    let bob_id = format!("@bob:{}", local.name);
+    let (room, create) = v12_room(&inviter);
+
+    let (status, answer) = invite_v12(&inviter, &local, &room, &bob_id, json!([])).await;
+    assert_eq!(status, 400, "no create event: {answer}");
+    assert_eq!(answer["errcode"], json!("M_MISSING_PARAM"), "{answer}");
+
+    // The stripped form: content and sender, no hashes to check.
+    let stripped = json!({
+        "type": "m.room.create", "state_key": "",
+        "sender": create["sender"], "content": create["content"],
+    });
+    let (status, answer) = invite_v12(&inviter, &local, &room, &bob_id, json!([stripped])).await;
+    assert_eq!(status, 400, "stripped create event: {answer}");
+    assert_eq!(answer["errcode"], json!("M_MISSING_PARAM"), "{answer}");
+
+    // A real create event, but of another room.
+    let other = ForeignInviter::start().await;
+    let (_, foreign) = v12_room(&other);
+    let (status, answer) = invite_v12(&inviter, &local, &room, &bob_id, json!([foreign])).await;
+    assert_eq!(status, 400, "create event of another room: {answer}");
+    assert_eq!(answer["errcode"], json!("M_MISSING_PARAM"), "{answer}");
+    assert!(local.sync(&bob).await["rooms"]["invite"][&room].is_null());
+
+    let (status, answer) = invite_v12(&inviter, &local, &room, &bob_id, json!([create])).await;
+    assert_eq!(status, 200, "the full create event: {answer}");
+
+    // The client API stays stripped: no hashes or signatures reach it.
+    let sync = local.sync(&bob).await;
+    let events = sync["rooms"]["invite"][&room]["invite_state"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the invite is in bob's sync: {sync}"));
+    let create = events
+        .iter()
+        .find(|event| event["type"] == "m.room.create")
+        .unwrap_or_else(|| panic!("the create event is shown: {events:?}"));
+    assert!(create.get("signatures").is_none(), "{create}");
+    assert!(create.get("hashes").is_none(), "{create}");
+}
+
+/// A Spindle inviting into a v12 room sends the create event whole, so
+/// another Spindle's check passes with no help from the test: the invite
+/// is accepted, and its client view is still the stripped form.
+#[tokio::test]
+async fn msc4311_the_invite_spindle_sends_passes_the_check_it_applies() {
+    let remote = Instance::start().await;
+    let local = Instance::start().await;
+    let alice = remote.register("alice").await;
+    let bob = local.register("bob").await;
+    let bob_id = format!("@bob:{}", local.name);
+    let (status, body) = remote
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/createRoom",
+            Some(&alice),
+            Some(&json!({ "room_version": "12" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let room = body["room_id"].as_str().unwrap().to_owned();
+    let (status, body) = remote
+        .request(
+            reqwest::Method::POST,
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            Some(&alice),
+            Some(&json!({ "user_id": bob_id })),
+        )
+        .await;
+    assert_eq!(status, 200, "the v12 invite is accepted: {body}");
+    let sync = local.sync(&bob).await;
+    let events = sync["rooms"]["invite"][&room]["invite_state"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the invite is in bob's sync: {sync}"));
+    let create = events
+        .iter()
+        .find(|event| event["type"] == "m.room.create")
+        .unwrap_or_else(|| panic!("the create event is shown: {events:?}"));
+    assert!(create.get("signatures").is_none(), "{create}");
+}

@@ -386,9 +386,24 @@ async fn invite_user(
         "sender": event["sender"],
         "content": event["content"],
     }));
+    // MSC4311: over federation the create event goes as the full PDU, so the
+    // invitee's server can check the room ID against it (in v12 the ID is
+    // its hash). The other entries stay stripped; the MSC would have them
+    // all as PDUs, but the create event is the one a check depends on.
     // The room's version, not this build's default: the invitee hashes
     // the event under what this names.
     let version = state.rooms.room_version(room_id).map_err(room_error)?;
+    let mut create = state
+        .rooms
+        .state_event_full(room_id, "m.room.create", "")
+        .map_err(room_error)?;
+    // The read stamps an `event_id` a v3+ PDU does not carry: the ID is
+    // the hash of the rest.
+    if spindle_core::version::names_events_by_hash(&version) {
+        create.as_object_mut().map(|o| o.remove("event_id"));
+    }
+    invite_state.retain(|entry| entry["type"] != "m.room.create");
+    invite_state.insert(0, create);
     let body = json!({
         "event": event,
         "invite_room_state": invite_state,
