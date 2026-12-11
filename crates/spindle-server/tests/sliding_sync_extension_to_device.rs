@@ -208,7 +208,7 @@ fn pos(response: &Value) -> String {
     response["pos"].as_str().unwrap().to_owned()
 }
 
-fn body(extensions: Value) -> Value {
+fn body(extensions: &Value) -> Value {
     json!({
         "lists": { "main": { "ranges": [[0, 9]], "timeline_limit": 1 } },
         "extensions": extensions,
@@ -251,7 +251,7 @@ async fn msc4538_answers_under_messages_in_arrival_order_and_acks_by_token() {
     let harness = Harness::new();
     let bob = bob_with_messages(&harness, 3).await;
 
-    let on = body(json!({ KEY: { "enabled": true } }));
+    let on = body(&json!({ KEY: { "enabled": true } }));
     let first = harness.sliding(&bob, None, &on).await;
     assert_eq!(numbers(&first), [0, 1, 2], "{first}");
     assert!(first["extensions"][KEY].get("events").is_none(), "{first}");
@@ -263,7 +263,7 @@ async fn msc4538_answers_under_messages_in_arrival_order_and_acks_by_token() {
     assert_eq!(numbers(&again), [0, 1, 2], "{again}");
 
     // Acknowledged: never repeated.
-    let acked = body(json!({ KEY: { "enabled": true, "since": next } }));
+    let acked = body(&json!({ KEY: { "enabled": true, "since": next } }));
     let after = harness.sliding(&bob, None, &acked).await;
     assert_eq!(numbers(&after), Vec::<u64>::new(), "{after}");
 }
@@ -281,7 +281,7 @@ async fn msc4538_limit_pages_through_the_queue() {
             ext["since"] = json!(since);
         }
         let response = harness
-            .sliding(&bob, None, &body(json!({ KEY: ext })))
+            .sliding(&bob, None, &body(&json!({ KEY: ext })))
             .await;
         let page = numbers(&response);
         assert!(page.len() <= 2, "{response}");
@@ -302,7 +302,7 @@ async fn msc4538_refuses_a_limit_that_is_not_a_positive_integer() {
             .sliding_status(
                 &bob,
                 None,
-                &body(json!({ KEY: { "enabled": true, "limit": limit } })),
+                &body(&json!({ KEY: { "enabled": true, "limit": limit } })),
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{limit}: {response}");
@@ -319,7 +319,7 @@ async fn msc4538_refuses_a_since_the_server_never_issued() {
             .sliding_status(
                 &bob,
                 None,
-                &body(json!({ KEY: { "enabled": true, "since": since } })),
+                &body(&json!({ KEY: { "enabled": true, "since": since } })),
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{since}: {response}");
@@ -335,7 +335,7 @@ async fn the_unprefixed_extension_keeps_events_and_its_lenient_since() {
     let harness = Harness::new();
     let bob = bob_with_messages(&harness, 1).await;
 
-    let plain = body(json!({ "to_device": { "enabled": true } }));
+    let plain = body(&json!({ "to_device": { "enabled": true } }));
     let response = harness.sliding(&bob, None, &plain).await;
     assert_eq!(
         response["extensions"]["to_device"]["events"]
@@ -349,7 +349,7 @@ async fn the_unprefixed_extension_keeps_events_and_its_lenient_since() {
 
     // A token that is not ours restarts the queue rather than failing, and
     // limit 0 is clamped, not refused.
-    let odd = body(json!({ "to_device": { "enabled": true, "since": "garbage", "limit": 0 } }));
+    let odd = body(&json!({ "to_device": { "enabled": true, "since": "garbage", "limit": 0 } }));
     let (status, restarted) = harness.sliding_status(&bob, None, &odd).await;
     assert_ne!(
         restarted["errcode"], "M_INVALID_PARAM",
@@ -367,7 +367,7 @@ async fn a_queued_message_wakes_an_msc4538_long_poll() {
         .await;
     let device = whoami["device_id"].as_str().unwrap().to_owned();
 
-    let on = body(json!({ KEY: { "enabled": true } }));
+    let on = body(&json!({ KEY: { "enabled": true } }));
     let first = harness.sliding(&bob, None, &on).await;
     let mut poll = on;
     poll["timeout"] = json!(30_000);
