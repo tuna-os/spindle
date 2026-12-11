@@ -1016,43 +1016,62 @@ fn sliding_extensions(
         out.insert(key.to_owned(), receipts);
         current.receipts = scope.into_iter().map(str::to_owned).collect();
     }
-    let (typing_extension, msc4508) = extensions.typing_config();
-    if typing_extension.on() {
-        // A room goes out when who is typing in it differs from what the
-        // connection holds, as Synapse sends it: so a room whose last
-        // typist stopped goes out once with `user_ids: []`, which is how a
-        // client learns to stop showing them (#902), and an unchanged room
-        // is not sent again.
-        let mut rooms = serde_json::Map::new();
-        for room_id in joined_only(
-            typing_extension.scope(&selection.windows, &selection.subscribed),
-            invited,
-        ) {
-            let users = state.typing.active(room_id);
-            let held = typing
-                .and_then(|held| held.get(room_id))
-                .map_or(&[][..], Vec::as_slice);
-            if users != held {
-                // MSC4508 dropped the event wrapper: the value is the content.
-                let value = if msc4508 {
-                    json!({ "user_ids": users })
-                } else {
-                    json!({ "type": "m.typing", "content": { "user_ids": users } })
-                };
-                rooms.insert(room_id.to_owned(), value);
-            }
-            current.typing.push((room_id.to_owned(), users));
-        }
-        news.news |= !rooms.is_empty();
-        let key = if msc4508 {
-            "org.matrix.msc4508.typing"
-        } else {
-            "typing"
-        };
-        out.insert(key.to_owned(), json!({ "rooms": rooms }));
+    if let Some((key, body, held, any)) =
+        typing_extension_body(state, extensions, selection, invited, typing)
+    {
+        news.news |= any;
+        current.typing = held;
+        out.insert(key.to_owned(), body);
     }
 
     Ok((Value::Object(out), current, news))
+}
+
+/// The typing extension's body, the scope the client then holds, and
+/// whether any room changed. A room goes out when who is typing in it
+/// differs from what the connection holds, as Synapse sends it: so a
+/// room whose last typist stopped goes out once with `user_ids: []`,
+/// which is how a client learns to stop showing them (#902), and an
+/// unchanged room is not sent again.
+fn typing_extension_body(
+    state: &AppState,
+    extensions: &crate::sliding::Extensions,
+    selection: &crate::sliding::Selection,
+    invited: &std::collections::HashSet<String>,
+    typing: Option<&std::collections::HashMap<String, Vec<String>>>,
+) -> Option<(&'static str, Value, TypingCurrent, bool)> {
+    let (typing_extension, msc4508) = extensions.typing_config();
+    if !typing_extension.on() {
+        return None;
+    }
+    let mut rooms = serde_json::Map::new();
+    let mut held = TypingCurrent::new();
+    for room_id in joined_only(
+        typing_extension.scope(&selection.windows, &selection.subscribed),
+        invited,
+    ) {
+        let users = state.typing.active(room_id);
+        let was = typing
+            .and_then(|held| held.get(room_id))
+            .map_or(&[][..], Vec::as_slice);
+        if users != was {
+            // MSC4508 dropped the event wrapper: the value is the content.
+            let value = if msc4508 {
+                json!({ "user_ids": users })
+            } else {
+                json!({ "type": "m.typing", "content": { "user_ids": users } })
+            };
+            rooms.insert(room_id.to_owned(), value);
+        }
+        held.push((room_id.to_owned(), users));
+    }
+    let any = !rooms.is_empty();
+    let key = if msc4508 {
+        "org.matrix.msc4508.typing"
+    } else {
+        "typing"
+    };
+    Some((key, json!({ "rooms": rooms }), held, any))
 }
 
 /// Of an extension's scope, the rooms whose members' activity this user
