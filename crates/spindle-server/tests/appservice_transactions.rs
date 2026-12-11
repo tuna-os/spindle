@@ -918,6 +918,62 @@ async fn wait_up(
     }
 }
 
+/// Spawn the subprocess and wait for it to come up, retrying a spawn
+/// that exits early. The port is probed, dropped, and then bound by
+/// the child, so a parallel test can take it in between and the child
+/// exits on the bind. That race is the harness's, not the server's:
+/// the first spawn retries on a fresh port. A child that keeps
+/// exiting still fails the test, with its stderr in the panic.
+async fn spawn_first(
+    work: &TempDir,
+    as_url: &str,
+    client: &reqwest::Client,
+    stderr_path: &std::path::Path,
+) -> (String, std::path::PathBuf, std::process::Child) {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let name = format!("127.0.0.1:{port}");
+        let config_path = subprocess_config(work, as_url, &name);
+        let mut child = spawn_spindle(&config_path, stderr_path);
+        match wait_up(client, &name, &mut child, stderr_path).await {
+            Ok(()) => return (name, config_path, child),
+            Err(error) if attempt < 3 => {
+                eprintln!("spawn attempt {attempt} failed, retrying: {error}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// Respawn over the same config after a kill. The name and port are
+/// baked into the room and ghost IDs by then, so a retry reuses the
+/// same config. The bind can still race the killed child's sockets
+/// draining.
+async fn respawn(
+    config_path: &std::path::Path,
+    name: &str,
+    client: &reqwest::Client,
+    stderr_path: &std::path::Path,
+) -> std::process::Child {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut child = spawn_spindle(config_path, stderr_path);
+        match wait_up(client, name, &mut child, stderr_path).await {
+            Ok(()) => return child,
+            Err(error) if attempt < 3 => {
+                eprintln!("respawn attempt {attempt} failed, retrying: {error}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     // The bridge starts out WORKING. Refusing from the start races the
@@ -936,29 +992,8 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     let work = TempDir::new().unwrap();
     let stderr_path = work.path().join("spindle-stderr.log");
     let client = reqwest::Client::new();
-    // The port is probed, dropped, and then bound by the child, so a
-    // parallel test can take it in between and the child exits on the
-    // bind. That race is the harness's, not the server's: retry the
-    // spawn on a fresh port. A child that keeps exiting still fails
-    // the test, with its stderr in the panic.
-    let mut attempt = 0;
-    let (name, config_path, mut child) = loop {
-        attempt += 1;
-        let port = {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
-        };
-        let name = format!("127.0.0.1:{port}");
-        let config_path = subprocess_config(&work, &as_url, &name);
-        let mut child = spawn_spindle(&config_path, &stderr_path);
-        match wait_up(&client, &name, &mut child, &stderr_path).await {
-            Ok(()) => break (name, config_path, child),
-            Err(error) if attempt < 3 => {
-                eprintln!("spawn attempt {attempt} failed, retrying: {error}");
-            }
-            Err(error) => panic!("{error}"),
-        }
-    };
+    let (name, config_path, mut child) =
+        spawn_first(&work, &as_url, &client, &stderr_path).await;
 
     // One ghost message; every delivery attempt fails, so the cursor
     // never advances.
@@ -1031,21 +1066,7 @@ async fn a_restart_mid_push_redelivers_under_the_same_transaction_id() {
     child.kill().unwrap();
     child.wait().unwrap();
     bridge.fail_next(0);
-    // The name and port are baked into the room and ghost IDs by now,
-    // so a retry here reuses the same config. The bind can still race
-    // the killed child's sockets draining.
-    let mut attempt = 0;
-    let mut child = loop {
-        attempt += 1;
-        let mut child = spawn_spindle(&config_path, &stderr_path);
-        match wait_up(&client, &name, &mut child, &stderr_path).await {
-            Ok(()) => break child,
-            Err(error) if attempt < 3 => {
-                eprintln!("respawn attempt {attempt} failed, retrying: {error}");
-            }
-            Err(error) => panic!("{error}"),
-        }
-    };
+    let mut child = respawn(&config_path, &name, &client, &stderr_path).await;
 
     assert!(
         eventually(|| {
