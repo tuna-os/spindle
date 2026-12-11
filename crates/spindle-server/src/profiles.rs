@@ -187,6 +187,13 @@ impl Profiles {
                         after.avatar_url = text;
                     }
                 }
+                TIME_ZONE_KEY => match value {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(name) if is_time_zone_name(&name) => {
+                        after.extra.insert(key, serde_json::Value::String(name));
+                    }
+                    _ => return Ok(Err(FieldRefusal::BadTimeZone)),
+                },
                 _ => {
                     after.extra.insert(key, value);
                 }

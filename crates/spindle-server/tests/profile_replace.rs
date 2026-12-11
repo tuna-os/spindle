@@ -223,6 +223,16 @@ async fn msc4437_rejects_the_whole_request_for_one_bad_field() {
     );
     assert_eq!(server.profile(&id).await, before);
 
+    // m.tz must hold a time zone name (MSC4175), as on the per-field PUT.
+    let (status, body) = server
+        .put_profile(&alice, &id, &json!({ "m.tz": "not a zone!" }))
+        .await;
+    assert_eq!(
+        (status, body["errcode"].as_str()),
+        (400, Some("M_INVALID_PARAM"))
+    );
+    assert_eq!(server.profile(&id).await, before);
+
     // A key over the cap.
     let long_key = "k".repeat(256);
     let (status, body) = server
