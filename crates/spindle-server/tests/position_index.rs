@@ -11,11 +11,11 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use spindle_core::EventId;
 use spindle_core::keys;
+use spindle_core::{EventId, LogReader};
 use spindle_server::position_index;
 use spindle_server::rooms::Rooms;
-use spindle_store::{Durability, FjallStore, ReadView, Store};
+use spindle_store::{Durability, FjallStore, ReadView, Store, log_reader::StoreLogReader};
 use tempfile::TempDir;
 
 const SERVER: &str = "example.org";
@@ -310,4 +310,40 @@ fn truncation_takes_the_removed_positions_with_it() {
     );
     let reader = store.log_reader(&room);
     assert_eq!(reader.position_of(&EventId::new(removed_id.as_str())), None);
+}
+
+/// The entry-write path and the lazy fill share one row format: rows the
+/// store wrote with each entry, and rows the fill rewrites after the
+/// index is stripped, are byte for byte the same, and the store's
+/// reader answers the same position from either.
+#[test]
+fn entry_write_and_lazy_fill_rows_agree_under_position_of() {
+    let (_dir, store) = store();
+    let (_key, room, before) = seed(&store);
+    let prefix = keys::event_position_prefix(&room);
+    let written = ReadView::scan_prefix(store.as_ref(), &prefix).unwrap();
+    assert!(!written.is_empty());
+
+    strip_index(&store, &room);
+    let rooms = Rooms::new(Arc::clone(&store), SERVER);
+    rooms.set_log_tail_window(WINDOW);
+    // The load that windows the room is the one that fills the index.
+    assert_eq!(&fingerprint(&rooms, &room), &before);
+    let filled = ReadView::scan_prefix(store.as_ref(), &prefix).unwrap();
+    assert_eq!(filled, written, "the fill wrote a different row format");
+
+    let reader = StoreLogReader::new(Arc::clone(&store), room.clone());
+    for (event_id, li) in &before.messages {
+        assert_eq!(
+            reader.position_of(&EventId::new(event_id.as_str())),
+            Some(*li)
+        );
+    }
+    for (key, value) in &written {
+        let event_id = String::from_utf8(key[prefix.len()..].to_vec()).unwrap();
+        assert_eq!(
+            reader.position_of(&EventId::new(event_id.as_str())),
+            position_index::position(value)
+        );
+    }
 }

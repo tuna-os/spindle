@@ -249,10 +249,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
     /// event-to-position index holds a position exactly while the store
     /// holds the entry. Retention deletes it with the entry.
     fn position_row(room_id: &str, entry: &spindle_core::LogEntry) -> Record {
-        (
-            spindle_core::keys::event_position(room_id, entry.event_id.as_str()),
-            entry.li.get().to_be_bytes().to_vec(),
-        )
+        crate::position_index::row(room_id, entry.event_id.as_str(), entry.li.get())
     }
 
     /// The batch both forms build. `durability` of `None` journals without
