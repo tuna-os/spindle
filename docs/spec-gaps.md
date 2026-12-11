@@ -61,12 +61,13 @@ and the diff is the work the release brought.
 
 ## Served beyond the spec at this pin
 
-198 routes the pinned spec does not define: MSC surfaces under
+199 routes the pinned spec does not define: MSC surfaces under
 `unstable/`, the admin and MAS-compatibility APIs, and stable spellings
 newer than the pin. Each MSC route must be accounted for in
 `contrib/msc/ledger.toml`; `scripts/msc-ledger.py --check` enforces that.
 
 - `/.well-known/openid-configuration`
+- `/_matrix/client/unstable/com.beeper.msc4437/profile/{}`
 - `/_matrix/client/unstable/im.nheko.summary/rooms/{}/summary`
 - `/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave`
 - `/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token`

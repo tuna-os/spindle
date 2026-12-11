@@ -10,10 +10,12 @@ name: Upkeep
 # This job looks. It does not bump anything: what a newer suite asks of
 # the server is exactly what a person should read before CI asks it.
 #
-# The four reports, each from a script that runs the same way locally
+# The five reports, each from a script that runs the same way locally
 # (`just upkeep`):
 #   * scripts/upstream-pins.py --upstream   which pins are behind
 #   * scripts/msc-ledger.py --upstream      which served MSCs landed or died
+#   * scripts/msc-ledger.py --discover      which merged MSCs are new, and
+#     whether a homeserver serves them; one issue per homeserver verdict
 #   * scripts/spec-drift.py against spec main   what a pin bump would bring
 #   * scripts/ruma-drift.py --upstream      what ruma changed under our
 #     vendored, patched state resolver
@@ -23,6 +25,11 @@ on:
   schedule:
     - cron: "23 4 * * 1"   # Mondays, 04:23 UTC, after the benchmark sitting
   workflow_dispatch:
+    inputs:
+      since:
+        description: "Backfill: find MSCs merged on or after this date (YYYY-MM-DD). Empty means the last 14 days."
+        required: false
+        default: ""
 
 # Read-only by default; the job asks for the issue it writes (#521).
 permissions:
@@ -55,6 +62,22 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/msc-ledger.py --upstream > tmp/upkeep/mscs.md
+      # Newly merged MSCs the ledger does not know. The report carries
+      # all of them; the filing step below opens one issue per
+      # homeserver verdict, and nothing for the rest. A run that cannot
+      # read upstream exits non-zero, so the report never says "none
+      # found" when upstream was not actually read.
+      - name: Newly merged MSCs, against the ledger
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SINCE: ${{ inputs.since }}
+        run: |
+          since="$SINCE"
+          if [ -n "$since" ]; then
+            python3 scripts/msc-ledger.py --discover --since "$since" --json tmp/upkeep/discovered.json > tmp/upkeep/discovered.md
+          else
+            python3 scripts/msc-ledger.py --discover --json tmp/upkeep/discovered.json > tmp/upkeep/discovered.md
+          fi
       - name: The spec at its pin, and at main
         run: |
           python3 scripts/spec-drift.py --preview > tmp/upkeep/spec-pinned.md
@@ -86,6 +109,10 @@ jobs:
             echo "## MSCs"
             echo
             cat tmp/upkeep/mscs.md
+            echo
+            echo "## Newly merged MSCs"
+            echo
+            cat tmp/upkeep/discovered.md
             echo
             echo "## What a spec pin bump would bring"
             echo
@@ -121,3 +148,30 @@ jobs:
           else
             gh issue create --title "Upkeep: what moved upstream" --label upkeep --body-file tmp/upkeep/report.md
           fi
+      # One issue per newly merged MSC the discovery run judged a
+      # homeserver change. The check is the title: an issue named
+      # `MSCNNNN: ...`, open or closed, means this MSC already has
+      # one, so a closed issue is never filed again the next week.
+      # The body is an implementation task with its acceptance list,
+      # filed with the `msc` label only:
+      # a person promotes it for hive pickup, because direction is a
+      # human grant, not the run's. The triage verdicts stay in the
+      # upkeep report only, for a person to read.
+      - name: File one issue per new homeserver MSC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label create msc --description "A Matrix spec proposal to track for homeserver support" --color 1D76DB --force >/dev/null 2>&1 || true
+          known_titles=$(gh issue list --label msc --state all --limit 100 --json title --jq '.[].title')
+          jq -c '.[] | select(.verdict == "homeserver")' tmp/upkeep/discovered.json | while read -r candidate; do
+            number=$(echo "$candidate" | jq -r '.number')
+            title=$(echo "$candidate" | jq -r '.title')
+            if printf '%s\n' "$known_titles" | grep -qx "MSC${number}: .*"; then
+              echo "MSC${number} already has an issue; skipping"
+              continue
+            fi
+            echo "$candidate" | jq -r '.issue_body' > tmp/upkeep/issue-body.md
+            gh issue create --title "MSC${number}: ${title}" --label msc --body-file tmp/upkeep/issue-body.md
+            echo "filed MSC${number}"
+          done

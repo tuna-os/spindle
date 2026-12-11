@@ -154,6 +154,8 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // MSC4543's sliding-sync E2EE extension: the unstable `e2ee` key and
     // `/keys/changes` taking a sliding-sync `pos`. Never the `.stable` flag.
     ("org.matrix.msc4543", true),
+    // MSC4437's whole-profile replacement, served under its unstable path.
+    ("com.beeper.msc4437", true),
     // MSC4108 rendezvous for linking a new device through MAS.
     ("org.matrix.msc4108", true),
     // MSC3916's authenticated media, under the MSC's flag for the *stable*

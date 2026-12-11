@@ -102,14 +102,17 @@ bench-render:
     @echo "site/comparisons.html"
 
 # --- Upkeep: what the spec, the proposals and the pinned upstreams did
-# since the last look. The weekly workflow (upkeep.yml) files the same four
-# reports into one issue; run this before bumping a pin, and read
+# since the last look. The weekly workflow (upkeep.yml) files the same five
+# reports into one issue, and one issue per newly merged MSC that is a
+# homeserver change; run this before bumping a pin, and read
 # docs/maintenance.md for what to do with what it says. ruma-drift exits 1 on
 # drift; the `-` keeps the rest of the report printing after it.
 upkeep:
     python3 scripts/upstream-pins.py --upstream
     @echo
     python3 scripts/msc-ledger.py --upstream
+    @echo
+    python3 scripts/msc-ledger.py --discover
     @echo
     -python3 scripts/ruma-drift.py --upstream
     @echo
