@@ -211,13 +211,16 @@ async fn a_left_room_in_scope_still_carries_the_users_account_data() {
         &json!({ "tags": { "m.favourite": {} } }),
     )
     .await;
+    // A second room account-data type beside the tag. Not `m.fully_read`:
+    // that is reserved account data with its own endpoint, and the
+    // account-data endpoint refuses it.
     put_account_data(
         &harness,
         &alice,
         &format!(
-            "/_matrix/client/v3/user/@alice:example.org/rooms/{room}/account_data/m.fully_read"
+            "/_matrix/client/v3/user/@alice:example.org/rooms/{room}/account_data/org.example.room_note"
         ),
-        &json!({ "event_id": "$somewhere" }),
+        &json!({ "note": "keep" }),
     )
     .await;
     // A receipt and typing, which the leave must keep out of the answer.
@@ -266,7 +269,11 @@ async fn a_left_room_in_scope_still_carries_the_users_account_data() {
             .await;
         assert!(response["rooms"][&room].is_object(), "{key}: {response}");
         let data = &response["extensions"]["account_data"]["rooms"][&room];
-        assert_eq!(types(data), ["m.fully_read", "m.tag"], "{key}: {response}");
+        assert_eq!(
+            types(data),
+            ["m.tag", "org.example.room_note"],
+            "{key}: {response}"
+        );
         assert!(
             response["extensions"]["receipts"]["rooms"][&room].is_null(),
             "{key}: receipts of a left room: {response}"
