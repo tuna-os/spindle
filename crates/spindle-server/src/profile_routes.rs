@@ -183,6 +183,11 @@ fn field_refusal(refusal: crate::profiles::FieldRefusal) -> MatrixError {
                 crate::profiles::MAX_PROFILE_BYTES
             ),
         ),
+        crate::profiles::FieldRefusal::BadTimeZone => MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "m.tz is an IANA time zone name, such as Europe/Paris",
+        ),
         crate::profiles::FieldRefusal::NotAString => {
             MatrixError::bad_json("displayname and avatar_url are strings")
         }

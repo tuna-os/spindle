@@ -505,3 +505,11 @@ status = "served"
 stable = "1.19"
 evidence = ["crates/spindle-server/tests/msc2545_image_packs.rs"]
 notes = "The MSC asks nothing of the server beyond storage. A user's pack and room list are account data (`m.image_pack`, `m.image_pack.rooms`). A room's packs are state events of type `m.image_pack`, keyed by pack name. Spindle stores that content unchanged and delivers it in `/sync`, as it does for the legacy `im.ponies.*` types. It adds no flag and no route."
+
+[[msc]]
+number = 4175
+title = "Profile field for user time zone"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/profiles.rs", "crates/spindle-server/src/profiles.rs"]
+notes = "`m.tz` is a profile field set, read and deleted through the v1.16 profile field endpoints. A value that is not shaped like an IANA time zone name (path segments of letters, digits and `_+-`, at most 64 bytes) is refused with `M_INVALID_PARAM`. The check is on shape only, because the MSC allows loose validation across time zone database versions."

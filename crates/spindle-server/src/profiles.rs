@@ -43,6 +43,29 @@ pub enum FieldRefusal {
     ProfileTooLarge,
     /// `displayname` and `avatar_url` are strings, or absent.
     NotAString,
+    /// `m.tz` (MSC4175) is not shaped like an IANA time zone name.
+    BadTimeZone,
+}
+
+/// The profile key for a user's time zone (MSC4175).
+pub const TIME_ZONE_KEY: &str = "m.tz";
+
+/// Whether `value` is shaped like an IANA time zone name.
+///
+/// The MSC lets a server validate loosely, because servers and clients carry
+/// different versions of the time zone database. So this checks the shape
+/// (non-empty ASCII path segments of letters, digits and `_+-`) and not
+/// membership in a list that would go stale.
+#[must_use]
+pub fn is_time_zone_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        })
 }
 
 /// The server's profile store.
@@ -100,6 +123,17 @@ impl Profiles {
                     profile.avatar_url = text;
                 }
             }
+            TIME_ZONE_KEY => match value {
+                None | Some(serde_json::Value::Null) => {
+                    profile.extra.remove(key);
+                }
+                Some(serde_json::Value::String(name)) if is_time_zone_name(&name) => {
+                    profile
+                        .extra
+                        .insert(key.to_owned(), serde_json::Value::String(name));
+                }
+                Some(_) => return Ok(Err(FieldRefusal::BadTimeZone)),
+            },
             _ => match value {
                 Some(value) => {
                     profile.extra.insert(key.to_owned(), value);
