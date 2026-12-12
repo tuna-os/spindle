@@ -219,9 +219,22 @@ impl SlidingRequest {
 #[serde(default)]
 pub struct Extensions {
     pub to_device: ToDeviceExtension,
+    /// MSC4538's to-device extension, under its unstable key. A separate
+    /// section from `to_device`: its answer says `messages`, not `events`.
+    #[serde(rename = "org.matrix.msc4538.to_device")]
+    pub to_device_msc4538: ToDeviceMsc4538,
+    // MSC4543 names the extension under its own unstable key until it is
+    // stable; both spellings switch the same extension on.
+    #[serde(alias = "org.matrix.msc4543.e2ee")]
     pub e2ee: Toggle,
+    // MSC4548's prefixed key is the same extension.
+    #[serde(alias = "org.matrix.msc4548.account_data")]
     pub account_data: RoomExtension,
     pub receipts: RoomExtension,
+    /// MSC4551's spelling of `receipts`: the same extension, answered under
+    /// this key with each room's value the bare `m.receipt` content.
+    #[serde(rename = "org.matrix.msc4551.receipts")]
+    pub receipts_msc4551: RoomExtension,
     pub typing: RoomExtension,
     /// MSC4508's spelling of the typing extension. Kept apart from `typing`
     /// because a client that uses it expects the bare per-room shape back
@@ -325,15 +338,35 @@ impl ToDeviceExtension {
     }
 }
 
+/// MSC4538's to-device extension. `limit` stays a raw JSON value so that
+/// zero, a negative number and a non-integer reach validation and are
+/// refused with `M_BAD_JSON`, rather than failing to deserialize.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct ToDeviceMsc4538 {
+    pub enabled: Option<bool>,
+    pub since: Option<String>,
+    pub limit: Option<serde_json::Value>,
+}
+
+impl ToDeviceMsc4538 {
+    #[must_use]
+    pub fn on(&self) -> bool {
+        self.enabled == Some(true)
+    }
+}
+
 impl Extensions {
     /// Whether any extension is on, so a response can stay `{}` when none
     /// is.
     #[must_use]
     pub fn any(&self) -> bool {
         self.to_device.on()
+            || self.to_device_msc4538.on()
             || self.e2ee.on()
             || self.account_data.on()
             || self.receipts.on()
+            || self.receipts_msc4551.on()
             || self.typing.on()
             || self.typing_msc4508.on()
     }
@@ -359,11 +392,24 @@ impl Extensions {
                 since: None,
                 limit: self.to_device.limit.or(previous.to_device.limit),
             },
+            to_device_msc4538: ToDeviceMsc4538 {
+                enabled: self
+                    .to_device_msc4538
+                    .enabled
+                    .or(previous.to_device_msc4538.enabled),
+                since: None,
+                limit: self
+                    .to_device_msc4538
+                    .limit
+                    .clone()
+                    .or_else(|| previous.to_device_msc4538.limit.clone()),
+            },
             e2ee: Toggle {
                 enabled: self.e2ee.enabled.or(previous.e2ee.enabled),
             },
             account_data: self.account_data.merged(&previous.account_data),
             receipts: self.receipts.merged(&previous.receipts),
+            receipts_msc4551: self.receipts_msc4551.merged(&previous.receipts_msc4551),
             typing: self.typing.merged(&previous.typing),
             typing_msc4508: self.typing_msc4508.merged(&previous.typing_msc4508),
         }

@@ -354,3 +354,58 @@ async fn an_observers_initial_sync_does_not_contradict_the_timeline_about_a_knoc
         "the state block is the state before the window, and bob had not knocked yet: {joined}"
     );
 }
+
+#[tokio::test]
+async fn msc4319_a_knock_carries_its_full_member_event_in_sync() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness.private_room(&alice).await;
+    harness.set_join_rule(&room, &alice, "knock").await;
+    assert_eq!(harness.knock(&room, &bob, None).await.0, StatusCode::OK);
+
+    let sync = harness.sync(&bob).await;
+    let events = sync["rooms"]["knock"][&room]["org.matrix.msc4319.state"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no MSC4319 state on the knock: {sync}"));
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event["type"], "m.room.member");
+    assert_eq!(event["state_key"], "@bob:example.org");
+    assert_eq!(event["content"]["membership"], "knock");
+    assert!(
+        event["event_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with('$'))
+    );
+    assert!(event["origin_server_ts"].as_u64().is_some());
+}
+
+#[tokio::test]
+async fn msc4319_an_invite_carries_its_full_member_event_in_sync() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness.private_room(&alice).await;
+    let (status, body) = harness
+        .post(
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            &alice,
+            &json!({ "user_id": "@bob:example.org" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let sync = harness.sync(&bob).await;
+    let invite = &sync["rooms"]["invite"][&room];
+    let events = invite["org.matrix.msc4319.state"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no MSC4319 state on the invite: {sync}"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["sender"], "@alice:example.org");
+    assert_eq!(events[0]["content"]["membership"], "invite");
+    assert!(events[0]["event_id"].as_str().is_some());
+    assert!(events[0]["origin_server_ts"].as_u64().is_some());
+    // The stripped copy stays for clients that have not moved.
+    assert!(invite["invite_state"]["events"].is_array());
+}

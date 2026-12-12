@@ -340,6 +340,7 @@ async fn sliding_sync(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let typing_wakes = params.extensions.typing_config().0.on();
     let to_device_since = request.extensions.to_device.since;
+    let msc4538_since = request.extensions.to_device_msc4538.since;
     let txn_id = request.txn_id;
     let identity = std::sync::Arc::new(identity);
 
@@ -352,6 +353,7 @@ async fn sliding_sync(
         let previous = previous.clone();
         let params = params.clone();
         let to_device_since = to_device_since.clone();
+        let msc4538_since = msc4538_since.clone();
         crate::blocking::offload(
             std::sync::Arc::clone(&state.metrics),
             crate::metrics::BlockingTask::SlidingSync,
@@ -364,6 +366,7 @@ async fn sliding_sync(
                         params,
                         position,
                         to_device_since: to_device_since.as_deref(),
+                        msc4538_since: msc4538_since.as_deref(),
                     },
                 )
             },
@@ -456,6 +459,7 @@ struct SlidingInputs<'a> {
     params: crate::sliding::Params,
     position: u64,
     to_device_since: Option<&'a str>,
+    msc4538_since: Option<&'a str>,
 }
 
 /// The body of a sliding-sync response, assembled synchronously, without
@@ -486,6 +490,7 @@ fn sliding_answer(
         params,
         position,
         to_device_since,
+        msc4538_since,
     } = inputs;
     state
         .rooms
@@ -529,11 +534,14 @@ fn sliding_answer(
         state,
         identity,
         &params.extensions,
+        &rooms_out,
         ExtensionInputs {
             since: previous.map(|held| held.stream),
             position,
             to_device_since,
+            msc4538_since,
             selection: &without_departed(&selection, departed),
+            account_selection: &selection,
             invited,
             receipts: previous.map(|held| &held.receipts),
             account_data: previous.map(|held| &held.account_data),
@@ -872,7 +880,14 @@ struct ExtensionInputs<'a> {
     position: u64,
     /// The to-device extension's token, from the request itself.
     to_device_since: Option<&'a str>,
+    /// The same, for MSC4538's extension.
+    msc4538_since: Option<&'a str>,
     selection: &'a crate::sliding::Selection,
+    /// `selection` with the rooms the user is out of kept in. Account data
+    /// is the user's own whatever their membership (MSC4548), so unlike
+    /// receipts and typing its extension is not narrowed to the rooms
+    /// they are in.
+    account_selection: &'a crate::sliding::Selection,
     /// The rooms the user is only invited to. Receipts and typing in them
     /// belong to the members; an invitee sees stripped state and no more.
     invited: &'a std::collections::HashSet<String>,
@@ -914,13 +929,16 @@ fn sliding_extensions(
     state: &AppState,
     identity: &crate::accounts::Identity,
     extensions: &crate::sliding::Extensions,
+    rooms_out: &serde_json::Map<String, Value>,
     inputs: ExtensionInputs<'_>,
 ) -> Result<(Value, HeldCurrent, ExtensionNews), MatrixError> {
     let ExtensionInputs {
         since,
         position,
         to_device_since,
+        msc4538_since,
         selection,
+        account_selection,
         invited,
         receipts,
         account_data,
@@ -945,6 +963,17 @@ fn sliding_extensions(
         news.news |= delivered;
         out.insert("to_device".to_owned(), to_device);
     }
+    if extensions.to_device_msc4538.on() {
+        let (to_device, delivered) = to_device_msc4538_extension(
+            state,
+            identity,
+            msc4538_since,
+            extensions.to_device_msc4538.limit.as_ref(),
+            position,
+        )?;
+        news.news |= delivered;
+        out.insert("org.matrix.msc4538.to_device".to_owned(), to_device);
+    }
     if extensions.e2ee.on() {
         let (e2ee, changed, holds_keys) = e2ee_extension(state, identity, since, position)?;
         news.news |= changed;
@@ -954,7 +983,7 @@ fn sliding_extensions(
     if extensions.account_data.on() {
         let scope = extensions
             .account_data
-            .scope(&selection.windows, &selection.subscribed);
+            .scope(&account_selection.windows, &account_selection.subscribed);
         let (body, any) = account_data_extension(state, identity, &scope, account_data, position)?;
         news.news |= any;
         out.insert("account_data".to_owned(), body);
@@ -963,55 +992,86 @@ fn sliding_extensions(
             .map(str::to_owned)
             .collect();
     }
-    if extensions.receipts.on() {
+    if extensions.receipts.on() || extensions.receipts_msc4551.on() {
+        // MSC4551's key wins when both are on: one connection holds one
+        // receipts position per room, so the two cannot differ in scope.
+        let bare = extensions.receipts_msc4551.on();
+        let config = if bare {
+            &extensions.receipts_msc4551
+        } else {
+            &extensions.receipts
+        };
         let scope = joined_only(
-            extensions
-                .receipts
-                .scope(&selection.windows, &selection.subscribed),
+            config.scope(&selection.windows, &selection.subscribed),
             invited,
         );
-        let (receipts, any) = receipts_extension(state, identity, &scope, receipts, position)?;
+        let (receipts, any) =
+            receipts_extension(state, identity, &scope, receipts, position, rooms_out, bare)?;
         news.news |= any;
-        out.insert("receipts".to_owned(), receipts);
+        let key = if bare {
+            "org.matrix.msc4551.receipts"
+        } else {
+            "receipts"
+        };
+        out.insert(key.to_owned(), receipts);
         current.receipts = scope.into_iter().map(str::to_owned).collect();
     }
-    let (typing_extension, msc4508) = extensions.typing_config();
-    if typing_extension.on() {
-        // A room goes out when who is typing in it differs from what the
-        // connection holds, as Synapse sends it: so a room whose last
-        // typist stopped goes out once with `user_ids: []`, which is how a
-        // client learns to stop showing them (#902), and an unchanged room
-        // is not sent again.
-        let mut rooms = serde_json::Map::new();
-        for room_id in joined_only(
-            typing_extension.scope(&selection.windows, &selection.subscribed),
-            invited,
-        ) {
-            let users = state.typing.active(room_id);
-            let held = typing
-                .and_then(|held| held.get(room_id))
-                .map_or(&[][..], Vec::as_slice);
-            if users != held {
-                // MSC4508 dropped the event wrapper: the value is the content.
-                let value = if msc4508 {
-                    json!({ "user_ids": users })
-                } else {
-                    json!({ "type": "m.typing", "content": { "user_ids": users } })
-                };
-                rooms.insert(room_id.to_owned(), value);
-            }
-            current.typing.push((room_id.to_owned(), users));
-        }
-        news.news |= !rooms.is_empty();
-        let key = if msc4508 {
-            "org.matrix.msc4508.typing"
-        } else {
-            "typing"
-        };
-        out.insert(key.to_owned(), json!({ "rooms": rooms }));
+    if let Some((key, body, held, any)) =
+        typing_extension_body(state, extensions, selection, invited, typing)
+    {
+        news.news |= any;
+        current.typing = held;
+        out.insert(key.to_owned(), body);
     }
 
     Ok((Value::Object(out), current, news))
+}
+
+/// The typing extension's body, the scope the client then holds, and
+/// whether any room changed. A room goes out when who is typing in it
+/// differs from what the connection holds, as Synapse sends it: so a
+/// room whose last typist stopped goes out once with `user_ids: []`,
+/// which is how a client learns to stop showing them (#902), and an
+/// unchanged room is not sent again.
+fn typing_extension_body(
+    state: &AppState,
+    extensions: &crate::sliding::Extensions,
+    selection: &crate::sliding::Selection,
+    invited: &std::collections::HashSet<String>,
+    typing: Option<&std::collections::HashMap<String, Vec<String>>>,
+) -> Option<(&'static str, Value, TypingCurrent, bool)> {
+    let (typing_extension, msc4508) = extensions.typing_config();
+    if !typing_extension.on() {
+        return None;
+    }
+    let mut rooms = serde_json::Map::new();
+    let mut held = TypingCurrent::new();
+    for room_id in joined_only(
+        typing_extension.scope(&selection.windows, &selection.subscribed),
+        invited,
+    ) {
+        let users = state.typing.active(room_id);
+        let was = typing
+            .and_then(|held| held.get(room_id))
+            .map_or(&[][..], Vec::as_slice);
+        if users != was {
+            // MSC4508 dropped the event wrapper: the value is the content.
+            let value = if msc4508 {
+                json!({ "user_ids": users })
+            } else {
+                json!({ "type": "m.typing", "content": { "user_ids": users } })
+            };
+            rooms.insert(room_id.to_owned(), value);
+        }
+        held.push((room_id.to_owned(), users));
+    }
+    let any = !rooms.is_empty();
+    let key = if msc4508 {
+        "org.matrix.msc4508.typing"
+    } else {
+        "typing"
+    };
+    Some((key, json!({ "rooms": rooms }), held, any))
 }
 
 /// Of an extension's scope, the rooms whose members' activity this user
@@ -1064,7 +1124,8 @@ fn to_device_extension(
             &identity.device_id,
             acknowledged,
             position,
-            limit,
+            // The unprefixed extension never refused a zero `limit`.
+            limit.map(|limit| limit.max(1)),
         )
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let any = !events.is_empty();
@@ -1072,6 +1133,61 @@ fn to_device_extension(
         json!({
             "next_batch": crate::tokens::Sync(delivered_until).to_string(),
             "events": events,
+        }),
+        any,
+    ))
+}
+
+/// MSC4538's to-device extension: the same queue and acknowledgement as
+/// [`to_device_extension`], answered under `messages`, and strict where
+/// that one is lenient. `limit` must be a positive integer, and a `since`
+/// this server could not have issued is `M_INVALID_PARAM` rather than a
+/// restart from the start of the queue.
+fn to_device_msc4538_extension(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    since: Option<&str>,
+    limit: Option<&Value>,
+    position: u64,
+) -> Result<(Value, bool), MatrixError> {
+    let limit = match limit {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                return Err(MatrixError::bad_json(
+                    "limit must be a positive integer".to_owned(),
+                ));
+            }
+        },
+    };
+    let invalid = || {
+        MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "since is not a to-device token this server issued",
+        )
+    };
+    let acknowledged = match crate::tokens::Sync::resume(since) {
+        Ok(crate::tokens::Resume::Start) => None,
+        Ok(crate::tokens::Resume::From(at)) if at <= position => Some(at),
+        Ok(_) | Err(_) => return Err(invalid()),
+    };
+    let (messages, delivered_until) = state
+        .devices
+        .take_pending_until(
+            &identity.user_id,
+            &identity.device_id,
+            acknowledged,
+            position,
+            Some(limit.unwrap_or(100)),
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    let any = !messages.is_empty();
+    Ok((
+        json!({
+            "next_batch": crate::tokens::Sync(delivered_until).to_string(),
+            "messages": messages,
         }),
         any,
     ))
@@ -1088,8 +1204,8 @@ fn e2ee_extension(
     position: u64,
 ) -> Result<(Value, bool, bool), MatrixError> {
     let updates = match since {
-        Some(since) => device_list_updates(state, identity, since, position, None)?,
-        None => DeviceListUpdates::default(),
+        Some(since) => Some(device_list_updates(state, identity, since, position, None)?),
+        None => None,
     };
     let key_counts = state
         .devices
@@ -1099,20 +1215,22 @@ fn e2ee_extension(
         .devices
         .unused_fallback_algorithms(&identity.user_id, &identity.device_id)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
-    let any = !updates.is_empty();
+    let any = updates.as_ref().is_some_and(|updates| !updates.is_empty());
     let holds_keys = !unused_fallback.is_empty()
         || key_counts
             .values()
             .any(|count| count.as_u64().is_some_and(|count| count > 0));
-    Ok((
-        json!({
-            "device_lists": { "changed": updates.changed, "left": updates.left },
-            "device_one_time_keys_count": key_counts,
-            "device_unused_fallback_key_types": unused_fallback,
-        }),
-        any,
-        holds_keys,
-    ))
+    let mut body = json!({
+        "device_one_time_keys_count": key_counts,
+        "device_unused_fallback_key_types": unused_fallback,
+    });
+    // MSC4543: a response to a request without `pos` carries no
+    // `device_lists`. The client has no earlier list to amend, and a window
+    // from the start of the stream would only be a long superset to ignore.
+    if let Some(updates) = updates {
+        body["device_lists"] = json!({ "changed": updates.changed, "left": updates.left });
+    }
+    Ok((body, any, holds_keys))
 }
 
 /// The account-data extension, and whether it says anything: the global
@@ -1165,12 +1283,20 @@ fn account_data_extension(
 /// that, the receipts of readers who moved since the client was last
 /// current for that room, which for a room back in scope after an absence
 /// is further back than the previous request.
+///
+/// MSC4551 changes the first answer: a room new to the scope gets the
+/// caller's own receipts and everyone's on the events of the timeline this
+/// response carries for it, and a room whose entry is `initial` or
+/// `expanded_timeline` gets those timeline receipts on top of any change.
+/// `bare` is that proposal's key: the room's value is the content map alone.
 fn receipts_extension(
     state: &AppState,
     identity: &crate::accounts::Identity,
     scope: &std::collections::BTreeSet<&str>,
     held: Option<&std::collections::HashMap<String, u64>>,
     position: u64,
+    rooms_out: &serde_json::Map<String, Value>,
+    bare: bool,
 ) -> Result<(Value, bool), MatrixError> {
     let mut by_since: std::collections::BTreeMap<u64, Vec<&str>> =
         std::collections::BTreeMap::new();
@@ -1185,24 +1311,46 @@ fn receipts_extension(
     }
     let mut rooms = serde_json::Map::new();
     for &room_id in scope {
+        let entry = rooms_out.get(room_id);
+        let timeline: std::collections::HashSet<&str> = entry
+            .and_then(|entry| entry.get("timeline"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|event| event.get("event_id").and_then(Value::as_str))
+            .collect();
+        let resent = entry.is_some_and(|entry| {
+            ["initial", "expanded_timeline"]
+                .iter()
+                .any(|flag| entry.get(flag).and_then(Value::as_bool) == Some(true))
+        });
         let rows = if held.is_some_and(|held| held.contains_key(room_id)) {
-            let Some(readers) = moved.get(room_id) else {
-                continue;
+            let mut rows = match moved.get(room_id) {
+                Some(readers) => readers_receipts(state, room_id, readers)?,
+                None => Vec::new(),
             };
-            readers_receipts(state, room_id, readers)?
+            if resent && !timeline.is_empty() {
+                rows.extend(crate::receipts::only_on(
+                    state.rooms.room_receipts(room_id).map_err(room_error)?,
+                    &timeline,
+                ));
+            }
+            rows
         } else {
-            crate::receipts::newest(
+            crate::receipts::on_timeline(
                 state.rooms.room_receipts(room_id).map_err(room_error)?,
                 &identity.user_id,
-                crate::receipts::MAX_INITIAL_RECEIPTS,
+                &timeline,
             )
         };
         let content = crate::receipts::event_content(rows, &identity.user_id);
         if !content.is_empty() {
-            rooms.insert(
-                room_id.to_owned(),
-                json!({ "type": "m.receipt", "content": content }),
-            );
+            let value = if bare {
+                Value::Object(content)
+            } else {
+                json!({ "type": "m.receipt", "content": content })
+            };
+            rooms.insert(room_id.to_owned(), value);
         }
     }
     let any = !rooms.is_empty();
@@ -2434,6 +2582,15 @@ fn sync_account_data(
     ))
 }
 
+/// MSC4319: the full invite or knock member event under
+/// `org.matrix.msc4319.state`, beside the stripped copy that older clients
+/// still read from `invite_state` / `knock_state`.
+fn add_membership_state(state: &AppState, room_id: &str, user_id: &str, entry: &mut Value) {
+    if let Ok(Some(event)) = state.rooms.full_membership_event(room_id, user_id) {
+        entry["org.matrix.msc4319.state"] = json!({ "events": [event] });
+    }
+}
+
 fn sync_invite(
     state: &AppState,
     identity: &crate::accounts::Identity,
@@ -2460,7 +2617,9 @@ fn sync_invite(
             .rooms
             .stripped_state(&room_id, &identity.user_id)
             .unwrap_or_default();
-        invite.insert(room_id, json!({ "invite_state": { "events": events } }));
+        let mut entry = json!({ "invite_state": { "events": events } });
+        add_membership_state(state, &room_id, &identity.user_id, &mut entry);
+        invite.insert(room_id, entry);
     }
     invite
 }
@@ -2490,7 +2649,9 @@ fn sync_knock(
             .rooms
             .stripped_state(&room_id, &identity.user_id)
             .unwrap_or_default();
-        knock.insert(room_id, json!({ "knock_state": { "events": events } }));
+        let mut entry = json!({ "knock_state": { "events": events } });
+        add_membership_state(state, &room_id, &identity.user_id, &mut entry);
+        knock.insert(room_id, entry);
     }
     knock
 }

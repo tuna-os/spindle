@@ -744,7 +744,7 @@ impl Devices {
                 break;
             }
             if let Ok(message) = serde_json::from_slice::<Value>(&bytes) {
-                if limit.is_some_and(|limit| pending.len() >= limit.max(1)) {
+                if limit.is_some_and(|limit| pending.len() >= limit) {
                     cursor = last_returned;
                     break;
                 }
