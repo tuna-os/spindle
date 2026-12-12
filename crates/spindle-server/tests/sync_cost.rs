@@ -161,6 +161,33 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// A message that intentionally mentions alice. MSC4210 removed
+    /// legacy mentions, so a name in the body alone is no highlight;
+    /// the `m.mentions` entry is what makes one.
+    async fn mention(&self, room: &str, token: &str, text: &str, txn: &str) {
+        let (status, body) = self
+            .call(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}"
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "msgtype": "m.text",
+                            "body": text,
+                            "m.mentions": { "user_ids": ["@alice:example.org"] },
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     async fn sync(&self, token: &str, since: Option<&str>) -> Value {
         let uri = match since {
             Some(since) => format!("/_matrix/client/v3/sync?timeout=0&since={since}"),
@@ -469,7 +496,7 @@ async fn unread_highlights_are_scored_once_and_not_on_every_sync() {
         harness.invite_and_join(&mine, &alice, &bob).await;
         for index in 0..mentions {
             harness
-                .say(
+                .mention(
                     &mine,
                     &bob,
                     &format!("alice, {index}"),

@@ -436,10 +436,11 @@ async fn relations_paginate_with_the_same_token_kind_as_messages() {
     }
     assert_eq!(seen, sent, "pagination lost or duplicated a relation");
 
-    // A sync token is refused here for the same reason it is on /messages.
+    // A token no endpoint minted is refused. (A sync token is a position
+    // here since MSC4492; `directionless_pagination_tokens.rs` covers it.)
     let (status, body) = harness
         .get(
-            &format!("/_matrix/client/v1/rooms/{room}/relations/{target}?from=s3"),
+            &format!("/_matrix/client/v1/rooms/{room}/relations/{target}?from=banana"),
             &token,
         )
         .await;

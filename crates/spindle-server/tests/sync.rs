@@ -600,20 +600,20 @@ async fn a_token_from_the_other_endpoint_is_refused_with_a_reason() {
         "{messages}"
     );
 
-    // A sync token handed to /messages.
+    // A sync token handed to /messages pages from that position:
+    // MSC4492 makes pagination tokens directionless, and a sync token
+    // is a position in the room's timeline like any other.
     let (status, body) = harness
         .get(
             &format!("/_matrix/client/v3/rooms/{room_id}/messages?from={sync_token}"),
             &token,
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("`s` token"),
-        "the error does not say which token was given: {body}"
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["chunk"].is_array(), "{body}");
 
-    // And a pagination token handed to /sync.
+    // But a pagination token handed to /sync is still refused: /sync
+    // takes only its own tokens as `since`.
     let (status, body) = harness
         .get(
             &format!("/_matrix/client/v3/sync?since={page_token}"),

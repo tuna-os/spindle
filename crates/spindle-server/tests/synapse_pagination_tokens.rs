@@ -274,8 +274,9 @@ async fn a_room_without_positions_pages_from_the_head_instead_of_refusing() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["chunk"].as_array().unwrap().len(), 1, "{page}");
 
-    // Garbage is still a 400, and so is our own sync token on /messages.
-    for bad in ["banana", "s42"] {
+    // Garbage is still a 400. (Our own sync token is a position here since
+    // MSC4492; `directionless_pagination_tokens.rs` covers it.)
+    for bad in ["banana", "x42"] {
         let (status, page) = harness
             .page(&room, &token, &format!("dir=b&from={bad}"))
             .await;

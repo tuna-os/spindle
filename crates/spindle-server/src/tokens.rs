@@ -1,16 +1,21 @@
 //! Pagination and sync tokens.
 //!
 //! SPEC §10.2 and §10.4 give the two kinds different shapes — `t{li}` for
-//! `/messages`, `s{...}` for `/sync` — and that is not decoration. The spec
-//! calls tokens opaque to clients, which means a client will store one and
-//! hand it back later without inspecting it; the one thing it can get wrong is
-//! handing back the *other* one. Bare integers make that mistake invisible,
-//! because a stream position and a linear index are both just numbers and each
-//! is a plausible value for the other. A one-character tag makes it a 400 with
-//! a reason instead of a silently wrong page.
+//! room pagination, `s{...}` for `/sync` — and that is not decoration. Bare
+//! integers would make a stream position and a linear index look
+//! interchangeable when they are different numbers. The tag keeps them apart.
 //!
-//! They are still opaque: the tag says which endpoint minted the token, not
-//! what is inside it.
+//! MSC4492 makes room-event pagination tokens directionless: a token from
+//! `/sync` (`next_batch` or `prev_batch`), `/messages`, `/relations`,
+//! `/context` or a `/search` result's `context` is valid as the `from` or `to`
+//! of `/messages` and `/relations` in the same room, and only `dir` says which
+//! way to walk. So a pagination endpoint reads both tags ([`Pagination::resume`]
+//! gives [`PageFrom::Stream`] for an `s` token and the caller places it in the
+//! room through the stream index). The other way stays closed: `/sync`'s
+//! `since` takes only a stream token, and a `t` token there is a 400.
+//!
+//! Tokens are still opaque: the tag says which position space the number is
+//! in, not what is inside it. Nothing binds a token to a room.
 
 use std::fmt;
 
@@ -153,6 +158,9 @@ impl Sync {
 /// from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageFrom {
+    /// One of our `/sync` tokens (MSC4492): a position in the server-global
+    /// stream, which the caller places in the room's linear index.
+    Stream(u64),
     /// One of ours: a gap in this room's linear index.
     Ours(i64),
     /// A position Synapse minted before a migration (#568). Clients keep
@@ -180,18 +188,25 @@ pub struct SynapsePosition {
 }
 
 impl Pagination {
-    /// Read a `from`/`to` pagination token, ours or Synapse's.
+    /// Read a `from`/`to` pagination token: ours (`t`), one of our sync
+    /// tokens (`s`, MSC4492), or Synapse's.
     ///
     /// # Errors
     ///
-    /// [`TokenError::WrongKind`] for one of our sync tokens, and
-    /// [`TokenError::Malformed`] for anything that is neither ours nor
-    /// shaped like Synapse's.
+    /// [`TokenError::Malformed`] for anything that is none of those.
     pub fn resume(token: &str) -> Result<PageFrom, TokenError> {
         match token.parse::<Self>() {
-            Ok(Self(position)) => Ok(PageFrom::Ours(position)),
-            Err(error) => synapse_position(token).map(PageFrom::Synapse).ok_or(error),
+            Ok(Self(position)) => return Ok(PageFrom::Ours(position)),
+            Err(TokenError::WrongKind { .. }) => {
+                if let Ok(Sync(position)) = token.parse::<Sync>() {
+                    return Ok(PageFrom::Stream(position));
+                }
+            }
+            Err(TokenError::Malformed) => {}
         }
+        synapse_position(token)
+            .map(PageFrom::Synapse)
+            .ok_or(TokenError::Malformed)
     }
 }
 
@@ -285,14 +300,9 @@ mod tests {
         );
         // Backfilled events have negative stream orderings.
         assert_eq!(Pagination::resume("t12--40"), synapse(Some(12), -40));
-        // Ours on the wrong endpoint, and garbage, are still refused.
-        assert_eq!(
-            Pagination::resume("s42"),
-            Err(TokenError::WrongKind {
-                expected: 't',
-                found: 's'
-            })
-        );
+        // MSC4492: one of our sync tokens is a position here too.
+        assert_eq!(Pagination::resume("s42"), Ok(PageFrom::Stream(42)));
+        // Garbage is still refused.
         for garbage in ["banana", "", "t", "t1-", "t-", "x1_2", "t1-2x_3", "s_1"] {
             assert!(Pagination::resume(garbage).is_err(), "{garbage}");
         }
