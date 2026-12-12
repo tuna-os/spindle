@@ -41,27 +41,18 @@ pub(crate) const CSRF_COOKIE: &str = "spindle_csrf";
 /// changes a credential asks for the password again regardless.
 pub(crate) const BROWSER_SESSION_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-const STYLE: &str = "body{font-family:system-ui,sans-serif;margin:0;background:#f4f4f4;\
-color:#1b1d22}main{max-width:560px;margin:2rem auto;background:#fff;padding:2rem;\
-border-radius:8px;box-shadow:0 1px 4px rgba(0,0,0,.15)}form{display:flex;\
-flex-direction:column;gap:.75rem;margin:1rem 0}form.inline{display:inline;margin:0}\
-input{padding:.5rem;font-size:1rem}button{padding:.6rem;font-size:1rem;cursor:pointer}\
-button.danger{background:#b00;color:#fff;border:0;border-radius:4px}\
-.error{color:#b00}.notice{color:#060}nav{display:flex;flex-wrap:wrap;gap:.75rem;\
-margin-bottom:1rem;align-items:center}table{border-collapse:collapse;width:100%}\
-td,th{text-align:left;padding:.4rem;border-bottom:1px solid #ddd}\
-label.check{display:flex;gap:.5rem;align-items:center}code{word-break:break-all}";
+const STYLE: &str = include_str!("web.css");
 
 /// A whole page: the shell every built-in page shares.
 pub(crate) fn page(state: &AppState, title: &str, body: &str) -> String {
+    let title = escape(title);
+    let server = escape(&state.config.server.name);
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
          <title>{title} — {server}</title><style>{STYLE}</style></head>\
-         <body><main>{body}</main></body></html>",
-        title = escape(title),
-        server = escape(&state.config.server.name),
+         <body><main><header class=\"brand\">{server}</header>{body}</main></body></html>",
     )
 }
 
@@ -604,5 +595,48 @@ mod tests {
         assert!(new_password_problem("longenough", "longenough").is_none());
         assert!(new_password_problem("longenough", "different!").is_some());
         assert!(new_password_problem("short", "short").is_some());
+    }
+
+    #[test]
+    fn stylesheet_is_self_contained_with_dark_mode_and_focus_states() {
+        assert!(STYLE.contains("@media (prefers-color-scheme: dark)"));
+        assert!(STYLE.contains(":focus-visible"));
+        for selector in [".error", ".notice", "button.danger"] {
+            assert!(STYLE.contains(selector), "missing {selector}");
+        }
+        let lower = STYLE.to_ascii_lowercase();
+        for forbidden in [
+            "<script",
+            "javascript:",
+            "@import",
+            "http://",
+            "https://",
+            "url(",
+        ] {
+            assert!(!lower.contains(forbidden), "unexpected {forbidden}");
+        }
+    }
+
+    #[test]
+    fn html_responses_pin_security_headers() {
+        let self_only = html(StatusCode::OK, FormTargets::SelfOnly, String::new());
+        let headers = self_only.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+             frame-ancestors 'none'; base-uri 'none'"
+        );
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+
+        let redirecting = html(StatusCode::OK, FormTargets::Redirecting, String::new());
+        assert_eq!(
+            redirecting.headers()[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; \
+             base-uri 'none'"
+        );
     }
 }

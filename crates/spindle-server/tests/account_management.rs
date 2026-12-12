@@ -2067,3 +2067,54 @@ async fn a_pending_account_cannot_sign_in_to_the_account_pages() {
     assert_eq!(page.status, 303, "{}", page.body);
     assert!(browser.jar.contains_key("spindle_session"));
 }
+
+/// Every built-in page carries the shared shell (viewport, inline style,
+/// server-name header) and strict security headers.
+#[tokio::test]
+async fn built_in_pages_carry_the_shell_and_security_headers() {
+    let server = Instance::builtin().await;
+    server.register("alice").await;
+    let client_id = server.register_client().await;
+    let mut browser = Browser::default();
+
+    let login = browser.get(&server, "/account/login").await;
+    assert_eq!(login.status, 200);
+    assert_eq!(
+        login.headers["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+         frame-ancestors 'none'; base-uri 'none'"
+    );
+    assert_eq!(login.headers["cache-control"], "no-store");
+    assert_eq!(login.headers["x-frame-options"], "DENY");
+    assert_eq!(login.headers["x-content-type-options"], "nosniff");
+    assert_eq!(login.headers["referrer-policy"], "no-referrer");
+    assert!(login.body.contains("<meta name=\"viewport\""));
+    assert!(login.body.contains("prefers-color-scheme: dark"));
+    assert!(
+        login
+            .body
+            .contains(&format!("<header class=\"brand\">{}</header>", server.name))
+    );
+    assert!(!login.body.contains("<script"));
+
+    let query = query_string(&authorize_query(
+        &client_id,
+        "SHELLDEV",
+        &pkce("verifier-of-sufficient-length-00000"),
+    ));
+    let authorize = browser
+        .get(&server, &format!("/oauth2/authorize?{query}"))
+        .await;
+    assert_eq!(authorize.status, 200);
+    assert_eq!(
+        authorize.headers["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; \
+         base-uri 'none'"
+    );
+    assert!(authorize.body.contains("<style>"));
+    assert!(
+        authorize
+            .body
+            .contains(&format!("<header class=\"brand\">{}</header>", server.name))
+    );
+}
