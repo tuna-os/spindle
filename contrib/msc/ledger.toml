@@ -507,6 +507,14 @@ evidence = ["crates/spindle-server/tests/appservice_proxy.rs"]
 notes = "A registration's `io.element.msc4512.proxy_prefix` / `proxy_url` claims a prefix under both APIs; requests there are authenticated and forwarded with the hs_token and X-Matrix-User-Identifier / X-Matrix-Origin, and `fed_proxy` sends the federation twin under the service's own prefix. How lk-jwt-service runs as the homeserver's sidecar and serves MSC4195's homeserver endpoints."
 
 [[msc]]
+number = 4543
+title = "Sliding Sync Extensions: End-to-end encryption"
+status = "served"
+unstable = ["org.matrix.msc4543"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_e2ee.rs"]
+notes = "The `org.matrix.msc4543.e2ee` key is an alias of `e2ee`. A response to a request without `pos` has key counts and fallback key types but no `device_lists`. `/keys/changes` takes a sliding-sync `pos` as `from` and `to`, and answers a token it cannot place with M_UNKNOWN_POS."
+
+[[msc]]
 number = 4284
 title = "Policy servers"
 status = "partial"
@@ -572,6 +580,38 @@ status = "served"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/reporting_harmonization.rs"]
 notes = "The room, event and user report endpoints answer `200 {}` whether or not the subject exists and file nothing for one that does not, so none of them enumerates rooms, events or users. `score` in an event report is ignored: not range-checked, not stored."
+number = 4319
+title = "Room member events for invite and knock rooms in the /sync response"
+status = "served"
+merged = true
+evidence = ["crates/spindle-server/tests/knocking.rs"]
+notes = "Rooms under `invite` and `knock` in `/sync` carry the full invite or knock `m.room.member` event (with `event_id` and `origin_server_ts`) under `org.matrix.msc4319.state`; the stripped copy stays in `invite_state` / `knock_state`. Not built: `unsigned.prev_content`, and the full event for a room this server holds no log for (the other server sent only stripped state). The inviter's member event was already in `invite_state`. Simplified sliding sync is not changed."
+
+[[msc]]
+number = 4551
+title = "Sliding Sync Extensions: Receipts"
+status = "served"
+unstable = ["org.matrix.msc4551"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_receipts.rs"]
+notes = "The receipts extension under `org.matrix.msc4551.receipts`: each room's value is the bare `m.receipt` content map. A room's first receipts are the user's own plus everyone's on the timeline events sent with it, and a room sent `initial` or `expanded_timeline` repeats the receipts on its timeline. The unprefixed `receipts` key keeps the wrapped event for existing clients."
+
+[[msc]]
+number = 4548
+title = "Sliding Sync Extensions: Account data"
+status = "served"
+unstable = ["org.matrix.msc4548"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_account_data.rs"]
+notes = "The `account_data` extension also answers to `org.matrix.msc4548.account_data`. Room account data is the user's own and is sent for any membership, a left room included; receipts and typing still leave out rooms the user is out of."
+
+[[msc]]
+number = 4538
+title = "Sliding Sync Extensions: To-Device messages"
+status = "served"
+unstable = ["org.matrix.msc4538"]
+evidence = ["crates/spindle-server/tests/sliding_sync_extension_to_device.rs"]
+notes = "The extension under `org.matrix.msc4538.to_device`: messages under `messages`, a positive-integer `limit` (`M_BAD_JSON` otherwise), and a `since` this server did not issue refused with `M_INVALID_PARAM`. The unprefixed `to_device` extension and classic sync are unchanged."
+
+[[msc]]
 number = 4323
 title = "User suspension & locking endpoints"
 status = "served"

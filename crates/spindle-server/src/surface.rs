@@ -147,6 +147,13 @@ pub const ROOM_VERSION_REQUIRES: &[&str] = &[
 
 /// Unstable features. Same rule: nothing here that is not built.
 pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
+    // MSC4548: the sliding-sync account-data extension under its prefixed
+    // key, with room account data for rooms of any membership. Only the
+    // unstable flag: the MSC has no stable spelling yet.
+    ("org.matrix.msc4548", true),
+    // MSC4543's sliding-sync E2EE extension: the unstable `e2ee` key and
+    // `/keys/changes` taking a sliding-sync `pos`. Never the `.stable` flag.
+    ("org.matrix.msc4543", true),
     // MSC4437's whole-profile replacement, served under its unstable path.
     ("com.beeper.msc4437", true),
     // MSC4108 rendezvous for linking a new device through MAS.
@@ -201,6 +208,9 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // MSC4502's membership look-up, which lk-jwt-service asks as an
     // application service before it mints a token for a room.
     ("io.element.msc4502", true),
+    // MSC4551's receipts extension for sliding sync, under its unstable key.
+    // Not `.stable`: the proposal is not merged.
+    ("org.matrix.msc4551", true),
     // MSC3814's dehydrated devices. Element X checks this flag before it
     // offers to keep room keys across the last device being lost.
     ("org.matrix.msc3814", true),
@@ -213,6 +223,9 @@ pub const UNSTABLE_FEATURES: &[(&str, bool)] = &[
     // Element X builds its client with at login -- reads exactly this flag,
     // and without it refuses the server as having no sliding sync at all.
     ("org.matrix.simplified_msc3575", true),
+    // MSC4538's to-device extension for sliding sync, under its unstable
+    // key. Not `.stable`: the MSC is not merged.
+    ("org.matrix.msc4538", true),
 ];
 
 #[must_use]
