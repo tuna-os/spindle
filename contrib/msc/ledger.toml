@@ -537,6 +537,8 @@ status = "served"
 merged = true
 evidence = ["crates/spindle-server/tests/inbound_json.rs"]
 notes = "Spindle parses federation JSON into a value and hashes, signs and verifies only the Canonical JSON of that value. A repeated key keeps its last value; a float, an exponent, an out-of-range integer and an unpaired surrogate are refused. The proposal defines no /versions flag."
+
+[[msc]]
 number = 4210
 title = "Remove legacy mentions"
 status = "served"
@@ -580,6 +582,8 @@ status = "served"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/reporting_harmonization.rs"]
 notes = "The room, event and user report endpoints answer `200 {}` whether or not the subject exists and file nothing for one that does not, so none of them enumerates rooms, events or users. `score` in an event report is ignored: not range-checked, not stored."
+
+[[msc]]
 number = 4319
 title = "Room member events for invite and knock rooms in the /sync response"
 status = "served"
