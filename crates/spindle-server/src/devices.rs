@@ -27,7 +27,16 @@ pub struct Devices {
     /// the snapshot it stored, so concurrent gaps cost one refetch, not one
     /// each. Weak, so a user nobody is updating holds no entry.
     turns: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Users whose delegated provider has approved replacing their
+    /// cross-signing keys (MSC4312), and when that approval lapses. Held in
+    /// memory on purpose: a restart closes every window, which is the safe
+    /// way for an approval to fail.
+    reset_approvals: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
+
+/// How long an approval to replace cross-signing keys stays open, as
+/// Synapse's `allow_cross_signing_reset` window does.
+pub const CROSS_SIGNING_RESET_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Devices {
     #[must_use]
@@ -36,7 +45,31 @@ impl Devices {
             store,
             chain: std::sync::Mutex::new(()),
             turns: std::sync::Mutex::new(HashMap::new()),
+            reset_approvals: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record that the provider approved a cross-signing reset for
+    /// `user_id`, for [`CROSS_SIGNING_RESET_WINDOW`].
+    pub fn approve_cross_signing_reset(&self, user_id: &str) {
+        let mut approvals = self
+            .reset_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        approvals.retain(|_, until| *until > now);
+        approvals.insert(user_id.to_owned(), now + CROSS_SIGNING_RESET_WINDOW);
+    }
+
+    /// Spend an approval: `true` once per approval, and only inside its window.
+    pub fn take_cross_signing_reset(&self, user_id: &str) -> bool {
+        let mut approvals = self
+            .reset_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        approvals
+            .remove(user_id)
+            .is_some_and(|until| until > std::time::Instant::now())
     }
 
     /// Store a device's identity keys, replacing what was there.

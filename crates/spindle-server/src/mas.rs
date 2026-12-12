@@ -491,17 +491,20 @@ async fn unset_displayname(
 
 /// `POST /_synapse/mas/allow_cross_signing_reset`
 ///
-/// Synapse uses this to open a UIA-free window for replacing
-/// cross-signing keys. This server does not (yet) demand UIA for that
-/// upload, so the window is always open and the call has nothing to do —
-/// acknowledged rather than refused, because MAS treats an error here as
-/// a failed job and retries it forever.
+/// The provider's approval (MSC4312) for replacing the user's
+/// cross-signing keys. It opens a ten-minute window in which the user's
+/// `m.oauth` stage on `/keys/device_signing/upload` completes without
+/// parameters; the upload that completes it spends the approval.
 async fn allow_cross_signing_reset(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(_request): Json<ByLocalpart>,
+    Json(request): Json<ByLocalpart>,
 ) -> Result<Json<Value>, MatrixError> {
     admit(&state, &headers)?;
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    state
+        .devices
+        .approve_cross_signing_reset(&accounts.user_id(&request.localpart));
     Ok(Json(json!({})))
 }
 

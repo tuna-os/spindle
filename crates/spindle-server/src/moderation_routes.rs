@@ -4,7 +4,6 @@
 //! Reports are filed for operator review via the admin API.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -26,20 +25,6 @@ fn check_reason(reason: Option<&str>) -> Result<(), MatrixError> {
     if reason.is_some_and(|reason| reason.len() > MAX_REASON_BYTES) {
         return Err(MatrixError::bad_json(format!(
             "reason must be at most {MAX_REASON_BYTES} bytes"
-        )));
-    }
-    Ok(())
-}
-
-/// The spec's range for an event report's score. It is signed: a score
-/// runs from -100 (worst) to 0, so a positive number is a caller who has
-/// misread the API rather than one paying a compliment.
-fn check_score(score: Option<i64>) -> Result<(), MatrixError> {
-    if let Some(score) = score
-        && !(-100..=0).contains(&score)
-    {
-        return Err(MatrixError::bad_json(format!(
-            "score must be between -100 and 0, not {score}"
         )));
     }
     Ok(())
@@ -79,19 +64,17 @@ async fn report_room(
     // Deliberately open to strangers. A report is how somebody *outside*
     // a room tells the admins about it (spec v1.13 says a reporter need
     // not be joined), so the caller's own view of the room is not the
-    // gate here. What is checked is that the room exists at all: a
-    // member already knows that, and a stranger learns nothing more from
-    // the 404 than they would from a join attempt.
+    // gate here. A room that does not exist files nothing, but answers
+    // as a real one does (MSC4277).
     limit_report(&state, &identity.user_id, request.reason.as_deref())?;
-    if may_read_room(&state, &identity.user_id, &room_id).is_err() {
-        // A stranger: still allowed to report, but only a room that exists.
-        if state.rooms.summary(&room_id).is_err() {
-            return Err(MatrixError::new(
-                StatusCode::NOT_FOUND,
-                "M_NOT_FOUND",
-                "no such room",
-            ));
-        }
+    // MSC4277: a room that does not exist answers the same `200 {}` as
+    // one that does, and files nothing. A 404 here would let any user
+    // enumerate rooms.
+    if may_read_room(&state, &identity.user_id, &room_id).is_err()
+        // nosemgrep: room-read-without-authorization -- MSC4277 masking: existence check only, answer is 200 {} either way, nothing disclosed (James approved 2026-12-11)
+        && state.rooms.summary(&room_id).is_err()
+    {
+        return Ok(Json(json!({})));
     }
     let report_id = crate::admin::file_report(
         &state,
@@ -100,7 +83,6 @@ async fn report_room(
         None,
         None,
         request.reason.as_deref(),
-        None,
     )?;
     // The audit row names the report; the reason lives on the report
     // itself, so it is kept once, not twice.
@@ -118,7 +100,8 @@ async fn report_room(
 ///
 /// A report about a user. Only a local user can be reported here: a
 /// report about somebody else's user belongs to their server, and this
-/// one has nothing to act on. An unknown local user is a 404.
+/// one has nothing to act on. Neither is told apart from a real one
+/// (MSC4277): both answer `200 {}`.
 async fn report_user(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
@@ -126,14 +109,13 @@ async fn report_user(
     Json(request): Json<ReasonOnly>,
 ) -> Result<Json<Value>, MatrixError> {
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
-    if !is_local_account(&accounts, &state.config.server.name, &user_id)? {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            "no such user here",
-        ));
-    }
+    let local = is_local_account(&accounts, &state.config.server.name, &user_id)?;
     limit_report(&state, &identity.user_id, request.reason.as_deref())?;
+    // MSC4277: an unknown (or non-local) user answers `200 {}` and files
+    // nothing, so the endpoint cannot enumerate accounts.
+    if !local {
+        return Ok(Json(json!({})));
+    }
     let report_id = crate::admin::file_report(
         &state,
         &identity.user_id,
@@ -141,7 +123,6 @@ async fn report_user(
         None,
         Some(&user_id),
         request.reason.as_deref(),
-        None,
     )?;
     crate::admin::audit(
         &state,
@@ -162,26 +143,27 @@ async fn report_user(
 /// somewhere nobody looks is not a moderation feature, it is the
 /// appearance of one.
 ///
-/// **404 covers both "no such event" and "you cannot see it", deliberately
-/// and per the spec.** Distinguishing them would turn this endpoint into an
-/// oracle for whether a given event ID exists in a room the caller is not
-/// in, which is exactly the thing a reporting endpoint must not become.
+/// **`200 {}` covers "no such event", "you cannot see it" and a filed
+/// report alike (MSC4277).** Distinguishing them would turn this endpoint
+/// into an oracle for whether a given event ID exists in a room the
+/// caller is not in, which is exactly what a reporting endpoint must not
+/// become.
 async fn report_event(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
     Path((room_id, event_id)): Path<(String, String)>,
     Json(request): Json<ReportRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    check_score(request.score)?;
+    // MSC4277: `score` is ignored, neither range-checked nor stored.
     limit_report(&state, &identity.user_id, request.reason.as_deref())?;
-    let not_found = || MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", "no such event");
+    // An event that does not exist, or that the caller cannot see,
+    // answers the same `200 {}` as a filed report and files nothing.
     if may_read_room(&state, &identity.user_id, &room_id).is_err() {
-        return Err(not_found());
+        return Ok(Json(json!({})));
     }
-    let event = state
-        .rooms
-        .event(&room_id, &event_id)
-        .map_err(|_| not_found())?;
+    let Ok(event) = state.rooms.event(&room_id, &event_id) else {
+        return Ok(Json(json!({})));
+    };
 
     let report_id = crate::admin::file_event_report(
         &state,
@@ -190,7 +172,6 @@ async fn report_event(
         &event_id,
         event["sender"].as_str(),
         request.reason.as_deref(),
-        request.score,
     )?;
     crate::admin::audit(
         &state,
@@ -199,7 +180,6 @@ async fn report_event(
         &event_id,
         &json!({
             "room_id": room_id,
-            "score": request.score,
             "report_id": report_id,
         }),
     )?;
@@ -231,10 +211,9 @@ struct ReasonOnly {
 
 #[derive(Debug, Deserialize)]
 struct ReportRequest {
+    // `score` is not a field: serde ignores it (MSC4277).
     #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
-    score: Option<i64>,
 }
 
 #[cfg(test)]
@@ -247,16 +226,6 @@ mod tests {
         assert!(check_reason(None).is_ok());
         assert!(check_reason(Some(&"a".repeat(MAX_REASON_BYTES))).is_ok());
         assert!(check_reason(Some(&"a".repeat(MAX_REASON_BYTES + 1))).is_err());
-    }
-
-    #[test]
-    fn score_is_between_minus_100_and_0() {
-        for ok in [None, Some(-100), Some(-1), Some(0)] {
-            assert!(check_score(ok).is_ok(), "{ok:?}");
-        }
-        for bad in [Some(1), Some(-101)] {
-            assert!(check_score(bad).is_err(), "{bad:?}");
-        }
     }
 
     #[test]

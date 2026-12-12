@@ -1143,3 +1143,121 @@ async fn a_refused_token_is_introspected_once() {
     assert_eq!(whoami(&server, "also_never_issued").await.0, 401);
     assert_eq!(provider.introspections().len(), 2);
 }
+
+/// MSC4312: replacing cross-signing keys under delegation. The first
+/// upload is free, a replacement draws an `m.oauth` challenge naming the
+/// provider's account page, and the stage completes only after the provider
+/// has approved the reset through `allow_cross_signing_reset`. The approval
+/// is spent by the upload that uses it.
+#[tokio::test]
+async fn msc4312_replacing_cross_signing_keys_needs_the_providers_approval() {
+    let (_provider, url) = Provider::serve().await;
+    let server = Instance::start_with(
+        Some(&url),
+        "client_id = \"spindle\"\nclient_secret = \"hush\"\nhomeserver_secret = \"mas_secret\"\n",
+    )
+    .await;
+    let path = "/_matrix/client/v3/keys/device_signing/upload";
+    let master = |key: &str| {
+        json!({ "master_key": {
+            "user_id": format!("@alice:{}", server.name),
+            "usage": ["master"],
+            "keys": { "ed25519:master": key },
+        } })
+    };
+    let with_auth = |mut body: Value, stage: &str, session: &str| {
+        body["auth"] = json!({ "type": stage, "session": session });
+        body
+    };
+
+    let (status, body) = post(&server, path, MAS_TOKEN, &master("first")).await;
+    assert_eq!(status, 200, "a first upload needs no approval: {body}");
+    // The same key again replaces nothing.
+    let (status, body) = post(&server, path, MAS_TOKEN, &master("first")).await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, challenge) = post(&server, path, MAS_TOKEN, &master("second")).await;
+    assert_eq!(status, 401, "{challenge}");
+    assert_eq!(challenge["flows"][0]["stages"], json!(["m.oauth"]));
+    assert_eq!(
+        challenge["flows"][1]["stages"],
+        json!(["org.matrix.cross_signing_reset"])
+    );
+    assert!(
+        challenge["params"]["m.oauth"]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/account/")),
+        "{challenge}"
+    );
+    let session = challenge["session"].as_str().unwrap().to_owned();
+
+    // Completing the stage before the provider approved is refused.
+    let (status, body) = post(
+        &server,
+        path,
+        MAS_TOKEN,
+        &with_auth(master("second"), "m.oauth", &session),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+
+    // A caller without the provider's secret cannot approve.
+    let (status, _) = server
+        .request(
+            reqwest::Method::POST,
+            "/_synapse/mas/allow_cross_signing_reset",
+            Some(MAS_TOKEN),
+            Some(&json!({ "localpart": "alice" })),
+        )
+        .await;
+    assert_eq!(status, 403);
+    let (status, body) = post(
+        &server,
+        path,
+        MAS_TOKEN,
+        &with_auth(master("second"), "m.oauth", &session),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+
+    let (status, body) = server
+        .request(
+            reqwest::Method::POST,
+            "/_synapse/mas/allow_cross_signing_reset",
+            Some("mas_secret"),
+            Some(&json!({ "localpart": "alice" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    // A body naming another user is refused without spending the approval:
+    // validation runs before the approval is taken, so the good upload
+    // below still completes on the same approval.
+    let mut bad = master("second");
+    bad["master_key"]["user_id"] = json!(format!("@bob:{}", server.name));
+    let (status, body) = post(
+        &server,
+        path,
+        MAS_TOKEN,
+        &with_auth(bad, "m.oauth", &session),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = post(
+        &server,
+        path,
+        MAS_TOKEN,
+        &with_auth(master("second"), "m.oauth", &session),
+    )
+    .await;
+    assert_eq!(status, 200, "approved, the stage completes: {body}");
+
+    // One approval, one reset.
+    let (status, body) = post(
+        &server,
+        path,
+        MAS_TOKEN,
+        &with_auth(master("third"), "org.matrix.cross_signing_reset", &session),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+}

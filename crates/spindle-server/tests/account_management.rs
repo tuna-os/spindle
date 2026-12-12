@@ -789,12 +789,15 @@ async fn devices_are_listed_viewed_and_signed_out() {
         1
     );
 
-    // Cross-signing reset needs no approval here, and the page says so.
+    // Cross-signing reset needs no approval on this page; the app asks for the password.
     let page = browser
         .get(&server, "/account/?action=org.matrix.cross_signing_reset")
         .await;
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("does not need any further approval"));
+    assert!(
+        page.body
+            .contains("You do not need to approve anything on this page")
+    );
     // An unknown action falls back to the profile page.
     let page = browser.get(&server, "/account/?action=nonsense").await;
     assert!(page.body.contains("Display name"), "{}", page.body);

@@ -1792,7 +1792,10 @@ async fn event_reports_list_newest_first_and_paginate() {
         assert_eq!(report["room_id"], room.as_str(), "{report}");
         assert_eq!(report["user_id"], alice.as_str(), "who reported: {report}");
         assert_eq!(report["sender"], alice.as_str(), "who sent it: {report}");
-        assert_eq!(report["score"], -100, "{report}");
+        assert!(
+            report["score"].is_null(),
+            "MSC4277: no score is kept: {report}"
+        );
         assert_eq!(report["name"], "Operations", "the room's name: {report}");
         assert!(report["received_ts"].is_u64(), "{report}");
     }

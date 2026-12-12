@@ -304,6 +304,14 @@ evidence = ["crates/spindle-server/tests/account_management.rs"]
 notes = "Built-in provider only: account_management_uri and account_management_actions_supported in the discovery document and auth_metadata, both the session_* and device_* action spellings, ?action= and device_id= deep links. Under delegation the provider (MAS) advertises its own."
 
 [[msc]]
+number = 4312
+title = "Resetting cross-signing keys in the OAuth world"
+status = "served"
+stable = "1.17"
+evidence = ["crates/spindle-server/tests/delegated_auth.rs", "crates/spindle-server/tests/key_backup.rs"]
+notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. A local-auth session answers a replacement with the password stage."
+
+[[msc]]
 number = 2666
 title = "Mutual rooms"
 status = "served"
@@ -515,6 +523,22 @@ evidence = ["crates/spindle-server/tests/policy_servers.rs", "docs/policy-server
 notes = "Homeserver participation: stable m.room.policy and MSC4284 compatibility, outbound signing, room-key verification, and live-event soft failure. Spindle consumes an external service; it does not host a policy service or publish policy-service discovery."
 
 [[msc]]
+number = 4307
+title = "Validate that `auth_events` are in the correct room"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
+notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
+
+[[msc]]
+number = 4458
+title = "Handling incoming JSON in the server-server API"
+status = "served"
+merged = true
+evidence = ["crates/spindle-server/tests/inbound_json.rs"]
+notes = "Spindle parses federation JSON into a value and hashes, signs and verifies only the Canonical JSON of that value. A repeated key keeps its last value; a float, an exponent, an out-of-range integer and an unpaired surrogate are refused. The proposal defines no /versions flag."
+
+[[msc]]
 number = 4210
 title = "Remove legacy mentions"
 status = "served"
@@ -550,6 +574,14 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4277
+title = "Harmonizing the reporting endpoints"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/reporting_harmonization.rs"]
+notes = "The room, event and user report endpoints answer `200 {}` whether or not the subject exists and file nothing for one that does not, so none of them enumerates rooms, events or users. `score` in an event report is ignored: not range-checked, not stored."
 
 [[msc]]
 number = 4319
@@ -590,14 +622,6 @@ status = "served"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/spec_wave1.rs"]
 notes = "GET and PUT /_matrix/client/v1/admin/{lock,suspend}/{userId}, server admins only. Authorization is checked before the target is looked up. A user of another server is M_INVALID_PARAM, a missing or deactivated one M_NOT_FOUND, and a change to oneself or another administrator is M_FORBIDDEN. The `m.account_moderation` capability goes to administrators only. The unstable `uk.timedout.msc4323` prefix is not served, since the stable routes exist."
-
-[[msc]]
-number = 4307
-title = "Validate that `auth_events` are in the correct room"
-status = "served"
-stable = "1.16"
-evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
-notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
 
 [[msc]]
 number = 4380

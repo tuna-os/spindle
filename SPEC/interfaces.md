@@ -240,6 +240,17 @@ fails verification, Spindle does not get it again for
 `dependency_failure_ttl_secs`. In that time, Spindle refuses at once each event
 that names it, and sends no request to a peer.
 
+**Incoming JSON (MSC4458).** Spindle parses each federation body into a
+`serde_json::Value` first. The hash, the signature and the stored form come
+from the Canonical JSON of that value, never from the bytes on the wire. A
+repeated object key is dropped at parse time and the last value stays, so the
+choice is "drop", not "reject": the one remaining form is what the hash and
+signature checks see, and a peer cannot make two readers see two values. A
+float, an exponent, an integer outside the Canonical JSON range and an unpaired
+UTF-16 surrogate are refused. A valid surrogate pair decodes to its codepoint.
+`crates/spindle-server/tests/inbound_json.rs` runs the proposal's vectors and
+the same cases through `PUT /send`.
+
 ### 11.5 Joining an existing large room
 
 `/send_join` may return megabytes of state. Spindle:

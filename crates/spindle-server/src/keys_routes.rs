@@ -385,6 +385,7 @@ async fn key_changes(
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct CrossSigningUpload {
+    auth: Option<Value>,
     master_key: Option<Value>,
     self_signing_key: Option<Value>,
     user_signing_key: Option<Value>,
@@ -394,23 +395,75 @@ struct CrossSigningUpload {
 async fn upload_cross_signing(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
+    headers: axum::http::HeaderMap,
     Json(request): Json<CrossSigningUpload>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
+    use axum::response::IntoResponse;
     let uploads = [
         ("master", &request.master_key),
         ("self_signing", &request.self_signing_key),
         ("user_signing", &request.user_signing_key),
     ];
-    for (key_type, key) in uploads {
+    // Validate ownership before any UIA stage is spent: the body's claim
+    // must match the authenticated caller, or any account could plant a
+    // master key on another's identity and own every verification derived
+    // from it. Checking here also means a malformed body does not consume
+    // a provider approval (MSC4312) the user would have to re-obtain.
+    for (_, key) in uploads {
         let Some(key) = key else { continue };
-        // The same rule as /keys/upload: the body's claim must match the
-        // authenticated caller, or any account could plant a master key on
-        // another's identity and own every verification derived from it.
         if key["user_id"].as_str() != Some(identity.user_id.as_str()) {
             return Err(MatrixError::forbidden(
                 "cross-signing keys must belong to the uploading user",
             ));
         }
+    }
+    // Planting keys on a user with none is free; replacing keys that exist
+    // is the step a stolen token must not be enough for, so it needs UIA.
+    let mut replaces = false;
+    for (key_type, key) in uploads {
+        let Some(key) = key else { continue };
+        let current = state
+            .devices
+            .cross_signing_key(&identity.user_id, key_type)
+            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        replaces |= current.is_some_and(|current| current["keys"] != key["keys"]);
+    }
+    if replaces {
+        let manages = crate::routes::appservice_of(&state, &headers)
+            .is_some_and(|registration| registration.device_management);
+        if state.delegated.is_some() && !manages {
+            // MSC4312: the stage completes once the provider has approved.
+            let flow_stages = ["m.oauth", "org.matrix.cross_signing_reset"];
+            let completed = request.auth.as_ref().is_some_and(|auth| {
+                auth["session"].is_string()
+                    && auth["type"]
+                        .as_str()
+                        .is_some_and(|stage| flow_stages.contains(&stage))
+            }) && state.devices.take_cross_signing_reset(&identity.user_id);
+            if !completed {
+                let params = json!({ "url": crate::account::management_uri(&state) });
+                return Ok((
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "session": "cross_signing_reset",
+                        "flows": flow_stages.map(|stage| json!({ "stages": [stage] })),
+                        "params": { "m.oauth": params, "org.matrix.cross_signing_reset": params },
+                    })),
+                )
+                    .into_response());
+            }
+        } else if let Some(challenge) = crate::routes::password_uia(
+            &state,
+            &crate::routes::localpart_of(&identity.user_id),
+            &headers,
+            request.auth.as_ref(),
+            "cross_signing_reset",
+        )? {
+            return Ok((StatusCode::UNAUTHORIZED, challenge).into_response());
+        }
+    }
+    for (key_type, key) in uploads {
+        let Some(key) = key else { continue };
         state
             .devices
             .upload_cross_signing(&identity.user_id, key_type, key)
@@ -426,7 +479,7 @@ async fn upload_cross_signing(
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     state.rooms.wake_sync_waiters();
     crate::e2ee_federation::announce_signing_keys(&state, &identity.user_id);
-    Ok(Json(json!({})))
+    Ok(Json(json!({})).into_response())
 }
 
 /// `POST /_matrix/client/v3/keys/signatures/upload`
