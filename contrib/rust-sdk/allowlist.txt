@@ -113,3 +113,21 @@ tests::e2ee::x509::test_user_is_not_verified_if_their_msk_is_not_signed
 tests::e2ee::x509::test_user_is_not_verified_if_we_dont_trust_their_cert
 tests::e2ee::x509::test_user_is_verified_if_their_msk_is_signed
 tests::room::test_empty_room_decline_invite
+
+# Runs 46749750085 through 48862344730 (matrix-sdk-0.19.1 at b18166c,
+# Spindle 6f5750e5 through 8be956ae; latest run 48862344730: 49 passed,
+# 10 failed, 5 ignored): all seven passed in eight consecutive scheduled
+# nightly runs, bringing the protected total to 49. This promotes
+# test_room_notification_count, test_latest_thread_event_is_redecrypted_and_updated,
+# and the five shared-history tests that do not need MSC4268 key
+# forwarding on invite. The five MSC4268 key-forwarding tests,
+# test_empty_room_accept_invite, test_invite_declined_and_later_accepted,
+# test_unread_counts_get_updated_after_decryption, and the two
+# previously withdrawn timing-sensitive tests remain unprotected.
+tests::e2ee::shared_history::test_history_share_on_invite_downloads_backup_keys
+tests::e2ee::shared_history::test_history_share_on_invite_room_key_rotation_with_shutdown
+tests::e2ee::shared_history::test_history_sharing_session_merging
+tests::e2ee::shared_history::test_room_key_is_rotated_on_ban
+tests::e2ee::shared_history::test_room_key_is_rotated_on_leave
+tests::sliding_sync::room::test_room_notification_count
+tests::timeline::test_latest_thread_event_is_redecrypted_and_updated
