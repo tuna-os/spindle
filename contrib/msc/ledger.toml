@@ -537,6 +537,13 @@ evidence = ["crates/spindle-server/tests/state_resolution_v21.rs"]
 notes = "Room version 12 resolves with state resolution v2.1: the first phase of iterative auth checks starts from an empty state map and the full conflicted set holds the conflicted state subgraph, both gated by the version's own resolution flags (`vendor/ruma-state-res`, `RoomResolver::difference_and_subgraph`). Room versions 1 to 11 keep v1 and v2. The test runs the chained-promotion and stale-join-rule scenarios under v12, under v12 with v2.0 flags, and under v11."
 
 [[msc]]
+number = 4267
+title = "Automatically forgetting rooms on leave"
+status = "served"
+evidence = ["crates/spindle-server/tests/auto_forget.rs"]
+notes = "`/capabilities` always reports `m.forget_forced_upon_leave` and its unstable twin; both follow `[rooms] forget_on_leave`, off by default. When on, the `Forgotten` marker `/forget` writes is set by the membership index on a local user's leave, kick or ban, so `/sync`'s leave section drops the room and history reads are refused. Joining or being invited clears the marker through the same path as a manual forget."
+
+[[msc]]
 number = 4452
 title = "Preview URL capabilities API"
 status = "served"

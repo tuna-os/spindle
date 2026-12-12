@@ -210,6 +210,9 @@ pub struct Rooms {
     store: Arc<FjallStore>,
     /// `[search] index`: maintain and use the word index (#830).
     search_index: std::sync::atomic::AtomicBool,
+    /// `[rooms] forget_on_leave` (MSC4267): write the `Forgotten` marker
+    /// when a local user leaves, is kicked, or is banned.
+    forget_on_leave: std::sync::atomic::AtomicBool,
     /// Which destinations have PDUs queued, shared with the delivery loop
     /// ([`Self::outbox`]).
     outbox: Arc<crate::federation::outbox::OutboxIndex>,
@@ -658,6 +661,7 @@ impl Rooms {
             policy_federation: Mutex::new(None),
             outbox: Arc::new(crate::federation::outbox::OutboxIndex::load(&store)),
             search_index: std::sync::atomic::AtomicBool::new(false),
+            forget_on_leave: std::sync::atomic::AtomicBool::new(false),
             store,
             server_name: server_name.into(),
             metrics,
@@ -6531,6 +6535,18 @@ impl Rooms {
         self.search_index.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Set `[rooms] forget_on_leave` (MSC4267). Read as each membership
+    /// event is indexed, so it is set at startup, before any room loads.
+    pub fn set_forget_on_leave(&self, on: bool) {
+        self.forget_on_leave
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn forgets_on_leave(&self) -> bool {
+        self.forget_on_leave
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The index rows an entry adds, in its own batch: its words, and the
     /// room's marker when this entry extends the indexed range without a
     /// gap. Nothing when the index is off.
@@ -8123,6 +8139,27 @@ impl Rooms {
                     user_id,
                     room_id,
                 ),
+            )?;
+        }
+        // MSC4267: the same marker `/forget` writes, for a local user the
+        // room has just put out. The membership index is the one place
+        // every local and federated membership change passes through, so a
+        // leave, a kick (also a `leave`, sent by someone else) and a ban
+        // are all covered here. A remote user's departure is their own
+        // server's business: this server's marker only hides the room from
+        // its own accounts.
+        if self.forgets_on_leave()
+            && self.is_local(user_id)
+            && matches!(membership.as_bytes(), b"leave" | b"ban")
+        {
+            spindle_store::Store::put(
+                self.store.as_ref(),
+                &spindle_core::keys::user_room(
+                    spindle_core::keys::Keyspace::Forgotten,
+                    user_id,
+                    room_id,
+                ),
+                &[],
             )?;
         }
         // A membership event in a log this server holds supersedes any

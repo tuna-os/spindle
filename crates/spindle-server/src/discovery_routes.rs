@@ -73,6 +73,16 @@ async fn capabilities(
         );
     }
     capabilities.insert("m.get_login_token".to_owned(), json!({ "enabled": true }));
+    // MSC4267: a leave that also forgets is a server-wide behaviour, not
+    // a per-user choice, so this is the same for every caller. The
+    // capability is always present -- the MSC gives its absence the same
+    // meaning as `false`, and a client should not have to guess.
+    let forget = json!({ "enabled": state.config.rooms.forget_on_leave });
+    capabilities.insert("m.forget_forced_upon_leave".to_owned(), forget.clone());
+    capabilities.insert(
+        "org.matrix.msc4267.forget_forced_upon_leave".to_owned(),
+        forget,
+    );
     // MSC4323: offered to a server admin only, as the endpoints refuse
     // everyone else, and left out when neither hold is available.
     let is_admin = identity.is_some_and(|identity| {

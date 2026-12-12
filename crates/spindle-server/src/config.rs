@@ -584,6 +584,11 @@ pub struct RoomsConfig {
     /// Send dummy events to merge forks at all.
     #[serde(default = "default_true")]
     pub dummy_events: bool,
+    /// MSC4267: forget a room on a local user's behalf when they leave,
+    /// are kicked, or are banned from it. Off by default, so a leave
+    /// leaves the room in the user's history until they call `/forget`.
+    #[serde(default)]
+    pub forget_on_leave: bool,
     /// Merge a room with more forward extremities than this. Synapse's
     /// `dummy_events_threshold`, and the same default.
     #[serde(default = "default_max_forward_extremities")]
@@ -602,6 +607,7 @@ impl Default for RoomsConfig {
     fn default() -> Self {
         Self {
             dummy_events: true,
+            forget_on_leave: false,
             max_forward_extremities: default_max_forward_extremities(),
             stale_forward_extremity_secs: default_stale_forward_extremity_secs(),
             dummy_event_interval_secs: default_dummy_event_interval_secs(),
