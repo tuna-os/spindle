@@ -68,6 +68,16 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # The workspace test binaries no longer fit beside the runner
+      # image's preinstalled toolchains: linking died with "No space
+      # left on device" / ld bus errors on run after run, and the
+      # server under test refused to start under its own 2 GiB
+      # disk-pressure floor. None of these toolchains is used here.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       # `rust-toolchain.toml` pins the version and rustup honours it over
       # whatever this step installs, so naming a different one here does
       # nothing -- this job read `toolchain: 1.85.0` for months while
