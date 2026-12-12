@@ -950,20 +950,20 @@ fn admin_hold(
     if !crate::admin::is_server_admin(state, &actor.user_id).map_err(|error| internal(&error))? {
         return Err(MatrixError::forbidden("not a server admin"));
     }
-    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
-    let localpart = localpart_of(user_id);
-    // `localpart_of` drops the server name. A user of another server is not
-    // held here, and must not select the local account of the same name.
-    let elsewhere = user_id
-        .split_once(':')
-        .is_some_and(|(_, server)| server != state.config.server.name);
-    let account = if elsewhere {
-        None
-    } else {
-        accounts
-            .account(&localpart)
-            .map_err(|error| internal(&error))?
+    // MSC4323: authorization comes first, so a caller who is not an admin
+    // learns nothing about which users exist. Only then the target.
+    let Some(localpart) = crate::admin::local_localpart(state, user_id) else {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "not a user of this server",
+        ));
     };
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let account = accounts
+        .account(&localpart)
+        .map_err(|error| internal(&error))?
+        .filter(|account| !account.deactivated);
     let Some(account) = account else {
         return Err(MatrixError::new(
             StatusCode::NOT_FOUND,
@@ -971,6 +971,12 @@ fn admin_hold(
             "no such user here",
         ));
     };
+    // Only a change is refused: reading an administrator's flag is harmless.
+    if set.is_some() && (actor.user_id == user_id || account.admin) {
+        return Err(MatrixError::forbidden(
+            "an administrator cannot hold themselves or another administrator",
+        ));
+    }
     let Some(wanted) = set else {
         let current = if hold == "locked" {
             account.locked

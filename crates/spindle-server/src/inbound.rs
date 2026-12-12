@@ -1287,6 +1287,7 @@ pub(crate) async fn invite(
             "invite carries exactly an invite event for this room".to_owned(),
         ));
     }
+    check_invite_create_event(&body["invite_room_state"], &room_id, offered)?;
     // The signature this endpoint adds vouches for the *invitee*: their
     // server was told. It vouches for nothing about the sender — but the
     // sender must at least belong to the server that signed the request,
@@ -1320,6 +1321,10 @@ pub(crate) async fn invite(
         return Err(MatrixError::forbidden("no such user on this server"));
     }
     let target = target.to_owned();
+    // MSC4380: refused before this server co-signs or records anything.
+    if state.account_data.invites_blocked(&target) {
+        return Err(MatrixError::invite_blocked());
+    }
     // The invitee's budget (#741) is one budget whoever invites, so a
     // stream of invites from another server spends it like local ones do:
     // refused before this server co-signs or records anything, as Synapse's
@@ -1385,6 +1390,62 @@ pub(crate) async fn invite(
     )?;
 
     Ok(Json(json!({ "event": signed })))
+}
+
+/// MSC4311: the invite's `invite_room_state` must carry the room's
+/// `m.room.create` as a full PDU for this room.
+///
+/// Safety tooling used to read the creating server out of the room ID. In
+/// v12 the ID is the create event's hash and has no domain, so the create
+/// event is the only way left to tell which room, and whose, an invite is
+/// for. For v12 and later a missing, malformed or foreign create event is
+/// refused with `M_MISSING_PARAM`. Older rooms are only warned about, as
+/// the MSC's migration section asks: many servers still send the
+/// content-only form. The signatures on the event are not checked here, so
+/// the event only proves which room the inviter means, not that the room
+/// says so.
+fn check_invite_create_event(
+    invite_room_state: &Value,
+    room_id: &str,
+    offered: &str,
+) -> Result<(), MatrixError> {
+    let Ok(version) = ruma::RoomVersionId::try_from(offered) else {
+        return Ok(());
+    };
+    let hashed = spindle_core::version::rules_of(&version)
+        .is_some_and(|rules| rules.authorization.room_create_event_id_as_room_id);
+    let create = invite_room_state.as_array().and_then(|events| {
+        events
+            .iter()
+            .find(|event| event["type"] == "m.room.create" && event["state_key"] == "")
+    });
+    let verdict = match create {
+        None => Err("invite_room_state has no m.room.create event"),
+        Some(create) if hashed => {
+            // The ID the event hashes to, under the rules of the room.
+            let object = match ruma::CanonicalJsonValue::try_from(create.clone()) {
+                Ok(ruma::CanonicalJsonValue::Object(object)) => Some(object),
+                _ => None,
+            };
+            match object.and_then(|o| spindle_core::version::reference_hash(&o, &version).ok()) {
+                Some(hash) if room_id.strip_prefix('!') == Some(hash.as_str()) => Ok(()),
+                _ => Err("the m.room.create event is not a PDU that hashes to this room ID"),
+            }
+        }
+        Some(create) => match create["room_id"].as_str() {
+            Some(named) if named != room_id => Err("the m.room.create event is for another room"),
+            Some(_) => Ok(()),
+            None => Err("the m.room.create event is not a full PDU"),
+        },
+    };
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(why) if hashed => Err(MatrixError::missing_param(why)),
+        Err(why) => {
+            tracing::warn!(%room_id, %offered, "{why}; accepted for a pre-v12 room (MSC4311)");
+            Ok(())
+        }
+    }
 }
 
 /// Whether an invite's stated room version is one this server can sign

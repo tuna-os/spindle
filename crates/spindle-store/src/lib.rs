@@ -29,6 +29,7 @@ pub mod gc;
 pub mod log_reader;
 pub mod maintain;
 pub mod migrate;
+pub mod position_index;
 pub mod snapshots;
 pub mod stats;
 pub mod verify;

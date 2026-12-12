@@ -238,6 +238,14 @@ status = "served"
 evidence = ["crates/spindle-server/tests/appservice_transactions.rs", "crates/spindle-server/tests/appservice_key_proxy.rs"]
 
 [[msc]]
+number = 4326
+title = "Device masquerading for appservices"
+status = "served"
+stable = "1.17"
+evidence = ["crates/spindle-server/tests/appservice_device_masquerade.rs"]
+notes = "An appservice request that asserts a user may also assert `device_id`; the unstable `org.matrix.msc3202.device_id` stays accepted and stable wins when both appear. A device the user does not have is refused with 400 `M_UNKNOWN_DEVICE` (`ORG.MATRIX.MSC4326.M_UNKNOWN_DEVICE` under the unstable spelling). With no user asserted the service's sender is the user."
+
+[[msc]]
 number = 4190
 title = "Appservice device management"
 status = "served"
@@ -331,6 +339,14 @@ status = "served"
 stable = "1.16"
 evidence = ["crates/spindle-server/tests/room_upgrade.rs", "crates/spindle-server/tests/rooms.rs"]
 notes = "The version itself: advertised in /capabilities, creatable and a target for room upgrade. The behaviour changes it bundles are MSC4289 and MSC4291, listed beside this entry."
+
+[[msc]]
+number = 4311
+title = "Ensuring the create event is available on invites"
+status = "partial"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/federation_invite_flow.rs"]
+notes = "An outgoing federated invite carries `m.room.create` as a full PDU in `invite_room_state`. An incoming invite to a v12 room is refused with `M_MISSING_PARAM` when that event is missing or does not hash to the room ID; older rooms only log a warning, as the MSC's migration section allows. The client API keeps stripped state. Not built: PDU form for the other stripped events, signature checks on the create event, and the same checks on `knock_room_state`."
 
 [[msc]]
 number = 4289
@@ -491,6 +507,13 @@ evidence = ["crates/spindle-server/tests/policy_servers.rs", "docs/policy-server
 notes = "Homeserver participation: stable m.room.policy and MSC4284 compatibility, outbound signing, room-key verification, and live-event soft failure. Spindle consumes an external service; it does not host a policy service or publish policy-service discovery."
 
 [[msc]]
+number = 4210
+title = "Remove legacy mentions"
+status = "served"
+evidence = ["crates/spindle-server/tests/legacy_mentions_removed.rs", "crates/spindle-server/src/push_rules.rs"]
+notes = "The default ruleset has no `.m.rule.contains_user_name`, `.m.rule.contains_display_name` or `.m.rule.roomnotif`, and `with_defaults` drops all three from any stored ruleset (Synapse imports included), so a plaintext name or `@room` in the body no longer notifies; `m.mentions` still does. The `contains_display_name` condition is deprecated: no default rule uses it, and a custom rule that does still evaluates."
+
+[[msc]]
 number = 4423
 title = "Undefine order of room directory"
 status = "served"
@@ -519,6 +542,38 @@ status = "partial"
 stable = "1.18"
 evidence = ["crates/spindle-server/tests/write_ratelimits.rs"]
 notes = "The one per-account limit Spindle has, the media quota (`[media] max_bytes_per_user`), answers 403 `M_USER_LIMIT_EXCEEDED` with `info_uri` (the support page or contact, else the base URL) and `can_upgrade` false. Spindle has no account tiers, and its other caps answer 429 `M_LIMIT_EXCEEDED` as their endpoints specify."
+
+[[msc]]
+number = 4323
+title = "User suspension & locking endpoints"
+status = "served"
+stable = "1.18"
+evidence = ["crates/spindle-server/tests/spec_wave1.rs"]
+notes = "GET and PUT /_matrix/client/v1/admin/{lock,suspend}/{userId}, server admins only. Authorization is checked before the target is looked up. A user of another server is M_INVALID_PARAM, a missing or deactivated one M_NOT_FOUND, and a change to oneself or another administrator is M_FORBIDDEN. The `m.account_moderation` capability goes to administrators only. The unstable `uk.timedout.msc4323` prefix is not served, since the stable routes exist."
+
+[[msc]]
+number = 4307
+title = "Validate that `auth_events` are in the correct room"
+status = "served"
+stable = "1.16"
+evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
+notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
+
+[[msc]]
+number = 4380
+title = "Invite blocking"
+status = "served"
+stable = "1.18"
+unstable = ["org.matrix.msc4380", "org.matrix.msc4380.stable"]
+evidence = ["crates/spindle-server/tests/invite_blocking.rs"]
+notes = "A user whose global `m.invite_permission_config` (or the unstable `org.matrix.msc4380.invite_permission_config`) has `default_action: \"block\"` is refused with 403 `M_INVITE_BLOCKED` on the client invite, createRoom's invite list, a member-invite state PUT, and the federation invite (before it is co-signed or recorded). Invites already stored are left out of `/sync` and MSC4186 while the block holds and return when it lifts. The error code is always the stable one. Application service transactions and room state reads are unaffected, as the MSC says."
+
+[[msc]]
+number = 4492
+title = "Clarify that pagination tokens are directionless"
+status = "served"
+evidence = ["crates/spindle-server/tests/directionless_pagination_tokens.rs"]
+notes = "A `/sync` `next_batch` token resolves through the room's stream index and pages `/messages` and `/relations` in either direction, as `from` or `to`. `t{li}` tokens from `/messages`, `/relations`, `/context` and search results work on both endpoints. `/relations` gains `to` and `prev_batch`. `/sync` `since` still takes only sync tokens."
 
 [[msc]]
 number = 2545

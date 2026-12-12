@@ -49,6 +49,12 @@ impl Harness {
             .unwrap();
     }
 
+    fn unmake_admin(&self, localpart: &str) {
+        Accounts::new(self.store.as_ref(), "example.org")
+            .set_admin(localpart, false)
+            .unwrap();
+    }
+
     async fn call(&self, request: Request<Body>) -> (StatusCode, Value) {
         let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status();
@@ -390,9 +396,10 @@ async fn a_hold_on_a_user_of_another_server_leaves_the_local_account_alone() {
     for (hold, flag) in [("lock", "locked"), ("suspend", "suspended")] {
         let elsewhere = format!("/_matrix/client/v1/admin/{hold}/@alice:elsewhere.example");
         let (status, body) = server.put(&elsewhere, &admin, &json!({ flag: true })).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["errcode"], "M_INVALID_PARAM");
         let (status, body) = server.get(&elsewhere, &admin).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
         let here = format!("/_matrix/client/v1/admin/{hold}/@alice:example.org");
         let (status, body) = server.get(&here, &admin).await;
@@ -492,6 +499,9 @@ async fn a_suspended_admin_keeps_no_admin_rights() {
     server.make_admin("other");
     let (status, body) = server.get("/_spindle/admin/v1/users", &root).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // MSC4323 refuses a hold on an administrator, so the account is suspended
+    // while it is not one and promoted afterwards.
+    server.unmake_admin("root");
     let (status, body) = server
         .put(
             "/_matrix/client/v1/admin/suspend/@root:example.org",
@@ -500,6 +510,81 @@ async fn a_suspended_admin_keeps_no_admin_rights() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    server.make_admin("root");
     let (status, body) = server.get("/_spindle/admin/v1/users", &root).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// MSC4323: the checks run in the order that gives a non-admin nothing to
+/// learn, and an administrator cannot be held or hold themselves.
+#[tokio::test]
+async fn msc4323_refuses_a_non_admin_before_it_looks_up_the_target() {
+    let server = Harness::new(PLAIN);
+    let alice = server.register("alice").await;
+    let admin = server.register("admin").await;
+    let other = server.register("other").await;
+    server.make_admin("admin");
+    server.make_admin("other");
+
+    for hold in ["lock", "suspend"] {
+        let flag = if hold == "lock" {
+            "locked"
+        } else {
+            "suspended"
+        };
+        // The same answer for a user that exists and one that does not.
+        for target in [
+            "@admin:example.org",
+            "@ghost:example.org",
+            "@x:elsewhere.org",
+        ] {
+            let path = format!("/_matrix/client/v1/admin/{hold}/{target}");
+            let (status, body) = server.get(&path, &alice).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+        let own = format!("/_matrix/client/v1/admin/{hold}/@admin:example.org");
+        let (status, body) = server.put(&own, &admin, &json!({ flag: true })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "self: {body}");
+        let peer = format!("/_matrix/client/v1/admin/{hold}/@other:example.org");
+        let (status, body) = server.put(&peer, &admin, &json!({ flag: true })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "admin target: {body}");
+        let (status, body) = server.get(&peer, &admin).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body[flag], false);
+    }
+    let _ = other;
+}
+
+/// MSC4323: a deactivated account is not found.
+#[tokio::test]
+async fn msc4323_a_deactivated_account_is_not_found() {
+    let server = Harness::new(PLAIN);
+    let _alice = server.register("alice").await;
+    let admin = server.register("admin").await;
+    server.make_admin("admin");
+    Accounts::new(server.store.as_ref(), "example.org")
+        .set_deactivated("alice", true)
+        .unwrap();
+    let (status, body) = server
+        .get("/_matrix/client/v1/admin/lock/@alice:example.org", &admin)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// MSC4323: `m.account_moderation` goes to an administrator and to nobody else.
+#[tokio::test]
+async fn msc4323_capability_is_advertised_to_admins_only() {
+    let server = Harness::new(PLAIN);
+    let alice = server.register("alice").await;
+    let admin = server.register("admin").await;
+    server.make_admin("admin");
+    let (status, body) = server.get("/_matrix/client/v3/capabilities", &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["capabilities"]["m.account_moderation"],
+        json!({ "suspend": true, "lock": true })
+    );
+    let (status, body) = server.get("/_matrix/client/v3/capabilities", &alice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["capabilities"].get("m.account_moderation").is_none());
 }

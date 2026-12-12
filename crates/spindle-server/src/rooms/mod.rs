@@ -535,6 +535,17 @@ pub enum Direction {
     Forward,
 }
 
+/// One page of `/relations`: the events, and the gaps on either side.
+#[derive(Debug)]
+pub struct RelationsPage {
+    /// The relations, oldest first.
+    pub chunk: Vec<Value>,
+    /// The gap to continue from, absent at the end.
+    pub next: Option<i64>,
+    /// The gap just below the page's first event (`prev_batch`).
+    pub first: Option<i64>,
+}
+
 /// The bounds of one `/messages` page, as positions in the linear index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Page {
@@ -2880,6 +2891,7 @@ impl Rooms {
     ///
     /// Returns [`RoomError`] if the room is unknown or the index cannot be
     /// read.
+    #[allow(clippy::too_many_arguments, reason = "one argument per request field")]
     pub fn relations(
         &self,
         room_id: &str,
@@ -2887,8 +2899,9 @@ impl Rooms {
         rel_type: Option<&str>,
         event_type: Option<&str>,
         from: Option<i64>,
+        to: Option<i64>,
         limit: usize,
-    ) -> Result<(Vec<Value>, Option<i64>), RoomError> {
+    ) -> Result<RelationsPage, RoomError> {
         // The room has to exist, or an unknown room answers "no relations"
         // and a client cannot tell that from an event nobody replied to.
         self.with_room_read(room_id, |_, _| Ok(()))?;
@@ -2898,12 +2911,19 @@ impl Rooms {
 
         let mut out = Vec::new();
         let mut next = None;
+        let mut first = None;
         for (key, value) in rows {
             let Some(li) = spindle_core::keys::li_from_key(&key) else {
                 continue;
             };
-            if from.is_some_and(|from| li <= from) {
+            // Tokens are gaps, as in `/messages` (MSC4492): `from` sits just
+            // below the entry at `from`, so that entry is the page's first,
+            // and `to` is where the page stops, short of the entry at `to`.
+            if from.is_some_and(|from| li < from) {
                 continue;
+            }
+            if to.is_some_and(|to| li >= to) {
+                break;
             }
             let Some((stored_type, event_id)) = decode_relation(&value) else {
                 continue;
@@ -2924,12 +2944,17 @@ impl Rooms {
                 continue;
             }
             if out.len() == limit {
-                next = Some(li - 1);
+                next = Some(li);
                 break;
             }
+            first.get_or_insert(li);
             out.push(event);
         }
-        Ok((out, next))
+        Ok(RelationsPage {
+            chunk: out,
+            next,
+            first,
+        })
     }
 
     /// A room's thread roots, most recently active first.

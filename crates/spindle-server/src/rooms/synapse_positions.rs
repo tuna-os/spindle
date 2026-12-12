@@ -146,4 +146,29 @@ impl Rooms {
                 .map(|_| SynapseGap::BeforeAll),
         )
     }
+
+    /// Where server-global stream position `stream_id` lands in `room_id`: the
+    /// gap just after the room's newest event at or below it (MSC4492, a
+    /// `/sync` token used as a pagination token).
+    ///
+    /// A position before the room's first event is [`i64::MIN`], the start of
+    /// the room. One past its newest event is the gap above the head.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the store cannot be read.
+    pub fn stream_gap(&self, room_id: &str, stream_id: u64) -> Result<i64, RoomError> {
+        let prefix = spindle_core::keys::room_stream_prefix(room_id);
+        // The exclusive bound one past `stream_id` includes the exact row.
+        let end = spindle_core::keys::room_stream(room_id, stream_id.saturating_add(1));
+        let Some(record) =
+            spindle_store::ReadView::last_before(self.store.as_ref(), &prefix, &end)?
+        else {
+            return Ok(i64::MIN);
+        };
+        let li = <[u8; 8]>::try_from(record.1.as_slice())
+            .map(i64::from_be_bytes)
+            .map_err(|_| RoomError::Build("a room stream row has a malformed index".to_owned()))?;
+        Ok(li.saturating_add(1))
+    }
 }
