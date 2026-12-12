@@ -302,3 +302,32 @@ async fn msc4388_session_capacity_evicts_the_oldest() {
     let (status, _) = h.send("GET", &format!("{STABLE}/{first}"), "", &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn msc4388_a_txn_id_is_at_most_255_bytes() {
+    let h = Harness::new();
+    let (id, token) = h.create(STABLE, "one").await;
+    let request = json!({ "sequence_token": token, "data": "two" });
+    // The session keeps the txnId of each write, so a long one is refused
+    // before it is kept.
+    let (status, body) = h
+        .json(
+            "PUT",
+            &format!("{STABLE}/{id}/{}", "t".repeat(256)),
+            &request,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errcode"], "M_INVALID_PARAM");
+    let (_, read) = h.send("GET", &format!("{STABLE}/{id}"), "", &[]).await;
+    assert_eq!(read["data"], "one", "a refused write changes nothing");
+    // An id at the bound is fine, with the token the refusal did not spend.
+    let (status, body) = h
+        .json(
+            "PUT",
+            &format!("{STABLE}/{id}/{}", "t".repeat(255)),
+            &request,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
