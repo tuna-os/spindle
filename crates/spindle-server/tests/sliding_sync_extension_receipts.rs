@@ -263,9 +263,10 @@ async fn msc4551_first_receipts_are_own_anywhere_and_others_on_the_timeline() {
 #[tokio::test]
 async fn msc4551_an_expanded_timeline_sends_its_receipts_though_none_changed() {
     let harness = Harness::new();
-    let (alice, bob, room, [first, second, _]) = harness.room_with_three().await;
+    let (alice, bob, room, [first, _, _]) = harness.room_with_three().await;
+    // One receipt, on the oldest event: a second receipt from Bob would
+    // replace this one rather than sit beside it.
     harness.receipt(&room, &bob, "m.read", &first).await;
-    harness.receipt(&room, &bob, "m.read", &second).await;
 
     let initial = harness.sliding(&alice, None, &request(KEY, 1)).await;
     assert!(
