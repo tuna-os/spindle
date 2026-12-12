@@ -3,6 +3,7 @@
 
 use crate::AppState;
 use crate::auth::Authenticated;
+use crate::config::TurnConfig;
 use crate::errors::MatrixError;
 use crate::routes::rtc_transports;
 use axum::{Json, Router, extract::State, routing::get};
@@ -54,18 +55,29 @@ async fn voip_turn_server(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
 ) -> Result<Json<Value>, MatrixError> {
-    let turn = &state.config.turn;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    Ok(Json(turn_server_answer(
+        &state.config.turn,
+        &identity.user_id,
+        now,
+    )))
+}
+
+/// The `turnServer` body for `user_id` at `now` (seconds since the epoch).
+///
+/// Pure, so a test needs no `AppState` and no clock (#498): the handler
+/// only reads the config and the time and replies with this.
+fn turn_server_answer(turn: &TurnConfig, user_id: &str, now: u64) -> Value {
     if turn.uris.is_empty() {
-        return Ok(Json(json!({})));
+        return json!({});
     }
     let ttl = turn.ttl_seconds;
     let (username, password) = if let Some(secret) = turn.shared_secret.as_deref() {
-        let expiry = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|since| since.as_secs())
-            .unwrap_or(0)
-            .saturating_add(ttl);
-        let username = format!("{expiry}:{}", identity.user_id);
+        let expiry = now.saturating_add(ttl);
+        let username = format!("{expiry}:{user_id}");
         let password = turn_credential(secret, &username);
         (username, password)
     } else {
@@ -76,12 +88,12 @@ async fn voip_turn_server(
             turn.password.clone().unwrap_or_default(),
         )
     };
-    Ok(Json(json!({
+    json!({
         "username": username,
         "password": password,
         "uris": turn.uris,
         "ttl": ttl,
-    })))
+    })
 }
 
 /// `GET /_matrix/client/v1/rtc/transports` (MSC4143)
@@ -172,5 +184,83 @@ mod turn_credential_tests {
         assert_eq!(base64_padded(b"ab"), "YWI=");
         assert_eq!(base64_padded(b"a"), "YQ==");
         assert_eq!(base64_padded(b""), "");
+    }
+}
+
+#[cfg(test)]
+mod turn_server_answer_tests {
+    use super::{TurnConfig, turn_server_answer};
+    use serde_json::json;
+
+    fn relay() -> TurnConfig {
+        TurnConfig {
+            uris: vec!["turn:turn.example.org:3478?transport=udp".to_owned()],
+            ttl_seconds: 86_400,
+            ..TurnConfig::default()
+        }
+    }
+
+    /// No relay is a working server, not an error: the spec's empty object,
+    /// even when credentials are configured for it.
+    #[test]
+    fn no_relay_answers_the_empty_object() {
+        let turn = TurnConfig {
+            uris: Vec::new(),
+            shared_secret: Some("a-shared-secret".to_owned()),
+            ..relay()
+        };
+        assert_eq!(
+            turn_server_answer(&turn, "@alice:example.org", 0),
+            json!({})
+        );
+    }
+
+    /// The REST username is `expiry:user_id`, with the expiry `ttl` seconds
+    /// after now, and the password is the HMAC the relay will recompute.
+    /// The password is the independently computed vector in
+    /// `turn_credential_tests`.
+    #[test]
+    fn a_shared_secret_mints_an_expiring_credential() {
+        let turn = TurnConfig {
+            shared_secret: Some("a-shared-secret".to_owned()),
+            ..relay()
+        };
+        assert_eq!(
+            turn_server_answer(&turn, "@alice:example.org", 1_700_000_000 - 86_400),
+            json!({
+                "username": "1700000000:@alice:example.org",
+                "password": "/frbZwByWmVi/+XgyPWs+RCONX0=",
+                "uris": ["turn:turn.example.org:3478?transport=udp"],
+                "ttl": 86_400,
+            }),
+        );
+    }
+
+    /// The expiry saturates instead of wrapping to the past.
+    #[test]
+    fn the_expiry_does_not_wrap() {
+        let turn = TurnConfig {
+            shared_secret: Some("a-shared-secret".to_owned()),
+            ..relay()
+        };
+        let answer = turn_server_answer(&turn, "@alice:example.org", u64::MAX);
+        assert_eq!(
+            answer["username"],
+            format!("{}:@alice:example.org", u64::MAX)
+        );
+    }
+
+    /// Without a secret, every caller gets the fixed pair as configured.
+    #[test]
+    fn a_static_pair_is_handed_out_unchanged() {
+        let turn = TurnConfig {
+            username: Some("relay-user".to_owned()),
+            password: Some("relay-pass".to_owned()),
+            ..relay()
+        };
+        let answer = turn_server_answer(&turn, "@alice:example.org", 1_700_000_000);
+        assert_eq!(answer["username"], "relay-user");
+        assert_eq!(answer["password"], "relay-pass");
+        assert_eq!(answer["ttl"], 86_400);
     }
 }
