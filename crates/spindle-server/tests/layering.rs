@@ -11,6 +11,8 @@ use std::path::Path;
 
 /// Modules that are free of HTTP-layer types today. Add a module here
 /// when it is extracted. Never remove one to make a change compile.
+/// `position_index` left this list when it moved into `spindle-store`:
+/// the crate boundary now bars it from the HTTP layer by construction.
 const LAYERED: &[&str] = &[
     "account_data",
     "accounts",
@@ -33,7 +35,6 @@ const LAYERED: &[&str] = &[
     "netguard",
     "passwords",
     "policy",
-    "position_index",
     "previews",
     "profiles",
     "push",

@@ -169,14 +169,9 @@ async fn the_defaults_name_the_user_they_belong_to() {
     let alices = harness.rules(&alice).await;
     let bobs = harness.rules(&bob).await;
 
-    assert_eq!(
-        find(&alices, "content", ".m.rule.contains_user_name").unwrap()["pattern"],
-        "alice"
-    );
-    assert_eq!(
-        find(&bobs, "content", ".m.rule.contains_user_name").unwrap()["pattern"],
-        "bob"
-    );
+    // MSC4210: no plaintext name rule for either user.
+    assert!(find(&alices, "content", ".m.rule.contains_user_name").is_none());
+    assert!(find(&bobs, "content", ".m.rule.contains_user_name").is_none());
 
     let alice_mention = find(&alices, "override", ".m.rule.is_user_mention").unwrap();
     assert_eq!(

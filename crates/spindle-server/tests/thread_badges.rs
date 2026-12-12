@@ -303,14 +303,28 @@ async fn only_what_the_rules_notify_for_is_counted() {
     let (total, _) = server.badge(&bob, &room, false).await;
     assert_eq!(counts(&total), (1, 0), "{total}");
 
-    // A mention is a notification and a highlight.
-    server.say(&room, &alice, "bob, are you there", "m2").await;
+    // A mention is a notification and a highlight. Intentional, with
+    // `m.mentions`: MSC4210 removed legacy mentions, so the name in
+    // the body alone would not highlight.
+    server
+        .put_event(
+            &room,
+            &alice,
+            "m.room.message",
+            "m2",
+            json!({
+                "msgtype": "m.text",
+                "body": "bob, are you there",
+                "m.mentions": { "user_ids": ["@bob:example.org"] },
+            }),
+        )
+        .await;
     let (total, _) = server.badge(&bob, &room, false).await;
     assert_eq!(counts(&total), (2, 1), "{total}");
 
     // Muting the room (a room rule with no actions) rescores what is
-    // unread: the plain message stops counting, the mention is a content
-    // rule and outranks the room rule, so it still does.
+    // unread: the plain message stops counting, the mention rule
+    // outranks the room rule, so it still does.
     let (status, body) = server
         .send(
             "PUT",

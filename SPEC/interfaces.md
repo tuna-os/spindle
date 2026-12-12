@@ -52,6 +52,12 @@ s{events}_{receipts}_{account_data}_{to_device}_{device_lists}_{presence}
 Each component is an independent stream position, so a burst on one stream
 cannot stall another.
 
+A `/sync` token is also a position in every room's timeline (MSC4492). A
+pagination endpoint reads `s{events}` as the room's gap after its newest event
+at or below that stream id, through the `(room_id, stream_id) -> li` index. The
+reverse is closed: `/sync` `since` takes only `/sync` tokens, and a `t{li}`
+token there is a 400.
+
 #### Current-state deltas
 
 A client folds the timeline into its state, and the timeline is in arrival
@@ -96,6 +102,17 @@ a server restart degrades to a re-initial-sync rather than a wrong answer.
 
 `/messages` is a reverse range scan of `log` between two `li` values. Tokens are
 `t{li}`. That is the whole implementation.
+
+Pagination tokens are directionless (MSC4492). A token from `/sync`
+(`next_batch`), `/messages`, `/relations`, `/context` or a `/search` result's
+`context` is valid as the `from` or `to` of `/messages` and `/relations` in the
+same room, and only `dir` sets the direction. A `t{li}` token is a gap just
+below the entry at `li`. An `s{stream}` token resolves to the gap after the
+room's newest event at or below that stream id. A position before the room's
+first event is the start of the room, and one past its head is the head.
+Nothing binds a token to a room, so a token used in another room is not
+defined. `/relations` takes `from` and `to` and returns `next_batch` and
+`prev_batch` as gaps in the same index.
 
 This is worth stating plainly because it is the endpoint that most visibly
 misbehaves on DAG servers: back-paginating a large room needs topological

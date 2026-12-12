@@ -39,14 +39,13 @@ pub fn is_server_default(rule_id: &str) -> bool {
 
 /// The ruleset a user has before they have changed anything.
 ///
-/// Built per-user because three of the defaults name the user: the mention
-/// rules match their user ID and the content rule matches their localpart. A
+/// Built per-user because the mention rules match the user's ID. A
 /// shared constant would notify everyone for everyone else's name.
 #[must_use]
 pub fn defaults(user_id: &str) -> Value {
     json!({
         "override": overrides(user_id),
-        "content": content(user_id),
+        "content": content(),
         "room": [],
         "sender": [],
         "underride": underrides(),
@@ -195,24 +194,21 @@ fn overrides(user_id: &str) -> Value {
     ])
 }
 
-/// A content rule carries a `pattern` instead of conditions -- the pattern
-/// *is* the condition, matched against the message body.
-///
-/// The pattern is the localpart rather than the full user ID, because it is
-/// matched against prose: people write "alice", not "@alice:example.org".
-fn content(user_id: &str) -> Value {
-    let localpart = user_id
-        .strip_prefix('@')
-        .and_then(|rest| rest.split(':').next())
-        .unwrap_or(user_id);
-    json!([{
-        "rule_id": ".m.rule.contains_user_name",
-        "default": true,
-        "enabled": true,
-        "pattern": localpart,
-        "actions": notify_highlight_with_sound("default"),
-    }])
+/// The default `content` rules: none. MSC4210 removed
+/// `.m.rule.contains_user_name`, so plaintext matching of a name no longer
+/// notifies; only `m.mentions` does. A user's own `content` rules still work.
+fn content() -> Value {
+    json!([])
 }
+
+/// Rule IDs MSC4210 removed. [`with_defaults`] drops them from any stored
+/// ruleset, so a ruleset saved (or imported from Synapse) before the removal
+/// is served and evaluated without them.
+const LEGACY_MENTION_RULES: [(&str, &str); 3] = [
+    ("content", ".m.rule.contains_user_name"),
+    ("override", ".m.rule.contains_display_name"),
+    ("override", ".m.rule.roomnotif"),
+];
 
 /// The kind evaluated last, so it is the catch-all: `.m.rule.message` is what
 /// notifies for an ordinary message nothing more specific claimed.
@@ -271,6 +267,9 @@ fn underrides() -> Value {
 #[must_use]
 pub fn with_defaults(mut stored: Value, user_id: &str) -> Value {
     let defaults = shared_defaults(user_id);
+    for (kind, rule_id) in LEGACY_MENTION_RULES {
+        remove(&mut stored, kind, rule_id);
+    }
     for kind in KINDS {
         let Some(wanted) = defaults[kind].as_array() else {
             continue;
@@ -326,14 +325,6 @@ fn notify_with_sound(sound: &str) -> Value {
 
 fn notify_highlight() -> Value {
     json!(["notify", { "set_tweak": "highlight" }])
-}
-
-fn notify_highlight_with_sound(sound: &str) -> Value {
-    json!([
-        "notify",
-        { "set_tweak": "sound", "value": sound },
-        { "set_tweak": "highlight" },
-    ])
 }
 
 /// Find a rule by kind and ID, returning its index within that kind's array.
@@ -477,6 +468,8 @@ fn condition_holds(condition: &Value, event: &Value, context: &Context<'_>) -> b
                 .and_then(Value::as_array)
                 .is_some_and(|values| values.contains(&condition["value"]))
         }
+        // Deprecated by MSC4210: no default rule uses it, but a custom rule
+        // that does still evaluates, as the spec leaves it to the client.
         Some("contains_display_name") => context.display_name.is_some_and(|name| {
             !name.is_empty() && body_contains(event, &name.replace(['*', '?'], ""))
         }),
@@ -749,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn the_name_and_a_mention_highlight_and_a_substring_of_the_name_does_not() {
+    fn a_mention_highlights_and_a_name_in_the_body_does_not() {
         let ruleset = defaults("@alice:example.org");
         let levels = json!({});
         let by_name = evaluate(
@@ -757,17 +750,12 @@ mod tests {
             &message("@bob:example.org", "ALICE, look"),
             &context(&levels, 3),
         );
-        assert!(by_name.as_deref().is_some_and(is_highlight), "{by_name:?}");
-        let substring = evaluate(
-            &ruleset,
-            &message("@bob:example.org", "malice"),
-            &context(&levels, 3),
-        );
+        // MSC4210: a name in the body notifies, but does not highlight.
         assert!(
-            substring
+            by_name
                 .as_deref()
                 .is_some_and(|actions| !is_highlight(actions)),
-            "{substring:?}"
+            "{by_name:?}"
         );
         let mut mention = message("@bob:example.org", "hey");
         mention["content"]["m.mentions"] = json!({ "user_ids": ["@alice:example.org"] });

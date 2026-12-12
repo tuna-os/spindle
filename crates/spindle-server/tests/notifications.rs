@@ -265,10 +265,9 @@ async fn only_highlight_keeps_the_mentions() {
 
     let (status, page) = h.notifications(&alice, "?only=highlight").await;
     assert_eq!(status, StatusCode::OK, "{page}");
-    assert_eq!(
-        bodies(&page),
-        vec!["a mention without the name", "hello Alice, are you there?"]
-    );
+    // MSC4210 removes legacy mentions. A name in the body is not a
+    // highlight. Only the intentional `m.mentions` entry is.
+    assert_eq!(bodies(&page), vec!["a mention without the name"]);
     for notification in page["notifications"].as_array().unwrap() {
         assert!(
             notification["actions"]

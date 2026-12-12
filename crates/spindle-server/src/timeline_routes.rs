@@ -200,6 +200,7 @@ async fn redact_event(
 #[derive(Debug, Deserialize)]
 struct RelationsQuery {
     from: Option<String>,
+    to: Option<String>,
     limit: Option<usize>,
 }
 
@@ -277,18 +278,22 @@ fn relations(
     // and an `m.replace` carries the replacement's whole new body, so this
     // reads as much of a private room as `/messages` does.
     may_read_room(state, user_id, room_id)?;
-    // The same `t`-tagged pagination token `/messages` uses, because it is the
+    // The same pagination tokens `/messages` takes (MSC4492), because they are the
     // same thing: a position in this room's linear index. A Synapse token
     // this room cannot place starts again from the newest (#568).
     let from = match query.from.as_deref() {
         Some(token) => room_page_token(state, room_id, token)?,
         None => None,
     };
+    let to = match query.to.as_deref() {
+        Some(token) => room_page_token(state, room_id, token)?,
+        None => None,
+    };
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
 
-    let (chunk, next) = state
+    let crate::rooms::RelationsPage { chunk, next, first } = state
         .rooms
-        .relations(room_id, event_id, rel_type, event_type, from, limit)
+        .relations(room_id, event_id, rel_type, event_type, from, to, limit)
         .map_err(room_error)?;
 
     let chunk = state
@@ -302,6 +307,13 @@ fn relations(
         body.insert(
             "next_batch".to_owned(),
             json!(crate::tokens::Pagination(next).to_string()),
+        );
+    }
+    // Where this page began, for a client that wants to walk back from it.
+    if let Some(first) = first {
+        body.insert(
+            "prev_batch".to_owned(),
+            json!(crate::tokens::Pagination(first).to_string()),
         );
     }
     Ok(Json(Value::Object(body)))
@@ -716,6 +728,13 @@ fn room_page_token(
         .map_err(|error| MatrixError::bad_json(error.to_string()))?
     {
         crate::tokens::PageFrom::Ours(position) => Ok(Some(position)),
+        // MSC4492: a `/sync` token names a position in the global stream;
+        // the room's own stream rows say where that is in its index.
+        crate::tokens::PageFrom::Stream(position) => state
+            .rooms
+            .stream_gap(room_id, position)
+            .map(Some)
+            .map_err(room_error),
         crate::tokens::PageFrom::Synapse(position) => {
             match state
                 .rooms

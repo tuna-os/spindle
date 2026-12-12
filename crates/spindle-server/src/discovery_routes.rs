@@ -44,7 +44,10 @@ async fn versions() -> Json<Value> {
 /// treats a missing capability as "unknown, assume the default", whereas an
 /// empty `available` map is a positive claim that no room version works. Until
 /// rooms exist (#7) the honest thing is to say nothing, not to say none.
-async fn capabilities(State(state): State<AppState>) -> Json<Value> {
+async fn capabilities(
+    State(state): State<AppState>,
+    crate::auth::MaybeAuthenticated(identity): crate::auth::MaybeAuthenticated,
+) -> Json<Value> {
     let mut capabilities = serde_json::Map::new();
     // MSC4140: both limits, which the server must enforce and so must
     // state, under the stable name and the unstable one clients read today.
@@ -70,6 +73,17 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         );
     }
     capabilities.insert("m.get_login_token".to_owned(), json!({ "enabled": true }));
+    // MSC4323: offered to a server admin only, as the endpoints refuse
+    // everyone else, and left out when neither hold is available.
+    let is_admin = identity.is_some_and(|identity| {
+        crate::admin::is_server_admin(&state, &identity.user_id).unwrap_or(false)
+    });
+    if is_admin {
+        capabilities.insert(
+            "m.account_moderation".to_owned(),
+            json!({ "suspend": true, "lock": true }),
+        );
+    }
     // MSC4452: whether the preview endpoint will answer, so a client does
     // not send URLs to an endpoint that refuses them. The same value for
     // every user, under the stable name and the unstable one.

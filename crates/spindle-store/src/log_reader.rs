@@ -121,7 +121,6 @@ impl LogReader for StoreLogReader {
         // answered as no position, as every read here answers failure
         // as absence.
         let bytes = self.store.get(&self.position_key(event_id)).ok()??;
-        let raw: [u8; 8] = bytes.as_slice().try_into().ok()?;
-        Some(i64::from_be_bytes(raw))
+        crate::position_index::position(&bytes)
     }
 }
