@@ -221,7 +221,7 @@ Spindle's v2 plan is to implement MLS behind `unstable-msc4244` or
 rejecting Commits that do not build on the current commit — a single trie
 lookup. Key backup for MLS would follow MSC4038, which was written for the
 decentralised variant (MSC2883); MSC4256 forbids key backup outright.
-[docs/mls.md](docs/mls.md) is the go/no-go review: the gates, the state of
+[docs/mls.md](../docs/mls.md) is the go/no-go review: the gates, the state of
 each proposal and implementation, and what reopens the question.
 
 This is deliberately *not* v1 work. The MSCs are unstable, no shipping client
