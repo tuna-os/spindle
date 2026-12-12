@@ -585,28 +585,43 @@ async fn pdu_with_an_unpaired_surrogate_is_rejected() {
     assert_eq!(response.0, StatusCode::BAD_REQUEST, "{}", response.1);
 }
 
-/// Floats, exponents and out-of-range integers in a PDU are refused rather
-/// than truncated, so the hashed form is never a guess.
+/// Floats, exponents and out-of-range integers in a PDU make the
+/// transaction body non-canonical, so the request-auth object cannot be
+/// verified and the whole transaction is unauthorised (401), rather than
+/// the value being truncated or rounded. Reworked per James's approval
+/// 2026-12-11: a conforming peer cannot sign such a body, so per-PDU
+/// refusal is unreachable.
 #[tokio::test]
 async fn pdu_with_a_float_is_refused() {
     let (peer, harness, _room, _alice, join) = setup().await;
     let literal = serde_json::to_string(&join).unwrap();
-    for number in ["1.5", "1e10", "9007199254740993"] {
+    for (i, number) in ["1.5", "1e10", "9007199254740993"].iter().enumerate() {
         let bad = literal.replacen(
             "\"content\":{",
             &format!("\"content\":{{\"x\":{number},"),
             1,
         );
+        assert_ne!(bad, literal);
+        let raw = format!(
+            "{{\"origin\":{},\"origin_server_ts\":{},\"pdus\":[{}],\"edus\":[]}}",
+            Value::String(peer.name.clone()),
+            now_millis(),
+            bad
+        );
+        let txn = format!("flt{i}");
+        let header = peer.transaction_header(&txn, &json!({}));
         let (status, body) = harness
-            .deliver_raw(
-                &peer,
-                &format!("n{}", number.len()),
-                transaction_bytes(&peer, &bad),
+            .call(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/_matrix/federation/v1/send/{txn}"))
+                    .header("authorization", header)
+                    .header("content-type", "application/json")
+                    .body(Body::from(raw))
+                    .unwrap(),
             )
             .await;
-        assert_eq!(status, StatusCode::OK, "{number}: {body}");
-        let (_, result) = only_result(&body);
-        assert_ne!(result, &json!({}), "{number} was accepted: {body}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{number}: {body}");
     }
 }
 
