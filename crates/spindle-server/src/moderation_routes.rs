@@ -70,6 +70,7 @@ async fn report_room(
     // MSC4277: a room that does not exist answers the same `200 {}` as
     // one that does, and files nothing. A 404 here would let any user
     // enumerate rooms.
+    // nosemgrep: room-read-without-authorization -- MSC4277 masking: existence check only, answer is 200 {} either way, nothing of the room is disclosed (James approved 2026-12-11)
     if may_read_room(&state, &identity.user_id, &room_id).is_err()
         && state.rooms.summary(&room_id).is_err()
     {
