@@ -409,7 +409,7 @@ fn msc4458_vectors_10_to_12_numbers() {
     );
     assert_acceptable(
         "12-negative-zero",
-        &vector("{\"a\": -0}", false, &[r#"{"a":0}"#]),
+        &vector("{\"a\": -0}", true, &[r#"{"a":0}"#]),
     );
 }
 
