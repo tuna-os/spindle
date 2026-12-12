@@ -463,7 +463,7 @@ pub(crate) fn buttons(state: &AppState, next: &str) -> String {
     for provider in &upstream.providers {
         let _ = write!(
             html,
-            "<p><a href=\"/upstream/authorize/{id}?next={next}\">Sign in with {name}</a></p>",
+            "<p><a class=\"btn secondary\" href=\"/upstream/authorize/{id}?next={next}\">Sign in with {name}</a></p>",
             id = escape(&urlencode(&provider.config.id)),
             next = escape(&urlencode(next)),
             name = escape(label(&provider.config)),
@@ -601,7 +601,7 @@ async fn sso_redirect(
     for provider in &upstream.providers {
         let _ = write!(
             list,
-            "<p><a href=\"/_matrix/client/v3/login/sso/redirect/{id}?redirectUrl={url}{action}\">\
+            "<p><a class=\"btn secondary\" href=\"/_matrix/client/v3/login/sso/redirect/{id}?redirectUrl={url}{action}\">\
              Sign in with {name}</a></p>",
             id = escape(&urlencode(&provider.config.id)),
             url = escape(&urlencode(&redirect_url)),
@@ -831,7 +831,7 @@ fn sso_confirmation(state: &AppState, redirect_url: &str, token: &str, user_id: 
         "<h1>Continue to your application?</h1>\
          <p>You are signed in as <strong>{user}</strong>. Continue only if you started this \
          sign-in yourself, in the application at <code>{host}</code>.</p>\
-         <p><a href=\"{target}\">Continue to {host}</a></p>",
+         <p><a class=\"btn\" href=\"{target}\">Continue to {host}</a></p>",
         user = escape(user_id),
         host = escape(&host),
         target = escape(&target),
