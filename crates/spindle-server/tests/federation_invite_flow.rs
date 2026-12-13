@@ -1065,23 +1065,82 @@ async fn an_invite_that_fails_ingest_shows_a_stranger_nothing_of_a_held_room() {
     }
 }
 
-/// A v12 create event signed by `inviter`, with the room ID it hashes to.
-fn v12_room(inviter: &ForeignInviter) -> (String, Value) {
-    let version = ruma::RoomVersionId::V12;
-    let mut create = canonical(&json!({
+/// A create event for `room_version` signed by `inviter`, with the room ID
+/// it hashes to.
+fn hashed_room(inviter: &ForeignInviter, room_version: &str) -> (String, Value) {
+    let version = ruma::RoomVersionId::try_from(room_version).unwrap();
+    let mut create_json = json!({
         "type": "m.room.create",
         "sender": format!("@alice:{}", inviter.name),
         "state_key": "",
-        "content": { "room_version": "12" },
+        "content": { "room_version": room_version },
         "origin_server_ts": 1_700_000_000_000_u64,
         "depth": 1,
-        "auth_events": [],
         "prev_events": [],
-    }));
+    });
+    if spindle_core::version::is_state_dag(&version) {
+        create_json["prev_state_events"] = json!([]);
+    } else {
+        create_json["auth_events"] = json!([]);
+    }
+    let mut create = canonical(&create_json);
     spindle_core::version::hash_and_sign(&inviter.name, inviter.key.pair(), &mut create, &version)
         .unwrap();
     let hash = spindle_core::version::reference_hash(&create, &version).unwrap();
     (format!("!{hash}"), serde_json::to_value(&create).unwrap())
+}
+
+/// Send `inviter`'s invite of `bob_id` to `room` under `room_version` with
+/// `state` as `invite_room_state`, and return what `local` answered.
+async fn invite_with_state(
+    inviter: &ForeignInviter,
+    local: &Instance,
+    room: &str,
+    room_version: &str,
+    bob_id: &str,
+    state: Value,
+) -> (u16, Value) {
+    let version = ruma::RoomVersionId::try_from(room_version).unwrap();
+    let mut invite_json = json!({
+        "type": "m.room.member",
+        "room_id": room,
+        "sender": format!("@alice:{}", inviter.name),
+        "state_key": bob_id,
+        "content": { "membership": "invite" },
+        "origin_server_ts": 1_700_000_000_001_u64,
+        "depth": 2,
+        "prev_events": [],
+    });
+    if spindle_core::version::is_state_dag(&version) {
+        invite_json["prev_state_events"] = json!([]);
+    } else {
+        invite_json["auth_events"] = json!([]);
+    }
+    let event = spindle_core::Pdu::sign(
+        version,
+        canonical(&invite_json),
+        &inviter.name,
+        inviter.key.pair(),
+    )
+    .unwrap();
+    let event_id = event.event_id().as_str().to_owned();
+    let body = json!({
+        "room_version": room_version,
+        "event": serde_json::to_value(event.canonical()).unwrap(),
+        "invite_room_state": state,
+    });
+    inviter
+        .put(
+            &local.name,
+            &format!("/_matrix/federation/v2/invite/{room}/{event_id}"),
+            &body,
+        )
+        .await
+}
+
+/// A v12 create event signed by `inviter`, with the room ID it hashes to.
+fn v12_room(inviter: &ForeignInviter) -> (String, Value) {
+    hashed_room(inviter, "12")
 }
 
 /// Send `inviter`'s invite of `bob_id` to a v12 room with `state` as the
@@ -1093,36 +1152,7 @@ async fn invite_v12(
     bob_id: &str,
     state: Value,
 ) -> (u16, Value) {
-    let event = spindle_core::Pdu::sign(
-        ruma::RoomVersionId::V12,
-        canonical(&json!({
-            "type": "m.room.member",
-            "room_id": room,
-            "sender": format!("@alice:{}", inviter.name),
-            "state_key": bob_id,
-            "content": { "membership": "invite" },
-            "origin_server_ts": 1_700_000_000_001_u64,
-            "depth": 2,
-            "auth_events": [],
-            "prev_events": [],
-        })),
-        &inviter.name,
-        inviter.key.pair(),
-    )
-    .unwrap();
-    let event_id = event.event_id().as_str().to_owned();
-    let body = json!({
-        "room_version": "12",
-        "event": serde_json::to_value(event.canonical()).unwrap(),
-        "invite_room_state": state,
-    });
-    inviter
-        .put(
-            &local.name,
-            &format!("/_matrix/federation/v2/invite/{room}/{event_id}"),
-            &body,
-        )
-        .await
+    invite_with_state(inviter, local, room, "12", bob_id, state).await
 }
 
 /// MSC4311: in a v12 room the create event is the only thing that says
@@ -1211,4 +1241,43 @@ async fn msc4311_the_invite_spindle_sends_passes_the_check_it_applies() {
         .find(|event| event["type"] == "m.room.create")
         .unwrap_or_else(|| panic!("the create event is shown: {events:?}"));
     assert!(create.get("signatures").is_none(), "{create}");
+}
+
+/// Neutrino mesh nodes create rooms under `org.matrix.msc4242.12` and send
+/// stripped `invite_room_state` rather than a full `m.room.create` PDU
+/// (MSC4311). Those invites must still be accepted so Spindle can join the
+/// mesh room, while a foreign full PDU is still refused.
+#[tokio::test]
+async fn msc4311_a_state_dag_invite_with_stripped_create_event_is_accepted() {
+    let inviter = ForeignInviter::start().await;
+    let local = Instance::start().await;
+    let bob = local.register("bob").await;
+    let bob_id = format!("@bob:{}", local.name);
+    let version = spindle_core::version::STATE_DAG_V12;
+    let (room, create) = hashed_room(&inviter, version);
+
+    // A full create PDU for a different room is still refused.
+    let other = ForeignInviter::start().await;
+    let (_, foreign) = hashed_room(&other, version);
+    let (status, answer) =
+        invite_with_state(&inviter, &local, &room, version, &bob_id, json!([foreign])).await;
+    assert_eq!(status, 400, "foreign full create PDU: {answer}");
+    assert_eq!(answer["errcode"], json!("M_MISSING_PARAM"), "{answer}");
+
+    // The stripped form Neutrino emits is accepted and surfaces in sync.
+    let stripped = json!({
+        "type": "m.room.create",
+        "state_key": "",
+        "sender": create["sender"],
+        "content": create["content"],
+    });
+    let (status, answer) =
+        invite_with_state(&inviter, &local, &room, version, &bob_id, json!([stripped])).await;
+    assert_eq!(status, 200, "stripped state-DAG create event: {answer}");
+
+    let sync = local.sync(&bob).await;
+    assert!(
+        sync["rooms"]["invite"][&room].is_object(),
+        "bob should see the invite in sync: {sync}"
+    );
 }
