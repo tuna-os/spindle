@@ -1022,6 +1022,7 @@ async fn send_to_device(
                         seq,
                         &message,
                         state.config.limits.to_device_per_device,
+                        &state.config.server.name,
                     )
                     .map_err(|error| MatrixError::internal(&error.to_string()))?;
             }

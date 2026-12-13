@@ -341,6 +341,7 @@ fn deliver_to_device(state: &AppState, origin: &str, content: &Value) {
                     seq,
                     &message,
                     state.config.limits.to_device_per_device,
+                    &state.config.server.name,
                 ) {
                     tracing::warn!(%error, "cannot queue a federated to-device message");
                 }
