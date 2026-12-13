@@ -869,6 +869,12 @@ fn parse_to_device_key(key: &[u8]) -> Option<(String, String, u64)> {
 }
 
 /// The device ID a [`keys::device_scoped`] key names, given its user prefix.
+fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
+    let rest = key.strip_prefix(user_prefix)?;
+    let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
+    String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
+}
+
 /// Who a to-device row counts against at the cap: the sender's server for
 /// a remote sender, the account itself for a local one.
 fn to_device_writer(sender: &str, local_server: &str) -> String {
@@ -876,12 +882,6 @@ fn to_device_writer(sender: &str, local_server: &str) -> String {
         Some((_, server)) if server != local_server => server.to_owned(),
         _ => sender.to_owned(),
     }
-}
-
-fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
-    let rest = key.strip_prefix(user_prefix)?;
-    let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
-    String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
 }
 
 #[cfg(test)]
