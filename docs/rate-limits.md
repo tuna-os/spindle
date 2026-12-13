@@ -80,9 +80,9 @@ across a migration in either direction.
 | `PUT /rooms/{id}/send/{type}/{txn}` (rings too), `PUT /rooms/{id}/state/...`, `PUT /rooms/{id}/redact/...` | account | `messages`: burst 10, 0.2/s | `rc_message` | every attempt, delayed or not, except a retried transaction ID, which is answered from what it recorded |
 | `POST /join/{idOrAlias}`, `POST /rooms/{id}/join`, `POST /knock/{idOrAlias}`, answered here | account | `joins_local`: burst 10, 0.1/s | `rc_joins.local` | before the membership event is built |
 | the same, carried to another server (`make_join`/`send_join`, `make_knock`/`send_knock`) | account | `joins_remote`: burst 10, 0.01/s | `rc_joins.remote` | before the handshake; a join that tries locally and finds no room spends both |
-| `POST /rooms/{id}/invite` | inviter | `invites_per_issuer`: burst 10, 0.3/s | `rc_invites.per_issuer` | every attempt |
-| `POST /rooms/{id}/invite`, and `PUT /_matrix/federation/v2/invite` from other servers | invitee | `invites_per_target`: burst 5, 0.003/s | `rc_invites.per_user` | every local attempt that passed the inviter's budget, and every federated invite for a local user, before this server co-signs it |
-| `POST /createRoom` | account | `room_creation`: burst 10, 0.016/s | `rc_room_creation` | every attempt; the request's own `invite` list is not counted again |
+| `POST /rooms/{id}/invite`, each invite of a `POST /createRoom` (its `invite` list, and a member event in `initial_state`), and an invite written with `PUT /rooms/{id}/state/m.room.member/...` | inviter | `invites_per_issuer`: burst 10, 0.3/s | `rc_invites.per_issuer` | every attempt |
+| the same invites, and `PUT /_matrix/federation/v2/invite` from other servers | invitee | `invites_per_target`: burst 5, 0.003/s | `rc_invites.per_user` | every local attempt that passed the inviter's budget, and every federated invite for a local user, before this server co-signs it |
+| `POST /createRoom`, `POST /rooms/{id}/upgrade` | account | `room_creation`: burst 10, 0.016/s | `rc_room_creation` | every attempt; each invite of a `createRoom` spends the two invite budgets too, before the room is made |
 | `POST /media/v3/upload`, `POST /media/v1/create` | account | `media_uploads`: burst 50, 10/s | `rc_media_create` | every attempt; filling a created ID (`PUT /media/v3/upload/{server}/{id}`) is not counted again |
 | `GET /media/v1/preview_url` | account | `url_previews`: burst 20, 0.5/s | none | every request, before the cache is read; a cached answer spends too |
 | `GET /media/v1/download` and `.../thumbnail` of another server's media | requesting account | `remote_media`: burst 100, 2/s | none | only when the media is not cached yet, before the fetch; media already cached is free |
@@ -116,8 +116,8 @@ The server reads the exemption only after a budget is empty. Thus the
 usual path costs no account read.
 
 **No budget** applies to these writes: device registration, profile
-changes, `PUT /typing`, receipts, account data, to-device messages and
-room upgrades. Sync and all other reads have no limit. That is a decision:
+changes, `PUT /typing`, receipts, account data and to-device messages.
+Sync and all other reads have no limit. That is a decision:
 the benchmark rig measures reads, and the caps below limit what an
 account can make the server *hold*.
 
