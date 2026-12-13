@@ -666,7 +666,9 @@ impl Devices {
                 let writer = serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .and_then(|row| row["sender"].as_str().map(str::to_owned))
-                    .map_or_else(String::new, |sender| to_device_writer(&sender, local_server));
+                    .map_or_else(String::new, |sender| {
+                        to_device_writer(&sender, local_server)
+                    });
                 (key, writer)
             })
             .collect();
