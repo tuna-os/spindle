@@ -1401,7 +1401,10 @@ pub(crate) async fn invite(
 /// for. For v12 and later a missing, malformed or foreign create event is
 /// refused with `M_MISSING_PARAM`. Older rooms are only warned about, as
 /// the MSC's migration section asks: many servers still send the
-/// content-only form. The signatures on the event are not checked here, so
+/// content-only form. Unstable MSC4242 state-DAG rooms (`org.matrix.msc4242.12`)
+/// are warned about when `m.room.create` is missing or stripped (Neutrino
+/// sends stripped state), while a full PDU that does not hash to the room
+/// ID is still refused. The signatures on the event are not checked here, so
 /// the event only proves which room the inviter means, not that the room
 /// says so.
 fn check_invite_create_event(
@@ -1414,11 +1417,18 @@ fn check_invite_create_event(
     };
     let hashed = spindle_core::version::rules_of(&version)
         .is_some_and(|rules| rules.authorization.room_create_event_id_as_room_id);
+    let state_dag = spindle_core::version::is_state_dag(&version);
     let create = invite_room_state.as_array().and_then(|events| {
         events
             .iter()
             .find(|event| event["type"] == "m.room.create" && event["state_key"] == "")
     });
+    let create_is_full_pdu = create.is_some_and(|event| {
+        event.get("hashes").is_some()
+            || event.get("signatures").is_some()
+            || event.get("origin_server_ts").is_some()
+    });
+    let strict = hashed && (!state_dag || create_is_full_pdu);
     let verdict = match create {
         None => Err("invite_room_state has no m.room.create event"),
         Some(create) if hashed => {
@@ -1440,9 +1450,9 @@ fn check_invite_create_event(
     };
     match verdict {
         Ok(()) => Ok(()),
-        Err(why) if hashed => Err(MatrixError::missing_param(why)),
+        Err(why) if strict => Err(MatrixError::missing_param(why)),
         Err(why) => {
-            tracing::warn!(%room_id, %offered, "{why}; accepted for a pre-v12 room (MSC4311)");
+            tracing::warn!(%room_id, %offered, "{why}; accepted for migration (MSC4311)");
             Ok(())
         }
     }
