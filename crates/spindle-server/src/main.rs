@@ -419,6 +419,10 @@ async fn serve_federation(
     // aws-lc, whose C build both bloats the image build and links a newer
     // glibc than the runtime image carries. Everything else in the tree
     // (reqwest, ruma) already speaks ring.
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23 ring provider retained pending aws-lc migration decision"
+    )]
     if rustls::crypto::ring::default_provider()
         .install_default()
         .is_err()
