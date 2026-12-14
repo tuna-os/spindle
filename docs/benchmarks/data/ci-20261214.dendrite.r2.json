@@ -1,0 +1,159 @@
+{
+  "base_url": "http://127.0.0.1:8095",
+  "benchmarks": {
+    "context_deep/200": {
+      "lower_ns": 1567948.0,
+      "mean_ns": 1675945.0,
+      "samples": 25,
+      "upper_ns": 1939323.0
+    },
+    "context_deep/3200": {
+      "lower_ns": 1490332.0,
+      "mean_ns": 1582504.0,
+      "samples": 25,
+      "upper_ns": 1811517.0
+    },
+    "context_deep/800": {
+      "lower_ns": 1530482.0,
+      "mean_ns": 1694109.0,
+      "samples": 25,
+      "upper_ns": 3964419.0
+    },
+    "join/200": {
+      "lower_ns": 12222015.0,
+      "mean_ns": 16131073.0,
+      "samples": 25,
+      "upper_ns": 18914499.0
+    },
+    "join/3200": {
+      "lower_ns": 12568450.0,
+      "mean_ns": 15839267.0,
+      "samples": 25,
+      "upper_ns": 20436686.0
+    },
+    "join/800": {
+      "lower_ns": 11986708.0,
+      "mean_ns": 15452886.0,
+      "samples": 25,
+      "upper_ns": 20816942.0
+    },
+    "messages_page/200": {
+      "lower_ns": 1884598.0,
+      "mean_ns": 2047623.0,
+      "samples": 25,
+      "upper_ns": 5112699.0
+    },
+    "messages_page/3200": {
+      "lower_ns": 2608984.0,
+      "mean_ns": 2732440.0,
+      "samples": 25,
+      "upper_ns": 2814064.0
+    },
+    "messages_page/800": {
+      "lower_ns": 2052464.0,
+      "mean_ns": 2213753.0,
+      "samples": 25,
+      "upper_ns": 2439339.0
+    },
+    "send/200": {
+      "lower_ns": 4313921.0,
+      "mean_ns": 4672081.0,
+      "samples": 25,
+      "upper_ns": 5125811.0
+    },
+    "send/3200": {
+      "lower_ns": 4235548.0,
+      "mean_ns": 4716068.0,
+      "samples": 25,
+      "upper_ns": 8813289.0
+    },
+    "send/800": {
+      "lower_ns": 4361031.0,
+      "mean_ns": 4782913.0,
+      "samples": 25,
+      "upper_ns": 5417538.0
+    },
+    "state/200": {
+      "lower_ns": 572637.0,
+      "mean_ns": 646007.0,
+      "samples": 25,
+      "upper_ns": 804216.0
+    },
+    "state/3200": {
+      "lower_ns": 620279.0,
+      "mean_ns": 739673.0,
+      "samples": 25,
+      "upper_ns": 813354.0
+    },
+    "state/800": {
+      "lower_ns": 598438.0,
+      "mean_ns": 669950.0,
+      "samples": 25,
+      "upper_ns": 819328.0
+    },
+    "sync_delta/200": {
+      "lower_ns": 2316237.0,
+      "mean_ns": 2529015.0,
+      "samples": 25,
+      "upper_ns": 2890551.0
+    },
+    "sync_delta/3200": {
+      "lower_ns": 2241435.0,
+      "mean_ns": 2572955.0,
+      "samples": 25,
+      "upper_ns": 4246521.0
+    },
+    "sync_delta/800": {
+      "lower_ns": 2189145.0,
+      "mean_ns": 2421645.0,
+      "samples": 25,
+      "upper_ns": 5554381.0
+    },
+    "sync_initial/200": {
+      "lower_ns": 3558886.0,
+      "mean_ns": 3744179.0,
+      "samples": 25,
+      "upper_ns": 4281633.0
+    },
+    "sync_initial/3200": {
+      "lower_ns": 3461553.0,
+      "mean_ns": 3666393.0,
+      "samples": 25,
+      "upper_ns": 3934233.0
+    },
+    "sync_initial/800": {
+      "lower_ns": 3398686.0,
+      "mean_ns": 3631181.0,
+      "samples": 25,
+      "upper_ns": 3883185.0
+    },
+    "sync_poll/200": {
+      "lower_ns": 6985858.0,
+      "mean_ns": 7241332.0,
+      "samples": 25,
+      "upper_ns": 7458311.0
+    },
+    "sync_poll/3200": {
+      "lower_ns": 663684.0,
+      "mean_ns": 800612.0,
+      "samples": 25,
+      "upper_ns": 1557631.0
+    },
+    "sync_poll/800": {
+      "lower_ns": 620390.0,
+      "mean_ns": 746787.0,
+      "samples": 25,
+      "upper_ns": 895172.0
+    }
+  },
+  "clients": null,
+  "dimension": "events",
+  "round": 2,
+  "samples": 25,
+  "server": "dendrite",
+  "sizes": [
+    200,
+    800,
+    3200
+  ]
+}
