@@ -254,3 +254,49 @@ async fn one_source_cannot_mint_rendezvous_sessions_without_bound() {
         .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn a_content_type_is_kept_only_when_it_is_short() {
+    let h = Harness::new();
+    let path = spindle_server::rendezvous::CREATE_PATH;
+    // The Content-Type is stored with the body and sent back on every read,
+    // so one far longer than a real one is refused.
+    let long = format!("text/plain; a={}", "x".repeat(255));
+    assert_eq!(
+        h.request("POST", path, "x", &[("content-type", &long)])
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (session, headers) = h.create("first").await;
+    let etag = headers["etag"].to_str().unwrap().to_owned();
+    assert_eq!(
+        h.request(
+            "PUT",
+            &session,
+            "second",
+            &[("content-type", &long), ("if-match", &etag)]
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, _, body) = h.request("GET", &session, "", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"first", "a refused write changes nothing");
+    // A charset parameter is what a real client adds, and it is kept.
+    let (status, _, _) = h
+        .request(
+            "PUT",
+            &session,
+            "second",
+            &[
+                ("content-type", "text/plain; charset=utf-8"),
+                ("if-match", &etag),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (_, headers, _) = h.request("GET", &session, "", &[]).await;
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+}
