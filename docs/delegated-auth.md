@@ -143,6 +143,20 @@ before accepting it, and the account appears in Spindle through the
 provisioning surface — no token of the user's ever needs to be seen
 first.
 
+### Cross-signing reset (MSC4312)
+
+A first upload of cross-signing keys needs no extra step. An upload to
+`/keys/device_signing/upload` that would replace a stored key needs the
+provider's approval, so an access token alone is not enough to take over
+a user's identity. Spindle answers it with 401 and two single-stage
+flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, with
+the account page URL in `params`. The user approves the reset there, and
+MAS calls `POST /_synapse/mas/allow_cross_signing_reset`. That opens a
+ten-minute window for the user. The client then repeats the upload with
+only the `session` in `auth`, and that upload spends the approval. The
+window is kept in memory, so a restart closes it. An application service
+that manages devices is not asked.
+
 ## What is deliberately not implemented
 
 - **Suspension.** MAS's locked-but-not-deactivated state has no Spindle
@@ -151,9 +165,6 @@ first.
 - **Email addresses.** `provision_user` accepts `set_emails` and
   ignores it — there is nowhere to put them, and refusing would fail
   every provision.
-- **A UIA gate on cross-signing uploads.** `allow_cross_signing_reset`
-  is an acknowledged no-op: the window it asks to open is always open
-  here.
 
 ## Verifying a deployment
 
@@ -241,7 +252,7 @@ appear as `account` in the `/.well-known/matrix/client` authentication block.
 | Password | `password` | Change it: current password required; by default also signs out every device and every other browser. |
 | Devices | `org.matrix.sessions_list` / `org.matrix.devices_list` | List devices; `org.matrix.session_view` / `org.matrix.device_view` and `org.matrix.session_end` / `org.matrix.device_delete` with `device_id=` show one, with a sign-out button. Signing out removes the device, its tokens and E2EE material and announces the device-list change, as `DELETE /devices/{id}` does. |
 | Deactivate | `org.matrix.account_deactivate` | Password plus an explicit confirmation; optionally erases the profile. Leaves every room, then the same deactivation the admin API performs. |
-| Cross-signing reset | `org.matrix.cross_signing_reset` | Spindle demands no approval for replacing cross-signing keys, and the page says so rather than inventing a step. |
+| Cross-signing reset | `org.matrix.cross_signing_reset` | Nothing to approve: with the built-in provider the session is a local one, so replacing cross-signing keys asks for the account password in the app (MSC4312). The page tells the user so rather than inventing a step. |
 | Email | `emails` | With `[email]`: confirmed addresses, add (password required, confirmed by a mailed link) and remove. |
 
 The pages sit behind a **browser session**. A sign-in on the
