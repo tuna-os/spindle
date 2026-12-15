@@ -167,7 +167,7 @@ limit of 20, which collapses the DAG back to a single head.
 The naive alternative — appending after our own head and ignoring the stale
 event — does not merge anything: the stale event remains a forward extremity
 indefinitely, and the two heads can carry different state. See
-[ADR 0001](docs/architecture-decisions/0001-linear-storage-dag-overlay.md), which
+[ADR 0001](../docs/architecture-decisions/0001-linear-storage-dag-overlay.md), which
 records this correction and is the normative statement where it and this section
 disagree.
 

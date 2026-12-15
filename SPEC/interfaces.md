@@ -204,7 +204,7 @@ about it is non-standard, and no peer needs to know Spindle exists.
 
 **Status.** Two parts of this table are designed only. The server does not
 serve `3pid/onbind` or `/exchange_third_party_invite`
-([spec-gaps.md](docs/spec-gaps.md)). The client `/hierarchy` and room summary
+([spec-gaps.md](../docs/spec-gaps.md)). The client `/hierarchy` and room summary
 read only rooms that this server holds, and they do not ask other servers
 (#823).
 
