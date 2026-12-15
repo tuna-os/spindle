@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the `--discover` mode of `scripts/msc-ledger.py`, run in CI
+"""Tests for the MSC upkeep reports in `scripts/msc-ledger.py`, run in CI
 as a plain script.
 
 No pytest, and no new dependency for it, because this repository has no
@@ -32,8 +32,11 @@ Usage: python3 scripts/msc-ledger-test.py
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "msc-ledger.py"
@@ -54,8 +57,43 @@ def check(name: str, got, want) -> None:
     print(f"ok {name}")
 
 
+def check_upstream(ledger) -> None:
+    entries = [
+        {"number": 4210, "title": "Legacy mentions", "status": "served", "stable": "1.17"},
+        {"number": 4423, "title": "Room directory order", "status": "served", "merged": True},
+        {"number": 4452, "title": "Preview URL capability", "status": "served"},
+        {"number": 4492, "title": "Directionless tokens", "status": "served", "merged": True},
+    ]
+    releases = [
+        {"tag_name": "v1.20-rc.1", "prerelease": True, "body": "## Client-Server API\n- MSC4452"},
+        {"tag_name": "v1.19", "body": "## Client-Server API\n- MSC4423"},
+        {"tag_name": "v1.17", "body": "## Client-Server API\n- MSC4210"},
+    ]
+    merged = {"merged": True, "state": "closed", "labels": []}
+    output = io.StringIO()
+    with (
+        patch.object(ledger, "github_pages", return_value=releases),
+        patch.object(ledger, "github", return_value=merged),
+        redirect_stdout(output),
+    ):
+        status = ledger.upstream(entries)
+    check("upstream report exit", status, 0)
+    check(
+        "upstream findings distinguish released and merged MSCs",
+        [line for line in output.getvalue().splitlines() if line.startswith("- MSC")],
+        [
+            '- MSC4423 (Room directory order) is cited in Matrix v1.19: check for a stable spelling and record `stable = "1.19"`',
+            "- MSC4452 (Preview URL capability) has merged upstream but no spec release cites it: record `merged = true`",
+        ],
+    )
+    with patch.object(ledger, "github_pages", return_value=None), redirect_stderr(io.StringIO()):
+        status = ledger.upstream(entries)
+    check("unreadable releases fail the upstream report", status, 1)
+
+
 def main() -> int:
     ledger = load_module()
+    check_upstream(ledger)
 
     # A new proposal adds exactly one file named after its own number.
     # An amendment edits an old file, or a file of another number.
