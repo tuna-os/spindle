@@ -225,6 +225,79 @@ fn a_backward_take_from_the_head_reads_no_rows() {
     assert_eq!(store.scanned_rows(), 0);
 }
 
+/// A log shorter than its window has trimmed nothing, so the reader has
+/// nothing to add to any answer and is never asked (#1160). It used to
+/// be asked anyway: every forward walk scanned the room's whole stored
+/// log and dropped every row as resident, and a backward walk probed the
+/// store once per entry, which made the benchmark's long-room cells
+/// several times slower with every entry in memory.
+#[test]
+fn a_log_shorter_than_its_window_never_asks_the_reader() {
+    let (mut log, store) = room(300, MemStateKeyTable::shared());
+    log.attach_reader(store.clone(), 1024);
+
+    assert_eq!(log.entries().count(), 301);
+    assert_eq!(log.entries().rev().count(), 301);
+    assert_eq!(log.entries_in(100..200).count(), 100);
+    assert_eq!(log.entries_in(100..200).rev().count(), 100);
+    assert_eq!(log.entries().rev().take(20).count(), 20);
+    assert_eq!(log.entry_at(57).unwrap().li.get(), 57);
+    assert!(log.entry_at(302).is_none());
+    assert_eq!(log.entry_at_or_before(150).unwrap().li.get(), 150);
+    assert_eq!(log.entry_at_or_before(10_000).unwrap().li.get(), 301);
+    assert!(log.entry_at_or_before(0).is_none());
+    assert!(log.get(&EventId::new("$never")).is_none());
+    assert!(!log.holds(&EventId::new("$never")));
+
+    assert_eq!(
+        (
+            store.point_reads(),
+            store.scanned_rows(),
+            store.position_reads()
+        ),
+        (0, 0, 0),
+        "every entry is resident, so no answer may come from the store"
+    );
+}
+
+/// Once the window has trimmed, the reader is asked about the trimmed
+/// stretch and nothing above it: a forward walk scans the cold rows
+/// only, a walk inside the resident tail scans none, and a backward walk
+/// probes the store a fixed number of times rather than once per
+/// resident entry it passes.
+#[test]
+fn a_windowed_walk_reads_only_the_trimmed_stretch() {
+    let (mut log, store) = room(300, MemStateKeyTable::shared());
+    // 301 entries; the newest 32 (270..=301) stay, 1..=269 are cold.
+    log.attach_reader(store.clone(), 32);
+
+    assert_eq!(log.entries_in(280..).count(), 22);
+    assert_eq!(log.entry_at_or_before(10_000).unwrap().li.get(), 301);
+    assert_eq!(log.entry_at(290).unwrap().li.get(), 290);
+    assert!(log.entry_at(302).is_none());
+    assert_eq!(
+        (store.point_reads(), store.scanned_rows()),
+        (0, 0),
+        "nothing in the resident tail is read back"
+    );
+
+    assert_eq!(log.entries().count(), 301);
+    assert_eq!(
+        store.scanned_rows(),
+        269,
+        "a whole walk scans the cold stretch and not the resident tail"
+    );
+
+    let probes = store.point_reads();
+    assert_eq!(log.entries().rev().count(), 301);
+    assert!(
+        store.point_reads() - probes <= 2,
+        "a backward walk probed the store {} times; it needs its ceiling \
+         and one look below the resident bottom, not a probe per entry",
+        store.point_reads() - probes
+    );
+}
+
 /// Appends after the window is attached keep appending: the index stays
 /// bounded, the chain continues unbroken, and a remote event naming a
 /// non-resident parent resolves its depth and state through the reader.
