@@ -77,10 +77,9 @@ Docker bases and the Go module; this covers the rest.
 
 **MSCs against the proposals** (`msc-ledger.py --upstream`). Each ledger
 entry's pull request on `matrix-spec-proposals`: open, merged or closed,
-with its labels. Two findings matter. A *served* MSC that has landed
-upstream while the ledger records no `stable` version means the stable
-spelling exists and clients will start sending it — see §5. A *planned* MSC
-closed unmerged is one to stop planning for.
+with its labels. The report checks the Matrix spec release notes before
+it suggests a `stable` version. A merge alone does not set a version.
+A *planned* MSC that closed unmerged is one to stop planning for.
 
 **Newly merged MSCs** (`msc-ledger.py --discover`). This lists the
 proposals that merged since the last run and that the ledger does not know
@@ -188,13 +187,13 @@ count as known.
    with `status = "served"` and the test that proves it. `msc-ledger.py
    --check` refuses a flag or a route the ledger does not own, and a served
    entry with no test naming the MSC.
-2. **Stabilise.** When the weekly report says the proposal merged, the
-   stable spelling exists. Serve both — the stable path and the unstable
-   one, with the same handler, as `auth_metadata` does — record the spec
-   version in the entry's `stable` field, and keep the flag until the
-   clients that check it have moved. A proposal that has merged but that
-   no spec release names yet gets `merged = true` instead: there is no
-   stable spelling to adopt, and the report stops asking until there is.
+2. **Stabilise.** When a spec release cites the proposal, check for a new
+   stable spelling. If there is one, serve both the stable and unstable
+   paths with the same handler, as `auth_metadata` does. Keep the flag
+   until the clients that check it have moved. Record the release in
+   `stable`. If the proposal has merged but no release cites it, record
+   `merged = true` instead. The report checks for a release each week,
+   even when the ledger already records the merge.
 3. **Retire.** The unstable route and flag go once no pinned client sends
    them; the entry stays, with its `stable` version, so the page still says
    what was served and when.

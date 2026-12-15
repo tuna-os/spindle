@@ -15,10 +15,10 @@
 
 --upstream, run weekly by upkeep.yml (GITHUB_TOKEN raises the rate limit):
   the proposal's pull request on matrix-org/matrix-spec-proposals is read
-  and the ledger's view compared with it. A merged proposal whose ledger
-  entry has no `stable` version is the one worth acting on: the stable
-  spelling exists and clients will start sending it. A closed, unmerged
-  proposal marked planned is one to stop planning for.
+  and the ledger's view compared with it. Only a published spec release
+  can supply a `stable` version. A merged proposal with no such release
+  gets `merged = true` instead. A closed, unmerged proposal marked
+  planned is one to stop planning for.
 
 --discover, run weekly by upkeep.yml (same token):
   the proposals merged since --since that the ledger does not know yet,
@@ -267,7 +267,10 @@ def github(path: str) -> dict | None:
 
 
 def upstream(entries: list[dict]) -> int:
-    """Compare the ledger's view of each MSC with its pull request."""
+    """Compare the ledger with proposal pull requests and spec releases."""
+    changelog = released_mscs()
+    if changelog is None:
+        return 1
     findings = []
     unread = []
     print("| MSC | Ledger | Upstream | Labels |")
@@ -286,9 +289,12 @@ def upstream(entries: list[dict]) -> int:
         else:
             state = "open"
         print(f"| MSC{number} | {entry['status']} | {state} | {', '.join(labels)} |")
-        spec_merged = "spec-pr-merged" in labels or state == "merged"
-        if spec_merged and not entry.get("stable") and not entry.get("merged") and entry["status"] in BUILT:
-            findings.append(f"MSC{number} ({entry['title']}) has landed upstream and the ledger has no `stable` version: adopt the stable spelling and record the version")
+        if entry["status"] in BUILT and not entry.get("stable"):
+            if number in changelog:
+                version, _ = changelog[number]
+                findings.append(f"MSC{number} ({entry['title']}) is cited in Matrix v{version}: check for a stable spelling and record `stable = \"{version}\"`")
+            elif (state == "merged" or "spec-pr-merged" in labels) and not entry.get("merged"):
+                findings.append(f"MSC{number} ({entry['title']}) has merged upstream but no spec release cites it: record `merged = true`")
         if state == "closed" and entry["status"] == "planned":
             findings.append(f"MSC{number} ({entry['title']}) was closed unmerged upstream and is still `planned` here")
         if "obsolete" in labels and entry["status"] in BUILT + ("planned",):
@@ -334,6 +340,8 @@ def parse_changelog(releases: list[dict]) -> dict[int, tuple[str, str]]:
     """
     found: dict[int, tuple[str, str]] = {}
     for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
         version = str(release.get("tag_name", "")).lstrip("v")
         section = ""
         for line in str(release.get("body") or "").splitlines():
@@ -486,14 +494,20 @@ def issue_body(candidate: dict) -> str:
     return "\n".join(lines)
 
 
-def discover(entries: list[dict], since: str, json_path: str | None) -> int:
-    """Find merged MSCs the ledger does not know, and judge each one."""
-    known = {entry["number"] for entry in entries}
+def released_mscs() -> dict[int, tuple[str, str]] | None:
     releases = github_pages(f"repos/{SPEC}/releases?per_page=100", lambda page: False)
     if releases is None:
         print("msc-ledger: could not read the spec releases", file=sys.stderr)
+        return None
+    return parse_changelog(releases)
+
+
+def discover(entries: list[dict], since: str, json_path: str | None) -> int:
+    """Find merged MSCs the ledger does not know, and judge each one."""
+    known = {entry["number"] for entry in entries}
+    changelog = released_mscs()
+    if changelog is None:
         return 1
-    changelog = parse_changelog(releases)
     pulls = github_pages(
         f"repos/{PROPOSALS}/pulls?state=closed&sort=updated&direction=desc&per_page=100",
         lambda page: not any(str(item.get("updated_at", ""))[:10] >= since for item in page),
