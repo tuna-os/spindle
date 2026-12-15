@@ -136,9 +136,23 @@ jobs:
           python3 scripts/parity-gate.py docs/benchmarks/data "$GROUP" --markdown tmp/parity.md
           echo "status=$?" >> "$GITHUB_OUTPUT"
           cat tmp/parity.md >> "$GITHUB_STEP_SUMMARY" || true
+      # The pull request is opened with the hive App's installation token,
+      # for this step alone. The repository keeps "Allow GitHub Actions to
+      # create and approve pull requests" off, because the API couples that
+      # setting with approval rights (#1160, #1163). The App id and private
+      # key are the repository secrets HIVE_APP_ID and HIVE_APP_PRIVATE_KEY.
+      - name: Token for opening the pull request
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          app-id: ${{ secrets.HIVE_APP_ID }}
+          private-key: ${{ secrets.HIVE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
       - name: Open the pull request that files the sitting
         env:
-          GH_TOKEN: ${{ github.token }}
+          # The push above still uses the job's own credentials; only
+          # `gh pr create` runs as the App.
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           git config user.name "bench-sitting"
@@ -158,16 +172,13 @@ jobs:
             echo
             cat tmp/parity.md 2>/dev/null || echo "The parity gate did not produce a report; see the run log."
           } > tmp/pr-body.md
-          # Opening the pull request needs "Allow GitHub Actions to create
-          # and approve pull requests" under Settings > Actions > General,
-          # which is off by default and was off for the first sitting that
-          # got this far (#414). The sitting has run and its results are
-          # pushed by now, so a refusal here is a notice, not a failed run:
-          # somebody opens the pull request from the branch by hand.
+          # The sitting has run and its results are pushed by now, so a
+          # refusal here is a notice, not a failed run: somebody opens the
+          # pull request from the branch by hand.
           if ! gh pr create --title "Benchmark sitting $GROUP (shared runner)" \
             --body-file tmp/pr-body.md \
             --base main --head "$branch"; then
-            echo "::warning title=Sitting pushed, pull request not opened::The results are on branch $branch. Open the pull request by hand at https://github.com/$GITHUB_REPOSITORY/compare/main...$branch, or allow GitHub Actions to create pull requests under Settings > Actions > General so the next sitting files its own."
+            echo "::warning title=Sitting pushed, pull request not opened::The results are on branch $branch. Open the pull request by hand at https://github.com/$GITHUB_REPOSITORY/compare/main...$branch, and check that the HIVE_APP_ID and HIVE_APP_PRIVATE_KEY secrets are set and the App is installed on this repository."
           fi
       - name: The parity gate's verdict
         if: steps.parity.outputs.status != '0'
