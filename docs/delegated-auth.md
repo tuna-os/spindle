@@ -145,17 +145,20 @@ first.
 
 ### Cross-signing reset (MSC4312)
 
-A first upload of cross-signing keys needs no extra step. An upload to
-`/keys/device_signing/upload` that would replace a stored key needs the
-provider's approval, so an access token alone is not enough to take over
-a user's identity. Spindle answers it with 401 and two single-stage
-flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, with
-the account page URL in `params`. The user approves the reset there, and
-MAS calls `POST /_synapse/mas/allow_cross_signing_reset`. That opens a
-ten-minute window for the user. The client then repeats the upload with
-only the `session` in `auth`, and that upload spends the approval. The
-window is kept in memory, so a restart closes it. An application service
-that manages devices is not asked.
+A first upload of these keys needs no extra step. To replace a stored key,
+the user must approve the change at the provider. Thus an access token is
+not enough to take over an identity. For such an upload to
+`/keys/device_signing/upload`, Spindle returns 401 with two flows of one
+stage each. The stages are `m.oauth` and the unstable
+`org.matrix.cross_signing_reset`, and `params` holds the URL of the
+account page.
+
+The user approves the reset on that page, and MAS then calls
+`POST /_synapse/mas/allow_cross_signing_reset`. This call opens a window of
+ten minutes for that user. The client then sends the upload again with only
+the `session` in `auth`. That upload uses up the approval. Spindle keeps the
+window in memory, so a restart closes it. This step does not apply to an
+application service that manages devices.
 
 ## What is deliberately not implemented
 
