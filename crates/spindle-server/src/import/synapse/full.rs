@@ -3252,10 +3252,7 @@ mod tests {
             backups: crate::backups::Backups::new(Arc::clone(&store)),
             profiles: crate::profiles::Profiles::new(Arc::clone(&store)),
             pushers: crate::pushers::Pushers::new(Arc::clone(&store)),
-            directory: crate::directory::Directory::new(
-                Arc::clone(&store),
-                &options.server_name,
-            ),
+            directory: crate::directory::Directory::new(Arc::clone(&store), &options.server_name),
             media: crate::media::Media::new(
                 Arc::clone(&store),
                 crate::blobs::Blobs::Local {
