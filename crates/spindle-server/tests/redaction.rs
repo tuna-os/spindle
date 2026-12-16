@@ -580,6 +580,87 @@ async fn a_moderator_can_redact_another_members_event() {
     assert_eq!(event["content"], json!({}), "{event}");
 }
 
+/// A room's version is read from its create event, and before room version
+/// 11 a redaction keeps only `creator` of that event's content. A redaction
+/// of the create event therefore leaves the stored event as it is: a server
+/// started over the same store would otherwise read the room as version 1
+/// and build its next event by the wrong rules.
+#[tokio::test]
+async fn redacting_the_create_event_of_a_v10_room_keeps_the_room_version() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let server = |store: Arc<FjallStore>| Harness {
+        _dir: TempDir::new().unwrap(),
+        app: spindle_server::app(
+            spindle_server::Config::parse(
+                "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
+            )
+            .unwrap(),
+            store,
+        )
+        .expect("a signing key is established"),
+    };
+    let create_path = |room: &str| format!("/_matrix/client/v3/rooms/{room}/state/m.room.create");
+
+    let (room, alice) = {
+        let harness = server(Arc::clone(&store));
+        let alice = harness.register("alice").await;
+        let bob = harness.register("bob").await;
+        let (status, created) = harness
+            .post(
+                "/_matrix/client/v3/createRoom",
+                &alice,
+                &json!({ "preset": "public_chat", "room_version": "10" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let room = created["room_id"].as_str().unwrap().to_owned();
+        let (status, body) = harness
+            .post(&format!("/_matrix/client/v3/join/{room}"), &bob, &json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Bob is a moderator: he holds the `redact` level and no more.
+        let levels_path = format!("/_matrix/client/v3/rooms/{room}/state/m.room.power_levels");
+        let (_, mut levels) = harness.get(&levels_path, &alice).await;
+        levels["users"]["@bob:example.org"] = json!(levels["redact"].as_i64().unwrap_or(50));
+        let (status, body) = harness.put(&levels_path, &alice, &levels).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (_, state) = harness
+            .get(&format!("/_matrix/client/v3/rooms/{room}/state"), &alice)
+            .await;
+        let create = state
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "m.room.create")
+            .expect("the room has a create event")["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        harness
+            .put(
+                &format!("/_matrix/client/v3/rooms/{room}/redact/{create}/r1"),
+                &bob,
+                &json!({}),
+            )
+            .await;
+        let (status, content) = harness.get(&create_path(&room), &alice).await;
+        assert_eq!(status, StatusCode::OK, "{content}");
+        assert_eq!(content["room_version"], "10", "{content}");
+        (room, alice)
+    };
+
+    let harness = server(store);
+    let (status, content) = harness.get(&create_path(&room), &alice).await;
+    assert_eq!(status, StatusCode::OK, "{content}");
+    assert_eq!(content["room_version"], "10", "{content}");
+    // A version 10 event ID is a hash; a version 1 ID names the server.
+    let sent = harness.say(&room, &alice, "after the restart", "t2").await;
+    assert!(!sent.contains(':'), "{sent}");
+}
+
 /// MSC4169: `/send/m.room.redaction` takes the target in `content.redacts`
 /// for every room version, so one client code path works on v10 and v11.
 #[tokio::test]
