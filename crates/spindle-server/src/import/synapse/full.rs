@@ -977,7 +977,10 @@ impl Run<'_, '_> {
             let locked: bool = row.get(5);
             let synapse_suspended: bool = row.get(6);
             let shadow_banned: bool = row.get(7);
-            let suspended = suspended_on_import(synapse_suspended, shadow_banned);
+            // Spindle has no shadow ban. A suspended account can sign in and read,
+            // and a write answers `M_USER_SUSPENDED`: the nearest, stricter state,
+            // which the operator can lift.
+            let suspended = synapse_suspended || shadow_banned;
             self.domain("users").source += 1;
             if guest {
                 self.domain("users")
@@ -3197,20 +3200,96 @@ fn split_rule_id(rule_id: &str) -> Option<(&'static str, &str)> {
     Some((kind, id))
 }
 
-/// Spindle has no shadow ban, so one becomes a suspension: the account can
-/// sign in and read, and a write answers `M_USER_SUSPENDED`. The stricter
-/// state is the safe one, and the operator can lift it.
-fn suspended_on_import(suspended: bool, shadow_banned: bool) -> bool {
-    suspended || shadow_banned
-}
-
 #[cfg(test)]
 mod tests {
+    /// `import_users` against a real `PostgreSQL`, with only the tables it
+    /// reads (as session-local temporary tables, so nothing persists).
+    /// Skipped without `SPINDLE_SYNAPSE_TEST_POSTGRES`, a connection string.
     #[test]
-    fn a_shadow_banned_account_is_imported_suspended() {
-        assert!(super::suspended_on_import(false, true));
-        assert!(super::suspended_on_import(true, false));
-        assert!(!super::suspended_on_import(false, false));
+    fn a_shadow_banned_account_is_imported_suspended_and_counted() {
+        let Ok(config) = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let mut client = postgres::Client::connect(&config, postgres::NoTls)
+            .expect("the test PostgreSQL database connects");
+        client
+            .batch_execute(
+                "CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
+                     admin smallint, appservice_id text, locked boolean, suspended boolean, \
+                     shadow_banned boolean); \
+                 CREATE TEMP TABLE erased_users (user_id text); \
+                 CREATE TEMP TABLE profiles (full_user_id text, displayname text, \
+                     avatar_url text, fields jsonb); \
+                 INSERT INTO users VALUES \
+                     ('@banned:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, TRUE), \
+                     ('@plain:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, FALSE), \
+                     ('@old:fixture.example', 0, 0, 0, NULL, FALSE, TRUE, NULL);",
+            )
+            .unwrap();
+        let mut reader = super::super::postgres::Reader::from_client(client);
+        let mut snapshot = reader.snapshot().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let options = Options {
+            server_name: "fixture.example".to_owned(),
+            checkpoint: directory.path().join("checkpoint.json"),
+            media_root: None,
+            only_rooms: None,
+            only_users: None,
+            exclude_rooms: BTreeMap::new(),
+            dry_run: false,
+            allow_nonempty: false,
+            signing_key: None,
+            password_for: Box::new(|_| None),
+        };
+        let target = Target {
+            store: Arc::clone(&store),
+            rooms: crate::rooms::Rooms::new(Arc::clone(&store), &options.server_name),
+            account_data: crate::account_data::AccountData::new(Arc::clone(&store)),
+            devices: crate::devices::Devices::new(Arc::clone(&store)),
+            backups: crate::backups::Backups::new(Arc::clone(&store)),
+            profiles: crate::profiles::Profiles::new(Arc::clone(&store)),
+            pushers: crate::pushers::Pushers::new(Arc::clone(&store)),
+            directory: crate::directory::Directory::new(
+                Arc::clone(&store),
+                &options.server_name,
+            ),
+            media: crate::media::Media::new(
+                Arc::clone(&store),
+                crate::blobs::Blobs::Local {
+                    root: directory.path().join("media"),
+                },
+                &options.server_name,
+            ),
+        };
+        let mut run = Run {
+            options: &options,
+            snapshot: &mut snapshot,
+            target: &target,
+            report: Report::default(),
+            started: Instant::now(),
+            users: [
+                "@banned:fixture.example",
+                "@plain:fixture.example",
+                "@old:fixture.example",
+            ]
+            .map(str::to_owned)
+            .into(),
+            imported_rooms: BTreeSet::new(),
+            keys: None,
+        };
+        run.import_users().unwrap();
+
+        let accounts = crate::accounts::Accounts::new(store.as_ref(), "fixture.example");
+        let suspended = |localpart: &str| accounts.account(localpart).unwrap().unwrap().suspended;
+        assert!(suspended("banned"), "a shadow ban became a suspension");
+        assert!(suspended("old"), "Synapse's own suspension is kept");
+        assert!(!suspended("plain"), "an ordinary account stays active");
+        let domain = &run.report.domains["shadow_banned_users"];
+        assert_eq!((domain.source, domain.imported), (1, 1));
+        assert_eq!(run.report.domains["users"].imported, 3);
     }
 
     #[test]
