@@ -8,7 +8,7 @@
 //! | Phase | Writes |
 //! |---|---|
 //! | `signing_key` | the Synapse signing key, under its own key ID |
-//! | `users` | accounts and their flags, profiles; a shadow-banned account is imported suspended and counted under `shadow_banned_users` |
+//! | `users` | accounts and their flags, profiles; a shadow ban becomes a suspension |
 //! | `devices` | devices, device keys, one-time and fallback keys, pending to-device messages |
 //! | `cross_signing` | every key first, then every signature, so a signature never waits for a key a later user brings |
 //! | `backups` | server-side key backup versions and sessions |
