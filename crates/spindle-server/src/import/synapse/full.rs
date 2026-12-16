@@ -8,7 +8,7 @@
 //! | Phase | Writes |
 //! |---|---|
 //! | `signing_key` | the Synapse signing key, under its own key ID |
-//! | `users` | accounts and their flags, profiles |
+//! | `users` | accounts and their flags, profiles; a shadow-banned account is imported suspended and counted under `shadow_banned_users` |
 //! | `devices` | devices, device keys, one-time and fallback keys, pending to-device messages |
 //! | `cross_signing` | every key first, then every signature, so a signature never waits for a key a later user brings |
 //! | `backups` | server-side key backup versions and sessions |
@@ -937,6 +937,7 @@ impl Run<'_, '_> {
             "deactivated_users",
             "admins",
             "erased_users",
+            "shadow_banned_users",
             "profiles",
         ]);
         let erased: BTreeSet<String> = self
@@ -947,7 +948,8 @@ impl Run<'_, '_> {
             .collect();
         let rows = self.snapshot.query(
             "SELECT name, COALESCE(is_guest, 0)::int, COALESCE(deactivated, 0)::int, COALESCE(admin, 0)::int, \
-                    appservice_id, COALESCE(locked, FALSE), COALESCE(suspended, FALSE) \
+                    appservice_id, COALESCE(locked, FALSE), COALESCE(suspended, FALSE), \
+                    COALESCE(shadow_banned, FALSE) \
              FROM users ORDER BY name",
             &[],
         )?;
@@ -973,7 +975,9 @@ impl Run<'_, '_> {
             let admin = row.get::<_, i32>(3) != 0;
             let appservice: Option<String> = row.get(4);
             let locked: bool = row.get(5);
-            let suspended: bool = row.get(6);
+            let synapse_suspended: bool = row.get(6);
+            let shadow_banned: bool = row.get(7);
+            let suspended = suspended_on_import(synapse_suspended, shadow_banned);
             self.domain("users").source += 1;
             if guest {
                 self.domain("users")
@@ -989,6 +993,9 @@ impl Run<'_, '_> {
             let is_erased = erased.contains(&user_id);
             if is_erased {
                 self.domain("erased_users").source += 1;
+            }
+            if shadow_banned {
+                self.domain("shadow_banned_users").source += 1;
             }
             if appservice.is_some() {
                 *self
@@ -1032,6 +1039,9 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             if is_erased {
                 self.domain("erased_users").imported += 1;
+            }
+            if shadow_banned {
+                self.domain("shadow_banned_users").imported += 1;
             }
             self.domain("users").imported += 1;
             if deactivated {
@@ -3187,8 +3197,22 @@ fn split_rule_id(rule_id: &str) -> Option<(&'static str, &str)> {
     Some((kind, id))
 }
 
+/// Spindle has no shadow ban, so one becomes a suspension: the account can
+/// sign in and read, and a write answers `M_USER_SUSPENDED`. The stricter
+/// state is the safe one, and the operator can lift it.
+fn suspended_on_import(suspended: bool, shadow_banned: bool) -> bool {
+    suspended || shadow_banned
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shadow_banned_account_is_imported_suspended() {
+        assert!(super::suspended_on_import(false, true));
+        assert!(super::suspended_on_import(true, false));
+        assert!(!super::suspended_on_import(false, false));
+    }
+
     #[test]
     fn legacy_report_is_explicitly_unmanaged_and_not_a_completed_fence() {
         let mut value = serde_json::to_value(super::Report::default()).unwrap();
