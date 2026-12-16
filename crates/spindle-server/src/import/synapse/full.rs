@@ -8,7 +8,7 @@
 //! | Phase | Writes |
 //! |---|---|
 //! | `signing_key` | the Synapse signing key, under its own key ID |
-//! | `users` | accounts and their flags, profiles; a shadow ban becomes a suspension |
+//! | `users` | accounts and their flags, profiles |
 //! | `devices` | devices, device keys, one-time and fallback keys, pending to-device messages |
 //! | `cross_signing` | every key first, then every signature, so a signature never waits for a key a later user brings |
 //! | `backups` | server-side key backup versions and sessions |
@@ -18,6 +18,8 @@
 //! | `receipts` | read receipts, after the events they point at |
 //! | `directory` | aliases, the published-room list, blocked rooms |
 //! | `media` | the local media store, with Synapse's media IDs |
+//!
+//! A shadow ban becomes a suspension.
 //!
 //! **Restart-safe.** A JSON checkpoint beside the store records each finished
 //! phase and room, and it is written only after the store has been synced,
