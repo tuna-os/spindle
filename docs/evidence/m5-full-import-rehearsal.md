@@ -176,3 +176,12 @@ A second run imported the rig's 4 rooms and users a, b and c from `synapse_dark`
 * The 1,360 erased accounts of the bridge lose their erasure flag.
 * This run does not check that a production user can sign in to this target through MAS. That is the MAS gate.
 * Spindle gets a remote user's device keys over federation only. A dark target cannot do that. Thus a fresh client sees the keys of a remote user only after cutover.
+
+## Shadow-banned accounts
+
+Spindle has no shadow ban. `import-synapse` imports an account that Synapse
+shadow-banned (`users.shadow_banned`) as suspended. A suspended account can
+sign in and read, and a write answers `M_USER_SUSPENDED`. Unlike a shadow
+ban, the account can see the restriction. The report counts these accounts
+under the `shadow_banned_users` domain (source and imported), so the
+operator can lift or keep each suspension.
