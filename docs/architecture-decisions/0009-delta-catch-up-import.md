@@ -126,7 +126,7 @@ of an imported event is a state error that nobody sees.
 ## What this design does not do
 
 This design does not allow a late redaction on an imported event. The
-proof for it (keeping the original body for audit) is separate work. It
+proof for it is separate work. That work must keep the original body for audit. It
 does not change a full run. It does not allow a catch-up on a store that
 has live writes from Spindle clients. The target must stay a rehearsal
 target until the final run.
