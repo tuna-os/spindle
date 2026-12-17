@@ -223,6 +223,21 @@ pub struct ExcludedRoom {
     pub reason: String,
 }
 
+/// The phases that read mutable Synapse tables (ADR 0009). Synapse changes
+/// their rows in place, so a diff by row identity misses changes. A catch-up
+/// runs each of them again in full.
+const MUTABLE_PHASES: [&str; 9] = [
+    "users",
+    "devices",
+    "cross_signing",
+    "backups",
+    "account_data",
+    "pushers",
+    "receipts",
+    "directory",
+    "media",
+];
+
 /// True when a phase that depends on imported rooms ran while a catch-up
 /// still defers some rooms (ADR 0009). Such a phase is not done.
 fn phase_waits_for_deferred_rooms(name: &str, report: &Report) -> bool {
@@ -268,6 +283,15 @@ impl Report {
         } else {
             self.needs_final.remove(room_id);
             false
+        }
+    }
+
+    /// Forget that the mutable phases ran, so a catch-up imports them again.
+    /// Each phase resets its own domain counters and writes idempotently,
+    /// so an interrupted catch-up may repeat them.
+    fn force_mutable_phases(&mut self) {
+        for name in MUTABLE_PHASES {
+            self.phases_done.remove(name);
         }
     }
 
@@ -567,6 +591,9 @@ pub fn run(
         ));
     }
     report.prepare_mode(options.dry_run);
+    if options.catch_up {
+        report.force_mutable_phases();
+    }
     if !options.dry_run {
         if report.notification_boundary_mode == super::notifications::Mode::ManagedFresh
             && report.notification_boundary.is_none()
@@ -3289,6 +3316,19 @@ mod tests {
         // The final run imports the room, so the phases may complete.
         report.defer_to_final("!a:x", false, true);
         assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+    }
+
+    #[test]
+    fn a_catch_up_forgets_the_mutable_phases_only() {
+        let mut report = Report::default();
+        for name in MUTABLE_PHASES.into_iter().chain(["signing_key"]) {
+            report.phases_done.insert(name.to_owned());
+        }
+        report.force_mutable_phases();
+        assert_eq!(
+            report.phases_done.into_iter().collect::<Vec<_>>(),
+            ["signing_key"]
+        );
     }
 
     #[test]
