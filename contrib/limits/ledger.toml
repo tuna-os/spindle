@@ -467,6 +467,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /account/3pid/validate" = { none = "capability" }
 "POST /account/3pid/validate" = { none = "capability" }
 "POST /account/deactivate" = { spends = ["FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
+"POST /account/cross-signing-reset" = { none = "session" }
 "POST /account/emails/add" = { spends = ["EMAIL_PER_USER", "FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
 "POST /account/emails/remove" = { none = "session" }
 "GET /account/emails/verify" = { none = "capability" }
