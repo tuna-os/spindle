@@ -61,7 +61,7 @@ and the diff is the work the release brought.
 
 ## Served beyond the spec at this pin
 
-199 routes the pinned spec does not define: MSC surfaces under
+200 routes the pinned spec does not define: MSC surfaces under
 `unstable/`, the admin and MAS-compatibility APIs, and stable spellings
 newer than the pin. Each MSC route must be accounted for in
 `contrib/msc/ledger.toml`; `scripts/msc-ledger.py --check` enforces that.
@@ -241,6 +241,7 @@ newer than the pin. Each MSC route must be accounted for in
 - `/_synapse/mas/upsert_device`
 - `/account`
 - `/account/3pid/validate`
+- `/account/cross-signing-reset`
 - `/account/deactivate`
 - `/account/emails/add`
 - `/account/emails/remove`
