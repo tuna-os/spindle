@@ -1832,11 +1832,10 @@ pub(crate) fn password_uia(
     if manages || state.delegated.is_some() {
         return Ok(None);
     }
-    // A dict naming no session is not a completed stage: the session is how a
-    // stage is tied back to the flow it completed, so it draws the challenge
-    // rather than being accepted.
-    let auth =
-        auth.filter(|auth| auth["session"].is_string() && auth["type"] == "m.login.password");
+    // `session` is optional in the Matrix UIA auth dict for a single-stage
+    // flow (and clients such as matrix-rust-sdk omit it when answering a
+    // password challenge directly).
+    let auth = auth.filter(|auth| auth["type"] == "m.login.password");
     let Some(auth) = auth else {
         return Ok(Some(Json(json!({
             "flows": [{ "stages": ["m.login.password"] }],
