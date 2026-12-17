@@ -7,9 +7,9 @@
 # that is `served` or `partial`, every entry that claims either must name a
 # test that mentions the MSC, and the rendered page docs/mscs.md must match.
 # The upstream pass (`--upstream`, run weekly by upkeep.yml) asks GitHub
-# what became of each proposal, so a merge that hands a stable spelling to
-# something served here under its unstable name is noticed, and a proposal
-# closed unmerged is not carried forward as "planned".
+# what became of each proposal and which spec release cites it, so an
+# upstream merge is not mistaken for a release and a proposal closed
+# unmerged is not carried forward as "planned".
 #
 # status:  served    -- the MSC's behaviour is built and a test proves it
 #          partial   -- some of it; `notes` says which part
@@ -20,7 +20,7 @@
 # stable:  the spec version the MSC landed in, or "" while it has not.
 # merged:  true when the proposal has merged upstream but no spec release
 #          names it yet, so there is no stable version to record and no
-#          stable spelling to adopt; the weekly report stops asking.
+#          released spelling to adopt; the weekly report checks for a release.
 # unstable: the `/versions` unstable_features flags advertised for it.
 # evidence: files that prove the status; a served or partial entry needs
 #          at least one test file that mentions the MSC number.
@@ -480,6 +480,7 @@ notes = "Homeserver rendezvous mailbox with conditional reads and writes, expiry
 number = 4388
 title = "Secure out-of-band channel for sign in with QR"
 status = "partial"
+merged = true
 evidence = ["crates/spindle-server/tests/rendezvous_msc4388.rs"]
 notes = "The rendezvous API only: create, discovery, compare-and-swap write with `txnId` replay, delete, a 120 s expiry and the 4096-byte cap, on `/_matrix/client/v1/rendezvous` and the `io.element.msc4388` prefix. Creation is open, and a bad access token is refused, not read as anonymous. There is no `/versions` flag (the MSC defines none) and no switch to turn the API off. The QR encoding and the HPKE secure channel are client-side."
 
@@ -495,6 +496,7 @@ notes = "`/rooms/{roomId}/is_joined` for one user or one server, to an applicati
 number = 4508
 title = "Sliding Sync Extensions: Common format and Typing"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4508"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_typing.rs"]
 notes = "The `org.matrix.msc4508.typing` request key, answered under the same key with a bare `{\"user_ids\": [...]}` per room; the unprefixed `typing` key keeps the wrapped `m.typing` shape. A missing `lists`/`rooms` is all, an empty array is none, and `\"*\"` is only a name. Unknown extension keys are ignored. Only the unstable flag is advertised."
@@ -510,6 +512,7 @@ notes = "A registration's `io.element.msc4512.proxy_prefix` / `proxy_url` claims
 number = 4543
 title = "Sliding Sync Extensions: End-to-end encryption"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4543"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_e2ee.rs"]
 notes = "The `org.matrix.msc4543.e2ee` key is an alias of `e2ee`. A response to a request without `pos` has key counts and fallback key types but no `device_lists`. `/keys/changes` takes a sliding-sync `pos` as `from` and `to`, and answers a token it cannot place with M_UNKNOWN_POS."
@@ -542,6 +545,7 @@ notes = "Spindle parses federation JSON into a value and hashes, signs and verif
 number = 4210
 title = "Remove legacy mentions"
 status = "served"
+stable = "1.17"
 evidence = ["crates/spindle-server/tests/legacy_mentions_removed.rs", "crates/spindle-server/src/push_rules.rs"]
 notes = "The default ruleset has no `.m.rule.contains_user_name`, `.m.rule.contains_display_name` or `.m.rule.roomnotif`, and `with_defaults` drops all three from any stored ruleset (Synapse imports included), so a plaintext name or `@room` in the body no longer notifies; `m.mentions` still does. The `contains_display_name` condition is deprecated: no default rule uses it, and a custom rule that does still evaluates."
 
@@ -549,6 +553,7 @@ notes = "The default ruleset has no `.m.rule.contains_user_name`, `.m.rule.conta
 number = 4423
 title = "Undefine order of room directory"
 status = "served"
+stable = "1.19"
 evidence = ["crates/spindle-server/tests/room_directory_order.rs"]
 notes = "Spindle lists the directory in room-ID order, not by joined member count, which the MSC makes a valid choice. `directory_page` serves all four `publicRooms` endpoints from one sorted, deduplicated list, so a `since` / `next_batch` walk returns every published room once. No `/versions` flag: the MSC defines none."
 
@@ -564,6 +569,7 @@ notes = "Room version 12 resolves with state resolution v2.1: the first phase of
 number = 4452
 title = "Preview URL capabilities API"
 status = "served"
+merged = true
 evidence = ["crates/spindle-server/tests/preview_url_capability.rs"]
 notes = "`m.preview_url.enabled` in `/capabilities`, and its unstable twin, follow the `[previews] enabled` setting for every user. A disabled `preview_url` endpoint answers 403 `M_FORBIDDEN`. No `/versions` flag: the capability is the advertisement."
 
@@ -595,6 +601,7 @@ notes = "Rooms under `invite` and `knock` in `/sync` carry the full invite or kn
 number = 4551
 title = "Sliding Sync Extensions: Receipts"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4551"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_receipts.rs"]
 notes = "The receipts extension under `org.matrix.msc4551.receipts`: each room's value is the bare `m.receipt` content map. A room's first receipts are the user's own plus everyone's on the timeline events sent with it, and a room sent `initial` or `expanded_timeline` repeats the receipts on its timeline. The unprefixed `receipts` key keeps the wrapped event for existing clients."
@@ -603,6 +610,7 @@ notes = "The receipts extension under `org.matrix.msc4551.receipts`: each room's
 number = 4548
 title = "Sliding Sync Extensions: Account data"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4548"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_account_data.rs"]
 notes = "The `account_data` extension also answers to `org.matrix.msc4548.account_data`. Room account data is the user's own and is sent for any membership, a left room included; receipts and typing still leave out rooms the user is out of."
@@ -611,6 +619,7 @@ notes = "The `account_data` extension also answers to `org.matrix.msc4548.accoun
 number = 4538
 title = "Sliding Sync Extensions: To-Device messages"
 status = "served"
+merged = true
 unstable = ["org.matrix.msc4538"]
 evidence = ["crates/spindle-server/tests/sliding_sync_extension_to_device.rs"]
 notes = "The extension under `org.matrix.msc4538.to_device`: messages under `messages`, a positive-integer `limit` (`M_BAD_JSON` otherwise), and a `since` this server did not issue refused with `M_INVALID_PARAM`. The unprefixed `to_device` extension and classic sync are unchanged."
@@ -636,6 +645,7 @@ notes = "A user whose global `m.invite_permission_config` (or the unstable `org.
 number = 4492
 title = "Clarify that pagination tokens are directionless"
 status = "served"
+merged = true
 evidence = ["crates/spindle-server/tests/directionless_pagination_tokens.rs"]
 notes = "A `/sync` `next_batch` token resolves through the room's stream index and pages `/messages` and `/relations` in either direction, as `from` or `to`. `t{li}` tokens from `/messages`, `/relations`, `/context` and search results work on both endpoints. `/relations` gains `to` and `prev_batch`. `/sync` `since` still takes only sync tokens."
 
