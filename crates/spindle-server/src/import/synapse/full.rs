@@ -223,6 +223,12 @@ pub struct ExcludedRoom {
     pub reason: String,
 }
 
+/// True when a phase that depends on imported rooms ran while a catch-up
+/// still defers some rooms (ADR 0009). Such a phase is not done.
+fn phase_waits_for_deferred_rooms(name: &str, report: &Report) -> bool {
+    matches!(name, "receipts" | "directory" | "media") && !report.needs_final.is_empty()
+}
+
 /// The import's own account of what it did. Also the checkpoint.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Report {
@@ -750,7 +756,12 @@ impl Run<'_, '_> {
         if !self.options.dry_run {
             self.sync()?;
         }
-        self.report.phases_done.insert(name.to_owned());
+        // Receipts, aliases, publication and media skip a room that is
+        // not in the target. While a catch-up defers rooms, the phase has
+        // not covered them, so the final run must run it again.
+        if !phase_waits_for_deferred_rooms(name, &self.report) {
+            self.report.phases_done.insert(name.to_owned());
+        }
         save_checkpoint(&self.options.checkpoint, &self.report)?;
         eprintln!("phase {name}: {:.1}s", started.elapsed().as_secs_f64());
         Ok(())
@@ -3266,6 +3277,20 @@ mod tests {
     /// A catch-up defers a room that needs head seeding, and a later
     /// non-catch-up run clears it. A room that needs no seeding is never
     /// deferred.
+    #[test]
+    fn room_dependent_phases_are_not_done_while_rooms_are_deferred() {
+        let mut report = Report::default();
+        assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+        report.defer_to_final("!a:x", true, true);
+        for name in ["receipts", "directory", "media"] {
+            assert!(phase_waits_for_deferred_rooms(name, &report));
+        }
+        assert!(!phase_waits_for_deferred_rooms("users", &report));
+        // The final run imports the room, so the phases may complete.
+        report.defer_to_final("!a:x", false, true);
+        assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+    }
+
     #[test]
     fn catch_up_defers_seeded_rooms_until_the_final_run() {
         let mut report = super::Report::default();
