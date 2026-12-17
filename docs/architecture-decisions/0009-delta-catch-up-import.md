@@ -118,7 +118,8 @@ A catch-up must not seed heads. A moving source gives a head that the
 final run then has to undo.
 
 A catch-up must not create a new fence in a non-empty store. A new
-fence would hide notifications that clients already received from the base import.
+fence would hide notifications that clients already received from the
+base import.
 
 A catch-up cannot apply a late redaction in silence. A silent rewrite
 of an imported event is a state error that nobody sees.
@@ -127,6 +128,8 @@ of an imported event is a state error that nobody sees.
 
 This design does not allow a late redaction on an imported event. The
 proof for it is separate work. That work must keep the original body
-for audit. This design does not change a full run. It does not allow a
-catch-up on a store that has live writes from Spindle clients. The target must stay a rehearsal
-target until the final run.
+for audit.
+
+This design does not change a full run. It does not allow a catch-up
+on a store that has live writes from Spindle clients. The target must
+stay a rehearsal target until the final run.
