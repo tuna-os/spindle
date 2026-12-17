@@ -1140,3 +1140,141 @@ async fn msc3824_register_action_becomes_prompt_create_when_the_provider_lists_i
     assert_eq!(page.status, 303);
     assert_eq!(prompt(&page.location), None);
 }
+
+/// A password account made through the client API; its access token.
+async fn register_with_password(server: &Instance, username: &str) -> String {
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/register",
+            Some(json!({ "username": username, "password": "hunter2hunter2",
+                         "auth": { "type": "m.login.dummy" } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    body["access_token"].as_str().unwrap().to_owned()
+}
+
+/// One admin API call with `token`.
+async fn admin_call(
+    server: &Instance,
+    token: &str,
+    method: reqwest::Method,
+    path: String,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut request = server
+        .client
+        .request(method, server.url(&path))
+        .bearer_auth(token);
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body.to_string());
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.bytes().await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// #1177: an account that predates the provider is tied to it by an
+/// administrator through Synapse's `external_ids`, with no address to
+/// verify -- the provider's username here is not even a valid localpart.
+/// The link is read back by account and by identity, refused for a
+/// provider that is not configured or an identity someone else holds, and
+/// an empty list unties it again.
+#[tokio::test]
+async fn an_administrator_links_an_existing_account_through_external_ids() {
+    let server = Instance::start().await;
+    register_with_password(&server, "erin").await;
+    let token = register_with_password(&server, "root").await;
+    assert!(
+        spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name)
+            .set_admin("root", true)
+            .unwrap()
+    );
+    let admin = |method, path: String, body| admin_call(&server, &token, method, path, body);
+    let erin = server.user("erin");
+    let identity = || plain(person("erin-at-idp", "erin@example.org"));
+    let link = json!([{ "auth_provider": "mock", "external_id": "erin-at-idp" }]);
+
+    // Before the link the identity is a stranger, and not erin.
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        identity(),
+    )
+    .await;
+    assert_ne!(page.status, 303, "{}", page.body);
+    assert!(!browser.signed_in());
+
+    // Refused before anything is written.
+    let (status, body) = admin(
+        reqwest::Method::PUT,
+        format!("/_synapse/admin/v2/users/{erin}"),
+        Some(json!({ "external_ids": [{ "auth_provider": "nowhere", "external_id": "x" }] })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = admin(
+        reqwest::Method::PUT,
+        format!("/_synapse/admin/v2/users/{erin}"),
+        Some(json!({ "external_ids": link })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["external_ids"], link, "{body}");
+    let (status, body) = admin(
+        reqwest::Method::GET,
+        "/_synapse/admin/v1/auth_providers/mock/users/erin-at-idp".to_owned(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, body["user_id"].as_str()),
+        (200, Some(erin.as_str()))
+    );
+
+    // The identity now signs in as erin.
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        identity(),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    let home = browser.get(&server, &server.url("/account/")).await;
+    assert!(home.body.contains(&erin), "{}", home.body);
+
+    // Nobody else can take it.
+    let (status, body) = admin(
+        reqwest::Method::PUT,
+        format!("/_synapse/admin/v2/users/{}", server.user("root")),
+        Some(json!({ "external_ids": link })),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+
+    // An empty list unties it.
+    let (status, body) = admin(
+        reqwest::Method::PUT,
+        format!("/_synapse/admin/v2/users/{erin}"),
+        Some(json!({ "external_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["external_ids"], json!([]), "{body}");
+    let (status, _) = admin(
+        reqwest::Method::GET,
+        "/_spindle/admin/v1/auth_providers/mock/users/erin-at-idp".to_owned(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+}

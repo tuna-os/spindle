@@ -170,6 +170,10 @@ fn all_admin_routes(user: &str) -> Vec<(reqwest::Method, String)> {
             (reqwest::Method::GET, format!("{prefix}/users/{user}")),
             (reqwest::Method::PUT, format!("{prefix}/users/{user}")),
             (
+                reqwest::Method::GET,
+                format!("{prefix}/auth_providers/mock/users/someone"),
+            ),
+            (
                 reqwest::Method::POST,
                 format!("{prefix}/users/{user}/deactivate"),
             ),
