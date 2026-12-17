@@ -161,6 +161,10 @@ pub fn routes() -> Router<AppState> {
                 &format!("{prefix}/rtc/sfu"),
                 get(sfu_status).put(sfu_switch),
             )
+            .route(
+                &format!("{prefix}/auth_providers/{{provider}}/users/{{external_id}}"),
+                get(user_by_external_id),
+            )
     };
     group("/_spindle/admin/v1")
         .route("/_spindle/admin/v1/backup/stream", get(stream_backup))
@@ -720,7 +724,7 @@ fn user_detail_json(state: &AppState, account: &Account) -> Value {
         })
         .collect();
     user["threepids"] = json!(threepids);
-    user["external_ids"] = json!([]);
+    user["external_ids"] = json!(external_ids_of(state, &account.localpart).unwrap_or_default());
     user["appservice_id"] = Value::Null;
     user["consent_server_notice_sent"] = Value::Null;
     user["consent_version"] = Value::Null;
@@ -891,6 +895,10 @@ struct PutUser {
     /// so no confirmation mail is involved. Addresses already on another
     /// account are refused, and an omitted field changes nothing.
     threepids: Option<Vec<Threepid>>,
+    /// The account's upstream identities, replacing the ones it has, as
+    /// Synapse's `external_ids`: how an existing account is tied to an
+    /// identity provider added later, without a sign-in by email.
+    external_ids: Option<Vec<ExternalId>>,
 }
 
 /// Check every requested address before any is bound, so a bad or taken
@@ -925,6 +933,134 @@ fn verified_threepids(
     Ok(addresses)
 }
 
+/// One upstream identity: the `id` of an `[[auth.upstream_oidc]]` provider
+/// and the `sub` it gives the person.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+struct ExternalId {
+    auth_provider: String,
+    external_id: String,
+}
+
+/// The account's upstream identities in Synapse's shape, for the providers
+/// configured now.
+fn external_ids_of(state: &AppState, localpart: &str) -> Result<Vec<Value>, MatrixError> {
+    let providers = state
+        .config
+        .auth
+        .upstream_oidc
+        .iter()
+        .map(|p| p.id.as_str());
+    Ok(
+        crate::upstream::links_of(state.store.as_ref(), providers, localpart)
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .into_iter()
+            .map(|(provider, subject)| json!({ "auth_provider": provider, "external_id": subject }))
+            .collect(),
+    )
+}
+
+/// Refuse `external_ids` before anything is written: a provider that is
+/// not configured, an empty subject, or an identity linked to someone else
+/// (Synapse's 409).
+fn check_external_ids(
+    state: &AppState,
+    localpart: &str,
+    wanted: &[ExternalId],
+) -> Result<(), MatrixError> {
+    for id in wanted {
+        if !state
+            .config
+            .auth
+            .upstream_oidc
+            .iter()
+            .any(|provider| provider.id == id.auth_provider)
+        {
+            return Err(MatrixError::new(
+                StatusCode::BAD_REQUEST,
+                "M_INVALID_PARAM",
+                format!("no upstream provider {:?} is configured", id.auth_provider),
+            ));
+        }
+        if id.external_id.is_empty() {
+            return Err(MatrixError::new(
+                StatusCode::BAD_REQUEST,
+                "M_INVALID_PARAM",
+                "external_id is empty",
+            ));
+        }
+        let owner = crate::upstream::linked_account(
+            state.store.as_ref(),
+            &id.auth_provider,
+            &id.external_id,
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        if owner.is_some_and(|owner| owner != localpart) {
+            return Err(MatrixError::new(
+                StatusCode::CONFLICT,
+                "M_UNKNOWN",
+                "External id is already in use.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Make the account's links exactly `wanted`. A link it already has keeps
+/// its original time.
+fn set_external_ids(
+    state: &AppState,
+    localpart: &str,
+    wanted: &[ExternalId],
+) -> Result<(), MatrixError> {
+    let providers = state
+        .config
+        .auth
+        .upstream_oidc
+        .iter()
+        .map(|p| p.id.as_str());
+    let internal = |error: spindle_store::StoreError| MatrixError::internal(&error.to_string());
+    let held =
+        crate::upstream::links_of(state.store.as_ref(), providers, localpart).map_err(internal)?;
+    for (provider, subject) in &held {
+        if !wanted
+            .iter()
+            .any(|id| &id.auth_provider == provider && &id.external_id == subject)
+        {
+            crate::upstream::drop_link(state.store.as_ref(), provider, subject)
+                .map_err(internal)?;
+        }
+    }
+    for id in wanted {
+        if !held
+            .iter()
+            .any(|(provider, subject)| provider == &id.auth_provider && subject == &id.external_id)
+        {
+            crate::upstream::store_link(
+                state.store.as_ref(),
+                &id.auth_provider,
+                &id.external_id,
+                localpart,
+            )
+            .map_err(internal)?;
+        }
+    }
+    Ok(())
+}
+
+/// `GET /auth_providers/{provider}/users/{external_id}` -- the account an
+/// upstream identity is linked to, as Synapse answers it.
+async fn user_by_external_id(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+    Path((provider, external_id)): Path<(String, String)>,
+) -> Result<Json<Value>, MatrixError> {
+    let localpart = crate::upstream::linked_account(state.store.as_ref(), &provider, &external_id)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .ok_or_else(|| MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", "User not found"))?;
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    Ok(Json(json!({ "user_id": accounts.user_id(&localpart) })))
+}
+
 /// `PUT /users/{userId}` — create or modify.
 async fn put_user(
     State(state): State<AppState>,
@@ -939,6 +1075,9 @@ async fn put_user(
             "not a user of this server",
         )
     })?;
+    if let Some(wanted) = &request.external_ids {
+        check_external_ids(&state, &localpart, wanted)?;
+    }
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     // Every requested address is checked before the first change, so a
     // malformed or taken one refuses the call with the account untouched.
@@ -1005,6 +1144,9 @@ async fn put_user(
             }
         }
     }
+    if let Some(wanted) = &request.external_ids {
+        set_external_ids(&state, &localpart, wanted)?;
+    }
     // The password never enters the audit record; that it changed does.
     audit(
         &state,
@@ -1025,6 +1167,10 @@ async fn put_user(
                     .map(|address| json!({ "medium": "email", "address": address }))
                     .collect::<Vec<_>>()
             }),
+            "external_ids": request.external_ids.as_ref().map(|ids| ids
+                .iter()
+                .map(|id| json!({ "auth_provider": id.auth_provider, "external_id": id.external_id }))
+                .collect::<Vec<_>>()),
         }),
     )?;
     let (_, account) = target_account(&state, &user_id)?;
