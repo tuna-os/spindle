@@ -132,6 +132,39 @@ pub fn begin(
     Ok(Some(proof))
 }
 
+/// Re-enter the fence of a completed base import for a delta catch-up
+/// (ADR 0009). It writes nothing: notifications before the fence stand, and a
+/// catch-up never creates a new fence in a store that holds data.
+///
+/// The cursor must equal the boundary the base import recorded. A larger
+/// cursor means a live server or an earlier catch-up moved notifications, and
+/// this run cannot show that nothing before the fence moved, so it fails.
+///
+/// # Errors
+/// Refuses a missing, incomplete or mismatched proof, and a moved cursor.
+pub fn begin_catch_up(
+    store: &FjallStore,
+    scope_sha256: &str,
+    checkpoint: Option<&Proof>,
+) -> Result<Proof, Error> {
+    let proof = checkpoint
+        .ok_or_else(|| failure("catch-up needs the checkpoint of a completed base import"))?;
+    let boundary = proof
+        .high_water
+        .ok_or_else(|| failure("catch-up needs a completed base import"))?;
+    if proof.version != 1 || proof.scope_sha256 != scope_sha256 {
+        return Err(failure("checkpoint mode or scope differs"));
+    }
+    let durable = held(store)?.ok_or_else(|| failure("durable start proof missing"))?;
+    if &durable != proof {
+        return Err(failure("checkpoint and durable proof differ"));
+    }
+    if cursor(store)? != Some(boundary) {
+        return Err(failure("cursor moved since the base import"));
+    }
+    Ok(durable)
+}
+
 /// Finish a successful offline import after every phase completed. The caller's
 /// highwater is sampled only for an unfinished fence; a completed fence and its
 /// cursor are never rewritten, even if live events have since advanced them.
@@ -288,6 +321,30 @@ mod tests {
         );
         assert_eq!(held(&store).unwrap(), Some(base));
         assert_eq!(cursor(&store).unwrap(), Some(103));
+    }
+
+    #[test]
+    fn catch_up_reenters_only_an_unmoved_completed_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStore::open(dir.path()).unwrap();
+        let proof = begin(&store, "scope-a", None, false, false)
+            .unwrap()
+            .unwrap();
+        // An unfinished base import has no fence to stand on.
+        assert!(begin_catch_up(&store, "scope-a", Some(&proof)).is_err());
+        let done = complete(&store, &proof, 100).unwrap();
+        assert!(begin_catch_up(&store, "scope-a", None).is_err());
+        assert!(begin_catch_up(&store, "scope-b", Some(&done)).is_err());
+        assert_eq!(
+            begin_catch_up(&store, "scope-a", Some(&done)).unwrap(),
+            done
+        );
+        // The fence and the cursor are untouched.
+        assert_eq!(held(&store).unwrap(), Some(done.clone()));
+        assert_eq!(cursor(&store).unwrap(), Some(100));
+        // A notification after the fence means the proof cannot be shown.
+        Store::put(&store, &keys::push_cursor(), &101_u64.to_be_bytes()).unwrap();
+        assert!(begin_catch_up(&store, "scope-a", Some(&done)).is_err());
     }
 
     #[test]
