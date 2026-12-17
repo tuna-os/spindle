@@ -168,6 +168,11 @@ pub struct RoomReport {
     pub frayed: u64,
     pub orphaned: u64,
     pub redactions_applied: u64,
+    /// Redaction events the source held for the room when it was imported.
+    /// A catch-up compares this with the source to find a late redaction
+    /// (ADR 0009). `None` is a checkpoint from before the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_redactions: Option<BTreeSet<String>>,
     /// State at the start of retained history came from Synapse's state
     /// groups rather than from folding forward from `m.room.create`.
     pub seeded_from_source: bool,
@@ -240,6 +245,29 @@ const MUTABLE_PHASES: [&str; 9] = [
 
 /// True when a phase that depends on imported rooms ran while a catch-up
 /// still defers some rooms (ADR 0009). Such a phase is not done.
+/// A catch-up fails on a redaction that the source holds and the checkpoint
+/// did not record for an imported room (ADR 0009). Applying it would
+/// rewrite an imported event in silence.
+fn late_redactions(
+    room_id: &str,
+    recorded: Option<&BTreeSet<String>>,
+    source: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let Some(recorded) = recorded else {
+        return Err(Error::Checkpoint(format!(
+            "{room_id}: the checkpoint did not record the redactions of the room, \
+             so a catch-up cannot prove that none is late; run a full import"
+        )));
+    };
+    if let Some(late) = source.difference(recorded).next() {
+        return Err(Error::Checkpoint(format!(
+            "{room_id}: late redaction {late} appeared after the room was imported; \
+             a catch-up does not apply it"
+        )));
+    }
+    Ok(())
+}
+
 fn phase_waits_for_deferred_rooms(name: &str, report: &Report) -> bool {
     matches!(name, "receipts" | "directory" | "media") && !report.needs_final.is_empty()
 }
@@ -691,6 +719,7 @@ pub fn run(
     let total = rooms.len();
     for (index, room_id) in rooms.iter().enumerate() {
         if run.report.rooms.contains_key(room_id) {
+            run.check_late_redactions(room_id)?;
             if !run.options.dry_run && run.report.rooms[room_id].imported_events > 0 {
                 let count =
                     run.index_positions(room_id, run.report.rooms[room_id].imported_events)?;
@@ -1789,6 +1818,37 @@ impl Run<'_, '_> {
             .ok_or_else(|| "pg_control_system() returned no row".to_owned())
     }
 
+    /// Ids of the redaction events the source holds for a room: accepted
+    /// events only, as the replay reads them.
+    fn source_redactions(&mut self, room_id: &str) -> Result<BTreeSet<String>, Error> {
+        Ok(self
+            .snapshot
+            .query(
+                "SELECT event.event_id FROM redactions \
+                 INNER JOIN events AS event ON event.event_id = redactions.event_id \
+                 WHERE event.room_id = $1 AND NOT event.outlier \
+                   AND event.rejection_reason IS NULL",
+                &[&room_id],
+            )?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+
+    /// In a catch-up, fail before the run writes more for an imported room
+    /// that has a late redaction.
+    fn check_late_redactions(&mut self, room_id: &str) -> Result<(), Error> {
+        if !self.options.catch_up || self.options.dry_run {
+            return Ok(());
+        }
+        let source = self.source_redactions(room_id)?;
+        late_redactions(
+            room_id,
+            self.report.rooms[room_id].source_redactions.as_ref(),
+            &source,
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     fn import_room(&mut self, room_id: &str, position: usize, total: usize) -> Result<(), Error> {
         let started = Instant::now();
@@ -1806,6 +1866,7 @@ impl Run<'_, '_> {
             version: version.clone(),
             source_events: source.events.len() as u64,
             state_slots: source.current_state.len() as u64,
+            source_redactions: Some(self.source_redactions(room_id)?),
             ..RoomReport::default()
         };
 
@@ -3316,6 +3377,24 @@ mod tests {
         // The final run imports the room, so the phases may complete.
         report.defer_to_final("!a:x", false, true);
         assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+    }
+
+    #[test]
+    fn a_late_redaction_fails_the_catch_up() {
+        let set = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (*id).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let recorded = set(&["$r1"]);
+        assert!(late_redactions("!a:x", Some(&recorded), &set(&["$r1"])).is_ok());
+        assert!(late_redactions("!a:x", Some(&recorded), &set(&[])).is_ok());
+        let error = late_redactions("!a:x", Some(&recorded), &set(&["$r1", "$r2"]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("$r2") && error.contains("!a:x"), "{error}");
+        // A checkpoint with no record cannot prove anything.
+        assert!(late_redactions("!a:x", None, &set(&[])).is_err());
     }
 
     #[test]
