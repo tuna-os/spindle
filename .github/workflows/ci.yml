@@ -48,7 +48,7 @@ jobs:
             code=false
             while IFS= read -r path; do
               case $path in
-                *.md | *.mdx | docs/* | .ste-budget) ;;
+                *.md | *.mdx | docs/*) ;;
                 *) code=true; break ;;
               esac
             done <<< "$files"
