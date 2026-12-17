@@ -252,6 +252,19 @@ pub struct Report {
 }
 
 impl Report {
+    /// Record the head-seeding rule of ADR 0009. Returns true when the
+    /// room must stay unwritten until the final run; otherwise the room
+    /// leaves `needs_final`.
+    fn defer_to_final(&mut self, room_id: &str, catch_up: bool, seeded_from_source: bool) -> bool {
+        if catch_up && seeded_from_source {
+            self.needs_final.insert(room_id.to_owned());
+            true
+        } else {
+            self.needs_final.remove(room_id);
+            false
+        }
+    }
+
     fn prepare_mode(&mut self, dry_run: bool) {
         if self.dry_run != dry_run {
             // A dry run wrote nothing. Its completed phases and room plans
@@ -1940,14 +1953,16 @@ impl Run<'_, '_> {
             })
             .collect();
         drop(outcome);
-        if self.options.catch_up && room_report.seeded_from_source {
-            // A source that still moves gives a different head on each
-            // read, so the catch-up writes nothing for this room.
+        // A source that still moves gives a different head on each read,
+        // so a catch-up writes nothing for a room that needs seeding.
+        if self.report.defer_to_final(
+            room_id,
+            self.options.catch_up,
+            room_report.seeded_from_source,
+        ) {
             eprintln!("room {room_id}: needs the final run: its head needs seeding");
-            self.report.needs_final.insert(room_id.to_owned());
             return save_checkpoint(&self.options.checkpoint, &self.report);
         }
-        self.report.needs_final.remove(room_id);
         if !room_report.divergence.is_empty() {
             let slots = room_report.divergence.len();
             let reason = format!(
@@ -3238,10 +3253,27 @@ mod tests {
     /// the list with the rest of the plan it cleared.
     #[test]
     fn needs_final_defaults_empty_and_clears_on_mode_change() {
-        let mut report: super::Report = serde_json::from_str("{}").unwrap_or_default();
+        // An empty list is not serialized, so this is an older checkpoint.
+        let old = serde_json::to_string(&super::Report::default()).unwrap();
+        assert!(!old.contains("needs_final"));
+        let mut report: super::Report = serde_json::from_str(&old).unwrap();
         assert!(report.needs_final.is_empty());
         report.needs_final.insert("!a:x".to_owned());
         report.prepare_mode(true);
+        assert!(report.needs_final.is_empty());
+    }
+
+    /// A catch-up defers a room that needs head seeding, and a later
+    /// non-catch-up run clears it. A room that needs no seeding is never
+    /// deferred.
+    #[test]
+    fn catch_up_defers_seeded_rooms_until_the_final_run() {
+        let mut report = super::Report::default();
+        assert!(report.defer_to_final("!a:x", true, true));
+        assert!(report.needs_final.contains("!a:x"));
+        assert!(!report.defer_to_final("!b:x", true, false));
+        assert!(!report.needs_final.contains("!b:x"));
+        assert!(!report.defer_to_final("!a:x", false, true));
         assert!(report.needs_final.is_empty());
     }
 
