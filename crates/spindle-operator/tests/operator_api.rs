@@ -1356,6 +1356,10 @@ async fn homeserver_admin(
             )
                 .into_response();
         }
+        "/_synapse/admin/v1/registrations/pending" => json!({
+            "pending": [{"user_id": "@new:hs.example", "password_hash": "never"}],
+            "total": 1,
+        }),
         "/_synapse/admin/v1/rooms" => json!({
             "rooms": [{"room_id": room, "name": "Ops", "canonical_alias": null,
                        "joined_members": 2, "joined_local_members": 1, "version": "11",
@@ -1460,6 +1464,25 @@ impl Operator {
         assert_eq!(status, StatusCode::CREATED, "{connection}");
         connection["id"].as_str().unwrap().to_owned()
     }
+}
+
+/// The pending-registration list is a read-only view with fixed fields.
+#[tokio::test]
+async fn pending_registrations_are_listed_read_only() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let victor = operator.login("victor").await.unwrap();
+    let alice = operator.login("alice").await.unwrap();
+    let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
+    let (status, body) = operator
+        .get(&victor, &format!("/connections/{id}/registrations/pending"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["pending"][0]["user_id"], "@new:hs.example");
+    assert!(body["pending"][0].get("password_hash").is_none(), "{body}");
+    let (asked, _) = &homeserver.seen()[0];
+    assert!(asked.starts_with("/_synapse/admin/v1/registrations/pending"));
 }
 
 /// People & access and Rooms & safety read the homeserver through the

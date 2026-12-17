@@ -407,6 +407,32 @@ async function pagePeople(main, route) {
   }
 }
 
+// Read-only: approving or rejecting is done with the homeserver's admin API
+// (`/_spindle/admin/v1/registrations/pending/{user_id}/approve|reject`).
+async function pagePending(main, route) {
+  put(main, pageHeading("Pending registrations"));
+  if (needsConnection(main)) return;
+  const connection = route.parts[0] || connectionsWithCredential()[0].id;
+  put(main, connectionPicker(connection, (id) => { location.hash = `#/pending/${encodeURIComponent(id)}`; }));
+  const status = h("p", { class: "muted" }, "Loading pending registrations…");
+  put(main, status);
+  try {
+    const result = await api(`/connections/${encodeURIComponent(connection)}/registrations/pending`);
+    status.textContent = `${result.total} account${result.total === 1 ? "" : "s"} waiting for approval.`;
+    put(main, table(
+      "Pending registrations",
+      ["Account"],
+      result.pending.map((p) => [h("span", { class: "mono" }, p.user_id)]),
+      "No registration is waiting.",
+    ));
+    put(main, h("p", { class: "muted" }, "Approve or reject with the homeserver admin API; this page only lists."));
+    announce(status.textContent);
+  } catch (error) {
+    status.remove();
+    put(main, failurePanel(error, "Pending registrations"));
+  }
+}
+
 async function pagePerson(main, connection, userId) {
   main.querySelector("h1").textContent = userId;
   put(main, h("p", {}, h("a", { href: `#/people/${encodeURIComponent(connection)}` }, "Back to people")));
@@ -1036,6 +1062,7 @@ const PAGES = {
   changes: { title: "Changes", render: pageChanges },
   investigate: { title: "Investigate", render: pageInvestigate },
   people: { title: "People & access", render: pagePeople },
+  pending: { title: "Pending registrations", render: pagePending },
   rooms: { title: "Rooms & safety", render: pageRooms },
   audit: { title: "Audit", render: pageAudit },
 };

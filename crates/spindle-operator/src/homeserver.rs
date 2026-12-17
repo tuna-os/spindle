@@ -40,6 +40,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(&route("/people"), routing::get(list_people))
         .route(&route("/people/{user_id}"), routing::get(person))
+        .route(
+            &route("/registrations/pending"),
+            routing::get(pending_registrations),
+        )
         .route(&route("/rooms"), routing::get(list_rooms))
         .route(&route("/rooms/{room_id}"), routing::get(room))
         .route(&route("/reports"), routing::get(reports))
@@ -232,6 +236,24 @@ async fn list_people(
         "total": body["total"],
         "next": next_offset(&body["next_token"]),
     })))
+}
+
+/// `GET /connections/{id}/registrations/pending`: accounts that finished
+/// registration and wait for an admin (MSC3866). Read-only: approving or
+/// rejecting stays with the homeserver's admin API, because the operator
+/// makes only GETs with the connection's credential.
+async fn pending_registrations(
+    State(app): State<AppState>,
+    who: Authenticated,
+    Path(target): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    who.require(Role::Viewer)?;
+    let body = upstream(&app, &target, "/_synapse/admin/v1/registrations/pending").await?;
+    let pending: Vec<Value> = body["pending"]
+        .as_array()
+        .map(|list| list.iter().map(|a| pick(a, &["user_id"])).collect())
+        .unwrap_or_default();
+    Ok(Json(json!({ "pending": pending, "total": pending.len() })))
 }
 
 /// `GET /connections/{id}/people/{userId}`: the account, its devices and
