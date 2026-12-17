@@ -1078,6 +1078,9 @@ impl Rooms {
     /// still hold what their senders deleted. Each target is rewritten the
     /// way a redaction arriving over federation would be, after every event
     /// is in, so a redaction stored before its target still takes effect.
+    /// A redaction that would not take effect arriving over federation
+    /// leaves its target alone (`imported_redaction_applies`): Synapse
+    /// holds those in the timeline too, and served their targets whole.
     /// A target the import left out stays absent. Re-applying a redaction
     /// to a body that is already redacted gives the same body, so a resumed
     /// import may call this again.
@@ -1103,8 +1106,12 @@ impl Rooms {
             self.with_room_read(room_id, |_, log| {
                 let present = redactions
                     .iter()
-                    .filter_map(|pair @ (target, _)| {
-                        if log.historically_rejected(&EventId::new(target.as_str())) {
+                    .filter_map(|pair @ (target, redaction_id)| {
+                        // A rejected redaction redacts nothing, and a
+                        // rejected target is not served at all.
+                        if log.historically_rejected(&EventId::new(target.as_str()))
+                            || log.historically_rejected(&EventId::new(redaction_id.as_str()))
+                        {
                             return None;
                         }
                         match spindle_store::ReadView::get(
@@ -1129,15 +1136,19 @@ impl Rooms {
                     .collect();
                 Ok((present, members))
             })?;
-        for (target, redaction_id) in &present {
-            self.apply_redaction(room_id, target, redaction_id)?;
+        let mut applied = 0;
+        for (target, redaction_id) in present {
+            if self.imported_redaction_applies(room_id, target, redaction_id)? {
+                self.apply_redaction(room_id, target, redaction_id)?;
+                applied += 1;
+            }
         }
         for (user_id, event_id, li) in members {
             let body = self.read_event(room_id, &EventId::new(event_id.as_str()))?;
             self.index_membership(room_id, Some(&user_id), &body["content"], li)?;
         }
         spindle_store::Store::sync(self.store.as_ref(), self.store.durability())?;
-        Ok(present.len())
+        Ok(applied)
     }
 
     /// Drop a room's in-memory log after an import has written it.
