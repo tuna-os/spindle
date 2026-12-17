@@ -68,7 +68,6 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'anchore/sbom-action@v0.24.4'
         - 'dtolnay/rust-toolchain@v1'
-    '.github/workflows/ste.yml': []
     '.github/workflows/targeted-sitting.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
