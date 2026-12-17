@@ -407,8 +407,8 @@ async function pagePeople(main, route) {
   }
 }
 
-// Read-only: approving or rejecting is done with the homeserver's admin API
-// (`/_spindle/admin/v1/registrations/pending/{user_id}/approve|reject`).
+// Listing is open to every role; approving or rejecting is the Approver-only
+// write the operator makes on the homeserver's behalf (CSRF-checked, journalled).
 async function pagePending(main, route) {
   put(main, pageHeading("Pending registrations"));
   if (needsConnection(main)) return;
@@ -419,13 +419,35 @@ async function pagePending(main, route) {
   try {
     const result = await api(`/connections/${encodeURIComponent(connection)}/registrations/pending`);
     status.textContent = `${result.total} account${result.total === 1 ? "" : "s"} waiting for approval.`;
+    const canDecide = hasRole("approver");
+    const decide = async (userId, verb) => {
+      if (verb === "reject" && !confirm(`Reject ${userId}? The account will be removed.`)) return;
+      try {
+        await write(`/connections/${encodeURIComponent(connection)}/registrations/pending/${encodeURIComponent(userId)}/${verb}`);
+        main.replaceChildren();
+        await pagePending(main, route);
+      } catch (error) {
+        announce(error.message);
+        put(main, failurePanel(error, "Pending registrations"));
+      }
+    };
     put(main, table(
       "Pending registrations",
-      ["Account"],
-      result.pending.map((p) => [h("span", { class: "mono" }, p.user_id)]),
+      canDecide ? ["Account", "Decision"] : ["Account"],
+      result.pending.map((p) => {
+        const row = [h("span", { class: "mono" }, p.user_id)];
+        if (canDecide) {
+          const approve = h("button", { type: "button" }, "Approve");
+          const reject = h("button", { type: "button" }, "Reject");
+          approve.addEventListener("click", () => decide(p.user_id, "approve"));
+          reject.addEventListener("click", () => decide(p.user_id, "reject"));
+          row.push(h("span", {}, approve, " ", reject));
+        }
+        return row;
+      }),
       "No registration is waiting.",
     ));
-    put(main, h("p", { class: "muted" }, "Approve or reject with the homeserver admin API; this page only lists."));
+    if (!canDecide) put(main, h("p", { class: "muted" }, "An approver role is needed to approve or reject."));
     announce(status.textContent);
   } catch (error) {
     status.remove();

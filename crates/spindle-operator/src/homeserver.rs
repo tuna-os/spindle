@@ -1,5 +1,13 @@
-//! Read-only views of a homeserver's people, rooms and reports, for the
-//! console's "People & access" and "Rooms & safety" pages (#458).
+//! Views of a homeserver's people, rooms and reports, for the console's
+//! "People & access" and "Rooms & safety" pages (#458).
+//!
+//! The module is read-only (GET only) except for two writes: approving or
+//! rejecting a pending registration (MSC3866, #1023). A list that cannot
+//! act is of little use, and the decision is the admin's. Both writes need
+//! the Approver role, because granting or removing an account is a trust
+//! decision; both go through the session's CSRF check; and both are
+//! journalled, only after the homeserver accepted the call. Every other
+//! view here stays GET-only.
 //!
 //! The browser never holds a Matrix admin credential. It asks the operator,
 //! and the operator calls the homeserver's Synapse-compatible admin API
@@ -18,14 +26,18 @@
 //! A person or room page whose secondary lookups fail still shows what
 //! did load and names what did not under `unavailable`.
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::{Json, Router, routing};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::api::idempotent;
 use crate::auth::{AppState, Authenticated};
 use crate::error::ApiError;
+use crate::journal::{Change, RegistrationDecision};
 use crate::model::Role;
 use crate::secret;
 
@@ -44,6 +56,14 @@ pub fn routes() -> Router<AppState> {
             &route("/registrations/pending"),
             routing::get(pending_registrations),
         )
+        .route(
+            &route("/registrations/pending/{user_id}/approve"),
+            routing::post(approve_registration),
+        )
+        .route(
+            &route("/registrations/pending/{user_id}/reject"),
+            routing::post(reject_registration),
+        )
         .route(&route("/rooms"), routing::get(list_rooms))
         .route(&route("/rooms/{room_id}"), routing::get(room))
         .route(&route("/reports"), routing::get(reports))
@@ -56,6 +76,17 @@ fn unreachable(detail: impl Into<String>) -> ApiError {
 
 /// One authenticated GET against a connection's admin API.
 async fn upstream(app: &AppState, connection: &str, path: &str) -> Result<Value, ApiError> {
+    send(app, connection, reqwest::Method::GET, path).await
+}
+
+/// One authenticated request against a connection's admin API. Only
+/// [`upstream`] (GET) and the two registration decisions call it.
+async fn send(
+    app: &AppState,
+    connection: &str,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<Value, ApiError> {
     let (base, credential) = app
         .engine
         .read(|state| {
@@ -87,7 +118,7 @@ async fn upstream(app: &AppState, connection: &str, path: &str) -> Result<Value,
     let response = app
         .engine
         .http()
-        .get(&url)
+        .request(method, &url)
         .bearer_auth(token)
         .send()
         .await
@@ -239,9 +270,8 @@ async fn list_people(
 }
 
 /// `GET /connections/{id}/registrations/pending`: accounts that finished
-/// registration and wait for an admin (MSC3866). Read-only: approving or
-/// rejecting stays with the homeserver's admin API, because the operator
-/// makes only GETs with the connection's credential.
+/// registration and wait for an admin (MSC3866). Deciding is the two
+/// Approver-only POST routes below.
 async fn pending_registrations(
     State(app): State<AppState>,
     who: Authenticated,
@@ -254,6 +284,90 @@ async fn pending_registrations(
         .map(|list| list.iter().map(|a| pick(a, &["user_id"])).collect())
         .unwrap_or_default();
     Ok(Json(json!({ "pending": pending, "total": pending.len() })))
+}
+
+async fn approve_registration(
+    state: State<AppState>,
+    who: Authenticated,
+    path: Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    decide_registration(
+        state,
+        who,
+        path,
+        headers,
+        body,
+        RegistrationDecision::Approved,
+    )
+    .await
+}
+
+async fn reject_registration(
+    state: State<AppState>,
+    who: Authenticated,
+    path: Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    decide_registration(
+        state,
+        who,
+        path,
+        headers,
+        body,
+        RegistrationDecision::Rejected,
+    )
+    .await
+}
+
+/// `POST /connections/{id}/registrations/pending/{userId}/approve|reject`.
+/// The reply has fixed fields; the homeserver's body is not relayed, and
+/// the journal gets the event only once the homeserver has accepted.
+async fn decide_registration(
+    State(app): State<AppState>,
+    who: Authenticated,
+    Path((target, user_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+    decision: RegistrationDecision,
+) -> Response {
+    let verb = match decision {
+        RegistrationDecision::Approved => "approve",
+        RegistrationDecision::Rejected => "reject",
+    };
+    let path = format!(
+        "{PREFIX}/connections/{target}/registrations/pending/{}/{verb}",
+        encode(&user_id)
+    );
+    let work = async {
+        who.require(Role::Approver)?;
+        send(
+            &app,
+            &target,
+            reqwest::Method::POST,
+            &format!(
+                "/_synapse/admin/v1/registrations/pending/{}/{verb}",
+                encode(&user_id)
+            ),
+        )
+        .await?;
+        app.engine.transact(&who.context(), None, |_| {
+            Ok((
+                vec![Change::RegistrationDecided {
+                    connection: target.clone(),
+                    user_id: user_id.clone(),
+                    decision,
+                }],
+                (),
+            ))
+        })?;
+        let mut reply = json!({ "user_id": user_id, "decision": decision });
+        secret::redact(&mut reply);
+        Ok((StatusCode::OK, reply))
+    };
+    idempotent(&app.engine, &who, &headers, &path, &body, work).await
 }
 
 /// `GET /connections/{id}/people/{userId}`: the account, its devices and

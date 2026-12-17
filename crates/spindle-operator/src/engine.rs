@@ -309,6 +309,8 @@ impl State {
                     artifact.version += 1;
                 }
             }
+            // History only: the homeserver holds the state it changed.
+            Change::RegistrationDecided { .. } => {}
         }
         self.events.push(event.clone());
     }

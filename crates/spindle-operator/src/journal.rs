@@ -144,6 +144,21 @@ pub enum Change {
     ArtifactExpired {
         id: String,
     },
+    /// An approver decided a pending registration on a connection's
+    /// homeserver (MSC3866). Recorded after the homeserver accepted; it
+    /// holds neither the credential nor anything the homeserver said.
+    RegistrationDecided {
+        connection: String,
+        user_id: String,
+        decision: RegistrationDecision,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationDecision {
+    Approved,
+    Rejected,
 }
 
 impl Change {
