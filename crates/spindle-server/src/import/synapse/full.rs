@@ -223,6 +223,12 @@ pub struct ExcludedRoom {
     pub reason: String,
 }
 
+/// True when a phase that depends on imported rooms ran while a catch-up
+/// still defers some rooms (ADR 0009). Such a phase is not done.
+fn phase_waits_for_deferred_rooms(name: &str, report: &Report) -> bool {
+    matches!(name, "receipts" | "directory" | "media") && !report.needs_final.is_empty()
+}
+
 /// The import's own account of what it did. Also the checkpoint.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Report {
@@ -234,6 +240,11 @@ pub struct Report {
     pub domains: BTreeMap<String, Domain>,
     pub rooms: BTreeMap<String, RoomReport>,
     pub excluded_rooms: BTreeMap<String, ExcludedRoom>,
+    /// Rooms a catch-up left unwritten because their head needs seeding
+    /// from source state. Only the final run, from the frozen source,
+    /// seeds a head (ADR 0009). A later run imports them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub needs_final: BTreeSet<String>,
     /// Rooms with no local joined member: not retained by design.
     pub rooms_without_local_members: u64,
     /// Synapse data the import does not carry, by table, with the reason.
@@ -247,6 +258,19 @@ pub struct Report {
 }
 
 impl Report {
+    /// Record the head-seeding rule of ADR 0009. Returns true when the
+    /// room must stay unwritten until the final run; otherwise the room
+    /// leaves `needs_final`.
+    fn defer_to_final(&mut self, room_id: &str, catch_up: bool, seeded_from_source: bool) -> bool {
+        if catch_up && seeded_from_source {
+            self.needs_final.insert(room_id.to_owned());
+            true
+        } else {
+            self.needs_final.remove(room_id);
+            false
+        }
+    }
+
     fn prepare_mode(&mut self, dry_run: bool) {
         if self.dry_run != dry_run {
             // A dry run wrote nothing. Its completed phases and room plans
@@ -255,6 +279,7 @@ impl Report {
             self.domains.clear();
             self.rooms.clear();
             self.excluded_rooms.clear();
+            self.needs_final.clear();
             self.validation = None;
             self.notification_boundary = None;
             self.notification_boundary_mode = super::notifications::Mode::DryRun;
@@ -731,7 +756,12 @@ impl Run<'_, '_> {
         if !self.options.dry_run {
             self.sync()?;
         }
-        self.report.phases_done.insert(name.to_owned());
+        // Receipts, aliases, publication and media skip a room that is
+        // not in the target. While a catch-up defers rooms, the phase has
+        // not covered them, so the final run must run it again.
+        if !phase_waits_for_deferred_rooms(name, &self.report) {
+            self.report.phases_done.insert(name.to_owned());
+        }
         save_checkpoint(&self.options.checkpoint, &self.report)?;
         eprintln!("phase {name}: {:.1}s", started.elapsed().as_secs_f64());
         Ok(())
@@ -1934,6 +1964,16 @@ impl Run<'_, '_> {
             })
             .collect();
         drop(outcome);
+        // A source that still moves gives a different head on each read,
+        // so a catch-up writes nothing for a room that needs seeding.
+        if self.report.defer_to_final(
+            room_id,
+            self.options.catch_up,
+            room_report.seeded_from_source,
+        ) {
+            eprintln!("room {room_id}: needs the final run: its head needs seeding");
+            return save_checkpoint(&self.options.checkpoint, &self.report);
+        }
         if !room_report.divergence.is_empty() {
             let slots = room_report.divergence.len();
             let reason = format!(
@@ -3220,6 +3260,48 @@ fn split_rule_id(rule_id: &str) -> Option<(&'static str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    /// A checkpoint from before `needs_final` loads, and a dry run drops
+    /// the list with the rest of the plan it cleared.
+    #[test]
+    fn needs_final_defaults_empty_and_clears_on_mode_change() {
+        // An empty list is not serialized, so this is an older checkpoint.
+        let old = serde_json::to_string(&super::Report::default()).unwrap();
+        assert!(!old.contains("needs_final"));
+        let mut report: super::Report = serde_json::from_str(&old).unwrap();
+        assert!(report.needs_final.is_empty());
+        report.needs_final.insert("!a:x".to_owned());
+        report.prepare_mode(true);
+        assert!(report.needs_final.is_empty());
+    }
+
+    /// A catch-up defers a room that needs head seeding, and a later
+    /// non-catch-up run clears it. A room that needs no seeding is never
+    /// deferred.
+    #[test]
+    fn room_dependent_phases_are_not_done_while_rooms_are_deferred() {
+        let mut report = Report::default();
+        assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+        report.defer_to_final("!a:x", true, true);
+        for name in ["receipts", "directory", "media"] {
+            assert!(phase_waits_for_deferred_rooms(name, &report));
+        }
+        assert!(!phase_waits_for_deferred_rooms("users", &report));
+        // The final run imports the room, so the phases may complete.
+        report.defer_to_final("!a:x", false, true);
+        assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+    }
+
+    #[test]
+    fn catch_up_defers_seeded_rooms_until_the_final_run() {
+        let mut report = super::Report::default();
+        assert!(report.defer_to_final("!a:x", true, true));
+        assert!(report.needs_final.contains("!a:x"));
+        assert!(!report.defer_to_final("!b:x", true, false));
+        assert!(!report.needs_final.contains("!b:x"));
+        assert!(!report.defer_to_final("!a:x", false, true));
+        assert!(report.needs_final.is_empty());
+    }
+
     /// `import_users` against a real `PostgreSQL`, with only the tables it
     /// reads (as session-local temporary tables, so nothing persists).
     /// Skipped without `SPINDLE_SYNAPSE_TEST_POSTGRES`, a connection string.
