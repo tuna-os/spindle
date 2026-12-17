@@ -1295,10 +1295,14 @@ const ADMIN_TOKEN: &str = "syt_b3BlcmF0b3I_fakeadmintoken_0aBcD";
 #[derive(Clone, Default)]
 struct Homeserver {
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    /// Method and decoded path of every request, for the write routes.
+    calls: Arc<Mutex<Vec<(String, String)>>>,
 }
 
+#[allow(clippy::too_many_lines)] // one table of canned answers
 async fn homeserver_admin(
     State(server): State<Homeserver>,
+    method: axum::http::Method,
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
@@ -1315,6 +1319,31 @@ async fn homeserver_admin(
         .lock()
         .unwrap()
         .push((format!("{path}?{query}"), authorization.clone()));
+    server
+        .calls
+        .lock()
+        .unwrap()
+        .push((method.to_string(), path.clone()));
+    if method == axum::http::Method::POST
+        && path.starts_with("/_synapse/admin/v1/registrations/pending/")
+    {
+        if authorization != format!("Bearer {ADMIN_TOKEN}") {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "no"})),
+            )
+                .into_response();
+        }
+        if path.contains("@broken:") {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"errcode": "M_UNKNOWN", "error": "boom"})),
+            )
+                .into_response();
+        }
+        return Json(json!({"user_id": "@new:hs.example", "password_hash": "never"}))
+            .into_response();
+    }
     if authorization != format!("Bearer {ADMIN_TOKEN}") {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1436,6 +1465,10 @@ impl Homeserver {
     fn seen(&self) -> Vec<(String, String)> {
         self.seen.lock().unwrap().clone()
     }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
 }
 
 impl Operator {
@@ -1483,6 +1516,127 @@ async fn pending_registrations_are_listed_read_only() {
     assert!(body["pending"][0].get("password_hash").is_none(), "{body}");
     let (asked, _) = &homeserver.seen()[0];
     assert!(asked.starts_with("/_synapse/admin/v1/registrations/pending"));
+}
+
+fn decided_events(audit: &Value) -> Vec<Value> {
+    audit["events"]
+        .as_array()
+        .or_else(|| audit.as_array())
+        .map(|events| {
+            events
+                .iter()
+                .filter(|e| e["change"]["type"] == "registration_decided")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// An approver approves or rejects through the operator: the right
+/// upstream path is called with the credential, one audit event is
+/// written, and neither the credential nor the upstream body is in it.
+#[tokio::test]
+async fn an_approver_decides_pending_registrations_and_it_is_audited() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    let bob = operator.login("bob").await.unwrap();
+    let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
+    let base = format!("/connections/{id}/registrations/pending/%40new%3Ahs.example");
+
+    let (status, body) = operator
+        .post(&bob, &format!("{base}/approve"), "approve-1", &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user_id"], "@new:hs.example");
+    assert_eq!(body["decision"], "approved");
+    assert!(body.get("password_hash").is_none(), "{body}");
+    assert_eq!(
+        homeserver.calls(),
+        vec![(
+            "POST".to_owned(),
+            "/_synapse/admin/v1/registrations/pending/@new:hs.example/approve".to_owned()
+        )]
+    );
+    assert_eq!(
+        homeserver.seen()[0].1,
+        format!("Bearer {ADMIN_TOKEN}"),
+        "the credential reached the homeserver"
+    );
+
+    let (status, _) = operator
+        .post(&bob, &format!("{base}/reject"), "reject-1", &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        homeserver.calls()[1].1,
+        "/_synapse/admin/v1/registrations/pending/@new:hs.example/reject"
+    );
+
+    let (_, audit) = operator.get(&bob, "/audit?limit=500").await;
+    let events = decided_events(&audit);
+    assert_eq!(events.len(), 2, "{audit}");
+    assert_eq!(events[0]["change"]["decision"], "approved");
+    assert_eq!(events[0]["change"]["user_id"], "@new:hs.example");
+    assert_eq!(events[1]["change"]["decision"], "rejected");
+    for text in [audit.to_string(), operator.journal()] {
+        assert!(!text.contains(ADMIN_TOKEN), "the admin token leaked");
+        assert!(!text.contains("never"), "an upstream field leaked");
+    }
+}
+
+/// Viewers and operators may not decide, and the homeserver is not called;
+/// a request without the CSRF token is refused too.
+#[tokio::test]
+async fn deciding_a_registration_needs_the_approver_role_and_csrf() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    let victor = operator.login("victor").await.unwrap();
+    let bob = operator.login("bob").await.unwrap();
+    let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
+    let path = format!("/connections/{id}/registrations/pending/%40new%3Ahs.example/approve");
+    for (session, key) in [(&victor, "viewer"), (&alice, "operator")] {
+        let (status, body) = operator.post(session, &path, key, &json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, _) = reply(
+        operator
+            .http
+            .post(format!("{}{PREFIX}{path}", operator.base))
+            .header("cookie", &bob.cookie)
+            .header("idempotency-key", "no-csrf-decision")
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(homeserver.calls().is_empty(), "{:?}", homeserver.calls());
+    let (_, audit) = operator.get(&bob, "/audit?limit=500").await;
+    assert!(decided_events(&audit).is_empty());
+}
+
+/// A homeserver that fails the call gives the named error and nothing is
+/// journalled as decided.
+#[tokio::test]
+async fn a_failing_homeserver_is_named_and_nothing_is_journalled() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    let bob = operator.login("bob").await.unwrap();
+    let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
+    let (status, body) = operator
+        .post(
+            &bob,
+            &format!("/connections/{id}/registrations/pending/%40broken%3Ahs.example/approve"),
+            "broken-1",
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "homeserver_error");
+    assert_eq!(homeserver.calls().len(), 1);
+    let (_, audit) = operator.get(&bob, "/audit?limit=500").await;
+    assert!(decided_events(&audit).is_empty(), "{audit}");
 }
 
 /// People & access and Rooms & safety read the homeserver through the
