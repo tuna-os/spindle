@@ -1,7 +1,6 @@
-# ADR 0008: Delta catch-up import
+# ADR 0009: Delta catch-up import
 
-**Status:** Proposed. No code does this yet. The decisions below need
-the operator's approval before the code starts.
+**Status:** Accepted. No code does this yet. The importer work stays on issue #1022.
 
 ## Evidence
 
@@ -126,7 +125,8 @@ of an imported event is a state error that nobody sees.
 
 ## What this design does not do
 
-This design does not decide how to handle a late redaction. It does
-not change a full run. It does not allow a catch-up on a store that
+This design does not allow a late redaction on an imported event. The
+proof for it (keeping the original body for audit) is separate work. It
+does not change a full run. It does not allow a catch-up on a store that
 has live writes from Spindle clients. The target must stay a rehearsal
 target until the final run.
