@@ -99,6 +99,9 @@ pub struct Options {
     pub dry_run: bool,
     /// Supplementary imports never establish a fresh notification boundary.
     pub allow_nonempty: bool,
+    /// A delta catch-up into a store that holds an earlier import (ADR 0009).
+    /// It reuses the fence of the base import and never creates one.
+    pub catch_up: bool,
     /// Synapse's signing key file contents, `ed25519 <version> <seed>`.
     pub signing_key: Option<String>,
     /// A known login password for a localpart (the E2EE rig's users).
@@ -548,13 +551,26 @@ pub fn run(
                 "managed notification boundary proof missing".to_owned(),
             ));
         }
-        report.notification_boundary = super::notifications::begin(
-            store,
-            &notification_scope(options)?,
-            report.notification_boundary.as_ref(),
-            resuming,
-            options.allow_nonempty,
-        )?;
+        report.notification_boundary = if options.catch_up {
+            if options.allow_nonempty {
+                return Err(Error::Checkpoint(
+                    "a catch-up cannot also be a supplementary import".to_owned(),
+                ));
+            }
+            Some(super::notifications::begin_catch_up(
+                store,
+                &notification_scope(options)?,
+                report.notification_boundary.as_ref(),
+            )?)
+        } else {
+            super::notifications::begin(
+                store,
+                &notification_scope(options)?,
+                report.notification_boundary.as_ref(),
+                resuming,
+                options.allow_nonempty,
+            )?
+        };
         report.notification_boundary_mode = if report.notification_boundary.is_some() {
             super::notifications::Mode::ManagedFresh
         } else if options.allow_nonempty {
@@ -3243,6 +3259,7 @@ mod tests {
             exclude_rooms: BTreeMap::new(),
             dry_run: false,
             allow_nonempty: false,
+            catch_up: false,
             signing_key: None,
             password_for: Box::new(|_| None),
         };
@@ -3316,6 +3333,7 @@ mod tests {
             exclude_rooms: std::collections::BTreeMap::new(),
             dry_run: false,
             allow_nonempty: false,
+            catch_up: false,
             signing_key: None,
             password_for: Box::new(|_| None),
         };

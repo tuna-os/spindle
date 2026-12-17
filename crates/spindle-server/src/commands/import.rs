@@ -164,7 +164,7 @@ fn import_mas(arguments: &[String]) -> ExitCode {
 const IMPORT_USAGE: &str = "usage: spindle import-synapse <config> <postgres-config> \
     [--media <synapse media_store_path>] [--checkpoint <file>] [--dry-run] [--no-validate] \
     [--rooms <id>,...] [--users <id>,...] [--exclude-rooms <file>] [--allow-nonempty] \
-    [--validate-only]";
+    [--catch-up] [--validate-only]";
 
 /// The full Synapse import (#240, #563).
 ///
@@ -181,6 +181,9 @@ const IMPORT_USAGE: &str = "usage: spindle import-synapse <config> <postgres-con
 /// * `--exclude-rooms <file>`: one `<room_id> <reason>` per line.
 /// * `--allow-nonempty`: import into a store that already holds data and
 ///   has no checkpoint of this run, such as a second, supplementary source.
+/// * `--catch-up`: bring a store that holds an earlier import up to date
+///   (ADR 0009). It needs the checkpoint of a completed base import and
+///   fails if a notification moved after the base import's fence.
 /// * `--validate-only`: check a finished import against Synapse again.
 ///
 /// Environment: `SPINDLE_SYNAPSE_PASSWORD` (database password),
@@ -202,6 +205,7 @@ fn import_synapse(arguments: &[String]) -> ExitCode {
     let mut validate = true;
     let mut validate_only = false;
     let mut allow_nonempty = false;
+    let mut catch_up = false;
     let mut only_rooms = None;
     let mut only_users = None;
     let mut exclude_rooms = std::collections::BTreeMap::new();
@@ -213,6 +217,7 @@ fn import_synapse(arguments: &[String]) -> ExitCode {
             "--no-validate" => validate = false,
             "--validate-only" => validate_only = true,
             "--allow-nonempty" => allow_nonempty = true,
+            "--catch-up" => catch_up = true,
             "--media" => media_root = value().map(std::path::PathBuf::from),
             "--checkpoint" => checkpoint = value().map(std::path::PathBuf::from),
             "--rooms" => {
@@ -330,6 +335,7 @@ fn import_synapse(arguments: &[String]) -> ExitCode {
         exclude_rooms,
         dry_run,
         allow_nonempty,
+        catch_up,
         signing_key,
         password_for: Box::new(move |localpart| {
             let dir = password_dir.as_ref()?;
