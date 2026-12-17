@@ -234,6 +234,11 @@ pub struct Report {
     pub domains: BTreeMap<String, Domain>,
     pub rooms: BTreeMap<String, RoomReport>,
     pub excluded_rooms: BTreeMap<String, ExcludedRoom>,
+    /// Rooms a catch-up left unwritten because their head needs seeding
+    /// from source state. Only the final run, from the frozen source,
+    /// seeds a head (ADR 0009). A later run imports them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub needs_final: BTreeSet<String>,
     /// Rooms with no local joined member: not retained by design.
     pub rooms_without_local_members: u64,
     /// Synapse data the import does not carry, by table, with the reason.
@@ -255,6 +260,7 @@ impl Report {
             self.domains.clear();
             self.rooms.clear();
             self.excluded_rooms.clear();
+            self.needs_final.clear();
             self.validation = None;
             self.notification_boundary = None;
             self.notification_boundary_mode = super::notifications::Mode::DryRun;
@@ -1934,6 +1940,14 @@ impl Run<'_, '_> {
             })
             .collect();
         drop(outcome);
+        if self.options.catch_up && room_report.seeded_from_source {
+            // A source that still moves gives a different head on each
+            // read, so the catch-up writes nothing for this room.
+            eprintln!("room {room_id}: needs the final run: its head needs seeding");
+            self.report.needs_final.insert(room_id.to_owned());
+            return save_checkpoint(&self.options.checkpoint, &self.report);
+        }
+        self.report.needs_final.remove(room_id);
         if !room_report.divergence.is_empty() {
             let slots = room_report.divergence.len();
             let reason = format!(
@@ -3220,6 +3234,17 @@ fn split_rule_id(rule_id: &str) -> Option<(&'static str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    /// A checkpoint from before `needs_final` loads, and a dry run drops
+    /// the list with the rest of the plan it cleared.
+    #[test]
+    fn needs_final_defaults_empty_and_clears_on_mode_change() {
+        let mut report: super::Report = serde_json::from_str("{}").unwrap_or_default();
+        assert!(report.needs_final.is_empty());
+        report.needs_final.insert("!a:x".to_owned());
+        report.prepare_mode(true);
+        assert!(report.needs_final.is_empty());
+    }
+
     /// `import_users` against a real `PostgreSQL`, with only the tables it
     /// reads (as session-local temporary tables, so nothing persists).
     /// Skipped without `SPINDLE_SYNAPSE_TEST_POSTGRES`, a connection string.
