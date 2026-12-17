@@ -183,8 +183,15 @@ D ──last legacy server leaves───────────────�
 * ──last remote member leaves─────────────────────▶ L
 ```
 
-Transitions are themselves state events in the log, so the class at any `li` is
-recoverable. `D → H` demotion is the only transition that requires care: we must
+Each transition is recorded in the log, so the class at any `li` is
+recoverable. The record is local: a store row keyed by `(room, li)`
+(`Keyspace::RoomClassTransition`), written under the room lock by the append that
+changed the class, and never sent to a peer. A state event would reach every
+server in the room, and an ordinary room must stay an ordinary Matrix room. The
+class at `li` is the newest row at or below it, and a room with no row is L.
+Class D is not modelled: nothing tells a legacy peer from another, and hub mode
+is an overlay (§12.6), so a room with remote members and no `m.room.hub` is
+recorded as plain remote. `D → H` demotion is the only transition that requires care: we must
 be certain no in-flight legacy PDU can still arrive. We require a quiescence
 period of `2 × federation_timeout` after the last legacy server's `m.room.member`
 leave is committed before the room may be treated as fork-free.

@@ -235,6 +235,7 @@ fn keyspace_table() -> Vec<(Keyspace, u8)> {
         (Keyspace::SearchMarker, 0x82),
         (Keyspace::EventPosition, 0x83),
         (Keyspace::PositionMarker, 0x84),
+        (Keyspace::RoomClassTransition, 0x74),
         (Keyspace::SlidingConnection, 0x4c),
         (Keyspace::SlidingConnectionUsed, 0x4d),
     ]

@@ -163,6 +163,7 @@ pub struct Hero {
 type Destinations = ([u8; 32], Arc<Vec<String>>);
 
 mod admin;
+pub mod class;
 mod departure;
 mod erasure;
 pub mod extremities;
@@ -179,6 +180,7 @@ mod synapse_positions;
 mod unread;
 
 pub use admin::AdminTimelineEntry;
+pub use class::RoomClass;
 pub use departure::{DepartedWindow, Departure};
 pub use federation::{JOIN_GAP_CAUSE, JOIN_HISTORY_EVENTS, PartialJoinState};
 pub use read::{ReadScope, RoomReader};
@@ -7140,7 +7142,8 @@ impl Rooms {
             };
             self.index_membership(room_id, Some(key.state_key()), &content, li)?;
         }
-        Ok(())
+        // After the index above: the class counts live remote members.
+        self.note_class(log, room_id, entry, settling.resolved)
     }
 
     #[allow(clippy::too_many_arguments, reason = "an event is what it is")]
