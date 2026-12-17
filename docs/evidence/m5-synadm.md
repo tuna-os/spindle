@@ -3,8 +3,9 @@
 The admin API (#83) carries a `/_synapse/admin` alias so that tooling
 written for Synapse works without a patch. This page tests that claim
 with the tool itself: **synadm 0.49.2**, the Synapse admin CLI.
-`synadm config` writes its configuration file, and synadm points at a
-Spindle. `contrib/synadm/run.sh` runs it on every pull request.
+The rig writes the configuration file in the same way as `synadm config`,
+and synadm points at a Spindle. `contrib/synadm/run.sh` runs it on every
+pull request.
 
 ## The transcript (2026-09-06)
 
