@@ -527,8 +527,8 @@ number = 4307
 title = "Validate that `auth_events` are in the correct room"
 status = "served"
 stable = "1.16"
-evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
-notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
+evidence = ["crates/spindle-server/tests/auth_events_correct_room.rs", "crates/spindle-server/tests/auth_events_room.rs"]
+notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found. `StoredEvent::parse_in` assumes the caller's room only for a create event (MSC4291), so any other auth event with no `room_id` is refused. MSC4242 state-DAG rooms carry no `auth_events` on the wire, so the rule does not apply there."
 
 [[msc]]
 number = 4458
