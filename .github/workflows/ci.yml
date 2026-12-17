@@ -63,7 +63,9 @@ jobs:
     # 20 was marginal: main's own runs took 12-19 min, and the integration
     # suite keeps growing. A timeout cancels the job instead of failing a
     # test, so it reports nothing useful. Raise it rather than cut coverage.
-    timeout-minutes: 35
+    # 35 went marginal too: green runs took 32-33 min and main's CI was
+    # cancelled at the limit on 2026-12-14 and 2026-12-17.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7.0.1
         with:
