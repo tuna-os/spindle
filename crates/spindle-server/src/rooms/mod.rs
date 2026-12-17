@@ -1106,8 +1106,12 @@ impl Rooms {
             self.with_room_read(room_id, |_, log| {
                 let present = redactions
                     .iter()
-                    .filter_map(|pair @ (target, _)| {
-                        if log.historically_rejected(&EventId::new(target.as_str())) {
+                    .filter_map(|pair @ (target, redaction_id)| {
+                        // A rejected redaction redacts nothing, and a
+                        // rejected target is not served at all.
+                        if log.historically_rejected(&EventId::new(target.as_str()))
+                            || log.historically_rejected(&EventId::new(redaction_id.as_str()))
+                        {
                             return None;
                         }
                         match spindle_store::ReadView::get(
