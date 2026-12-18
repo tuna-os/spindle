@@ -1,6 +1,6 @@
 # ADR 0009: Delta catch-up import
 
-**Status:** Accepted. The fence and the head-seeding rule are in code. The rest stays on issue #1022.
+**Status:** Accepted. The fence, the head-seeding rule and the late-redaction check are in code. The rest stays on issue #1022.
 
 ## Evidence
 
