@@ -336,6 +336,19 @@ impl Report {
         }
     }
 
+    /// True when a phase still has to run: no earlier run finished it.
+    fn phase_pending(&self, name: &str) -> bool {
+        !self.phases_done.contains(name)
+    }
+
+    /// Record a phase as done, unless it depends on rooms that a catch-up
+    /// still defers (ADR 0009). The final run must run that phase again.
+    fn phase_finished(&mut self, name: &str) {
+        if !phase_waits_for_deferred_rooms(name, self) {
+            self.phases_done.insert(name.to_owned());
+        }
+    }
+
     fn prepare_mode(&mut self, dry_run: bool) {
         if self.dry_run != dry_run {
             // A dry run wrote nothing. Its completed phases and room plans
@@ -816,7 +829,7 @@ impl Run<'_, '_> {
 
     /// Run one phase unless an earlier run finished it, then checkpoint.
     fn phase(&mut self, name: &str, work: fn(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        if self.report.phases_done.contains(name) {
+        if !self.report.phase_pending(name) {
             eprintln!("phase {name}: done in an earlier run");
             return Ok(());
         }
@@ -828,9 +841,7 @@ impl Run<'_, '_> {
         // Receipts, aliases, publication and media skip a room that is
         // not in the target. While a catch-up defers rooms, the phase has
         // not covered them, so the final run must run it again.
-        if !phase_waits_for_deferred_rooms(name, &self.report) {
-            self.report.phases_done.insert(name.to_owned());
-        }
+        self.report.phase_finished(name);
         save_checkpoint(&self.options.checkpoint, &self.report)?;
         eprintln!("phase {name}: {:.1}s", started.elapsed().as_secs_f64());
         Ok(())
@@ -3441,32 +3452,88 @@ mod tests {
         );
     }
 
-    /// An interrupted catch-up resumes to the phase record of an
-    /// uninterrupted one (ADR 0009). The checkpoint round-trips through
-    /// JSON, as on disk, and the resume forgets the mutable phases again.
+    /// Run the phases in order through the gating that `Run::phase` uses,
+    /// with a fake worker that records what it ran. The worker fails on
+    /// phase number `stop_at`, as an interruption does. The checkpoint
+    /// round-trips through JSON after each phase, as on disk.
+    fn drive(
+        report: &mut Report,
+        phases: &[&str],
+        stop_at: Option<usize>,
+        executed: &mut Vec<String>,
+    ) -> Result<(), ()> {
+        for (index, name) in phases.iter().enumerate() {
+            if !report.phase_pending(name) {
+                continue;
+            }
+            if stop_at == Some(index) {
+                return Err(());
+            }
+            executed.push((*name).to_owned());
+            report.phase_finished(name);
+            *report = serde_json::from_str(&serde_json::to_string(&*report).unwrap()).unwrap();
+        }
+        Ok(())
+    }
+
+    /// An interrupted catch-up resumes to the same end state as an
+    /// uninterrupted one (ADR 0009). The resume runs every mutable phase
+    /// again, including one that finished before the interruption.
     #[test]
     fn an_interrupted_catch_up_resumes_to_the_same_phases() {
-        let finish = |report: &mut Report| {
-            report.force_mutable_phases();
-            for name in MUTABLE_PHASES.into_iter().chain(["signing_key"]) {
-                report.phases_done.insert(name.to_owned());
-            }
-        };
-        let mut base = Report::default();
-        base.phases_done.insert("signing_key".to_owned());
-        finish(&mut base);
-        let mut straight = base.clone();
-        finish(&mut straight);
+        let phases: Vec<&str> = ["signing_key"].into_iter().chain(MUTABLE_PHASES).collect();
+        let mut earlier = Report::default();
+        drive(&mut earlier, &phases, None, &mut Vec::new()).unwrap();
+        assert_eq!(earlier.phases_done.len(), phases.len());
 
-        let mut interrupted = base.clone();
+        // The catch-up run forgets the mutable phases, then runs.
+        let mut straight = earlier.clone();
+        straight.force_mutable_phases();
+        let mut straight_ran = Vec::new();
+        drive(&mut straight, &phases, None, &mut straight_ran).unwrap();
+        assert_eq!(straight_ran, MUTABLE_PHASES);
+
+        // The same catch-up stops after four mutable phases, then resumes.
+        let mut interrupted = earlier.clone();
         interrupted.force_mutable_phases();
-        for name in &MUTABLE_PHASES[..4] {
-            interrupted.phases_done.insert((*name).to_owned());
-        }
-        let saved = serde_json::to_string(&interrupted).unwrap();
-        let mut resumed: Report = serde_json::from_str(&saved).unwrap();
-        finish(&mut resumed);
+        let mut first = Vec::new();
+        drive(&mut interrupted, &phases, Some(5), &mut first).unwrap_err();
+        assert_eq!(first, MUTABLE_PHASES[..4]);
+        let mut resumed = interrupted;
+        resumed.force_mutable_phases();
+        let mut second = Vec::new();
+        drive(&mut resumed, &phases, None, &mut second).unwrap();
+        assert_eq!(
+            second, MUTABLE_PHASES,
+            "the resume repeats every mutable phase"
+        );
         assert_eq!(resumed.phases_done, straight.phases_done);
+        assert_eq!(resumed.phases_done.len(), phases.len());
+    }
+
+    /// Without a catch-up, a resume skips a phase that finished.
+    #[test]
+    fn a_plain_resume_skips_finished_phases() {
+        let phases: Vec<&str> = ["signing_key"].into_iter().chain(MUTABLE_PHASES).collect();
+        let mut report = Report::default();
+        drive(&mut report, &phases, Some(3), &mut Vec::new()).unwrap_err();
+        let mut ran = Vec::new();
+        drive(&mut report, &phases, None, &mut ran).unwrap();
+        assert_eq!(ran, phases[3..]);
+    }
+
+    /// A phase that skips deferred rooms is not recorded, so the final run
+    /// repeats it.
+    #[test]
+    fn deferred_rooms_keep_their_phases_pending() {
+        let phases: Vec<&str> = ["signing_key"].into_iter().chain(MUTABLE_PHASES).collect();
+        let mut report = Report::default();
+        report.needs_final.insert("!a:x".to_owned());
+        drive(&mut report, &phases, None, &mut Vec::new()).unwrap();
+        for name in ["receipts", "directory", "media"] {
+            assert!(report.phase_pending(name), "{name}");
+        }
+        assert!(!report.phase_pending("users"));
     }
 
     #[test]
