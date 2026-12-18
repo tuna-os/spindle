@@ -1,6 +1,6 @@
 # ADR 0009: Delta catch-up import
 
-**Status:** Accepted. The fence, the head-seeding rule and the late-redaction check are in code. The rest stays on issue #1022.
+**Status:** Accepted. In code: the notification fence, head seeding in the final run only, forced re-import of the mutable phases (a catch-up also removes devices, pushers, aliases and room publications that the source dropped), the late-redaction failure, the changed-room failure, resume, and equivalence tests for users, devices, account data (with push rules), pushers and the directory. The tests need `SPINDLE_SYNAPSE_TEST_POSTGRES` and skip without it. The equivalence tests for cross-signing, backups, receipts and media, and the PostgreSQL fixture in CI, stay on issue #1022.
 
 ## Evidence
 
