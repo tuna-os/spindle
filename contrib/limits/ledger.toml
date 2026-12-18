@@ -682,6 +682,7 @@ text = "A request with no account adds to it."
 "Keyspace::SearchMarker" = { none = "one-per" }
 "Keyspace::EventPosition" = { none = "follows" }
 "Keyspace::PositionMarker" = { none = "one-per" }
+"Keyspace::RoomClassTransition" = { none = "history" }
 "delayed.rs Counts.per_room" = { none = "follows" }
 "delayed.rs Counts.per_user" = { none = "follows" }
 "delayed.rs Delayed.restarts" = { none = "follows" }

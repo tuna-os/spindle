@@ -736,12 +736,17 @@ pub enum Keyspace {
     /// filled again -- a fill interrupted before this row lands is
     /// repeated, and its rows rewrite identically.
     PositionMarker = 0x84,
+    /// `(room_id, li)` -> one byte: the room class (SPEC section 4.1) the
+    /// room entered at `li`. Local to this server and never sent on the
+    /// wire: a room that never leaves class L has no row, and the class at
+    /// any position is the newest row at or below it.
+    RoomClassTransition = 0x74,
 }
 
 impl Keyspace {
     /// Every keyspace, in declaration order. `spindle stats` walks it to name
     /// the rows it counts; a test holds it to the enum above.
-    pub const ALL: [Self; 107] = [
+    pub const ALL: [Self; 108] = [
         Self::Log,
         Self::EventIndex,
         Self::StateNode,
@@ -849,6 +854,7 @@ impl Keyspace {
         Self::SearchMarker,
         Self::EventPosition,
         Self::PositionMarker,
+        Self::RoomClassTransition,
     ];
 
     /// The keyspace a key tag byte names, or `None` for a tag no version of
