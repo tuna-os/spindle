@@ -30,7 +30,7 @@ number = 3866
 title = "Account approval for registration"
 status = "partial"
 evidence = ["crates/spindle-server/tests/registration_approval.rs", "SPEC.md"]
-notes = "With `[registration] require_approval`, a registration that finishes its stages creates an account that has no session and answers a login with `ORG.MATRIX.MSC3866_USER_AWAITING_APPROVAL`. An admin lists, approves or rejects pending accounts under `/_spindle/admin/v1/registrations/pending`, each action audited. Not built: the operator console page, the MSC's notice-medium hints in the login error, and the `approved` field in the Synapse-shaped user PUT. SPEC.md section 10.6 records the departures."
+notes = "With `[registration] require_approval`, a registration that finishes its stages creates an account that has no session and answers a login with `ORG.MATRIX.MSC3866_USER_AWAITING_APPROVAL`. An admin lists, approves or rejects pending accounts under `/_spindle/admin/v1/registrations/pending`, each action audited. Approvers can approve or reject a pending account from the operator console; the operator forwards the call to the homeserver admin route and journals a `RegistrationDecided` event. Not built: the MSC's notice-medium hints in the login error, and the `approved` field in the Synapse-shaped user PUT. SPEC.md section 10.6 records the departures."
 
 [[msc]]
 number = 3995
