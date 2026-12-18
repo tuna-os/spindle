@@ -4038,8 +4038,7 @@ mod tests {
              INSERT INTO e2e_cross_signing_signatures VALUES \
                 ('@alice:fixture.example', 'ed25519:ALICESELF', '@bob:fixture.example', \
                  'ed25519:BOB1', 'c2lnLW5ldw');";
-        let Some((_a_dir, a, _b_dir, b)) =
-            catch_up_and_fresh(initial, last, "cross_signing")
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "cross_signing")
         else {
             eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
             return;
@@ -4107,9 +4106,10 @@ mod tests {
                 .map(|user| {
                     [1u64, 2]
                         .map(|version| {
-                            backups.version(user, version).unwrap().map(|info| {
-                                (info.algorithm, info.auth_data, info.etag, info.count)
-                            })
+                            backups
+                                .version(user, version)
+                                .unwrap()
+                                .map(|info| (info.algorithm, info.auth_data, info.etag, info.count))
                         })
                         .to_vec()
                 })
@@ -4125,10 +4125,16 @@ mod tests {
         };
         assert_eq!(state(&a), state(&b));
         let backups = crate::backups::Backups::new(Arc::clone(&a));
-        let v1 = backups.version("@alice:fixture.example", 1).unwrap().unwrap();
+        let v1 = backups
+            .version("@alice:fixture.example", 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(v1.count, 3);
         assert_eq!(v1.etag, 42);
-        let latest = backups.latest_version("@alice:fixture.example").unwrap().unwrap();
+        let latest = backups
+            .latest_version("@alice:fixture.example")
+            .unwrap()
+            .unwrap();
         assert_eq!(latest.version, 2);
         let v1_keys = backups.keys("@alice:fixture.example", 1).unwrap();
         assert_eq!(
