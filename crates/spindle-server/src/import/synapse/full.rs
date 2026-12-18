@@ -4582,8 +4582,14 @@ mod tests {
                 ))
                 .unwrap();
         }
-        target.media.set_quarantine("held01", Some("@admin:fixture.example")).unwrap();
-        target.media.set_protected("kept02", Some("@admin:fixture.example")).unwrap();
+        target
+            .media
+            .set_quarantine("held01", Some("@admin:fixture.example"))
+            .unwrap();
+        target
+            .media
+            .set_protected("kept02", Some("@admin:fixture.example"))
+            .unwrap();
         let users: BTreeSet<String> = ["@alice:fixture.example".to_owned()].into();
         let catch_up = fixture_options(directory.path(), true);
         let error = prune_media(&catch_up, &runtime, &target.media, &users, &BTreeSet::new())
