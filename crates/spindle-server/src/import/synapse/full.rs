@@ -463,12 +463,23 @@ pub fn save_checkpoint(path: &Path, report: &Report) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether a run removes what the source dropped. The phases only write,
+/// so a row deleted in Synapse would stay in the target. A dry run writes
+/// nothing.
+fn is_catching_up(options: &Options) -> bool {
+    options.catch_up && !options.dry_run
+}
+
 /// Delete the devices of the given users that the source no longer holds.
 fn prune_devices(
+    options: &Options,
     accounts: &crate::accounts::Accounts<'_, FjallStore>,
     users: &BTreeSet<String>,
     known: &BTreeSet<(String, String)>,
 ) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
     for user_id in users {
         let localpart = localpart(user_id);
         for device in accounts.devices_of(localpart).map_err(write_error)? {
@@ -484,10 +495,14 @@ fn prune_devices(
 
 /// Remove the pushers of the given users that the source no longer holds.
 fn prune_pushers(
+    options: &Options,
     pushers: &crate::pushers::Pushers,
     users: &BTreeSet<String>,
     held: &BTreeSet<(String, String, String)>,
 ) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
     for user_id in users {
         for pusher in pushers.list(user_id).map_err(write_error)? {
             let (Some(app_id), Some(pushkey)) =
@@ -505,17 +520,22 @@ fn prune_pushers(
     Ok(())
 }
 
-/// Drop the aliases of imported rooms, and the room publications, that the
-/// source no longer holds.
-fn prune_directory(
+/// Drop the aliases of imported rooms that the source no longer holds for
+/// that room. An alias the source moved to another room goes too: `create`
+/// refuses a name that is taken, so the old record must go before the new
+/// one is written.
+fn prune_aliases(
+    options: &Options,
     directory: &crate::directory::Directory,
     rooms: &BTreeSet<String>,
-    aliases: &BTreeSet<String>,
-    published: &BTreeSet<String>,
+    wanted: &BTreeMap<String, String>,
 ) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
     for room_id in rooms {
         for alias in directory.for_room(room_id).map_err(write_error)? {
-            if aliases.contains(&alias) {
+            if wanted.get(&alias).is_some_and(|room| room == room_id) {
                 continue;
             }
             if let Some(record) = directory.resolve(&alias).map_err(write_error)? {
@@ -525,12 +545,58 @@ fn prune_directory(
             }
         }
     }
+    Ok(())
+}
+
+/// Unpublish every room the source does not publish. This includes a room
+/// the importer never wrote: the target of a catch-up is a rehearsal
+/// target (ADR 0009), so its directory must match the source.
+fn prune_published(
+    options: &Options,
+    directory: &crate::directory::Directory,
+    published: &BTreeSet<String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
     for room_id in directory.published().map_err(write_error)? {
         if !published.contains(&room_id) {
             directory.unpublish(&room_id).map_err(write_error)?;
         }
     }
     Ok(())
+}
+
+/// Write one alias. In a catch-up (`replace`) a record that differs from the
+/// source, in room or creator, is replaced. That covers an alias that was
+/// moved from a room the importer does not hold. Otherwise a record for the
+/// same room stands and any other record refuses the alias.
+fn place_alias(
+    directory: &crate::directory::Directory,
+    alias: &str,
+    room_id: &str,
+    creator: &str,
+    replace: bool,
+) -> Result<(), crate::directory::DirectoryError> {
+    use crate::directory::DirectoryError;
+    match directory.create(alias, room_id, creator) {
+        Err(DirectoryError::Taken(_)) => {
+            let Some(record) = directory.resolve(alias)? else {
+                return Err(DirectoryError::Taken(alias.to_owned()));
+            };
+            let same_room = record.room_id == room_id;
+            if replace && (!same_room || record.created_by != creator) {
+                directory.delete(alias, &record.created_by)?;
+                return directory.create(alias, room_id, creator);
+            }
+            if same_room {
+                Ok(())
+            } else {
+                Err(DirectoryError::Taken(alias.to_owned()))
+            }
+        }
+        other => other,
+    }
 }
 
 /// The handles one run writes through.
@@ -1340,9 +1406,7 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             self.domain("devices").imported += 1;
         }
-        if self.catching_up() {
-            prune_devices(&accounts, &self.users, &known)?;
-        }
+        prune_devices(self.options, &accounts, &self.users, &known)?;
 
         let rows = self.snapshot.query(
             "SELECT user_id, device_id, key_json FROM e2e_device_keys_json \
@@ -1793,12 +1857,6 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    /// A catch-up removes what the source no longer holds. The phases
-    /// only write, so a row deleted in Synapse would stay in the target.
-    fn catching_up(&self) -> bool {
-        self.options.catch_up && !self.options.dry_run
-    }
-
     fn import_pushers(&mut self) -> Result<(), Error> {
         self.reset(&["pushers"]);
         let mut held: BTreeSet<(String, String, String)> = BTreeSet::new();
@@ -1846,9 +1904,7 @@ impl Run<'_, '_> {
             self.domain("pushers").imported += 1;
             held.insert((user_id, app_id, pushkey));
         }
-        if self.catching_up() {
-            prune_pushers(&self.target.pushers, &self.users, &held)?;
-        }
+        prune_pushers(self.options, &self.target.pushers, &self.users, &held)?;
         Ok(())
     }
 
@@ -2468,7 +2524,8 @@ impl Run<'_, '_> {
 
     fn import_directory(&mut self) -> Result<(), Error> {
         self.reset(&["room_aliases", "published_rooms", "blocked_rooms"]);
-        let mut source_aliases: BTreeSet<String> = BTreeSet::new();
+        let mut wanted: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliases: Vec<(String, String, String)> = Vec::new();
         let mut source_published: BTreeSet<String> = BTreeSet::new();
         let rows = self.snapshot.query(
             "SELECT room_alias, room_id, COALESCE(creator, '') FROM room_aliases ORDER BY 1",
@@ -2479,27 +2536,28 @@ impl Run<'_, '_> {
             let room_id: String = row.get(1);
             let creator: String = row.get(2);
             self.domain("room_aliases").source += 1;
-            source_aliases.insert(alias.clone());
             if !self.room_in_target(&room_id) {
                 self.domain("room_aliases")
                     .skip("its room was not imported");
                 continue;
             }
-            if self.options.dry_run {
-                continue;
-            }
-            match self.target.directory.create(&alias, &room_id, &creator) {
+            wanted.insert(alias.clone(), room_id.clone());
+            aliases.push((alias, room_id, creator));
+        }
+        if self.options.dry_run {
+            aliases.clear();
+        }
+        // Before the writes: a moved alias must not still be taken.
+        prune_aliases(
+            self.options,
+            &self.target.directory,
+            &self.imported_rooms,
+            &wanted,
+        )?;
+        let replace = self.options.catch_up;
+        for (alias, room_id, creator) in aliases {
+            match place_alias(&self.target.directory, &alias, &room_id, &creator, replace) {
                 Ok(()) => self.domain("room_aliases").imported += 1,
-                Err(crate::directory::DirectoryError::Taken(_))
-                    if self
-                        .target
-                        .directory
-                        .resolve(&alias)
-                        .map_err(write_error)?
-                        .is_some_and(|record| record.room_id == room_id) =>
-                {
-                    self.domain("room_aliases").imported += 1;
-                }
                 Err(error) => {
                     eprintln!("alias {alias}: {error}");
                     self.domain("room_aliases").skip("refused by the directory");
@@ -2528,14 +2586,7 @@ impl Run<'_, '_> {
             self.domain("published_rooms").imported += 1;
         }
 
-        if self.catching_up() {
-            prune_directory(
-                &self.target.directory,
-                &self.imported_rooms,
-                &source_aliases,
-                &source_published,
-            )?;
-        }
+        prune_published(self.options, &self.target.directory, &source_published)?;
 
         let rows = self
             .snapshot
@@ -4039,7 +4090,11 @@ mod tests {
     }
 
     /// Without `PostgreSQL`: the removal step of a catch-up, the part the
-    /// phases did not do before. Each phase only wrote what the source holds.
+    /// phases did not do before. The catch-up test lives inside each prune
+    /// function, so a first run and a dry run remove nothing and a catch-up
+    /// removes what the source dropped. The calls from `import_devices`,
+    /// `import_pushers` and `import_directory` need a source snapshot, so
+    /// only the gated equivalence tests reach them.
     #[test]
     fn a_catch_up_removes_what_the_source_dropped() {
         let directory = tempfile::tempdir().unwrap();
@@ -4047,20 +4102,32 @@ mod tests {
         let target = fixture_target(&store, directory.path());
         let user = "@alice:fixture.example";
         let users: BTreeSet<String> = [user.to_owned()].into();
+        let first_run = fixture_options(directory.path(), false);
+        let catch_up = fixture_options(directory.path(), true);
+        let mut dry_catch_up = fixture_options(directory.path(), true);
+        dry_catch_up.dry_run = true;
 
         let accounts = crate::accounts::Accounts::new(store.as_ref(), FIXTURE_SERVER);
         accounts.register_hashed("alice", "x").unwrap();
         accounts.put_device("alice", "KEEP", None).unwrap();
         accounts.put_device("alice", "GONE", None).unwrap();
         let known: BTreeSet<(String, String)> = [(user.to_owned(), "KEEP".to_owned())].into();
-        prune_devices(&accounts, &users, &known).unwrap();
-        let ids: Vec<String> = accounts
-            .devices_of("alice")
-            .unwrap()
-            .into_iter()
-            .map(|device| device.device_id)
-            .collect();
-        assert_eq!(ids, ["KEEP"]);
+        let device_ids = || -> Vec<String> {
+            let mut ids: Vec<String> = accounts
+                .devices_of("alice")
+                .unwrap()
+                .into_iter()
+                .map(|device| device.device_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        for options in [&first_run, &dry_catch_up] {
+            prune_devices(options, &accounts, &users, &known).unwrap();
+            assert_eq!(device_ids(), ["GONE", "KEEP"]);
+        }
+        prune_devices(&catch_up, &accounts, &users, &known).unwrap();
+        assert_eq!(device_ids(), ["KEEP"]);
 
         for pushkey in ["keep", "gone"] {
             target
@@ -4075,27 +4142,72 @@ mod tests {
         }
         let held: BTreeSet<(String, String, String)> =
             [(user.to_owned(), "app".to_owned(), "keep".to_owned())].into();
-        prune_pushers(&target.pushers, &users, &held).unwrap();
+        for options in [&first_run, &dry_catch_up] {
+            prune_pushers(options, &target.pushers, &users, &held).unwrap();
+            assert!(target.pushers.holds(user, "app", "gone").unwrap());
+        }
+        prune_pushers(&catch_up, &target.pushers, &users, &held).unwrap();
         assert!(target.pushers.holds(user, "app", "keep").unwrap());
         assert!(!target.pushers.holds(user, "app", "gone").unwrap());
 
         let room = FIXTURE_ROOMS[0];
+        let rooms: BTreeSet<String> = [room.to_owned()].into();
+        let wanted: BTreeMap<String, String> =
+            [("#keep:fixture.example".to_owned(), room.to_owned())].into();
         for alias in ["#keep:fixture.example", "#gone:fixture.example"] {
             target.directory.create(alias, room, user).unwrap();
         }
         target.directory.publish(room, "synapse-import").unwrap();
-        prune_directory(
-            &target.directory,
-            &[room.to_owned()].into(),
-            &["#keep:fixture.example".to_owned()].into(),
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        for options in [&first_run, &dry_catch_up] {
+            prune_aliases(options, &target.directory, &rooms, &wanted).unwrap();
+            prune_published(options, &target.directory, &BTreeSet::new()).unwrap();
+            assert_eq!(target.directory.for_room(room).unwrap().len(), 2);
+            assert!(target.directory.is_published(room).unwrap());
+        }
+        prune_aliases(&catch_up, &target.directory, &rooms, &wanted).unwrap();
+        prune_published(&catch_up, &target.directory, &BTreeSet::new()).unwrap();
         assert_eq!(
             target.directory.for_room(room).unwrap(),
             ["#keep:fixture.example"]
         );
         assert!(!target.directory.is_published(room).unwrap());
+    }
+
+    /// Without `PostgreSQL`: the source moved an alias from one imported
+    /// room to another. `create` refuses a taken name, so the catch-up must
+    /// drop the old record first; a first run keeps refusing it.
+    #[test]
+    fn a_catch_up_moves_an_alias_to_the_room_the_source_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let (one, two) = (FIXTURE_ROOMS[0], FIXTURE_ROOMS[1]);
+        let alias = "#c:fixture.example";
+        let creator = "@bob:fixture.example";
+        let rooms: BTreeSet<String> = [one.to_owned(), two.to_owned()].into();
+        let wanted: BTreeMap<String, String> = [(alias.to_owned(), one.to_owned())].into();
+
+        place_alias(&target.directory, alias, two, creator, false).unwrap();
+        assert!(place_alias(&target.directory, alias, one, creator, false).is_err());
+        assert_eq!(target.directory.for_room(two).unwrap(), [alias]);
+
+        let catch_up = fixture_options(directory.path(), true);
+        prune_aliases(&catch_up, &target.directory, &rooms, &wanted).unwrap();
+        assert!(
+            target.directory.for_room(two).unwrap().is_empty(),
+            "the prune drops an alias the source moved to another room"
+        );
+        place_alias(&target.directory, alias, one, creator, true).unwrap();
+        assert_eq!(target.directory.for_room(one).unwrap(), [alias]);
+        assert!(target.directory.for_room(two).unwrap().is_empty());
+
+        // An alias on a room the importer does not hold is replaced as well.
+        place_alias(&target.directory, alias, two, "@eve:fixture.example", true).unwrap();
+        assert_eq!(target.directory.for_room(two).unwrap(), [alias]);
+        assert_eq!(
+            target.directory.resolve(alias).unwrap().unwrap().created_by,
+            "@eve:fixture.example"
+        );
     }
 
     #[test]
