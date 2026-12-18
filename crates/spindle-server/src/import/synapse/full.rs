@@ -520,6 +520,37 @@ fn prune_pushers(
     Ok(())
 }
 
+/// Delete the backed-up sessions that the source dropped from a version
+/// it still lists. Synapse deletes sessions in place, and the phase only
+/// writes, so a catch-up would keep keys that a fresh import does not hold.
+fn prune_backup_sessions(
+    backups: &crate::backups::Backups,
+    versions: &[(String, u64)],
+    wanted: &BTreeSet<(String, u64, String, String)>,
+) -> Result<(), Error> {
+    for (user_id, version) in versions {
+        for (room_id, room) in backups.keys(user_id, *version).map_err(write_error)? {
+            let Some(sessions) = room["sessions"].as_object() else {
+                continue;
+            };
+            for session_id in sessions.keys() {
+                let key = (
+                    user_id.clone(),
+                    *version,
+                    room_id.clone(),
+                    session_id.clone(),
+                );
+                if !wanted.contains(&key) {
+                    backups
+                        .delete_keys(user_id, *version, Some(&room_id), Some(session_id))
+                        .map_err(write_error)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Delete the local media that the source no longer offers: the user or
 /// an admin deleted it, or an admin quarantined it. The phase only writes,
 /// so without this the target keeps what a fresh import would not hold.
@@ -1711,6 +1742,7 @@ impl Run<'_, '_> {
              FROM e2e_room_keys ORDER BY user_id, version, room_id, session_id",
             &[],
         )?;
+        let mut wanted: BTreeSet<(String, u64, String, String)> = BTreeSet::new();
         for row in rows {
             let user_id: String = row.get(0);
             if !self.user_in_scope(&user_id) {
@@ -1720,6 +1752,12 @@ impl Run<'_, '_> {
             if self.options.dry_run {
                 continue;
             }
+            wanted.insert((
+                user_id.clone(),
+                row.get::<_, i64>(3).try_into().unwrap_or(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ));
             let data = json!({
                 "first_message_index": row.get::<_, i32>(4),
                 "forwarded_count": row.get::<_, i32>(5),
@@ -1738,6 +1776,25 @@ impl Run<'_, '_> {
                 )
                 .map_err(write_error)?;
             self.domain("key_backup_sessions").imported += 1;
+        }
+        // Prune before the version rows are written: a delete bumps the
+        // etag, and the version row then restores the etag of the source.
+        if is_catching_up(self.options) {
+            let rows = self.snapshot.query(
+                "SELECT user_id, version FROM e2e_room_keys_versions ORDER BY user_id, version",
+                &[],
+            )?;
+            let versions: Vec<(String, u64)> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, String>(0),
+                        row.get::<_, i64>(1).try_into().unwrap_or(0),
+                    )
+                })
+                .filter(|(user_id, _)| self.user_in_scope(user_id))
+                .collect();
+            prune_backup_sessions(&self.target.backups, &versions, &wanted)?;
         }
         let rows = self.snapshot.query(
             "SELECT user_id, version, algorithm, auth_data, deleted::int, etag \
@@ -4371,6 +4428,72 @@ mod tests {
         assert_eq!(
             v1_keys["!one:fixture.example"]["sessions"]["S1"]["session_data"],
             json!({"ciphertext": "aaa-better"})
+        );
+    }
+
+    #[test]
+    fn pruning_backup_sessions_keeps_only_the_sessions_the_source_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let backups = crate::backups::Backups::new(Arc::clone(&store));
+        let user = "@alice:fixture.example";
+        let data = json!({"first_message_index": 0, "forwarded_count": 0, "is_verified": true});
+        for session in ["S1", "S2"] {
+            backups.put_key(user, 1, "!one:x", session, &data).unwrap();
+        }
+        let wanted = BTreeSet::from([(user.to_owned(), 1, "!one:x".to_owned(), "S1".to_owned())]);
+        prune_backup_sessions(&backups, &[(user.to_owned(), 1)], &wanted).unwrap();
+        let held = backups.keys(user, 1).unwrap();
+        assert!(held["!one:x"]["sessions"].get("S1").is_some());
+        assert!(held["!one:x"]["sessions"].get("S2").is_none());
+    }
+
+    #[test]
+    fn a_catch_up_of_backups_drops_sessions_the_source_deleted() {
+        let initial = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pk1\"}', 0, 7), \
+                ('@alice:fixture.example', 2, 'm.megolm_backup.v1', '{\"public_key\":\"pk2\"}', 0, 2); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 5, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'S2', 1, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"bbb\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'N1', 2, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"eee\"}');";
+        // The source deleted S2 from version 1 and every key of version 2,
+        // which stays listed as deleted.
+        let last = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pk1\"}', 0, 9), \
+                ('@alice:fixture.example', 2, 'm.megolm_backup.v1', '{\"public_key\":\"pk2\"}', 1, 3); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 5, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa\"}');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "backups") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let backups = crate::backups::Backups::new(Arc::clone(store));
+            let user = "@alice:fixture.example";
+            (
+                [1u64, 2].map(|version| {
+                    backups
+                        .version(user, version)
+                        .unwrap()
+                        .map(|info| (info.etag, info.count))
+                }),
+                [1u64, 2].map(|version| backups.keys(user, version).unwrap()),
+            )
+        };
+        assert_eq!(state(&a), state(&b));
+        let backups = crate::backups::Backups::new(Arc::clone(&a));
+        let kept = backups.keys("@alice:fixture.example", 1).unwrap();
+        assert!(kept["!one:fixture.example"]["sessions"].get("S2").is_none());
+        assert!(
+            backups
+                .keys("@alice:fixture.example", 2)
+                .unwrap()
+                .is_empty()
         );
     }
 
