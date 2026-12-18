@@ -171,8 +171,13 @@ login answers with a dedicated errcode. It departs in these places:
   to the audit log. A rejection deactivates the account. The name stays
   taken, as for any deactivation, because releasing it would let a stranger
   inherit the identity.
-- **Not built.** The operator console page, and the `approval_notice_medium`
-  hint in the login error.
+- **Operator console.** The console's pending-registrations page lists the
+  accounts and lets an Approver approve or reject one. This is the one write
+  in the otherwise read-only homeserver module of the operator: the operator
+  calls the homeserver's approve or reject route, and only after the
+  homeserver accepts it appends a `RegistrationDecided` event to its journal.
+  The routes need the Approver role and the CSRF token.
+- **Not built.** The `approval_notice_medium` hint in the login error.
 
 ## 11. Federation: the Server-Server API
 
