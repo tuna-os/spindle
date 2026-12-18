@@ -3787,8 +3787,9 @@ mod tests {
 
     const FIXTURE_SERVER: &str = "fixture.example";
 
-    /// The Synapse tables the five phases read, as session-local temporary
-    /// tables, so nothing persists.
+    /// The Synapse tables the fixture phases read, as session-local
+    /// temporary tables, so nothing persists. Receipts and media have no
+    /// fixture yet.
     const FIXTURE_SCHEMA: &str = "\
         CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
             admin smallint, appservice_id text, locked boolean, suspended boolean, \
@@ -3817,7 +3818,16 @@ mod tests {
             data text, enabled boolean, device_id text); \
         CREATE TEMP TABLE room_aliases (room_alias text, room_id text, creator text); \
         CREATE TEMP TABLE rooms (room_id text, is_public boolean); \
-        CREATE TEMP TABLE blocked_rooms (room_id text, user_id text);";
+        CREATE TEMP TABLE blocked_rooms (room_id text, user_id text); \
+        CREATE TEMP TABLE e2e_cross_signing_keys (user_id text, keytype text, keydata text, \
+            stream_id bigint); \
+        CREATE TEMP TABLE e2e_cross_signing_signatures (user_id text, key_id text, \
+            target_user_id text, target_device_id text, signature text); \
+        CREATE TEMP TABLE e2e_room_keys (user_id text, room_id text, session_id text, \
+            version bigint, first_message_index integer, forwarded_count integer, \
+            is_verified boolean, session_data text); \
+        CREATE TEMP TABLE e2e_room_keys_versions (user_id text, version bigint, algorithm text, \
+            auth_data text, deleted smallint, etag bigint);";
 
     const FIXTURE_ROOMS: [&str; 2] = ["!one:fixture.example", "!two:fixture.example"];
 
@@ -3892,6 +3902,8 @@ mod tests {
         match phase {
             "users" => run.import_users(),
             "devices" => run.import_devices(),
+            "cross_signing" => run.import_cross_signing(),
+            "backups" => run.import_backups(),
             "account_data" => run.import_account_data(),
             "pushers" => run.import_pushers(),
             "directory" => run.import_directory(),
@@ -3998,6 +4010,137 @@ mod tests {
                 .to_vec()
         };
         assert_eq!(devices(&a), devices(&b));
+    }
+
+    #[test]
+    fn a_catch_up_of_cross_signing_matches_a_fresh_import() {
+        let initial = "INSERT INTO e2e_cross_signing_keys VALUES \
+                ('@alice:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:ALICE1\":\"QUJDRA\"},\"user_id\":\"@alice:fixture.example\"}', 11), \
+                ('@alice:fixture.example', 'self_signing', \
+                 '{\"keys\":{\"ed25519:ALICESELF\":\"U0VMRg\"},\"user_id\":\"@alice:fixture.example\"}', 12), \
+                ('@bob:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:BOB1\":\"QkJC\"},\"user_id\":\"@bob:fixture.example\"}', 13); \
+             INSERT INTO e2e_cross_signing_signatures VALUES \
+                ('@alice:fixture.example', 'ed25519:ALICE1', '@alice:fixture.example', \
+                 'ed25519:ALICESELF', 'c2lnLXNlbGY'), \
+                ('@alice:fixture.example', 'ed25519:ALICESELF', '@bob:fixture.example', \
+                 'ed25519:BOB1', 'c2lnLW9sZA');";
+        // Alice replaces her master key, so the old row goes away with the
+        // self-signature it made. She signs Bob's key again with new bytes.
+        let last = "INSERT INTO e2e_cross_signing_keys VALUES \
+                ('@alice:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:ALICE2\":\"RUZGQg\"},\"user_id\":\"@alice:fixture.example\"}', 21), \
+                ('@alice:fixture.example', 'self_signing', \
+                 '{\"keys\":{\"ed25519:ALICESELF\":\"U0VMRg\"},\"user_id\":\"@alice:fixture.example\"}', 12), \
+                ('@bob:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:BOB1\":\"QkJC\"},\"user_id\":\"@bob:fixture.example\"}', 13); \
+             INSERT INTO e2e_cross_signing_signatures VALUES \
+                ('@alice:fixture.example', 'ed25519:ALICESELF', '@bob:fixture.example', \
+                 'ed25519:BOB1', 'c2lnLW5ldw');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "cross_signing")
+        else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let devices = crate::devices::Devices::new(Arc::clone(store));
+            [
+                ("@alice:fixture.example", "master"),
+                ("@alice:fixture.example", "self_signing"),
+                ("@bob:fixture.example", "master"),
+            ]
+            .map(|(user, key_type)| devices.cross_signing_key(user, key_type).unwrap())
+            .to_vec()
+        };
+        assert_eq!(state(&a), state(&b));
+        let alice_master = state(&a)[0].clone().unwrap();
+        let keys = alice_master["keys"].as_object().unwrap();
+        assert!(keys.contains_key("ed25519:ALICE2"));
+        assert!(!keys.contains_key("ed25519:ALICE1"));
+        assert!(state(&a)[1].clone().unwrap()["signatures"].is_null());
+        assert_eq!(
+            state(&a)[2].clone().unwrap()["signatures"],
+            json!({"@alice:fixture.example": {"ed25519:ALICESELF": "c2lnLW5ldw"}})
+        );
+    }
+
+    #[test]
+    fn a_catch_up_of_backups_matches_a_fresh_import() {
+        let initial = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pk1\"}', 0, 7), \
+                ('@bob:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pkB\"}', 0, 3); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 5, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'S2', 1, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"bbb\"}'), \
+                ('@bob:fixture.example', '!two:fixture.example', 'T1', 1, 4, 2, FALSE, \
+                 '{\"ciphertext\":\"ccc\"}');";
+        // S1 improves in place, S3 joins version 1, version 2 opens, and
+        // version 1 carries rotated auth data. The replacement rule takes
+        // the better S1; the version rows overwrite as a whole.
+        let last = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', \
+                 '{\"public_key\":\"pk1-rotated\"}', 0, 42), \
+                ('@alice:fixture.example', 2, 'm.megolm_backup.v1', '{\"public_key\":\"pk2\"}', 0, 1), \
+                ('@bob:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pkB\"}', 0, 3); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 2, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa-better\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'S2', 1, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"bbb\"}'), \
+                ('@alice:fixture.example', '!two:fixture.example', 'S3', 1, 9, 0, FALSE, \
+                 '{\"ciphertext\":\"ddd\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'N1', 2, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"eee\"}'), \
+                ('@bob:fixture.example', '!two:fixture.example', 'T1', 1, 4, 2, FALSE, \
+                 '{\"ciphertext\":\"ccc\"}');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "backups") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let backups = crate::backups::Backups::new(Arc::clone(store));
+            let versions = ["@alice:fixture.example", "@bob:fixture.example"]
+                .map(|user| {
+                    [1u64, 2]
+                        .map(|version| {
+                            backups
+                                .version(user, version)
+                                .unwrap()
+                                .map(|info| (info.algorithm, info.auth_data, info.etag, info.count))
+                        })
+                        .to_vec()
+                })
+                .to_vec();
+            let keys = [
+                ("@alice:fixture.example", 1u64),
+                ("@alice:fixture.example", 2),
+                ("@bob:fixture.example", 1),
+            ]
+            .map(|(user, version)| backups.keys(user, version).unwrap())
+            .to_vec();
+            (versions, keys)
+        };
+        assert_eq!(state(&a), state(&b));
+        let backups = crate::backups::Backups::new(Arc::clone(&a));
+        let v1 = backups
+            .version("@alice:fixture.example", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v1.count, 3);
+        assert_eq!(v1.etag, 42);
+        let latest = backups
+            .latest_version("@alice:fixture.example")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.version, 2);
+        let v1_keys = backups.keys("@alice:fixture.example", 1).unwrap();
+        assert_eq!(
+            v1_keys["!one:fixture.example"]["sessions"]["S1"]["session_data"],
+            json!({"ciphertext": "aaa-better"})
+        );
     }
 
     #[test]
