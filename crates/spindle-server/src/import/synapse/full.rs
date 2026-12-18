@@ -463,6 +463,142 @@ pub fn save_checkpoint(path: &Path, report: &Report) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether a run removes what the source dropped. The phases only write,
+/// so a row deleted in Synapse would stay in the target. A dry run writes
+/// nothing.
+fn is_catching_up(options: &Options) -> bool {
+    options.catch_up && !options.dry_run
+}
+
+/// Delete the devices of the given users that the source no longer holds.
+fn prune_devices(
+    options: &Options,
+    accounts: &crate::accounts::Accounts<'_, FjallStore>,
+    users: &BTreeSet<String>,
+    known: &BTreeSet<(String, String)>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for user_id in users {
+        let localpart = localpart(user_id);
+        for device in accounts.devices_of(localpart).map_err(write_error)? {
+            if !known.contains(&(user_id.clone(), device.device_id.clone())) {
+                accounts
+                    .delete_device(localpart, &device.device_id)
+                    .map_err(write_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove the pushers of the given users that the source no longer holds.
+fn prune_pushers(
+    options: &Options,
+    pushers: &crate::pushers::Pushers,
+    users: &BTreeSet<String>,
+    held: &BTreeSet<(String, String, String)>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for user_id in users {
+        for pusher in pushers.list(user_id).map_err(write_error)? {
+            let (Some(app_id), Some(pushkey)) =
+                (pusher["app_id"].as_str(), pusher["pushkey"].as_str())
+            else {
+                continue;
+            };
+            if !held.contains(&(user_id.clone(), app_id.to_owned(), pushkey.to_owned())) {
+                pushers
+                    .remove(user_id, app_id, pushkey)
+                    .map_err(write_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop the aliases of imported rooms that the source no longer holds for
+/// that room. An alias the source moved to another room goes too: `create`
+/// refuses a name that is taken, so the old record must go before the new
+/// one is written.
+fn prune_aliases(
+    options: &Options,
+    directory: &crate::directory::Directory,
+    rooms: &BTreeSet<String>,
+    wanted: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for room_id in rooms {
+        for alias in directory.for_room(room_id).map_err(write_error)? {
+            if wanted.get(&alias).is_some_and(|room| room == room_id) {
+                continue;
+            }
+            if let Some(record) = directory.resolve(&alias).map_err(write_error)? {
+                directory
+                    .delete(&alias, &record.created_by)
+                    .map_err(write_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unpublish every room the source does not publish. This includes a room
+/// the importer never wrote: the target of a catch-up is a rehearsal
+/// target (ADR 0009), so its directory must match the source.
+fn prune_published(
+    options: &Options,
+    directory: &crate::directory::Directory,
+    published: &BTreeSet<String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for room_id in directory.published().map_err(write_error)? {
+        if !published.contains(&room_id) {
+            directory.unpublish(&room_id).map_err(write_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write one alias. In a catch-up (`replace`) a record that differs from the
+/// source, in room or creator, is replaced. That covers an alias that was
+/// moved from a room the importer does not hold. Otherwise a record for the
+/// same room stands and any other record refuses the alias.
+fn place_alias(
+    directory: &crate::directory::Directory,
+    alias: &str,
+    room_id: &str,
+    creator: &str,
+    replace: bool,
+) -> Result<(), crate::directory::DirectoryError> {
+    use crate::directory::DirectoryError;
+    match directory.create(alias, room_id, creator) {
+        Err(DirectoryError::Taken(_)) => {
+            let Some(record) = directory.resolve(alias)? else {
+                return Err(DirectoryError::Taken(alias.to_owned()));
+            };
+            let same_room = record.room_id == room_id;
+            if replace && (!same_room || record.created_by != creator) {
+                directory.delete(alias, &record.created_by)?;
+                return directory.create(alias, room_id, creator);
+            }
+            if same_room {
+                Ok(())
+            } else {
+                Err(DirectoryError::Taken(alias.to_owned()))
+            }
+        }
+        other => other,
+    }
+}
+
 /// The handles one run writes through.
 struct Target {
     store: Arc<FjallStore>,
@@ -1270,6 +1406,7 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             self.domain("devices").imported += 1;
         }
+        prune_devices(self.options, &accounts, &self.users, &known)?;
 
         let rows = self.snapshot.query(
             "SELECT user_id, device_id, key_json FROM e2e_device_keys_json \
@@ -1722,6 +1859,7 @@ impl Run<'_, '_> {
 
     fn import_pushers(&mut self) -> Result<(), Error> {
         self.reset(&["pushers"]);
+        let mut held: BTreeSet<(String, String, String)> = BTreeSet::new();
         let rows = self.snapshot.query(
             "SELECT user_name, app_id, pushkey, kind, app_display_name, device_display_name, \
                     profile_tag, lang, data, COALESCE(enabled, TRUE), device_id \
@@ -1764,7 +1902,9 @@ impl Run<'_, '_> {
                 .set(&user_id, &app_id, &pushkey, &pusher)
                 .map_err(write_error)?;
             self.domain("pushers").imported += 1;
+            held.insert((user_id, app_id, pushkey));
         }
+        prune_pushers(self.options, &self.target.pushers, &self.users, &held)?;
         Ok(())
     }
 
@@ -2384,6 +2524,9 @@ impl Run<'_, '_> {
 
     fn import_directory(&mut self) -> Result<(), Error> {
         self.reset(&["room_aliases", "published_rooms", "blocked_rooms"]);
+        let mut wanted: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliases: Vec<(String, String, String)> = Vec::new();
+        let mut source_published: BTreeSet<String> = BTreeSet::new();
         let rows = self.snapshot.query(
             "SELECT room_alias, room_id, COALESCE(creator, '') FROM room_aliases ORDER BY 1",
             &[],
@@ -2398,21 +2541,23 @@ impl Run<'_, '_> {
                     .skip("its room was not imported");
                 continue;
             }
-            if self.options.dry_run {
-                continue;
-            }
-            match self.target.directory.create(&alias, &room_id, &creator) {
+            wanted.insert(alias.clone(), room_id.clone());
+            aliases.push((alias, room_id, creator));
+        }
+        if self.options.dry_run {
+            aliases.clear();
+        }
+        // Before the writes: a moved alias must not still be taken.
+        prune_aliases(
+            self.options,
+            &self.target.directory,
+            &self.imported_rooms,
+            &wanted,
+        )?;
+        let replace = self.options.catch_up;
+        for (alias, room_id, creator) in aliases {
+            match place_alias(&self.target.directory, &alias, &room_id, &creator, replace) {
                 Ok(()) => self.domain("room_aliases").imported += 1,
-                Err(crate::directory::DirectoryError::Taken(_))
-                    if self
-                        .target
-                        .directory
-                        .resolve(&alias)
-                        .map_err(write_error)?
-                        .is_some_and(|record| record.room_id == room_id) =>
-                {
-                    self.domain("room_aliases").imported += 1;
-                }
                 Err(error) => {
                     eprintln!("alias {alias}: {error}");
                     self.domain("room_aliases").skip("refused by the directory");
@@ -2426,6 +2571,7 @@ impl Run<'_, '_> {
         for row in rows {
             let room_id: String = row.get(0);
             self.domain("published_rooms").source += 1;
+            source_published.insert(room_id.clone());
             if !self.room_in_target(&room_id) {
                 self.domain("published_rooms").skip("room not imported");
                 continue;
@@ -2439,6 +2585,8 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             self.domain("published_rooms").imported += 1;
         }
+
+        prune_published(self.options, &self.target.directory, &source_published)?;
 
         let rows = self
             .snapshot
@@ -3633,6 +3781,433 @@ mod tests {
         let domain = &run.report.domains["shadow_banned_users"];
         assert_eq!((domain.source, domain.imported), (1, 1));
         assert_eq!(run.report.domains["users"].imported, 3);
+    }
+
+    // ----- end-state equivalence (ADR 0009) --------------------------------
+
+    const FIXTURE_SERVER: &str = "fixture.example";
+
+    /// The Synapse tables the five phases read, as session-local temporary
+    /// tables, so nothing persists.
+    const FIXTURE_SCHEMA: &str = "\
+        CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
+            admin smallint, appservice_id text, locked boolean, suspended boolean, \
+            shadow_banned boolean); \
+        CREATE TEMP TABLE erased_users (user_id text); \
+        CREATE TEMP TABLE profiles (full_user_id text, displayname text, avatar_url text, \
+            fields jsonb); \
+        CREATE TEMP TABLE devices (user_id text, device_id text, display_name text, \
+            hidden boolean); \
+        CREATE TEMP TABLE e2e_device_keys_json (user_id text, device_id text, key_json text); \
+        CREATE TEMP TABLE e2e_one_time_keys_json (user_id text, device_id text, \
+            algorithm text, key_id text, key_json text); \
+        CREATE TEMP TABLE e2e_fallback_keys_json (user_id text, device_id text, \
+            algorithm text, key_id text, key_json text, used boolean); \
+        CREATE TEMP TABLE device_inbox (user_id text, device_id text, message_json text, \
+            stream_id bigint); \
+        CREATE TEMP TABLE account_data (user_id text, account_data_type text, content text); \
+        CREATE TEMP TABLE room_account_data (user_id text, room_id text, \
+            account_data_type text, content text); \
+        CREATE TEMP TABLE room_tags (user_id text, room_id text, tag text, content text); \
+        CREATE TEMP TABLE push_rules (user_name text, rule_id text, priority_class smallint, \
+            priority integer, conditions text, actions text); \
+        CREATE TEMP TABLE push_rules_enable (user_name text, rule_id text, enabled smallint); \
+        CREATE TEMP TABLE pushers (user_name text, app_id text, pushkey text, kind text, \
+            app_display_name text, device_display_name text, profile_tag text, lang text, \
+            data text, enabled boolean, device_id text); \
+        CREATE TEMP TABLE room_aliases (room_alias text, room_id text, creator text); \
+        CREATE TEMP TABLE rooms (room_id text, is_public boolean); \
+        CREATE TEMP TABLE blocked_rooms (room_id text, user_id text);";
+
+    const FIXTURE_ROOMS: [&str; 2] = ["!one:fixture.example", "!two:fixture.example"];
+
+    fn fixture_options(directory: &Path, catch_up: bool) -> Options {
+        Options {
+            server_name: FIXTURE_SERVER.to_owned(),
+            checkpoint: directory.join("checkpoint.json"),
+            media_root: None,
+            only_rooms: None,
+            only_users: None,
+            exclude_rooms: BTreeMap::new(),
+            dry_run: false,
+            allow_nonempty: catch_up,
+            catch_up,
+            signing_key: None,
+            password_for: Box::new(|_| None),
+        }
+    }
+
+    fn fixture_target(store: &Arc<FjallStore>, directory: &Path) -> Target {
+        Target {
+            store: Arc::clone(store),
+            rooms: crate::rooms::Rooms::new(Arc::clone(store), FIXTURE_SERVER),
+            account_data: crate::account_data::AccountData::new(Arc::clone(store)),
+            devices: crate::devices::Devices::new(Arc::clone(store)),
+            backups: crate::backups::Backups::new(Arc::clone(store)),
+            profiles: crate::profiles::Profiles::new(Arc::clone(store)),
+            pushers: crate::pushers::Pushers::new(Arc::clone(store)),
+            directory: crate::directory::Directory::new(Arc::clone(store), FIXTURE_SERVER),
+            media: crate::media::Media::new(
+                Arc::clone(store),
+                crate::blobs::Blobs::Local {
+                    root: directory.join("media"),
+                },
+                FIXTURE_SERVER,
+            ),
+        }
+    }
+
+    /// Load `rows` into a fresh source session and run one phase against
+    /// `store`, as a first run or as a catch-up. `None` when the fixture
+    /// database is not configured.
+    fn run_fixture_phase(
+        store: &Arc<FjallStore>,
+        directory: &Path,
+        rows: &str,
+        catch_up: bool,
+        phase: &str,
+    ) -> Option<()> {
+        let config = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES").ok()?;
+        let mut client = postgres::Client::connect(&config, postgres::NoTls)
+            .expect("the test PostgreSQL database connects");
+        client
+            .batch_execute(&format!("{FIXTURE_SCHEMA} {rows}"))
+            .unwrap();
+        let mut reader = super::super::postgres::Reader::from_client(client);
+        let mut snapshot = reader.snapshot().unwrap();
+        let options = fixture_options(directory, catch_up);
+        let target = fixture_target(store, directory);
+        let mut run = Run {
+            options: &options,
+            snapshot: &mut snapshot,
+            target: &target,
+            report: Report::default(),
+            started: Instant::now(),
+            users: ["@alice:fixture.example", "@bob:fixture.example"]
+                .map(str::to_owned)
+                .into(),
+            imported_rooms: FIXTURE_ROOMS.map(str::to_owned).into(),
+            keys: None,
+        };
+        match phase {
+            "users" => run.import_users(),
+            "devices" => run.import_devices(),
+            "account_data" => run.import_account_data(),
+            "pushers" => run.import_pushers(),
+            "directory" => run.import_directory(),
+            other => panic!("no fixture for phase {other}"),
+        }
+        .unwrap();
+        Some(())
+    }
+
+    /// Store A takes `initial` and then a catch-up on `last`. Store B takes
+    /// `last` once. Returns both, or `None` without a fixture database.
+    fn catch_up_and_fresh(
+        initial: &str,
+        last: &str,
+        phase: &str,
+    ) -> Option<(
+        tempfile::TempDir,
+        Arc<FjallStore>,
+        tempfile::TempDir,
+        Arc<FjallStore>,
+    )> {
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Arc::new(FjallStore::open(dir_a.path()).unwrap());
+        run_fixture_phase(&a, dir_a.path(), initial, false, phase)?;
+        run_fixture_phase(&a, dir_a.path(), last, true, phase)?;
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
+        run_fixture_phase(&b, dir_b.path(), last, false, phase)?;
+        Some((dir_a, a, dir_b, b))
+    }
+
+    fn accounts_state(store: &FjallStore) -> Vec<String> {
+        let accounts = crate::accounts::Accounts::new(store, FIXTURE_SERVER);
+        ["alice", "bob"]
+            .into_iter()
+            .map(|localpart| {
+                let account = accounts.account(localpart).unwrap().unwrap();
+                format!(
+                    "{localpart}: deactivated={} admin={} locked={} suspended={}",
+                    account.deactivated, account.admin, account.locked, account.suspended
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_catch_up_of_users_matches_a_fresh_import() {
+        let initial = "INSERT INTO users VALUES \
+                ('@alice:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, FALSE), \
+                ('@bob:fixture.example', 0, 0, 1, NULL, FALSE, FALSE, FALSE); \
+             INSERT INTO profiles VALUES \
+                ('@alice:fixture.example', 'Alice', NULL, '{}'), \
+                ('@bob:fixture.example', 'Bob', NULL, '{}');";
+        let last = "INSERT INTO users VALUES \
+                ('@alice:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, FALSE), \
+                ('@bob:fixture.example', 0, 1, 0, NULL, FALSE, FALSE, FALSE); \
+             INSERT INTO profiles VALUES \
+                ('@alice:fixture.example', 'Alice Liddell', NULL, '{}'), \
+                ('@bob:fixture.example', 'Bob', NULL, '{}');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "users") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        assert_eq!(accounts_state(&a), accounts_state(&b));
+        let profile = |store: &Arc<FjallStore>, user: &str| {
+            let profile = crate::profiles::Profiles::new(Arc::clone(store))
+                .get(user)
+                .unwrap();
+            (profile.displayname, profile.avatar_url)
+        };
+        for user in ["@alice:fixture.example", "@bob:fixture.example"] {
+            assert_eq!(profile(&a, user), profile(&b, user), "{user}");
+        }
+        assert_eq!(
+            profile(&a, "@alice:fixture.example").0.as_deref(),
+            Some("Alice Liddell")
+        );
+    }
+
+    #[test]
+    fn a_catch_up_of_devices_matches_a_fresh_import() {
+        let initial = "INSERT INTO devices VALUES \
+                ('@alice:fixture.example', 'ONE', 'Phone', FALSE), \
+                ('@alice:fixture.example', 'TWO', 'Laptop', FALSE), \
+                ('@bob:fixture.example', 'THREE', NULL, FALSE);";
+        let last = "INSERT INTO devices VALUES \
+                ('@alice:fixture.example', 'ONE', 'Old phone', FALSE), \
+                ('@bob:fixture.example', 'THREE', NULL, FALSE);";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "devices") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let devices = |store: &Arc<FjallStore>| {
+            let accounts = crate::accounts::Accounts::new(store.as_ref(), FIXTURE_SERVER);
+            ["alice", "bob"]
+                .map(|localpart| {
+                    accounts
+                        .devices_of(localpart)
+                        .unwrap()
+                        .into_iter()
+                        .map(|device| (device.device_id, device.display_name))
+                        .collect::<Vec<_>>()
+                })
+                .to_vec()
+        };
+        assert_eq!(devices(&a), devices(&b));
+    }
+
+    #[test]
+    fn a_catch_up_of_account_data_matches_a_fresh_import() {
+        let initial = "INSERT INTO account_data VALUES \
+                ('@alice:fixture.example', 'org.example.theme', '{\"mode\":\"light\"}'); \
+             INSERT INTO room_account_data VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'org.example.pin', '{\"n\":1}'); \
+             INSERT INTO push_rules VALUES \
+                ('@alice:fixture.example', 'global/room/!one:fixture.example', 3, 1, '[]', \
+                 '[\"dont_notify\"]');";
+        let last = "INSERT INTO account_data VALUES \
+                ('@alice:fixture.example', 'org.example.theme', '{\"mode\":\"dark\"}'); \
+             INSERT INTO room_account_data VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'org.example.pin', '{\"n\":1}'); \
+             INSERT INTO push_rules VALUES \
+                ('@alice:fixture.example', 'global/room/!one:fixture.example', 3, 1, '[]', \
+                 '[\"notify\"]');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "account_data") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let data = crate::account_data::AccountData::new(Arc::clone(store));
+            let user = "@alice:fixture.example";
+            (
+                data.get(user, "", "org.example.theme").unwrap(),
+                data.get(user, "!one:fixture.example", "org.example.pin")
+                    .unwrap(),
+                data.get(user, "", crate::push_rules::TYPE).unwrap(),
+            )
+        };
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(state(&a).0, Some(json!({"mode": "dark"})));
+    }
+
+    #[test]
+    fn a_catch_up_of_pushers_matches_a_fresh_import() {
+        let row = |pushkey: &str, name: &str| {
+            format!(
+                "('@alice:fixture.example', 'app', '{pushkey}', 'http', 'App', '{name}', '', \
+                 'en', '{{}}', TRUE, NULL)"
+            )
+        };
+        let initial = format!(
+            "INSERT INTO pushers VALUES {}, {};",
+            row("keep", "Phone"),
+            row("gone", "Tablet")
+        );
+        let last = format!("INSERT INTO pushers VALUES {};", row("keep", "New phone"));
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial.as_str(), &last, "pushers")
+        else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            crate::pushers::Pushers::new(Arc::clone(store))
+                .list("@alice:fixture.example")
+                .unwrap()
+        };
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(state(&a).len(), 1);
+    }
+
+    #[test]
+    fn a_catch_up_of_the_directory_matches_a_fresh_import() {
+        let initial = "INSERT INTO room_aliases VALUES \
+                ('#a:fixture.example', '!one:fixture.example', '@alice:fixture.example'), \
+                ('#b:fixture.example', '!one:fixture.example', '@alice:fixture.example'), \
+                ('#c:fixture.example', '!two:fixture.example', '@bob:fixture.example'); \
+             INSERT INTO rooms VALUES ('!one:fixture.example', TRUE), \
+                ('!two:fixture.example', TRUE);";
+        let last = "INSERT INTO room_aliases VALUES \
+                ('#a:fixture.example', '!one:fixture.example', '@alice:fixture.example'), \
+                ('#c:fixture.example', '!one:fixture.example', '@bob:fixture.example'); \
+             INSERT INTO rooms VALUES ('!one:fixture.example', TRUE), \
+                ('!two:fixture.example', FALSE);";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "directory") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let directory = crate::directory::Directory::new(Arc::clone(store), FIXTURE_SERVER);
+            (
+                FIXTURE_ROOMS.map(|room| directory.for_room(room).unwrap()),
+                directory.published().unwrap(),
+            )
+        };
+        assert_eq!(state(&a), state(&b));
+    }
+
+    /// Without `PostgreSQL`: the removal step of a catch-up, the part the
+    /// phases did not do before. The catch-up test lives inside each prune
+    /// function, so a first run and a dry run remove nothing and a catch-up
+    /// removes what the source dropped. The calls from `import_devices`,
+    /// `import_pushers` and `import_directory` need a source snapshot, so
+    /// only the gated equivalence tests reach them.
+    #[test]
+    fn a_catch_up_removes_what_the_source_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let user = "@alice:fixture.example";
+        let users: BTreeSet<String> = [user.to_owned()].into();
+        let first_run = fixture_options(directory.path(), false);
+        let catch_up = fixture_options(directory.path(), true);
+        let mut dry_catch_up = fixture_options(directory.path(), true);
+        dry_catch_up.dry_run = true;
+
+        let accounts = crate::accounts::Accounts::new(store.as_ref(), FIXTURE_SERVER);
+        accounts.register_hashed("alice", "x").unwrap();
+        accounts.put_device("alice", "KEEP", None).unwrap();
+        accounts.put_device("alice", "GONE", None).unwrap();
+        let known: BTreeSet<(String, String)> = [(user.to_owned(), "KEEP".to_owned())].into();
+        let device_ids = || -> Vec<String> {
+            let mut ids: Vec<String> = accounts
+                .devices_of("alice")
+                .unwrap()
+                .into_iter()
+                .map(|device| device.device_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        for options in [&first_run, &dry_catch_up] {
+            prune_devices(options, &accounts, &users, &known).unwrap();
+            assert_eq!(device_ids(), ["GONE", "KEEP"]);
+        }
+        prune_devices(&catch_up, &accounts, &users, &known).unwrap();
+        assert_eq!(device_ids(), ["KEEP"]);
+
+        for pushkey in ["keep", "gone"] {
+            target
+                .pushers
+                .set(
+                    user,
+                    "app",
+                    pushkey,
+                    &json!({"app_id": "app", "pushkey": pushkey}),
+                )
+                .unwrap();
+        }
+        let held: BTreeSet<(String, String, String)> =
+            [(user.to_owned(), "app".to_owned(), "keep".to_owned())].into();
+        for options in [&first_run, &dry_catch_up] {
+            prune_pushers(options, &target.pushers, &users, &held).unwrap();
+            assert!(target.pushers.holds(user, "app", "gone").unwrap());
+        }
+        prune_pushers(&catch_up, &target.pushers, &users, &held).unwrap();
+        assert!(target.pushers.holds(user, "app", "keep").unwrap());
+        assert!(!target.pushers.holds(user, "app", "gone").unwrap());
+
+        let room = FIXTURE_ROOMS[0];
+        let rooms: BTreeSet<String> = [room.to_owned()].into();
+        let wanted: BTreeMap<String, String> =
+            [("#keep:fixture.example".to_owned(), room.to_owned())].into();
+        for alias in ["#keep:fixture.example", "#gone:fixture.example"] {
+            target.directory.create(alias, room, user).unwrap();
+        }
+        target.directory.publish(room, "synapse-import").unwrap();
+        for options in [&first_run, &dry_catch_up] {
+            prune_aliases(options, &target.directory, &rooms, &wanted).unwrap();
+            prune_published(options, &target.directory, &BTreeSet::new()).unwrap();
+            assert_eq!(target.directory.for_room(room).unwrap().len(), 2);
+            assert!(target.directory.is_published(room).unwrap());
+        }
+        prune_aliases(&catch_up, &target.directory, &rooms, &wanted).unwrap();
+        prune_published(&catch_up, &target.directory, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            target.directory.for_room(room).unwrap(),
+            ["#keep:fixture.example"]
+        );
+        assert!(!target.directory.is_published(room).unwrap());
+    }
+
+    /// Without `PostgreSQL`: the source moved an alias from one imported
+    /// room to another. `create` refuses a taken name, so the catch-up must
+    /// drop the old record first; a first run keeps refusing it.
+    #[test]
+    fn a_catch_up_moves_an_alias_to_the_room_the_source_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let (one, two) = (FIXTURE_ROOMS[0], FIXTURE_ROOMS[1]);
+        let alias = "#c:fixture.example";
+        let creator = "@bob:fixture.example";
+        let rooms: BTreeSet<String> = [one.to_owned(), two.to_owned()].into();
+        let wanted: BTreeMap<String, String> = [(alias.to_owned(), one.to_owned())].into();
+
+        place_alias(&target.directory, alias, two, creator, false).unwrap();
+        assert!(place_alias(&target.directory, alias, one, creator, false).is_err());
+        assert_eq!(target.directory.for_room(two).unwrap(), [alias]);
+
+        let catch_up = fixture_options(directory.path(), true);
+        prune_aliases(&catch_up, &target.directory, &rooms, &wanted).unwrap();
+        assert!(
+            target.directory.for_room(two).unwrap().is_empty(),
+            "the prune drops an alias the source moved to another room"
+        );
+        place_alias(&target.directory, alias, one, creator, true).unwrap();
+        assert_eq!(target.directory.for_room(one).unwrap(), [alias]);
+        assert!(target.directory.for_room(two).unwrap().is_empty());
+
+        // An alias on a room the importer does not hold is replaced as well.
+        place_alias(&target.directory, alias, two, "@eve:fixture.example", true).unwrap();
+        assert_eq!(target.directory.for_room(two).unwrap(), [alias]);
+        assert_eq!(
+            target.directory.resolve(alias).unwrap().unwrap().created_by,
+            "@eve:fixture.example"
+        );
     }
 
     #[test]
