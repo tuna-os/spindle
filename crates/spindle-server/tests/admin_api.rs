@@ -3246,3 +3246,105 @@ async fn the_federation_deny_list_changes_without_a_restart_and_is_audited() {
     assert_eq!(entries.len(), 2, "{body}");
     assert_eq!(entries[1]["detail"]["removed"], json!(["*.evil.example"]));
 }
+
+/// An administrator can put a verified address on an account without any
+/// mail being sent: the address is bound as verified, is unique to the
+/// account, and the change is audited. Synapse's `threepids` spelling.
+#[tokio::test]
+async fn admin_put_binds_threepids_as_verified_email_addresses() {
+    let server = Instance::start().await;
+    let admin_token = server.register("root").await;
+    server.promote("root");
+    server.register("alice").await;
+    server.register("bob").await;
+    let alice = server.user("alice");
+    let bob = server.user("bob");
+
+    // A malformed address is refused before anything is stored.
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &format!("/_synapse/admin/v2/users/{alice}"),
+            Some(&admin_token),
+            Some(&json!({ "threepids": [
+                { "medium": "email", "address": "not-an-email" }
+            ] })),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["errcode"], "M_INVALID_PARAM", "{body}");
+
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &format!("/_synapse/admin/v2/users/{alice}"),
+            Some(&admin_token),
+            Some(&json!({ "threepids": [
+                { "medium": "email", "address": "Alice@Example.org" }
+            ] })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["threepids"][0]["medium"], "email", "{body}");
+    assert_eq!(
+        body["threepids"][0]["address"], "alice@example.org",
+        "{body}"
+    );
+    assert_eq!(
+        body["threepids"][0]["added_at"], body["threepids"][0]["validated_at"],
+        "an administrator's binding is verified: {body}"
+    );
+
+    // The detail GET reports the address an administrator put there.
+    let (status, detail) = server
+        .request(
+            reqwest::Method::GET,
+            &format!("/_synapse/admin/v2/users/{alice}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["threepids"], body["threepids"], "{detail}");
+
+    // Another account cannot be given the same address.
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &format!("/_synapse/admin/v2/users/{bob}"),
+            Some(&admin_token),
+            Some(&json!({ "threepids": [
+                { "medium": "email", "address": "alice@example.org" }
+            ] })),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["errcode"], "M_THREEPID_IN_USE", "{body}");
+    let (status, detail) = server
+        .request(
+            reqwest::Method::GET,
+            &format!("/_synapse/admin/v2/users/{bob}"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["threepids"], json!([]), "{detail}");
+
+    // The mutation names the address in the audit record.
+    let (status, audit) = server
+        .request(
+            reqwest::Method::GET,
+            "/_synapse/admin/v1/audit?action=put_user",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{audit}");
+    assert_eq!(audit["total"], 1, "{audit}");
+    assert_eq!(audit["entries"][0]["target"], alice.as_str(), "{audit}");
+    assert_eq!(
+        audit["entries"][0]["detail"]["threepids"][0]["address"], "alice@example.org",
+        "{audit}"
+    );
+}
