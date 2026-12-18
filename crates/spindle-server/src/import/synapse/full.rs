@@ -520,6 +520,50 @@ fn prune_pushers(
     Ok(())
 }
 
+/// Delete the local media that the source no longer offers: the user or
+/// an admin deleted it, or an admin quarantined it. The phase only writes,
+/// so without this the target keeps what a fresh import would not hold.
+/// A local upload outside the scope of a scoped run is left alone. A record
+/// the target quarantined or protected stops the run instead: held media is
+/// evidence, and the rehearsal target must not lose it in silence.
+fn prune_media(
+    options: &Options,
+    runtime: &tokio::runtime::Runtime,
+    media: &crate::media::Media,
+    users: &BTreeSet<String>,
+    wanted: &BTreeSet<String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for (media_id, record) in media.records().map_err(write_error)? {
+        // A remote record has a `/` in its ID; it is a cache, not imported.
+        if media_id.contains('/') || wanted.contains(&media_id) {
+            continue;
+        }
+        if options.only_users.is_some()
+            && is_local(&record.uploaded_by, &options.server_name)
+            && !users.contains(&record.uploaded_by)
+        {
+            continue;
+        }
+        // Automatic removals must spare held media (`delete_unheld`); the
+        // rehearsal target holds no such writes by design (ADR 0009), so one
+        // the source dropped stops the run instead of being spared in
+        // silence, which would hide the end-state gap.
+        if record.held() {
+            return Err(Error::Checkpoint(format!(
+                "media {media_id}: quarantined or protected on the target \
+                 but the source dropped it; a catch-up does not delete held media"
+            )));
+        }
+        runtime
+            .block_on(media.delete(&media_id))
+            .map_err(write_error)?;
+    }
+    Ok(())
+}
+
 /// Drop the aliases of imported rooms that the source no longer holds for
 /// that room. An alias the source moved to another room goes too: `create`
 /// refuses a name that is taken, so the old record must go before the new
@@ -2611,6 +2655,20 @@ impl Run<'_, '_> {
         Ok(())
     }
 
+    /// Skip a media file the phase cannot verify, or fail when catching up.
+    /// The source still offers the ID, so a catch-up that skipped it could
+    /// neither keep the target copy (a fresh run holds nothing) nor drop it
+    /// (the file may be unreadable only here). It stops instead (ADR 0009).
+    fn skip_unverified_media(&mut self, media_id: &str, reason: &str) -> Result<(), Error> {
+        if is_catching_up(self.options) {
+            return Err(Error::Checkpoint(format!(
+                "media {media_id}: {reason}; a catch-up stops rather than guess"
+            )));
+        }
+        self.domain("media").skip(reason);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn import_media(&mut self) -> Result<(), Error> {
         self.reset(&["media", "media_bytes", "thumbnails", "remote_media"]);
@@ -2644,6 +2702,7 @@ impl Run<'_, '_> {
             .build()
             .map_err(write_error)?;
         let mut images = BTreeSet::new();
+        let mut wanted = BTreeSet::new();
         let total = rows.len();
         for (index, row) in rows.into_iter().enumerate() {
             let media_id: String = row.get(0);
@@ -2673,6 +2732,10 @@ impl Run<'_, '_> {
                 self.domain("media").skip("media ID not usable as a path");
                 continue;
             }
+            // `wanted` is what the database offers, not what the files
+            // verified: a file the run cannot read must never make its ID
+            // prunable, or a wrong media store would delete the target copy.
+            wanted.insert(media_id.clone());
             let path = root
                 .join("local_content")
                 .join(&media_id[0..2])
@@ -2681,8 +2744,7 @@ impl Run<'_, '_> {
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.domain("media")
-                        .skip("file missing from the media store");
+                    self.skip_unverified_media(&media_id, "file missing from the media store")?;
                     continue;
                 }
                 Err(error) => {
@@ -2690,16 +2752,17 @@ impl Run<'_, '_> {
                 }
             };
             if length.is_some_and(|length| usize::try_from(length).ok() != Some(bytes.len())) {
-                self.domain("media")
-                    .skip("file length differs from Synapse's record");
+                self.skip_unverified_media(&media_id, "file length differs from Synapse's record")?;
                 continue;
             }
             if let Some(expected) = &sha256 {
                 use sha2::Digest as _;
                 let actual = hex_lower(&sha2::Sha256::digest(&bytes));
                 if !expected.eq_ignore_ascii_case(&actual) {
-                    self.domain("media")
-                        .skip("file SHA-256 differs from Synapse's record");
+                    self.skip_unverified_media(
+                        &media_id,
+                        "file SHA-256 differs from Synapse's record",
+                    )?;
                     continue;
                 }
             }
@@ -2727,6 +2790,14 @@ impl Run<'_, '_> {
                 self.progress(&format!("media {}/{total}", index + 1));
             }
         }
+
+        prune_media(
+            self.options,
+            &runtime,
+            &self.target.media,
+            &self.users,
+            &wanted,
+        )?;
 
         // Thumbnails are derived. Spindle makes its own on first request and
         // caches them; generating the sizes Synapse had now means the first
@@ -3788,8 +3859,7 @@ mod tests {
     const FIXTURE_SERVER: &str = "fixture.example";
 
     /// The Synapse tables the fixture phases read, as session-local
-    /// temporary tables, so nothing persists. Receipts and media have no
-    /// fixture yet.
+    /// temporary tables, so nothing persists. Receipts have no fixture yet.
     const FIXTURE_SCHEMA: &str = "\
         CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
             admin smallint, appservice_id text, locked boolean, suspended boolean, \
@@ -3827,7 +3897,13 @@ mod tests {
             version bigint, first_message_index integer, forwarded_count integer, \
             is_verified boolean, session_data text); \
         CREATE TEMP TABLE e2e_room_keys_versions (user_id text, version bigint, algorithm text, \
-            auth_data text, deleted smallint, etag bigint);";
+            auth_data text, deleted smallint, etag bigint); \
+        CREATE TEMP TABLE remote_media_cache (media_id text); \
+        CREATE TEMP TABLE local_media_repository (media_id text, media_type text, \
+            media_length integer, upload_name text, user_id text, quarantined_by text, \
+            url_cache text, sha256 text, created_ts bigint); \
+        CREATE TEMP TABLE local_media_repository_thumbnails (media_id text, \
+            thumbnail_width integer, thumbnail_height integer, thumbnail_method text);";
 
     const FIXTURE_ROOMS: [&str; 2] = ["!one:fixture.example", "!two:fixture.example"];
 
@@ -3835,7 +3911,7 @@ mod tests {
         Options {
             server_name: FIXTURE_SERVER.to_owned(),
             checkpoint: directory.join("checkpoint.json"),
-            media_root: None,
+            media_root: Some(directory.join("source_media")),
             only_rooms: None,
             only_users: None,
             exclude_rooms: BTreeMap::new(),
@@ -3877,6 +3953,20 @@ mod tests {
         catch_up: bool,
         phase: &str,
     ) -> Option<()> {
+        let result = try_fixture_phase(store, directory, rows, catch_up, phase)?;
+        result.unwrap();
+        Some(())
+    }
+
+    /// As [`run_fixture_phase`], but the caller sees the phase result, so a
+    /// test can assert that a catch-up fails instead of writing.
+    fn try_fixture_phase(
+        store: &Arc<FjallStore>,
+        directory: &Path,
+        rows: &str,
+        catch_up: bool,
+        phase: &str,
+    ) -> Option<Result<(), super::Error>> {
         let config = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES").ok()?;
         let mut client = postgres::Client::connect(&config, postgres::NoTls)
             .expect("the test PostgreSQL database connects");
@@ -3899,7 +3989,7 @@ mod tests {
             imported_rooms: FIXTURE_ROOMS.map(str::to_owned).into(),
             keys: None,
         };
-        match phase {
+        Some(match phase {
             "users" => run.import_users(),
             "devices" => run.import_devices(),
             "cross_signing" => run.import_cross_signing(),
@@ -3907,10 +3997,9 @@ mod tests {
             "account_data" => run.import_account_data(),
             "pushers" => run.import_pushers(),
             "directory" => run.import_directory(),
+            "media" => run.import_media(),
             other => panic!("no fixture for phase {other}"),
-        }
-        .unwrap();
-        Some(())
+        })
     }
 
     /// Store A takes `initial` and then a catch-up on `last`. Store B takes
@@ -4239,6 +4328,107 @@ mod tests {
     /// `import_pushers` and `import_directory` need a source snapshot, so
     /// only the gated equivalence tests reach them.
     #[test]
+    fn a_catch_up_of_media_matches_a_fresh_import() {
+        let initial = "INSERT INTO local_media_repository VALUES \
+                ('aaaaa1', 'text/plain', 3, 'a.txt', '@alice:fixture.example', NULL, NULL, NULL, 1), \
+                ('bbbbb2', 'text/plain', 3, 'b.txt', '@alice:fixture.example', NULL, NULL, NULL, 2), \
+                ('ccccc3', 'text/plain', 3, 'c.txt', '@bob:fixture.example', NULL, NULL, NULL, 3);";
+        // bbbbb2 is quarantined, ccccc3 is deleted, ddddd4 is uploaded.
+        let last = "INSERT INTO local_media_repository VALUES \
+                ('aaaaa1', 'text/plain', 3, 'a.txt', '@alice:fixture.example', NULL, NULL, NULL, 1), \
+                ('bbbbb2', 'text/plain', 3, 'b.txt', '@alice:fixture.example', '@admin:fixture.example', NULL, NULL, 2), \
+                ('ddddd4', 'text/plain', 3, 'd.txt', '@bob:fixture.example', NULL, NULL, NULL, 4);";
+        let write_sources = |directory: &Path, ids: &[&str]| {
+            for id in ids {
+                let path = directory
+                    .join("source_media/local_content")
+                    .join(&id[0..2])
+                    .join(&id[2..4]);
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join(&id[4..]), &id.as_bytes()[0..3]).unwrap();
+            }
+        };
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Arc::new(FjallStore::open(dir_a.path()).unwrap());
+        write_sources(dir_a.path(), &["aaaaa1", "bbbbb2", "ccccc3", "ddddd4"]);
+        if run_fixture_phase(&a, dir_a.path(), initial, false, "media").is_none() {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        }
+        run_fixture_phase(&a, dir_a.path(), last, true, "media").unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
+        write_sources(dir_b.path(), &["aaaaa1", "bbbbb2", "ccccc3", "ddddd4"]);
+        run_fixture_phase(&b, dir_b.path(), last, false, "media").unwrap();
+        let state = |store: &Arc<FjallStore>, directory: &Path| {
+            let media = crate::media::Media::new(
+                Arc::clone(store),
+                crate::blobs::Blobs::Local {
+                    root: directory.join("media"),
+                },
+                FIXTURE_SERVER,
+            );
+            media
+                .records()
+                .unwrap()
+                .into_iter()
+                .map(|(id, record)| {
+                    (
+                        id,
+                        record.hash,
+                        record.content_type,
+                        record.filename,
+                        record.size,
+                        record.uploaded_by,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let ids: Vec<String> = state(&a, dir_a.path())
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(ids, ["aaaaa1", "ddddd4"]);
+        assert_eq!(state(&a, dir_a.path()), state(&b, dir_b.path()));
+    }
+
+    /// A catch-up whose source row outlives its file stops instead of
+    /// deleting the target copy: the database still offers the ID, so the run
+    /// can neither keep it (a fresh run holds nothing) nor drop it (the file
+    /// may be missing only here). Needs `PostgreSQL`; skips without it.
+    #[test]
+    fn a_catch_up_with_a_missing_media_file_fails_and_keeps_the_target_copy() {
+        let rows = "INSERT INTO local_media_repository VALUES \
+                ('aaaaa1', 'text/plain', 3, 'a.txt', '@alice:fixture.example', NULL, NULL, NULL, 1);";
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let path = directory.path().join("source_media/local_content/aa/aa");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("a1"), b"aaa").unwrap();
+        if run_fixture_phase(&store, directory.path(), rows, false, "media").is_none() {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        }
+        std::fs::remove_file(path.join("a1")).unwrap();
+        let error = try_fixture_phase(&store, directory.path(), rows, true, "media")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("aaaaa1"), "{error}");
+        let media = crate::media::Media::new(
+            Arc::clone(&store),
+            crate::blobs::Blobs::Local {
+                root: directory.path().join("media"),
+            },
+            FIXTURE_SERVER,
+        );
+        assert!(
+            media.record("aaaaa1").unwrap().is_some(),
+            "the target copy stands when the catch-up cannot verify the source file"
+        );
+    }
+
+    #[test]
     fn a_catch_up_removes_what_the_source_dropped() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(FjallStore::open(directory.path()).unwrap());
@@ -4314,6 +4504,107 @@ mod tests {
             ["#keep:fixture.example"]
         );
         assert!(!target.directory.is_published(room).unwrap());
+    }
+
+    /// Without `PostgreSQL`: media that the source deleted or quarantined
+    /// after an earlier run goes from the target in a catch-up. A first run
+    /// and a dry run leave it alone.
+    #[test]
+    fn a_catch_up_removes_media_the_source_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for id in ["keep01", "gone02", "other03"] {
+            let uploader = if id == "other03" {
+                "@carol:fixture.example"
+            } else {
+                "@alice:fixture.example"
+            };
+            runtime
+                .block_on(target.media.put_imported(
+                    id,
+                    id.as_bytes(),
+                    "text/plain",
+                    None,
+                    uploader,
+                ))
+                .unwrap();
+        }
+        let users: BTreeSet<String> = ["@alice:fixture.example".to_owned()].into();
+        let wanted: BTreeSet<String> = ["keep01".to_owned()].into();
+        let ids = || -> Vec<String> {
+            let mut ids: Vec<String> = target
+                .media
+                .records()
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let first_run = fixture_options(directory.path(), false);
+        let mut dry_catch_up = fixture_options(directory.path(), true);
+        dry_catch_up.dry_run = true;
+        for options in [&first_run, &dry_catch_up] {
+            prune_media(options, &runtime, &target.media, &users, &wanted).unwrap();
+            assert_eq!(ids(), ["gone02", "keep01", "other03"]);
+        }
+        // Carol is outside the scope of this run, so her upload stays.
+        let mut catch_up = fixture_options(directory.path(), true);
+        catch_up.only_users = Some(users.clone());
+        prune_media(&catch_up, &runtime, &target.media, &users, &wanted).unwrap();
+        assert_eq!(ids(), ["keep01", "other03"]);
+    }
+
+    /// Without `PostgreSQL`: a catch-up does not delete media the target
+    /// quarantined or protected. Held media is evidence, so the run stops
+    /// instead of destroying it in silence.
+    #[test]
+    fn a_catch_up_refuses_to_delete_held_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for id in ["held01", "kept02"] {
+            runtime
+                .block_on(target.media.put_imported(
+                    id,
+                    id.as_bytes(),
+                    "text/plain",
+                    None,
+                    "@alice:fixture.example",
+                ))
+                .unwrap();
+        }
+        target
+            .media
+            .set_quarantine("held01", Some("@admin:fixture.example"))
+            .unwrap();
+        target
+            .media
+            .set_protected("kept02", Some("@admin:fixture.example"))
+            .unwrap();
+        let users: BTreeSet<String> = ["@alice:fixture.example".to_owned()].into();
+        let catch_up = fixture_options(directory.path(), true);
+        let error = prune_media(&catch_up, &runtime, &target.media, &users, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("held01") || error.contains("kept02"),
+            "{error}"
+        );
+        for id in ["held01", "kept02"] {
+            assert!(
+                target.media.record(id).unwrap().is_some(),
+                "{id} stands: a catch-up never deletes held media"
+            );
+        }
     }
 
     /// Without `PostgreSQL`: the source moved an alias from one imported
