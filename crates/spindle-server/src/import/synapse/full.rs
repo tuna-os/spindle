@@ -3859,7 +3859,7 @@ mod tests {
     const FIXTURE_SERVER: &str = "fixture.example";
 
     /// The Synapse tables the fixture phases read, as session-local
-    /// temporary tables, so nothing persists. Receipts have no fixture yet.
+    /// temporary tables, so nothing persists. Receipts need a room that holds events, so their test makes one.
     const FIXTURE_SCHEMA: &str = "\
         CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
             admin smallint, appservice_id text, locked boolean, suspended boolean, \
@@ -3898,6 +3898,8 @@ mod tests {
             is_verified boolean, session_data text); \
         CREATE TEMP TABLE e2e_room_keys_versions (user_id text, version bigint, algorithm text, \
             auth_data text, deleted smallint, etag bigint); \
+        CREATE TEMP TABLE receipts_linearized (room_id text, receipt_type text, \
+            user_id text, event_id text, thread_id text); \
         CREATE TEMP TABLE remote_media_cache (media_id text); \
         CREATE TEMP TABLE local_media_repository (media_id text, media_type text, \
             media_length integer, upload_name text, user_id text, quarantined_by text, \
@@ -3967,6 +3969,26 @@ mod tests {
         catch_up: bool,
         phase: &str,
     ) -> Option<Result<(), super::Error>> {
+        try_fixture_phase_in(
+            store,
+            directory,
+            rows,
+            catch_up,
+            phase,
+            FIXTURE_ROOMS.map(str::to_owned).into(),
+        )
+    }
+
+    /// As [`try_fixture_phase`], for rooms the test made in `store` and so
+    /// cannot name in advance.
+    fn try_fixture_phase_in(
+        store: &Arc<FjallStore>,
+        directory: &Path,
+        rows: &str,
+        catch_up: bool,
+        phase: &str,
+        imported_rooms: BTreeSet<String>,
+    ) -> Option<Result<(), super::Error>> {
         let config = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES").ok()?;
         let mut client = postgres::Client::connect(&config, postgres::NoTls)
             .expect("the test PostgreSQL database connects");
@@ -3986,7 +4008,7 @@ mod tests {
             users: ["@alice:fixture.example", "@bob:fixture.example"]
                 .map(str::to_owned)
                 .into(),
-            imported_rooms: FIXTURE_ROOMS.map(str::to_owned).into(),
+            imported_rooms,
             keys: None,
         };
         Some(match phase {
@@ -3998,6 +4020,7 @@ mod tests {
             "pushers" => run.import_pushers(),
             "directory" => run.import_directory(),
             "media" => run.import_media(),
+            "receipts" => run.import_receipts(),
             other => panic!("no fixture for phase {other}"),
         })
     }
@@ -4022,6 +4045,125 @@ mod tests {
         let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
         run_fixture_phase(&b, dir_b.path(), last, false, phase)?;
         Some((dir_a, a, dir_b, b))
+    }
+
+    /// A room in `store` where alice has sent two messages. Returns the
+    /// room and the two event ids, which differ between stores.
+    fn room_with_two_events(store: &Arc<FjallStore>) -> (String, [String; 2]) {
+        let document = ruma::signatures::Ed25519KeyPair::generate();
+        let key = ruma::signatures::Ed25519KeyPair::from_der(&document, "0".to_owned()).unwrap();
+        let rooms = crate::rooms::Rooms::new(Arc::clone(store), FIXTURE_SERVER);
+        let alice = "@alice:fixture.example";
+        let room = rooms
+            .create(
+                alice,
+                &key,
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        let send = |body: &str| {
+            rooms
+                .send(
+                    &room,
+                    alice,
+                    &key,
+                    "m.room.message",
+                    &serde_json::json!({"msgtype": "m.text", "body": body}),
+                )
+                .unwrap()
+        };
+        let events = [send("one"), send("two")];
+        (room, events)
+    }
+
+    fn receipt_rows(room: &str, receipt_type: &str, event: &str) -> String {
+        format!(
+            "INSERT INTO receipts_linearized VALUES \
+             ('{room}', '{receipt_type}', '@alice:fixture.example', '{event}', NULL);"
+        )
+    }
+
+    /// The receipts of alice as `(type, index of the event it names)`, so
+    /// two stores with different event ids compare.
+    fn receipt_state(store: &Arc<FjallStore>, room: &str, events: &[String; 2]) -> Vec<String> {
+        let rooms = crate::rooms::Rooms::new(Arc::clone(store), FIXTURE_SERVER);
+        ["m.read", "m.read.private"]
+            .into_iter()
+            .map(|kind| {
+                let at = rooms
+                    .receipt(room, "@alice:fixture.example", kind)
+                    .unwrap()
+                    .and_then(|receipt| events.iter().position(|id| *id == receipt.event_id));
+                format!("{kind}: {at:?}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_catch_up_of_receipts_matches_a_fresh_import() {
+        let rooms_of = |room: &str| BTreeSet::from([room.to_owned()]);
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Arc::new(FjallStore::open(dir_a.path()).unwrap());
+        let (room_a, events_a) = room_with_two_events(&a);
+        // The first run saw both receipts on the first event. The source
+        // then moved the public one to the second event, in place.
+        let initial = format!(
+            "{} {}",
+            receipt_rows(&room_a, "m.read", &events_a[0]),
+            receipt_rows(&room_a, "m.read.private", &events_a[0])
+        );
+        let last = format!(
+            "{} {}",
+            receipt_rows(&room_a, "m.read", &events_a[1]),
+            receipt_rows(&room_a, "m.read.private", &events_a[0])
+        );
+        let first = try_fixture_phase_in(
+            &a,
+            dir_a.path(),
+            &initial,
+            false,
+            "receipts",
+            rooms_of(&room_a),
+        );
+        if first.is_none() {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        }
+        first.unwrap().unwrap();
+        try_fixture_phase_in(&a, dir_a.path(), &last, true, "receipts", rooms_of(&room_a))
+            .unwrap()
+            .unwrap();
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
+        let (room_b, events_b) = room_with_two_events(&b);
+        let fresh = format!(
+            "{} {}",
+            receipt_rows(&room_b, "m.read", &events_b[1]),
+            receipt_rows(&room_b, "m.read.private", &events_b[0])
+        );
+        try_fixture_phase_in(
+            &b,
+            dir_b.path(),
+            &fresh,
+            false,
+            "receipts",
+            rooms_of(&room_b),
+        )
+        .unwrap()
+        .unwrap();
+
+        let state_a = receipt_state(&a, &room_a, &events_a);
+        assert_eq!(state_a, receipt_state(&b, &room_b, &events_b));
+        assert_eq!(state_a, ["m.read: Some(1)", "m.read.private: Some(0)"]);
     }
 
     fn accounts_state(store: &FjallStore) -> Vec<String> {
