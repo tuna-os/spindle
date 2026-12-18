@@ -268,6 +268,19 @@ fn late_redactions(
     Ok(())
 }
 
+/// A catch-up fails on an imported room whose source gained or lost events
+/// since the checkpoint (ADR 0009). The run has no delta replay yet, and it
+/// must not report a room as current when it skipped the new events.
+fn changed_room(room_id: &str, recorded: u64, source: u64) -> Result<(), Error> {
+    if recorded == source {
+        return Ok(());
+    }
+    Err(Error::Checkpoint(format!(
+        "{room_id}: the source holds {source} events and the checkpoint recorded \
+         {recorded}; a catch-up cannot bring a changed room up to date yet"
+    )))
+}
+
 fn phase_waits_for_deferred_rooms(name: &str, report: &Report) -> bool {
     matches!(name, "receipts" | "directory" | "media") && !report.needs_final.is_empty()
 }
@@ -1841,6 +1854,16 @@ impl Run<'_, '_> {
         if !self.options.catch_up || self.options.dry_run {
             return Ok(());
         }
+        let rows = self.snapshot.query(
+            "SELECT count(*) FROM events WHERE room_id = $1",
+            &[&room_id],
+        )?;
+        let count: i64 = rows.first().map_or(0, |row| row.get(0));
+        changed_room(
+            room_id,
+            self.report.rooms[room_id].source_events,
+            u64::try_from(count).unwrap_or(0),
+        )?;
         let source = self.source_redactions(room_id)?;
         late_redactions(
             room_id,
@@ -3395,6 +3418,14 @@ mod tests {
         assert!(error.contains("$r2") && error.contains("!a:x"), "{error}");
         // A checkpoint with no record cannot prove anything.
         assert!(late_redactions("!a:x", None, &set(&[])).is_err());
+    }
+
+    #[test]
+    fn a_changed_room_fails_the_catch_up() {
+        assert!(changed_room("!a:x", 5, 5).is_ok());
+        let error = changed_room("!a:x", 5, 7).unwrap_err().to_string();
+        assert!(error.contains("!a:x") && error.contains('7'), "{error}");
+        assert!(changed_room("!a:x", 5, 4).is_err());
     }
 
     #[test]
