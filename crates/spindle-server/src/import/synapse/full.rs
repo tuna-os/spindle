@@ -3441,6 +3441,34 @@ mod tests {
         );
     }
 
+    /// An interrupted catch-up resumes to the phase record of an
+    /// uninterrupted one (ADR 0009). The checkpoint round-trips through
+    /// JSON, as on disk, and the resume forgets the mutable phases again.
+    #[test]
+    fn an_interrupted_catch_up_resumes_to_the_same_phases() {
+        let finish = |report: &mut Report| {
+            report.force_mutable_phases();
+            for name in MUTABLE_PHASES.into_iter().chain(["signing_key"]) {
+                report.phases_done.insert(name.to_owned());
+            }
+        };
+        let mut base = Report::default();
+        base.phases_done.insert("signing_key".to_owned());
+        finish(&mut base);
+        let mut straight = base.clone();
+        finish(&mut straight);
+
+        let mut interrupted = base.clone();
+        interrupted.force_mutable_phases();
+        for name in &MUTABLE_PHASES[..4] {
+            interrupted.phases_done.insert((*name).to_owned());
+        }
+        let saved = serde_json::to_string(&interrupted).unwrap();
+        let mut resumed: Report = serde_json::from_str(&saved).unwrap();
+        finish(&mut resumed);
+        assert_eq!(resumed.phases_done, straight.phases_done);
+    }
+
     #[test]
     fn catch_up_defers_seeded_rooms_until_the_final_run() {
         let mut report = super::Report::default();
