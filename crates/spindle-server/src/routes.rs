@@ -343,6 +343,7 @@ pub const MOUNTED: &[&str] = &[
     "/_synapse/mas/unset_displayname",
     "/_synapse/mas/update_device_display_name",
     "/_synapse/mas/upsert_device",
+    "/account/cross-signing-reset",
     "/account/deactivate",
     "/account/emails/add",
     "/account/emails/remove",

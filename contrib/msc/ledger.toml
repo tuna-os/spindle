@@ -308,8 +308,8 @@ number = 4312
 title = "Resetting cross-signing keys in the OAuth world"
 status = "served"
 stable = "1.17"
-evidence = ["crates/spindle-server/tests/delegated_auth.rs", "crates/spindle-server/tests/key_backup.rs"]
-notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. A local-auth session answers a replacement with the password stage."
+evidence = ["crates/spindle-server/tests/delegated_auth.rs", "crates/spindle-server/tests/cross_signing_oauth_reset.rs", "crates/spindle-server/tests/key_backup.rs"]
+notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. With the built-in provider, a replacement draws three single-stage flows (`m.login.password`, `m.oauth`, `org.matrix.cross_signing_reset`) with the account page URL in `params`; the user approves with a CSRF-protected form on that page (`POST /account/cross-signing-reset`), which opens the same single-use window, and the password stage still works. With neither provider, a replacement draws the password stage."
 
 [[msc]]
 number = 2666
