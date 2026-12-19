@@ -74,5 +74,13 @@ node is unable to reach.
    separation rule in [benchmarks.md](benchmarks.md#a-sitting-is-several-rounds).
 6. Commit the raw files in `docs/benchmarks/data/` and add the row here.
 
-Open work: #693 stays open until the table has no "Not published" row
-for the target operator's workloads, and the operator report exists.
+## Status: deferred
+
+This gate is deferred because no target operator has supplied objectives,
+and horizontal scale-out is still not a goal
+([ROADMAP](../ROADMAP.md#deliberately-not-now)). #693 is closed as deferred
+and will be reopened, or a new gate issue filed, when an operator sends a
+report that meets
+[What a target operator must supply](#what-a-target-operator-must-supply) and
+ceilings are measured with the driver on a separate host as in
+[How to measure a ceiling](#how-to-measure-a-ceiling).
