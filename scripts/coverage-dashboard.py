@@ -52,7 +52,9 @@ MILESTONES = [
      "(built from source) — 60 of 63 cells won; the one real loss became "
      "#113's unread-index fix (11.79 ms → 1.00 ms); the three residual cells "
      "are within measured noise. See docs/benchmarks.md and the comparisons "
-     "page. Element X client-gate work continues as #112."),
+     "page. Element X client-gate coverage (#112) protects 49 "
+     "matrix-rust-sdk tests in `contrib/rust-sdk/allowlist.txt`; MSC4268 "
+     "shared history and MSC4108 QR-code login stay deferred."),
     ("M3", "Ordinary Matrix federation", "In progress",
      "The identity, transport, join, state, history, catch-up and fork-rig "
      "tracks are complete (#14–#16). Synapse interoperability runs nightly "
