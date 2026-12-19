@@ -1,0 +1,534 @@
+# Pipelines-as-Code: compliance.yml's Complement jobs ("Matrix
+# compliance": `Complement image contracts`, `Complement shard 1..4` and
+# their verdict `complement-suite`), run on the tuna-os k3s cluster
+# (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot. It reports as
+# the check "Pipelines as Code CI / spindle-complement".
+#
+# Complement drives homeserver containers through the Docker API, so each
+# task that runs containers has a Docker daemon sidecar, which needs a
+# PRIVILEGED container: the one privileged part of spindle's pipelines.
+# The image is built once (`image`, its daemon's data root on a slot of the
+# cache volume, so the dependency layer stays warm), saved to the cache
+# volume, and loaded by the contracts and the four shards (daemons on
+# emptyDir). `suite` runs last whatever the others did, merges the shard
+# ledgers and runs the allowlist ratchet (scripts/complement-check.py), as
+# `complement-suite` does: a protected test no shard ran is "absent" and
+# fails. A pull request whose every changed path is prose passes without
+# building, as scripts/compliance-plan.sh decides.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: spindle-complement
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    pipelinesascode.tekton.dev/on-target-branch: "[main]"
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+spec:
+  params:
+    - {name: repo_url, value: "{{ repo_url }}"}
+    - {name: revision, value: "{{ revision }}"}
+    - {name: target_branch, value: "{{ target_branch }}"}
+    - {name: event, value: "{{ event_type }}"}
+  taskRunTemplate:
+    serviceAccountName: pac-runner
+  timeouts:
+    pipeline: 120m
+  workspaces:
+    - name: cache
+      persistentVolumeClaim: {claimName: spindle-ci-cache}
+  pipelineSpec:
+    params:
+      - {name: repo_url}
+      - {name: revision}
+      - {name: target_branch}
+      - {name: event}
+      - {name: force, default: "false"}
+      # The clone step of every task (the same in each .tekton file): the
+      # revision from a bare mirror on the cache volume to /workspace/src,
+      # and /workspace/run: "false" when every file the pull request changes
+      # since its merge base is prose (*.md, *.mdx, docs/), as ci.yml's
+      # `changes` job and scripts/compliance-plan.sh decide.
+      - name: clone-script
+        default: |
+          #!/bin/bash
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          retry() { for a in 1 2 3 4; do "$@" && return 0; [ "$a" = 4 ] && return 1; sleep $((a * 10)); done; }
+          dir="$CACHE/git/spindle.git"
+          mkdir -p "$CACHE/git"
+          (
+            flock 9
+            if [ ! -d "$dir" ]; then
+              git init -q --bare "$dir.tmp"
+              git -C "$dir.tmp" config gc.auto 0
+              mv "$dir.tmp" "$dir"
+            fi
+            retry git -C "$dir" fetch -q --no-tags "$REPO" "$REV" "+refs/heads/$BASE:refs/heads/$BASE"
+          ) 9>"$dir.lock"
+          mkdir -p /workspace/src
+          cd /workspace/src
+          git init -q
+          echo "$dir/objects" > .git/objects/info/alternates
+          git fetch -q --no-tags "$dir" "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git checkout -q --detach "$REV"
+          git log -1 --oneline
+          run=true
+          if [ "$EVENT" = pull_request ] && [ "$FORCE" != true ]; then
+            base=$(git merge-base "origin/$BASE" HEAD)
+            changed=$(git diff --name-only "$base" HEAD)
+            echo "pull request changes $(wc -l <<< "$changed") file(s) since $base"
+            if [ -n "$changed" ] && ! grep -qvE '\.mdx?$|^docs/' <<< "$changed"; then
+              echo "Every changed path is prose: nothing here to check."
+              run=false
+            fi
+          fi
+          echo "$run" > /workspace/run
+      # The tools the Complement jobs get from the runner image and
+      # setup-go: python3 and openssl from apt, the Docker CLI with buildx
+      # and Go (stable) onto the cache volume once per version. Waits for
+      # the sidecar's daemon. Sourced by each task.
+      - name: docker-setup
+        default: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          export DEBIAN_FRONTEND=noninteractive
+          mkdir -p "$CACHE/apt/archives/partial" "$CACHE/tools"
+          # The same lists and archives the Rust pipelines keep (same
+          # Ubuntu release), refreshed every six hours.
+          (
+            flock 9
+            lists="$CACHE/apt/lists"
+            if [ -n "$(find "$lists/stamp" -mmin -360 2>/dev/null)" ]; then
+              cp -a "$lists/." /var/lib/apt/lists/
+            else
+              apt-get -qq update
+              rm -rf "$lists"; cp -a /var/lib/apt/lists "$lists"; touch "$lists/stamp"
+            fi
+            apt-get -o Dir::Cache::Archives="$CACHE/apt/archives" install -y -qq --no-install-recommends \
+              python3 openssl >/dev/null
+          ) 9>"$CACHE/apt.lock"
+          d="$CACHE/tools/docker-$DOCKER_VERSION"
+          g="$CACHE/tools/go-$GO_VERSION"
+          (
+            flock 9
+            if [ ! -x "$d/docker" ]; then
+              mkdir -p "$d.tmp/cli-plugins"
+              curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-$DOCKER_VERSION.tgz" |
+                tar xz -C "$d.tmp" --strip-components=1 docker/docker
+              curl -fsSL -o "$d.tmp/cli-plugins/docker-buildx" \
+                "https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/buildx-$BUILDX_VERSION.linux-amd64"
+              chmod +x "$d.tmp/cli-plugins/docker-buildx"
+              rm -rf "$d"; mv "$d.tmp" "$d"
+            fi
+            if [ ! -x "$g/bin/go" ]; then
+              rm -rf "$g.tmp"; mkdir -p "$g.tmp"
+              curl -fsSL "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz" | tar xz -C "$g.tmp" --strip-components=1
+              rm -rf "$g"; mv "$g.tmp" "$g"
+            fi
+          ) 9>"$CACHE/tools.lock"
+          export PATH="$g/bin:$d:$PATH" DOCKER_CONFIG="$d"
+          # Complement at scripts/complement.sh's pin, from a mirror on the
+          # volume; complement.sh fetches the pin from it (its origin).
+          cs="$CACHE/git/complement.git"
+          rev=$(sed -n 's/^COMPLEMENT_REV=//p' scripts/complement.sh)
+          (
+            flock 9
+            if [ ! -d "$cs" ]; then
+              git init -q --bare "$cs.tmp"
+              git -C "$cs.tmp" config uploadpack.allowAnySHA1InWant true
+              mv "$cs.tmp" "$cs"
+            fi
+            git -C "$cs" cat-file -e "$rev^{commit}" 2>/dev/null ||
+              git -C "$cs" fetch -q https://github.com/matrix-org/complement.git "$rev:refs/pins/$rev"
+          ) 9>"$cs.lock"
+          rm -rf tmp/complement-src
+          git clone -q --shared --no-checkout "$cs" tmp/complement-src
+          for _ in $(seq 1 120); do docker info >/dev/null 2>&1 && break; sleep 1; done
+          docker version --format 'docker {{.Server.Version}}'
+          # The run's shared directory: the saved image and the ledgers.
+          RUN_DIR="$CACHE/runs/$RUN_ID"
+          mkdir -p "$RUN_DIR"
+      # The Docker daemon of each task. With CACHED=true its data root is a
+      # slot of the cache volume taken under flock (held for the daemon's
+      # life), else the pod's emptyDir.
+      - name: dockerd-script
+        default: |
+          #!/bin/sh
+          set -eu
+          root=/var/lib/docker
+          if [ "$CACHED" = true ]; then
+            for s in 0 1; do
+              exec 9>"$CACHE/dockerd-$s.lock"
+              if flock -n 9; then root="$CACHE/dockerd-$s"; break; fi
+              exec 9>&-
+            done
+          fi
+          mkdir -p "$root"
+          echo "data root $root"
+          # MTU below the pod network's, or large downloads from build
+          # containers stall.
+          exec dind dockerd --host=tcp://127.0.0.1:2375 --host=unix:///var/run/docker.sock \
+            --tls=false --data-root="$root" --mtu=1400
+    workspaces:
+      - {name: cache}
+    tasks:
+      - name: plan
+        workspaces: [{name: cache, workspace: cache}]
+        params: &params
+          - {name: repo_url, value: $(params.repo_url)}
+          - {name: revision, value: $(params.revision)}
+          - {name: target_branch, value: $(params.target_branch)}
+          - {name: event, value: $(params.event)}
+          - {name: force, value: $(params.force)}
+          - {name: clone-script, value: $(params.clone-script)}
+        taskSpec:
+          params: &taskparams [{name: repo_url}, {name: revision}, {name: target_branch}, {name: event}, {name: force}, {name: clone-script}]
+          workspaces: [{name: cache}]
+          results:
+            - {name: code, description: "false when every changed path is prose"}
+          stepTemplate: &cloneenv
+            env:
+              - {name: CACHE, value: $(workspaces.cache.path)}
+              - {name: REPO, value: $(params.repo_url)}
+              - {name: REV, value: $(params.revision)}
+              - {name: BASE, value: $(params.target_branch)}
+              - {name: EVENT, value: $(params.event)}
+              - {name: FORCE, value: $(params.force)}
+          steps:
+            - name: clone
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              computeResources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+                bash -c "$CLONE_SCRIPT"
+                printf %s "$(cat /workspace/run)" > "$(results.code.path)"
+              env:
+                - {name: CLONE_SCRIPT, value: $(params.clone-script)}
+
+      - name: image
+        runAfter: [plan]
+        when: &code
+          - {input: $(tasks.plan.results.code), operator: in, values: ["true"]}
+        workspaces: [{name: cache, workspace: cache}]
+        params: &dparams
+          - {name: repo_url, value: $(params.repo_url)}
+          - {name: revision, value: $(params.revision)}
+          - {name: target_branch, value: $(params.target_branch)}
+          - {name: event, value: $(params.event)}
+          - {name: force, value: $(params.force)}
+          - {name: clone-script, value: $(params.clone-script)}
+          - {name: docker-setup, value: $(params.docker-setup)}
+          - {name: dockerd-script, value: $(params.dockerd-script)}
+        taskSpec:
+          params: &dtaskparams [{name: repo_url}, {name: revision}, {name: target_branch}, {name: event}, {name: force}, {name: clone-script}, {name: docker-setup}, {name: dockerd-script}]
+          workspaces: [{name: cache}]
+          stepTemplate: &denv
+            env:
+              - {name: CACHE, value: $(workspaces.cache.path)}
+              - {name: REPO, value: $(params.repo_url)}
+              - {name: REV, value: $(params.revision)}
+              - {name: BASE, value: $(params.target_branch)}
+              - {name: EVENT, value: $(params.event)}
+              - {name: FORCE, value: $(params.force)}
+              - {name: RUN_ID, value: $(context.pipelineRun.uid)}
+              - {name: DOCKER_SETUP, value: $(params.docker-setup)}
+              - {name: DOCKER_HOST, value: tcp://127.0.0.1:2375}
+              - {name: DOCKER_VERSION, value: 29.10.2}
+              - {name: BUILDX_VERSION, value: v0.39.1}
+              - {name: GO_VERSION, value: 1.27.5}
+              - {name: GOMODCACHE, value: $(workspaces.cache.path)/go/mod}
+              - {name: GOCACHE, value: $(workspaces.cache.path)/go/build}
+              - {name: GOPROXY, value: "https://proxy.golang.org|direct"}
+              - {name: GOTOOLCHAIN, value: local}
+              # Complement's default 30 s for a homeserver container to turn
+              # healthy is tight on a shared node: a few deploys a run
+              # timed out with the server already listening. A deploy
+              # timeout, not a test one: what the tests assert is unchanged.
+              - {name: COMPLEMENT_SPAWN_HS_TIMEOUT_SECS, value: "90"}
+          sidecars:
+            - &dockerd
+              name: dockerd
+              image: mirror.gcr.io/library/docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+              securityContext: {privileged: true}
+              script: $(params.dockerd-script)
+              env:
+                - {name: CACHE, value: $(workspaces.cache.path)}
+                - {name: CACHED, value: "true"}
+              computeResources:
+                requests: {cpu: 500m, memory: 1Gi}
+                limits: {cpu: "6", memory: 12Gi}
+          steps:
+            - &clonestep
+              name: clone
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              computeResources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+              script: $(params.clone-script)
+            - name: build
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "1", memory: 2Gi}
+              script: |
+                #!/bin/bash
+                eval "$DOCKER_SETUP"
+                # The dependency layer is keyed on Cargo.lock alone, so it
+                # stays cached in the daemon's data root until a dependency
+                # moves (complement/Dockerfile).
+                docker build -f complement/Dockerfile -t complement-spindle:latest .
+                docker save complement-spindle:latest -o "$RUN_DIR/image.tar.tmp"
+                mv "$RUN_DIR/image.tar.tmp" "$RUN_DIR/image.tar"
+                ls -l "$RUN_DIR/image.tar"
+                # Old images and build cache beyond what the next run needs.
+                docker image prune -f >/dev/null
+                docker builder prune -f --keep-storage 30GB >/dev/null || true
+
+      # Complement's startup contract, the non-root check, the restart, and
+      # the state-resolution rooms beside Spindle and beside Synapse
+      # (compliance.yml `complement-contracts`, same steps).
+      - name: contracts
+        runAfter: [image]
+        when: *code
+        workspaces: [{name: cache, workspace: cache}]
+        params: *dparams
+        taskSpec:
+          params: *dtaskparams
+          workspaces: [{name: cache}]
+          stepTemplate: *denv
+          volumes: &docker-root
+            - {name: docker-root, emptyDir: {medium: Memory, sizeLimit: 8Gi}}
+          sidecars:
+            - &dockerd-ephemeral
+              name: dockerd
+              image: mirror.gcr.io/library/docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+              securityContext: {privileged: true}
+              script: $(params.dockerd-script)
+              env:
+                - {name: CACHE, value: $(workspaces.cache.path)}
+                - {name: CACHED, value: "false"}
+              # The daemon's data root in memory: on the node's disk a
+              # homeserver's fresh store opened too slowly for Complement's
+              # 30 s spawn timeout (the containers stayed "health: starting").
+              volumeMounts:
+                - {name: docker-root, mountPath: /var/lib/docker}
+              computeResources:
+                requests: {cpu: 250m, memory: 512Mi}
+                limits: {cpu: "4", memory: 12Gi}
+          steps:
+            - *clonestep
+            - name: contracts
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "2", memory: 3Gi}
+              script: |
+                #!/bin/bash
+                eval "$DOCKER_SETUP"
+                docker load -i "$RUN_DIR/image.tar"
+                set +e
+                failed=()
+                # Each check in a bash of its own, so `set -e` holds inside it
+                # (it is ignored in a function called from a condition).
+                step() {
+                  local n=$1; shift; echo "::: $n"
+                  local fn; fn=$(declare -f "$1" || true)
+                  if bash -euo pipefail -c "$fn"$'\n'"$(printf '%q ' "$@")"; then return 0; fi
+                  echo "::: $n FAILED"; failed+=("$n"); return 1
+                }
+                start() {
+                  mkdir -p complement-ca/complement/ca
+                  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+                    -keyout complement-ca/complement/ca/ca.key -out complement-ca/complement/ca/ca.crt \
+                    -subj "/CN=Complement CA"
+                  # The daemon cannot see this pod's files: the CA goes in
+                  # by `docker cp`, as Complement itself does.
+                  docker create --name spindle-ci -e SERVER_NAME=hs1 -p 18008:8008 complement-spindle:latest >/dev/null
+                  tar -C complement-ca -cf - complement | docker cp - spindle-ci:/
+                  docker start spindle-ci >/dev/null
+                  for _ in $(seq 1 60); do
+                    running=$(docker inspect -f '{{.State.Running}}' spindle-ci 2>/dev/null || echo false)
+                    if [[ "$running" != true ]]; then
+                      echo "the container exited with code $(docker inspect -f '{{.State.ExitCode}}' spindle-ci) before becoming healthy"
+                      docker logs spindle-ci || true
+                      return 1
+                    fi
+                    state=$(docker inspect -f '{{.State.Health.Status}}' spindle-ci 2>/dev/null || echo starting)
+                    [[ "$state" == healthy ]] && break
+                    sleep 2
+                  done
+                  docker logs spindle-ci
+                  state=$(docker inspect -f '{{.State.Health.Status}}' spindle-ci)
+                  [[ "$state" == healthy ]] || { echo "container is running but the health check never passed ($state)"; return 1; }
+                }
+                probe() { curl -fsS http://localhost:18008/_matrix/client/versions | tee /dev/stderr | grep -q '"versions"'; }
+                nonroot() {
+                  uid=$(docker exec spindle-ci stat -c '%u' /proc/1)
+                  comm=$(docker exec spindle-ci cat /proc/1/comm)
+                  echo "pid 1 is '$comm' running as uid $uid"
+                  test "$comm" = spindle && test "$uid" = 10001
+                }
+                restart() {
+                  docker restart spindle-ci
+                  for _ in $(seq 1 60); do
+                    state=$(docker inspect -f '{{.State.Health.Status}}' spindle-ci 2>/dev/null || echo starting)
+                    [[ "$state" == healthy ]] && break
+                    sleep 2
+                  done
+                  docker logs --tail 20 spindle-ci
+                  test "$(docker inspect -f '{{.State.Health.Status}}' spindle-ci)" = healthy
+                }
+                missing() {
+                  docker create --name no-server-name complement-spindle:latest >/dev/null
+                  tar -C complement-ca -cf - complement | docker cp - no-server-name:/
+                  if docker start -a no-server-name; then
+                    echo "started without SERVER_NAME, which should be impossible"; docker rm -f no-server-name; return 1
+                  fi
+                  docker rm -f no-server-name >/dev/null
+                }
+                test -f complement/Dockerfile && test -f complement/allowlist.txt && test -x complement/entrypoint.sh || failed+=(assets)
+                if step start start; then
+                  step probe probe; step non-root nonroot; step restart restart
+                fi
+                step missing-server-name missing
+                docker rm -f spindle-ci >/dev/null 2>&1
+                if COMPLEMENT_IMAGE=complement-spindle:latest COMPLEMENT_PACKAGES=./tests/spindle \
+                   COMPLEMENT_RUN=TestContestedForkResolvesLikeThePeer \
+                   step state-res-homogeneous scripts/complement.sh tmp/state-res-homogeneous.jsonl; then
+                  if COMPLEMENT_IMAGE=complement-spindle:latest \
+                     COMPLEMENT_INTEROP_IMAGE=ghcr.io/element-hq/synapse/complement-synapse:latest \
+                     COMPLEMENT_INTEROP_HS=hs2 COMPLEMENT_PACKAGES=./tests/spindle \
+                     COMPLEMENT_RUN=TestContestedForkResolvesLikeThePeer \
+                     step state-res-interop scripts/complement.sh tmp/state-res-interop.jsonl; then
+                    step require python3 scripts/complement-require.py TestContestedForkResolvesLikeThePeer \
+                      tmp/state-res-homogeneous.jsonl tmp/state-res-interop.jsonl
+                  fi
+                fi
+                if [ ${#failed[@]} -gt 0 ]; then
+                  # No artifacts here: the failing tests' output, from the
+                  # ledgers, goes in the log instead.
+                  for f in tmp/state-res-*.jsonl; do
+                    [ -f "$f" ] || continue
+                    echo "--- output of the failing tests in $f"
+                    python3 -c 'import json,sys
+                failed={e["Test"] for e in map(json.loads,open(sys.argv[1])) if e.get("Action")=="fail" and e.get("Test")}
+                out=[e["Output"] for e in map(json.loads,open(sys.argv[1])) if e.get("Test") in failed and "Output" in e]
+                sys.stdout.write("".join(out[-200:]))' "$f"
+                  done
+                  echo "complement-contracts steps that failed: ${failed[*]}"
+                  exit 1
+                fi
+
+      # A balanced quarter of the allowlist's top-level tests each
+      # (scripts/complement-check.py --shard), as on a pull request.
+      - name: shard
+        runAfter: [image]
+        when: *code
+        matrix:
+          params:
+            - {name: shard, value: ["1", "2", "3", "4"]}
+        workspaces: [{name: cache, workspace: cache}]
+        params: *dparams
+        taskSpec:
+          params: [{name: repo_url}, {name: revision}, {name: target_branch}, {name: event}, {name: force}, {name: clone-script}, {name: docker-setup}, {name: dockerd-script}, {name: shard}]
+          workspaces: [{name: cache}]
+          stepTemplate: *denv
+          volumes: *docker-root
+          sidecars:
+            - *dockerd-ephemeral
+          steps:
+            - *clonestep
+            - name: complement
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "2", memory: 3Gi}
+              env:
+                - {name: SHARD, value: $(params.shard)}
+              script: |
+                #!/bin/bash
+                eval "$DOCKER_SETUP"
+                docker load -i "$RUN_DIR/image.tar"
+                # A branch from before the protected subset was sharded
+                # (#1194) has a complement-check.py without --shard: its
+                # first shard runs the whole subset, the others nothing.
+                if grep -q -- '--shard' scripts/complement-check.py; then
+                  run=$(python3 scripts/complement-check.py --print-run-filter --shard "$SHARD/4" x)
+                elif [ "$SHARD" = 1 ]; then
+                  run=$(python3 scripts/complement-check.py --print-run-filter x)
+                else
+                  echo "complement-check.py here predates sharding: shard 1 runs the whole protected subset"
+                  exit 0
+                fi
+                COMPLEMENT_IMAGE=complement-spindle:latest COMPLEMENT_RUN="$run" \
+                  scripts/complement.sh tmp/complement-results.jsonl
+                cp tmp/complement-results.jsonl "$RUN_DIR/ledger-$SHARD.jsonl"
+
+    finally:
+      # complement-suite: the verdict over every shard's ledger, whatever
+      # the shards and contracts did, then the run's directory goes.
+      - name: suite
+        when:
+          - {input: $(tasks.plan.results.code), operator: in, values: ["true"]}
+        workspaces: [{name: cache, workspace: cache}]
+        params:
+          - {name: clone-script, value: $(params.clone-script)}
+          - {name: repo_url, value: $(params.repo_url)}
+          - {name: revision, value: $(params.revision)}
+          - {name: target_branch, value: $(params.target_branch)}
+          - {name: event, value: $(params.event)}
+          - {name: force, value: $(params.force)}
+          - {name: shards, value: $(tasks.shard.status)}
+          - {name: contracts, value: $(tasks.contracts.status)}
+          - {name: image, value: $(tasks.image.status)}
+        taskSpec:
+          params: [{name: repo_url}, {name: revision}, {name: target_branch}, {name: event}, {name: force}, {name: clone-script}, {name: shards}, {name: contracts}, {name: image}]
+          workspaces: [{name: cache}]
+          stepTemplate:
+            env:
+              - {name: CACHE, value: $(workspaces.cache.path)}
+              - {name: REPO, value: $(params.repo_url)}
+              - {name: REV, value: $(params.revision)}
+              - {name: BASE, value: $(params.target_branch)}
+              - {name: EVENT, value: $(params.event)}
+              - {name: FORCE, value: $(params.force)}
+              - {name: RUN_DIR, value: $(workspaces.cache.path)/runs/$(context.pipelineRun.uid)}
+          steps:
+            - name: clone
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              computeResources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+              script: $(params.clone-script)
+            - name: suite
+              image: mirror.gcr.io/library/python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+              env:
+                - {name: SHARDS, value: $(params.shards)}
+                - {name: CONTRACTS, value: $(params.contracts)}
+                - {name: IMAGE, value: $(params.image)}
+              script: |
+                #!/bin/bash
+                set -uo pipefail
+                rc=0
+                mkdir -p tmp
+                if compgen -G "$RUN_DIR/ledger-*.jsonl" >/dev/null; then
+                  cat "$RUN_DIR"/ledger-*.jsonl > tmp/complement-results.jsonl
+                  python3 scripts/complement-check.py tmp/complement-results.jsonl || rc=1
+                else
+                  echo "no shard left a ledger"
+                fi
+                rm -rf "$RUN_DIR"
+                echo "image=$IMAGE shards=$SHARDS contracts=$CONTRACTS"
+                [ "$IMAGE" = Succeeded ] && [ "$SHARDS" = Succeeded ] && [ "$CONTRACTS" = Succeeded ] || rc=1
+                exit $rc
