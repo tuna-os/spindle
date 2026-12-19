@@ -139,13 +139,14 @@ jobs:
       # The pull request is opened with the hive App's installation token,
       # for this step alone. The repository keeps "Allow GitHub Actions to
       # create and approve pull requests" off, because the API couples that
-      # setting with approval rights (#1160, #1163). The App id and private
-      # key are the repository secrets HIVE_APP_ID and HIVE_APP_PRIVATE_KEY.
+      # setting with approval rights (#1160, #1163). The App id is the repository variable HIVE_APP_ID
+      # (an id is not a secret); the private key is the secret
+      # HIVE_APP_PRIVATE_KEY.
       - name: Token for opening the pull request
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         with:
-          app-id: ${{ secrets.HIVE_APP_ID }}
+          app-id: ${{ vars.HIVE_APP_ID }}
           private-key: ${{ secrets.HIVE_APP_PRIVATE_KEY }}
           permission-pull-requests: write
       - name: Open the pull request that files the sitting
@@ -178,7 +179,7 @@ jobs:
           if ! gh pr create --title "Benchmark sitting $GROUP (shared runner)" \
             --body-file tmp/pr-body.md \
             --base main --head "$branch"; then
-            echo "::warning title=Sitting pushed, pull request not opened::The results are on branch $branch. Open the pull request by hand at https://github.com/$GITHUB_REPOSITORY/compare/main...$branch, and check that the HIVE_APP_ID and HIVE_APP_PRIVATE_KEY secrets are set and the App is installed on this repository."
+            echo "::warning title=Sitting pushed, pull request not opened::The results are on branch $branch. Open the pull request by hand at https://github.com/$GITHUB_REPOSITORY/compare/main...$branch, and check that the HIVE_APP_ID variable and the HIVE_APP_PRIVATE_KEY secret are set and the App is installed on this repository."
           fi
       - name: The parity gate's verdict
         if: steps.parity.outputs.status != '0'
