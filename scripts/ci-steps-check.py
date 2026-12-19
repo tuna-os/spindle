@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Hold the three Rust legs of ci.yml to the steps the old single job had.
 
-The `rust` job was split into `rust-lint`, `rust-test` and `repo-checks`
+The `rust` job was split into `rust-lint`, `rust-test` (which builds the
+tests once), `rust-test-shard` (which runs them) and `repo-checks`
 (#1194). A step lost in a later edit would stop gating without anything
 failing, so this lists every step by name, per leg, and fails when a leg
 has one more, one fewer, or the same one in two places.
@@ -25,13 +26,20 @@ EXPECTED = {
         "Lint",
     ],
     "rust-test": CHECKOUT + [
-        "Test",
+        "Install cargo-nextest",
+        "Build the test archive",
+        "Doc tests",
+        "Upload the test archive",
         "Importer tests against PostgreSQL",
         "Disk-full drill",
         "Check responses against the matrix-spec OpenAPI",
         # Reads the spec checkout the OpenAPI step fetched into tmp/.
         "Check the spec-gaps page matches the router and the pin",
     ],
+    # The old `Test` step, run from the archive: every test lands in exactly
+    # one hash partition.
+    "rust-test-shard": ["actions/checkout", "dtolnay/rust-toolchain", "Install cargo-nextest",
+                        "actions/download-artifact", "Run the tests of this shard"],
     "repo-checks": CHECKOUT + [
         "Check the benchmark publishing tooling",
         "Check the dashboard matches the router",
@@ -106,7 +114,7 @@ def check(text):
         if len(got) != len(want):
             problems.append(f"{leg}: {len(got)} steps, expected {len(want)}")
         for s in got:
-            if s not in CHECKOUT:
+            if s not in CHECKOUT and s != "Install cargo-nextest":
                 if s in seen and seen[s] != leg:
                     problems.append(f"step in two legs: {s} ({seen[s]}, {leg})")
                 seen[s] = leg

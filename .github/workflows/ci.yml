@@ -144,11 +144,37 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
           key: test
-      - name: Test
-        run: cargo test --workspace --all-features
+      # cargo-nextest from a pinned release tarball, checked against a hash
+      # written here, so a moved release cannot change what runs. No
+      # third-party action.
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.100
+          NEXTEST_SHA256: de8843f9d4cd72ba7ff3995679536b8a5638ebc8f94848cb988c7549d9dc4e7d
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin"
+      # The tests are built once here and run by the `rust-test-shard`
+      # jobs from this archive. The build also leaves target/debug/spindle
+      # for the OpenAPI step below.
+      - name: Build the test archive
+        run: cargo nextest archive --workspace --all-features --archive-file nextest.tar.zst
+      # nextest does not run doctests, so they run here.
+      - name: Doc tests
+        run: cargo test --workspace --all-features --doc
+      - name: Upload the test archive
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nextest-archive
+          path: nextest.tar.zst
+          retention-days: 1
+          if-no-files-found: error
 
-      # The importer tests that need a real PostgreSQL skip in the step
-      # above. This step runs them (#1022). It starts the same pinned image
+      # The importer tests that need a real PostgreSQL skip in the shards. This step runs them (#1022). It starts the same pinned image
       # as `just import-pg` and runs the same test filter as
       # `just test-import-pg`. The build is warm, so it costs little.
       - name: Importer tests against PostgreSQL
@@ -169,7 +195,7 @@ jobs:
 
       # Every response the scripted client gets back from a live server,
       # validated against the matrix-spec OpenAPI at a pinned revision (#25).
-      # The test step above has already built the binary it runs. The spec
+      # The archive step above has already built the binary it runs. The spec
       # is a shallow fetch of one commit, so it costs seconds, and pinning it
       # means a spec change cannot fail this job on its own.
       - name: Check responses against the matrix-spec OpenAPI
@@ -183,6 +209,49 @@ jobs:
       # it cannot merge. The OpenAPI step above already fetched the spec.
       - name: Check the spec-gaps page matches the router and the pin
         run: python3 scripts/spec-drift.py --check
+
+  # The tests, run from the archive `rust-test` built, in three shards. Hash
+  # partitioning gives every test to exactly one shard by construction, so no
+  # test is dropped or run twice. The checkout stays at the build's path:
+  # tests read files through paths `env!("CARGO_MANIFEST_DIR")` baked in.
+  rust-test-shard:
+    name: Rust tests shard ${{ matrix.shard }}
+    needs: [changes, rust-test]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.90.0
+      # cargo-nextest from a pinned release tarball, checked against a hash
+      # written here, so a moved release cannot change what runs. No
+      # third-party action.
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.100
+          NEXTEST_SHA256: de8843f9d4cd72ba7ff3995679536b8a5638ebc8f94848cb988c7549d9dc4e7d
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin"
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: nextest-archive
+      - name: Run the tests of this shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --partition "hash:${SHARD}/3"
 
   repo-checks:
     name: Repository checks
@@ -389,9 +458,11 @@ jobs:
   # was skipped, and a prose-only change (the legs skip) passes.
   rust:
     name: Rust quality gate
-    needs: [changes, rust-lint, rust-test, repo-checks]
+    needs: [changes, rust-lint, rust-test, rust-test-shard, repo-checks]
     if: always()
-    runs-on: ubuntu-slim
+    # ubuntu-latest, the legs' pool: on ubuntu-slim this job waited about
+    # 13 minutes for a runner in the #1194 measurement.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Every leg passed, or there was no code to check
@@ -400,6 +471,7 @@ jobs:
           CODE: ${{ needs.changes.outputs.code }}
           LINT: ${{ needs.rust-lint.result }}
           TEST: ${{ needs.rust-test.result }}
+          SHARDS: ${{ needs.rust-test-shard.result }}
           REPO: ${{ needs.repo-checks.result }}
         run: |
           # A failed or cancelled `changes` leaves CODE empty and runs no
@@ -412,8 +484,8 @@ jobs:
             echo "no code changed; nothing to gate"
             exit 0
           fi
-          echo "lint=$LINT test=$TEST repo=$REPO"
-          [ "$LINT" = success ] && [ "$TEST" = success ] && [ "$REPO" = success ]
+          echo "lint=$LINT test=$TEST shards=$SHARDS repo=$REPO"
+          [ "$LINT" = success ] && [ "$TEST" = success ] && [ "$SHARDS" = success ] && [ "$REPO" = success ]
 
   # The files under deploy/ run nowhere in the Rust gate, so they would rot
   # unseen. Compose, Caddy, Helm and systemd each check their own file with
