@@ -135,7 +135,7 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
 
 /// Run `work` at most once per `Idempotency-Key`. `work` is a future, and
 /// futures do nothing until polled, so a replay never starts it.
-async fn idempotent(
+pub(crate) async fn idempotent(
     engine: &Engine,
     who: &Authenticated,
     headers: &HeaderMap,

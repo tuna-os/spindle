@@ -1,7 +1,6 @@
-# ADR 0008: Delta catch-up import
+# ADR 0009: Delta catch-up import
 
-**Status:** Proposed. No code does this yet. The decisions below need
-the operator's approval before the code starts.
+**Status:** Accepted. In code: the notification fence, head seeding in the final run only, forced re-import of the mutable phases (a catch-up also removes devices, pushers, aliases and room publications that the source dropped, and repoints an alias that the source moved to another room), the late-redaction failure, the changed-room failure, resume, and equivalence tests for users, devices, cross-signing, backups, receipts, account data (with push rules), pushers, the directory and media (a catch-up also deletes media that the source deleted or quarantined). The tests need `SPINDLE_SYNAPSE_TEST_POSTGRES` and skip without it. Run them with `just import-pg` and `just test-import-pg`. The CI quality gate runs them in the step "Importer tests against PostgreSQL".
 
 ## Evidence
 
@@ -119,14 +118,18 @@ A catch-up must not seed heads. A moving source gives a head that the
 final run then has to undo.
 
 A catch-up must not create a new fence in a non-empty store. A new
-fence would hide notifications that clients already received from the base import.
+fence would hide notifications that clients already received from the
+base import.
 
 A catch-up cannot apply a late redaction in silence. A silent rewrite
 of an imported event is a state error that nobody sees.
 
 ## What this design does not do
 
-This design does not decide how to handle a late redaction. It does
-not change a full run. It does not allow a catch-up on a store that
-has live writes from Spindle clients. The target must stay a rehearsal
-target until the final run.
+This design does not allow a late redaction on an imported event. The
+proof for it is separate work. That work must keep the original body
+for audit.
+
+This design does not change a full run. It does not allow a catch-up
+on a store that has live writes from Spindle clients. The target must
+stay a rehearsal target until the final run.

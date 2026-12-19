@@ -162,6 +162,29 @@ async fn create_room(
     Json(request): Json<CreateRoomRequest>,
 ) -> Result<Json<Value>, MatrixError> {
     limit_write(&state, Budget::RoomCreation, &identity.user_id)?;
+    // Every invite the request makes spends what `POST /invite` spends,
+    // before the room exists, so a refusal leaves no room behind. A member
+    // event in `initial_state` invites its state key like a name in
+    // `invite` does, and it is held to the invitee's block here because it
+    // does not pass through `invite_user`.
+    let state_invites = request
+        .initial_state
+        .iter()
+        .filter(|event| is_invite(&event.event_type, &event.content))
+        .map(|event| event.state_key.as_str());
+    for target in request
+        .invite
+        .iter()
+        .map(String::as_str)
+        .chain(state_invites.clone())
+    {
+        spend_invite(&state, &identity.user_id, target)?;
+    }
+    for target in state_invites {
+        if invite_is_blocked(&state, target) {
+            return Err(MatrixError::invite_blocked());
+        }
+    }
     let initial_state: Vec<(String, String, Value)> = request
         .initial_state
         .into_iter()
@@ -300,12 +323,7 @@ async fn invite_to_room(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     Json(request): Json<TargetedMembershipRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    // Both budgets: the sender's, and the invitee's, which is what stops a
-    // handful of accounts taking turns at one person. Here rather than in
-    // `invite_user`, so `createRoom`'s own `invite` list is not counted:
-    // the room creation it rides on already was, as in Synapse.
-    limit_write(&state, Budget::Invite, &identity.user_id)?;
-    limit_write_on(&state, Budget::Invited, &identity.user_id, &request.user_id)?;
+    spend_invite(&state, &identity.user_id, &request.user_id)?;
     invite_user(
         &state,
         &identity.user_id,
@@ -316,6 +334,31 @@ async fn invite_to_room(
     )
     .await?;
     Ok(Json(json!({})))
+}
+
+/// What an invite spends, whichever door it comes through: the sender's
+/// budget, and the invitee's, which is what stops a handful of accounts
+/// taking turns at one person. `POST /invite`, `createRoom` and a member
+/// event written with `PUT /state` all put the same invite in front of the
+/// same person, so a door that did not spend these was the way past them.
+fn spend_invite(state: &AppState, sender: &str, target: &str) -> Result<(), MatrixError> {
+    limit_write(state, Budget::Invite, sender)?;
+    limit_write_on(state, Budget::Invited, sender, target)
+}
+
+/// Whether a state event is an invite: a member event whose content says
+/// so. Its state key is the invitee.
+fn is_invite(event_type: &str, content: &Value) -> bool {
+    event_type == "m.room.member" && content["membership"] == "invite"
+}
+
+/// Whether `target` is a user of this server who has turned invites off
+/// (MSC4380).
+fn invite_is_blocked(state: &AppState, target: &str) -> bool {
+    target
+        .split_once(':')
+        .is_some_and(|(_, domain)| domain == state.config.server.name)
+        && state.account_data.invites_blocked(target)
 }
 
 /// Invite one user, wherever their server is.
@@ -1882,14 +1925,11 @@ async fn set_room_state(
 ) -> Result<Json<Value>, MatrixError> {
     limit_write(&state, Budget::Message, &identity.user_id)?;
     // An invite written as a bare state event is an invite all the same.
-    if event_type == "m.room.member"
-        && content["membership"] == "invite"
-        && state_key
-            .split_once(':')
-            .is_some_and(|(_, domain)| domain == state.config.server.name)
-        && state.account_data.invites_blocked(&state_key)
-    {
-        return Err(MatrixError::invite_blocked());
+    if is_invite(&event_type, &content) {
+        spend_invite(&state, &identity.user_id, &state_key)?;
+        if invite_is_blocked(&state, &state_key) {
+            return Err(MatrixError::invite_blocked());
+        }
     }
     if let Some(delay_ms) = query.delay {
         if !state
@@ -2158,6 +2198,10 @@ async fn upgrade_room(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     Json(request): Json<UpgradeRequest>,
 ) -> Result<Json<Value>, MatrixError> {
+    // An upgrade makes a room, and the caller is its creator and can
+    // upgrade that one too: without the budget `createRoom` spends, a
+    // chain of upgrades is room creation with no limit.
+    limit_write(&state, Budget::RoomCreation, &identity.user_id)?;
     if !crate::surface::supports_room_version(&request.new_version) {
         return Err(MatrixError::new(
             StatusCode::BAD_REQUEST,

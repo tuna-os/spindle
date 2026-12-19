@@ -501,6 +501,53 @@ async fn cross_signing_uploads_publish_and_hide_the_right_keys() {
     let _ = bob.device_id;
 }
 
+/// MSC4312's local-auth counterpart: without delegation, replacing a
+/// stored cross-signing key draws the password UIA stage. A first upload
+/// is free; a replacement with no `auth` is 401 `m.login.password`, and
+/// the right password completes it.
+#[tokio::test]
+async fn replacing_cross_signing_keys_under_local_auth_needs_the_password() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let path = "/_matrix/client/v3/keys/device_signing/upload";
+    let master = |key: &str| {
+        json!({ "master_key": {
+            "user_id": "@alice:example.org",
+            "usage": ["master"],
+            "keys": { "ed25519:master": key },
+        } })
+    };
+
+    let (status, body) = harness
+        .send("POST", path, &alice.token, &master("first"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "a first upload is free: {body}");
+
+    let (status, challenge) = harness
+        .send("POST", path, &alice.token, &master("second"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{challenge}");
+    assert_eq!(
+        challenge["flows"][0]["stages"],
+        json!(["m.login.password"]),
+        "{challenge}"
+    );
+    let session = challenge["session"].as_str().unwrap().to_owned();
+
+    let mut body = master("second");
+    body["auth"] = json!({
+        "type": "m.login.password",
+        "session": session,
+        "password": "hunter2",
+    });
+    let (status, body) = harness.send("POST", path, &alice.token, &body).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the right password completes it: {body}"
+    );
+}
+
 #[tokio::test]
 async fn signature_uploads_merge_and_cannot_alter_the_signed_key() {
     let harness = Harness::new();

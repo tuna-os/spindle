@@ -49,7 +49,7 @@ docs_only() {
     [[ -z $path ]] && continue
     any=true
     case $path in
-      *.md | *.mdx | docs/* | .ste-budget) ;;
+      *.md | *.mdx | docs/*) ;;
       *) return 1 ;;
     esac
   done

@@ -359,6 +359,95 @@ async fn the_invite_after_the_invitees_burst_is_refused() {
     assert_ok(&harness.invite(&alice, &second, "carol").await);
 }
 
+/// An invite spends the inviter's budget whichever request makes it:
+/// three in one `createRoom` are refused when the budget is two, and the
+/// refusal leaves no room behind.
+#[tokio::test]
+async fn the_invites_of_a_create_room_spend_the_inviters_budget() {
+    let harness =
+        Harness::new("[ratelimit]\ninvites_per_issuer = { per_second = 0.001, burst = 2 }\n");
+    let alice = harness.register("alice").await;
+
+    assert_limited(
+        &harness
+            .post(
+                "/_matrix/client/v3/createRoom",
+                &alice,
+                &json!({ "invite": [
+                    "@bob:example.org",
+                    "@carol:example.org",
+                    "@dave:example.org",
+                ] }),
+            )
+            .await,
+    );
+    let joined = harness
+        .call(Harness::request(
+            "GET",
+            "/_matrix/client/v3/joined_rooms",
+            &alice,
+            &json!({}),
+        ))
+        .await;
+    assert_eq!(joined.body["joined_rooms"], json!([]), "{}", joined.body);
+}
+
+/// ...and the invitee's. With a budget of one invite for a person, the
+/// first invite spends it, and no other request gets a second one to
+/// them: not a `createRoom` that names them in `invite`, not one that
+/// writes the invite in `initial_state`, and not a member event written
+/// with `PUT /state`. Someone else can still be invited.
+#[tokio::test]
+async fn an_invite_spends_the_invitees_budget_whichever_request_makes_it() {
+    let harness = Harness::new(
+        "[ratelimit]\ninvites_per_target = { per_second = 0.001, burst = 1 }\n\
+         room_creation = { per_second = 1.0, burst = 10 }\n",
+    );
+    let alice = harness.register("alice").await;
+    harness.register("bob").await;
+    harness.register("carol").await;
+    let room = harness.create_room(&alice, "").await;
+    let create = "/_matrix/client/v3/createRoom";
+
+    assert_ok(
+        &harness
+            .post(create, &alice, &json!({ "invite": ["@bob:example.org"] }))
+            .await,
+    );
+    assert_limited(
+        &harness
+            .post(create, &alice, &json!({ "invite": ["@bob:example.org"] }))
+            .await,
+    );
+    assert_limited(
+        &harness
+            .post(
+                create,
+                &alice,
+                &json!({ "initial_state": [{
+                    "type": "m.room.member",
+                    "state_key": "@bob:example.org",
+                    "content": { "membership": "invite" },
+                }] }),
+            )
+            .await,
+    );
+    assert_limited(
+        &harness
+            .put(
+                &format!("/_matrix/client/v3/rooms/{room}/state/m.room.member/@bob:example.org"),
+                &alice,
+                &json!({ "membership": "invite" }),
+            )
+            .await,
+    );
+    assert_ok(
+        &harness
+            .post(create, &alice, &json!({ "invite": ["@carol:example.org"] }))
+            .await,
+    );
+}
+
 #[tokio::test]
 async fn the_room_created_after_the_burst_is_refused() {
     let harness = Harness::new("[ratelimit]\nroom_creation = { per_second = 0.001, burst = 2 }\n");
@@ -368,6 +457,35 @@ async fn the_room_created_after_the_burst_is_refused() {
     assert_limited(
         &harness
             .post("/_matrix/client/v3/createRoom", &alice, &json!({}))
+            .await,
+    );
+}
+
+/// An upgrade makes a room, so it spends the budget `createRoom` spends.
+/// The caller creates each replacement and can upgrade it in turn; with
+/// no budget, that chain is room creation without a limit.
+#[tokio::test]
+async fn the_upgrade_after_the_burst_is_refused() {
+    let harness = Harness::new("[ratelimit]\nroom_creation = { per_second = 0.001, burst = 2 }\n");
+    let alice = harness.register("alice").await;
+    let room = harness.create_room(&alice, "").await;
+    let upgrade = |room: &str| format!("/_matrix/client/v3/rooms/{room}/upgrade");
+
+    let upgraded = harness
+        .post(&upgrade(&room), &alice, &json!({ "new_version": "11" }))
+        .await;
+    assert_ok(&upgraded);
+    let replacement = upgraded.body["replacement_room"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_limited(
+        &harness
+            .post(
+                &upgrade(&replacement),
+                &alice,
+                &json!({ "new_version": "11" }),
+            )
             .await,
     );
 }

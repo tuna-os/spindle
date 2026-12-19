@@ -176,6 +176,121 @@ fn an_import_cut_short_resumes_where_it_stopped() {
     assert!(rooms.is_joined(ALICE, ROOM).unwrap());
 }
 
+/// A room where three servers sent redactions, as Synapse holds it: every
+/// one of them is an accepted event of the timeline.
+fn redactions_from_three_servers() -> (SourceRoom, MemorySource) {
+    const MALLORY: &str = "@mallory:evil.example";
+    let join = || json!({"membership": "join"});
+    let said = |text: &str| json!({"msgtype": "m.text", "body": text});
+    let levels = json!({"users": {ALICE: 100}, "users_default": 0, "redact": 50});
+    let create = json!({"creator": ALICE, "room_version": "10"});
+    let rows = [
+        ("$create", "m.room.create", Some(""), ALICE, create),
+        ("$alice", "m.room.member", Some(ALICE), ALICE, join()),
+        ("$power", "m.room.power_levels", Some(""), ALICE, levels),
+        ("$bob", "m.room.member", Some(BOB), BOB, join()),
+        ("$mallory", "m.room.member", Some(MALLORY), MALLORY, join()),
+        (
+            "$alices",
+            "m.room.message",
+            None,
+            ALICE,
+            said("alice's words"),
+        ),
+        (
+            "$mallorys",
+            "m.room.message",
+            None,
+            MALLORY,
+            said("mallory's words"),
+        ),
+        ("$bobs", "m.room.message", None, BOB, said("bob's words")),
+        // No power and another server: Synapse stores it and redacts nothing.
+        ("$refused", "m.room.redaction", None, MALLORY, json!({})),
+        // The same server vouches for both senders.
+        ("$own", "m.room.redaction", None, MALLORY, json!({})),
+        // The sender holds the room's `redact` level.
+        ("$moderated", "m.room.redaction", None, ALICE, json!({})),
+        // Synapse never redacts a create event, whoever asks.
+        ("$uncreate", "m.room.redaction", None, ALICE, json!({})),
+    ];
+    let targets = HashMap::from([
+        ("$refused", "$alices"),
+        ("$own", "$mallorys"),
+        ("$moderated", "$bobs"),
+        ("$uncreate", "$create"),
+    ]);
+    let mut events: Vec<SourceEvent> = Vec::new();
+    let mut bodies = HashMap::new();
+    for (id, event_type, state_key, sender, content) in rows {
+        let parents: Vec<&str> = events
+            .last()
+            .map(|last| last.event_id.as_str())
+            .into_iter()
+            .collect();
+        let event = source(id, event_type, state_key, &parents);
+        let mut json = body(&event, sender, content);
+        // Room v10: the target is the top-level `redacts`.
+        if let Some(target) = targets.get(id) {
+            json["redacts"] = json!(target);
+        }
+        bodies.insert(id.to_owned(), json);
+        events.push(event);
+    }
+    let room = SourceRoom {
+        room_id: ROOM.to_owned(),
+        events,
+        current_state: state(&[
+            ("m.room.create", "", "$create"),
+            ("m.room.member", ALICE, "$alice"),
+            ("m.room.power_levels", "", "$power"),
+            ("m.room.member", BOB, "$bob"),
+            ("m.room.member", MALLORY, "$mallory"),
+        ]),
+        state_after_root: None,
+        forward_extremities: Vec::new(),
+    };
+    (
+        room,
+        MemorySource {
+            bodies,
+            states: HashMap::new(),
+        },
+    )
+}
+
+/// From room version 3 any member may *send* a redaction. Synapse stores
+/// each one and redacts the target only when the sender had the `redact`
+/// level or is on the target's sender's server, and it never redacts a
+/// create event. The import must redact what Synapse served redacted and
+/// nothing else: a member of the room on any server could otherwise empty
+/// the room's history, and its state events, at the cutover.
+#[test]
+fn a_redaction_synapse_did_not_honour_redacts_nothing() {
+    let (room, mut source) = redactions_from_three_servers();
+    let plan = plan(&room).expect("the room plans");
+    let (_directory, store) = store();
+    let rooms = Rooms::new(Arc::clone(&store), "example.org");
+    persist_chunk(&rooms, ROOM, &plan.steps, None, &mut source).expect("the room lands");
+    let redactions = redactions_in(&plan.steps, &|id| source.bodies.get(id));
+    assert_eq!(redactions.len(), 4);
+    assert_eq!(
+        finish_room(&rooms, ROOM, &redactions).expect("finishes"),
+        2,
+        "the same-server redaction and the moderator's"
+    );
+    // A resumed run decides the same from the bodies it already redacted.
+    assert_eq!(finish_room(&rooms, ROOM, &redactions).expect("again"), 2);
+    drop(rooms);
+
+    let rooms = Rooms::new(store, "example.org");
+    let content = |id: &str| rooms.event(ROOM, id).expect("the event reads")["content"].clone();
+    assert_eq!(content("$alices")["body"], "alice's words");
+    assert_eq!(content("$mallorys"), json!({}));
+    assert_eq!(content("$bobs"), json!({}));
+    assert_eq!(content("$create")["room_version"], "10");
+}
+
 #[test]
 fn a_room_seeded_at_a_horizon_holds_the_state_before_it() {
     // Synapse joined this room over federation: the create event and Bob's

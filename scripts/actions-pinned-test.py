@@ -177,7 +177,7 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/cache@v6.1.0'
         - 'swatinem/rust-cache@v2.9.3'
-    '.github/workflows/ste.yml': []
+    '.github/workflows/reusable.yml': []
 dependencies:
     'actions/cache@v6.1.0':
         ref: 'v6.1.0'
@@ -188,7 +188,7 @@ dependencies:
 def test_the_lockfile_is_read_by_workflow() -> None:
     assert pinned.locked_refs(LOCK) == {
         ".github/workflows/ci.yml": {"actions/cache@v6.1.0", "swatinem/rust-cache@v2.9.3"},
-        ".github/workflows/ste.yml": set(),
+        ".github/workflows/reusable.yml": set(),
     }
 
 
@@ -198,7 +198,7 @@ def test_locked_tags_and_labelled_shas_pass() -> None:
       - uses: Swatinem/rust-cache@v2.9.3
         uses: actions/cache/restore@v6.1.0
       - uses: actions/checkout@{sha} # v7
-    uses: tuna-os/.github/.github/workflows/ste-lint.yml@{sha} # main
+    uses: tuna-os/.github/.github/workflows/example.yml@{sha} # main
       - uses: $/.github/actions/setup
       - uses: ./.github/actions/setup
 """
@@ -212,10 +212,10 @@ def test_unlocked_tags_and_unlabelled_shas_are_refused() -> None:
       - uses: actions/cache@v6.1.0
       - uses: actions/checkout@v7
       - uses: actions/checkout@{sha}
-    uses: tuna-os/.github/.github/workflows/ste-lint.yml@main
+    uses: tuna-os/.github/.github/workflows/example.yml@main
 """
-    locked = pinned.locked_refs(LOCK)[".github/workflows/ste.yml"]
-    count, problems = pinned.unpinned_uses(".github/workflows/ste.yml", workflow, locked)
+    locked = pinned.locked_refs(LOCK)[".github/workflows/reusable.yml"]
+    count, problems = pinned.unpinned_uses(".github/workflows/reusable.yml", workflow, locked)
     assert count == 0
     assert [number for number, _ in problems] == [1, 2, 3, 4]
     assert "actions.lock does not pin" in problems[0][1]

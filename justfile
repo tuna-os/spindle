@@ -63,6 +63,23 @@ bench-pg:
 bench-pg-down:
     docker rm -f spindle-bench-pg >/dev/null 2>&1 || true
 
+# The importer tests that need a real PostgreSQL skip without
+# SPINDLE_SYNAPSE_TEST_POSTGRES. `just import-pg` starts a database and
+# prints the variable. `just test-import-pg` is the command CI is meant to
+# call. `just import-pg-down` removes the container.
+import-pg:
+    docker run -d --name spindle-import-pg -e POSTGRES_USER=import -e POSTGRES_PASSWORD=import \
+      -p 127.0.0.1:5435:5432 postgres:16-alpine@sha256:e0e53cfa0884f3cc216a621033e4f38dceb49e52218ac77facc8e48f02973093 >/dev/null
+    @for _ in $(seq 1 30); do docker exec spindle-import-pg pg_isready -U import -q && break; sleep 1; done
+    @echo "export SPINDLE_SYNAPSE_TEST_POSTGRES='host=127.0.0.1 port=5435 user=import password=import dbname=postgres'"
+
+import-pg-down:
+    docker rm -f spindle-import-pg >/dev/null 2>&1 || true
+
+test-import-pg:
+    @test -n "${SPINDLE_SYNAPSE_TEST_POSTGRES:-}" || { echo "SPINDLE_SYNAPSE_TEST_POSTGRES is unset: run 'just import-pg' and export what it prints" >&2; exit 1; }
+    cargo test -p spindle-server --lib import::synapse::full
+
 # Bring every server up on loopback, cold; `just bench-down` stops them.
 bench-up:
     BENCH_BIN="{{bench_bin}}" SYNAPSE_VENV="{{synapse_venv}}" scripts/bench-servers.sh up

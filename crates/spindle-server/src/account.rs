@@ -65,6 +65,10 @@ pub fn routes() -> Router<AppState> {
         .route("/account/password", post(change_password))
         .route("/account/sessions/end", post(end_session))
         .route("/account/deactivate", post(deactivate))
+        .route(
+            "/account/cross-signing-reset",
+            post(approve_cross_signing_reset),
+        )
 }
 
 #[derive(Default, Deserialize)]
@@ -241,7 +245,7 @@ async fn home(
             state
                 .metrics
                 .record_account_action(AccountAction::CrossSigningReset);
-            ("Reset your identity", cross_signing_view())
+            ("Reset your identity", cross_signing_view(&session))
         }
         (Some("password"), _) => ("Password", password_view(&session)),
         (Some("recovery"), _) => (
@@ -376,16 +380,48 @@ fn deactivate_view(session: &BrowserSession) -> String {
 
 /// MSC4191's `cross_signing_reset`: a client sends the user here when
 /// the server would demand approval before replacing their
-/// cross-signing keys. This server demands none — the upload is
-/// authenticated by the access token alone, as `/_synapse/mas/
-/// allow_cross_signing_reset` already records — so there is nothing to
-/// approve, and the page says so rather than inventing a step.
-fn cross_signing_view() -> String {
-    "<p>You can reset your identity (cross-signing keys) from your app now: this server \
-     does not need any further approval. Go back to your app and continue.</p>\
-     <p>Resetting means your other devices and the people who verified you will need to \
-     verify you again.</p>"
-        .to_owned()
+/// cross-signing keys (MSC4312). Approving opens a short, single-use window
+/// in which the app's `m.oauth` retry succeeds.
+fn cross_signing_view(session: &BrowserSession) -> String {
+    format!(
+        "<p>Your app asked to replace your cross-signing keys. Approve only if you started \
+         this. Resetting means your other devices and the people who verified you will \
+         need to verify you again.</p>\
+         <form method=\"post\" action=\"/account/cross-signing-reset\">{csrf}\
+         <button class=\"danger\" type=\"submit\">Approve the reset</button></form>",
+        csrf = hidden("csrf", &session.csrf),
+    )
+}
+
+/// `POST /account/cross-signing-reset` — record the user's approval for
+/// the app to replace their cross-signing keys.
+async fn approve_cross_signing_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, MatrixError> {
+    crate::oidc::provider(&state)?;
+    let session = match session_for_post(&state, &headers, form.csrf.as_deref())? {
+        Ok(session) => session,
+        Err(refusal) => return Ok(refusal),
+    };
+    let user_id =
+        Accounts::new(state.store.as_ref(), &state.config.server.name).user_id(&session.localpart);
+    state.devices.approve_cross_signing_reset(&user_id);
+    Ok(web::html(
+        StatusCode::OK,
+        FormTargets::SelfOnly,
+        signed_in_page(
+            &state,
+            &session,
+            "Reset approved",
+            Some(
+                "Go back to your app to finish resetting your identity. The approval lasts a few minutes and works once.",
+            ),
+            None,
+            "",
+        ),
+    ))
 }
 
 #[derive(Deserialize)]

@@ -162,9 +162,9 @@ messages = { per_second = 0.2, burst = 10 }
 # server for (a federation handshake each, hence the tighter refill).
 joins_local = { per_second = 0.1, burst = 10 }
 joins_remote = { per_second = 0.01, burst = 10 }
-# POST /invite, against the sender and against the invitee; invites from
-# other servers spend the invitee's budget too. A createRoom's own `invite`
-# list is covered by room_creation instead.
+# An invite, against the sender and against the invitee, whichever request
+# makes it: POST /invite, a createRoom, or a member event written with
+# PUT /state. Invites from other servers spend the invitee's budget too.
 invites_per_issuer = { per_second = 0.3, burst = 10 }
 invites_per_target = { per_second = 0.003, burst = 5 }
 room_creation = { per_second = 0.016, burst = 10 }
