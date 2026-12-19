@@ -284,7 +284,10 @@ runner-minutes. Dispatch it once per lane:
 | Rust quality gate | `ci.yml` | `Rust quality gate` | `4337f1a70d9b6280f6430d97429bc89c5ccc383a` |
 | Complement | `compliance.yml` | `complement-suite` | `e7877d661331e9f0f86bebe4e328c109c40876a8` |
 
-The last log line is the verdict: `PASS` needs median wall down 40% or more
+Only the lane's own jobs are timed (wall time is the first lane job's
+start to the last one's end), only runs of `push` to `main` are used so both
+sides run the same work, and a run whose split legs were skipped (a
+prose-only change) is left out. The last log line is the verdict: `PASS` needs median wall down 40% or more
 and median runner-minutes up 25% or less, with at least `min_runs` (3) runs
 on each side. `FAIL` and `INSUFFICIENT_DATA` fail the job. The table also
 goes to the job summary. Locally: `GITHUB_TOKEN=... scripts/ci-lane-times.py

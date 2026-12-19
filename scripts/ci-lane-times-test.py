@@ -28,13 +28,27 @@ def job(name, start, end, conclusion="success"):
             "started_at": ts(start), "completed_at": ts(end)}
 
 
-# Wall time is run start to update; runner-minutes sum the jobs, skipped add 0.
+# Only the lane's jobs count; unrelated jobs in the run are ignored.
 n = lane.run_numbers(
     run(30),
-    [job(JOB, 0, 30), job("other", 0, 10), job("skipped", 0, 50, "skipped")],
+    [job(JOB, 0, 30), job("deploy-smoke", 0, 90), job("skipped", 0, 50, "skipped")],
     JOB,
 )
-assert n == (30.0, 40.0), n
+assert n == (30.0, 30.0), n
+
+# After the split: wall is first start to last end, runner-min is the sum.
+LANE = ["Rust quality gate", "Rust lint", "Rust tests"]
+split = [job(JOB, 20, 21), job("Rust lint", 0, 8), job("Rust tests", 1, 20), job("nix-build", 0, 99)]
+assert lane.run_numbers(run(21), split, JOB, LANE) == (21.0, 28.0)
+# A prose-only run: legs skipped, aggregate green. Not a lane run.
+prose = [job(JOB, 0, 0), job("Rust lint", 0, 0, "skipped"), job("Rust tests", 0, 0, "skipped")]
+assert lane.run_numbers(run(1), prose, JOB, LANE) is None
+# A failed leg excludes the run even if the aggregate somehow passed.
+bad = [job(JOB, 20, 21), job("Rust lint", 0, 8, "failure")]
+assert lane.run_numbers(run(21), bad, JOB, LANE) is None
+# Matrix shards share a prefix and all count.
+sh = [job("complement-suite", 30, 31), job("Complement shard 1", 0, 20), job("Complement shard 2", 0, 25)]
+assert lane.run_numbers(run(31), sh, "complement-suite", lane.LANES["compliance.yml"]) == (31.0, 46.0)
 
 # A run whose required job failed is excluded.
 assert lane.run_numbers(run(5), [job(JOB, 0, 5, "failure")], JOB) is None

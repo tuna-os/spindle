@@ -17,7 +17,8 @@ Which side a run is on: the compare API, `cutoff...head_sha`. "ahead" or
 it) is on neither side and is left out. Comparing created_at against the
 cutoff's date would put such a branch on the wrong side.
 
-Standard library only.
+Scope: the lane's own jobs (LANES), on push events to main only, so both
+sides run the same work. Standard library only.
 """
 
 from __future__ import annotations
@@ -40,27 +41,47 @@ def _ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-def run_numbers(run: dict, jobs: list[dict], required_job: str):
-    """(wall_minutes, runner_minutes) for one run, or None to exclude it.
+# Jobs that make up each lane, by name prefix. The required job is the
+# aggregate check that branch protection reads; after the split the work
+# runs in the other jobs. Before the split only the aggregate existed, and
+# it was the work, so a prefix that matches nothing is fine.
+LANES = {
+    "ci.yml": ["Rust quality gate", "Rust lint", "Rust tests", "Repository checks"],
+    "compliance.yml": [
+        "complement-suite",
+        "Complement image contracts",
+        "Complement shard",
+    ],
+}
 
-    A run counts only when its required job concluded success: a red run
-    stops early and would make the lane look faster than it is. A skipped
-    job has no timestamps worth counting and adds 0.
+
+def run_numbers(run: dict, jobs: list[dict], required_job: str, lane: list[str] | None = None):
+    """(wall_minutes, runner_minutes) for one run's lane, or None to exclude it.
+
+    Only the lane's jobs count: the rest of the workflow (deploy smoke,
+    nix build, nightly interop that needs the lane) is not what the split
+    changed. The required job must have succeeded: a red run stops early
+    and would make the lane look faster than it is. When the run has other
+    lane jobs beside the aggregate (after the split), every one of them must
+    have run and succeeded: a prose-only change skips the legs yet its
+    aggregate passes in under a minute, which is not a lane run. Wall time
+    is the first lane job's start to the last one's end; runner-minutes sum
+    the lane jobs' durations.
     """
-    ok = any(
-        j.get("name") == required_job and j.get("conclusion") == "success"
-        for j in jobs
-    )
-    if not ok:
+    lane = lane or [required_job]
+    mine = [j for j in jobs if any(j.get("name", "").startswith(p) for p in lane)]
+    agg = [j for j in mine if j.get("name") == required_job]
+    if not agg or agg[0].get("conclusion") != "success":
         return None
-    wall = (_ts(run["updated_at"]) - _ts(run["run_started_at"])).total_seconds() / 60
-    runner = 0.0
-    for j in jobs:
-        if j.get("conclusion") == "skipped":
-            continue
-        if not j.get("started_at") or not j.get("completed_at"):
-            continue
-        runner += (_ts(j["completed_at"]) - _ts(j["started_at"])).total_seconds() / 60
+    work = [j for j in mine if j.get("name") != required_job] or agg
+    if any(j.get("conclusion") != "success" for j in work):
+        return None
+    if not all(j.get("started_at") and j.get("completed_at") for j in mine):
+        return None
+    starts = [_ts(j["started_at"]) for j in mine]
+    ends = [_ts(j["completed_at"]) for j in mine]
+    wall = (max(ends) - min(starts)).total_seconds() / 60
+    runner = sum((e - s).total_seconds() / 60 for s, e in zip(starts, ends))
     return wall, runner
 
 
@@ -126,15 +147,28 @@ def _get(path: str, token: str):
         return json.load(r)
 
 
-def fetch(repo, workflow, job, cutoff, token, limit=100):
-    """Network side: sort completed runs into before and after."""
-    data = _get(
-        f"/repos/{repo}/actions/workflows/{workflow}/runs"
-        f"?status=completed&per_page={limit}",
-        token,
-    )
+def fetch(repo, workflow, job, cutoff, token, event="push", branch="main", pages=10):
+    """Network side: sort completed runs into before and after.
+
+    One event and one branch only: a pull request runs a filtered subset
+    and a push to main or a nightly runs the full set, so mixing them
+    would compare different work. Squash merges also leave a pull
+    request's commit diverged from the cutoff, so pull-request runs would
+    land on the after side alone. Pushes to main are linear and comparable.
+    """
+    runs = []
+    for page in range(1, pages + 1):
+        data = _get(
+            f"/repos/{repo}/actions/workflows/{workflow}/runs"
+            f"?status=completed&event={event}&branch={branch}&per_page=100&page={page}",
+            token,
+        )["workflow_runs"]
+        runs += data
+        if len(data) < 100:
+            break
+    lane = LANES.get(workflow)
     before, after = [], []
-    for run in data["workflow_runs"]:
+    for run in runs:
         try:
             status = _get(
                 f"/repos/{repo}/compare/{cutoff}...{run['head_sha']}?per_page=1",
@@ -151,7 +185,7 @@ def fetch(repo, workflow, job, cutoff, token, limit=100):
         jobs = _get(
             f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", token
         )["jobs"]
-        n = run_numbers(run, jobs, job)
+        n = run_numbers(run, jobs, job, lane)
         if n:
             side.append(n)
     return before, after
@@ -164,12 +198,15 @@ def main(argv=None) -> int:
     p.add_argument("--job", required=True)
     p.add_argument("--cutoff", required=True)
     p.add_argument("--min-runs", type=int, default=3)
+    p.add_argument("--event", default="push")
+    p.add_argument("--branch", default="main")
     args = p.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
         print("::error::GITHUB_TOKEN is not set")
         return 2
-    before, after = fetch(args.repo, args.workflow, args.job, args.cutoff, token)
+    before, after = fetch(args.repo, args.workflow, args.job, args.cutoff, token,
+                          args.event, args.branch)
     table, line, word = report(args.workflow, before, after, args.min_runs)
     print(table)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
