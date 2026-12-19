@@ -568,7 +568,37 @@ jobs:
         with:
           persist-credentials: false
 
+      # The gate comes last, after the ledger is merged, checked and kept: a
+      # red contract check must not hide the suite's own diagnostics, and the
+      # nightly interop jobs need the `complement-results` artifact either way.
+      - uses: actions/download-artifact@v8.0.2
+        if: ${{ !cancelled() }}
+        with:
+          pattern: complement-ledger-*
+          path: tmp/ledgers
+
+      - name: Merge the shard ledgers
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p tmp
+          if compgen -G 'tmp/ledgers/*/complement-results.jsonl' >/dev/null; then
+            cat tmp/ledgers/*/complement-results.jsonl > tmp/complement-results.jsonl
+          fi
+
+      - name: Enforce the allowlist
+        if: ${{ !cancelled() && hashFiles('tmp/complement-results.jsonl') != '' }}
+        run: python3 scripts/complement-check.py tmp/complement-results.jsonl
+
+      - name: Keep the ledger
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: complement-results
+          path: tmp/complement-results.jsonl
+          if-no-files-found: ignore
+
       - name: Every shard and the image contracts ran
+        if: ${{ !cancelled() }}
         env:
           SHARDS: ${{ needs.complement-shard.result }}
           CONTRACTS: ${{ needs.complement-contracts.result }}
@@ -577,25 +607,6 @@ jobs:
             echo "::error::complement-shard was $SHARDS and complement-contracts was $CONTRACTS"
             exit 1
           }
-
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          pattern: complement-ledger-*
-          path: tmp/ledgers
-
-      - name: Merge the shard ledgers
-        run: cat tmp/ledgers/*/complement-results.jsonl > tmp/complement-results.jsonl
-
-      - name: Enforce the allowlist
-        run: python3 scripts/complement-check.py tmp/complement-results.jsonl
-
-      - name: Keep the ledger
-        if: always()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: complement-results
-          path: tmp/complement-results.jsonl
-          if-no-files-found: ignore
 
   # MSC3995 hub mode against a real Synapse (#22, SPEC section 12.6). The
   # image is built with the `hub-mode` feature and `[federation.hub]` on.
