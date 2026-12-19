@@ -19,6 +19,8 @@ workflows:
         - 'actions/upload-pages-artifact@v5.0.0'
         - 'dtolnay/rust-toolchain@v1'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/ci-lane-times.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
         - 'crate-ci/typos@v1.53.0'
