@@ -39,11 +39,11 @@ jobs:
   sitting:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
-    # It pushes the results to a `bench/` branch and opens the pull request
-    # that files them.
+    # It pushes the results to a `bench/` branch. The pull request that
+    # files them is opened with the hive App token, so the job's own token
+    # needs no pull-requests scope.
     permissions:
       contents: write
-      pull-requests: write
     steps:
       - uses: actions/checkout@v7.0.1  # zizmor: ignore[artipacked] a later step pushes the results branch with these credentials
       - uses: dtolnay/rust-toolchain@v1
