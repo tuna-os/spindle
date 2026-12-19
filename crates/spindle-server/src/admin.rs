@@ -571,7 +571,6 @@ pub(crate) fn file_event_report(
     event_id: &str,
     sender: Option<&str>,
     reason: Option<&str>,
-    score: Option<i64>,
 ) -> Result<u64, MatrixError> {
     file_report(
         state,
@@ -580,7 +579,6 @@ pub(crate) fn file_event_report(
         Some(event_id),
         sender,
         reason,
-        score,
     )
 }
 
@@ -595,7 +593,6 @@ pub(crate) fn file_report(
     event_id: Option<&str>,
     sender: Option<&str>,
     reason: Option<&str>,
-    score: Option<i64>,
 ) -> Result<u64, MatrixError> {
     let stream_write = state.rooms.reserve_stream_id();
     let seq = stream_write.id();
@@ -607,7 +604,9 @@ pub(crate) fn file_report(
         "user_id": reporter,
         "sender": sender,
         "reason": reason,
-        "score": score,
+        // MSC4277 dropped the score from the client API. The key stays,
+        // null, so the Synapse-shaped admin listing keeps its fields.
+        "score": null,
     });
     Store::put(
         state.store.as_ref(),
@@ -871,6 +870,12 @@ async fn get_user(
 }
 
 #[derive(Deserialize)]
+struct Threepid {
+    medium: String,
+    address: String,
+}
+
+#[derive(Deserialize)]
 struct PutUser {
     displayname: Option<String>,
     avatar_url: Option<String>,
@@ -881,6 +886,43 @@ struct PutUser {
     /// Synapse signs the user out everywhere when an administrator sets
     /// their password, unless told not to.
     logout_devices: Option<bool>,
+    /// Verified third-party IDs, in Synapse's spelling. Each address is
+    /// bound as verified: an administrator says it belongs to the account,
+    /// so no confirmation mail is involved. Addresses already on another
+    /// account are refused, and an omitted field changes nothing.
+    threepids: Option<Vec<Threepid>>,
+}
+
+/// Check every requested address before any is bound, so a bad or taken
+/// entry refuses the whole call rather than leaving half the change behind.
+fn verified_threepids(
+    state: &AppState,
+    localpart: &str,
+    threepids: &[Threepid],
+) -> Result<Vec<String>, MatrixError> {
+    let mut addresses = Vec::with_capacity(threepids.len());
+    for threepid in threepids {
+        if threepid.medium != "email" {
+            return Err(invalid_param(format!(
+                "only email threepids are supported, not {}",
+                threepid.medium
+            )));
+        }
+        let address = crate::email::normalize(&threepid.address)
+            .ok_or_else(|| invalid_param("not a valid email address"))?;
+        let owner = crate::email::owner_of(state, &address)?;
+        if owner.is_some() && owner.as_deref() != Some(localpart) {
+            return Err(MatrixError::new(
+                StatusCode::BAD_REQUEST,
+                "M_THREEPID_IN_USE",
+                "that address is on another account",
+            ));
+        }
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
 }
 
 /// `PUT /users/{userId}` — create or modify.
@@ -898,6 +940,13 @@ async fn put_user(
         )
     })?;
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    // Every requested address is checked before the first change, so a
+    // malformed or taken one refuses the call with the account untouched.
+    let threepids = request
+        .threepids
+        .as_deref()
+        .map(|threepids| verified_threepids(&state, &localpart, threepids))
+        .transpose()?;
     let existed = accounts
         .account(&localpart)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
@@ -947,6 +996,15 @@ async fn put_user(
             )
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
+    if let Some(addresses) = &threepids {
+        for address in addresses {
+            // Re-binding an address the account already holds would only
+            // move its `added_at`, so leave it as it is.
+            if crate::email::owner_of(&state, address)?.as_deref() != Some(localpart.as_str()) {
+                crate::email::bind(&state, &localpart, address)?;
+            }
+        }
+    }
     // The password never enters the audit record; that it changed does.
     audit(
         &state,
@@ -961,6 +1019,12 @@ async fn put_user(
             "locked": request.locked,
             "displayname": request.displayname,
             "avatar_url": request.avatar_url,
+            "threepids": threepids.map(|addresses| {
+                addresses
+                    .into_iter()
+                    .map(|address| json!({ "medium": "email", "address": address }))
+                    .collect::<Vec<_>>()
+            }),
         }),
     )?;
     let (_, account) = target_account(&state, &user_id)?;

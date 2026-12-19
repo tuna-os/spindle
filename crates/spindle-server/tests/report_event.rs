@@ -1,7 +1,8 @@
 //! Reporting an event to the server's operators.
 //!
 //! The property worth testing hardest is the one that looks like sloppiness:
-//! "no such event" and "you cannot see that event" are the **same** 404.
+//! "no such event", "you cannot see that event" and a filed report are the
+//! **same** `200 {}` (MSC4277).
 //! Distinguishing them would make this endpoint an oracle for whether a
 //! given event ID exists in a room the caller is not in — which is exactly
 //! what a reporting endpoint must not become, since anyone may call it.
@@ -182,7 +183,7 @@ async fn a_report_reaches_the_admin_audit_log() {
     let Some(entry) = entry else {
         panic!("the report is not in the operator's feed: {log}");
     };
-    assert_eq!(entry["detail"]["score"], -100, "{entry}");
+    assert!(entry["detail"].get("score").is_none(), "{entry}");
     // The audit row names the report; the reason lives on the report
     // itself, kept once, not copied into a second store.
     assert!(entry["detail"].get("reason").is_none(), "{entry}");
@@ -200,9 +201,9 @@ async fn a_report_reaches_the_admin_audit_log() {
     assert_eq!(report["reason"], "spam", "{report}");
 }
 
-/// The privacy property: an outsider gets the same 404 for an event that
+/// The privacy property: an outsider gets the same answer for an event that
 /// exists as for one that does not, so the endpoint cannot be used to probe
-/// what a room contains.
+/// what a room contains. MSC4277 makes that answer `200 {}`.
 #[tokio::test]
 async fn an_outsider_cannot_tell_a_real_event_from_a_fake_one() {
     let harness = Harness::new();
@@ -223,18 +224,13 @@ async fn an_outsider_cannot_tell_a_real_event_from_a_fake_one() {
         )
         .await;
 
-    assert_eq!(real_status, StatusCode::NOT_FOUND, "{real_body}");
-    assert_eq!(
-        real_status, fake_status,
-        "a real event and an invented one answered differently, which is an \
-         oracle for what the room holds: {real_body} vs {fake_body}"
-    );
-    assert_eq!(real_body["errcode"], fake_body["errcode"]);
+    assert_eq!(real_status, StatusCode::OK, "{real_body}");
+    assert_eq!((real_status, &real_body), (fake_status, &fake_body));
 }
 
-/// A member reporting an event that does not exist still gets a 404.
+/// A member reporting an event that does not exist gets `200 {}` too.
 #[tokio::test]
-async fn a_member_reporting_a_missing_event_is_not_found() {
+async fn a_member_reporting_a_missing_event_is_masked() {
     let harness = Harness::new();
     let alice = harness.register("alice").await;
     let room = harness.create_room(&alice).await;
@@ -242,37 +238,8 @@ async fn a_member_reporting_a_missing_event_is_not_found() {
     let (status, body) = harness
         .report(&room, "$nope", &alice, &json!({ "reason": "typo" }))
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-}
-
-/// The score is signed and runs -100..=0. A positive number is a caller who
-/// has misread the API, and telling them so is more useful than storing it.
-#[tokio::test]
-async fn a_score_outside_the_specs_range_is_refused() {
-    let harness = Harness::new();
-    let alice = harness.register("alice").await;
-    let room = harness.create_room(&alice).await;
-    let event = harness.say(&room, &alice, "fine").await;
-
-    for score in [1, -101] {
-        let (status, body) = harness
-            .report(&room, &event, &alice, &json!({ "score": score }))
-            .await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "score {score} was accepted: {body}"
-        );
-        assert_eq!(body["errcode"], "M_BAD_JSON");
-    }
-
-    // The ends of the range are inside it.
-    for score in [0, -100] {
-        let (status, body) = harness
-            .report(&room, &event, &alice, &json!({ "score": score }))
-            .await;
-        assert_eq!(status, StatusCode::OK, "score {score} refused: {body}");
-    }
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({}));
 }
 
 /// Both fields are optional: a bare report is a valid report.

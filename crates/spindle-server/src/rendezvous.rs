@@ -55,7 +55,7 @@ use serde_json::json;
 use crate::AppState;
 use crate::auth::MaybeAuthenticated;
 use crate::errors::MatrixError;
-use crate::routes::ClientAddr;
+use crate::routes::{ClientAddr, MAX_TXN_ID_LEN};
 
 /// The path a session is created on.
 pub const CREATE_PATH: &str = "/_matrix/client/unstable/org.matrix.msc4108/rendezvous";
@@ -69,6 +69,11 @@ const TTL: Duration = Duration::from_secs(60);
 
 /// The most a session may hold.
 const MAX_BODY: usize = 4096;
+
+/// The longest `Content-Type` a session keeps. The header is stored with
+/// the body and sent back on every read, so it is bounded like the body. A
+/// real one is `text/plain`, with a charset at most.
+const MAX_CONTENT_TYPE: usize = 255;
 
 /// How many sessions are kept: past this, the oldest go first.
 const CAPACITY: usize = 100;
@@ -123,9 +128,9 @@ fn no_store(headers: &mut HeaderMap) {
 /// How long an MSC4388 session lives; the proposal allows 120 to 300 s.
 const EXCHANGE_TTL: Duration = Duration::from_secs(120);
 
-/// How many writes one MSC4388 session remembers by `txnId`. A write is
-/// at most 4 KiB, so this bounds what a session can make the server keep
-/// for its two minutes.
+/// How many writes one MSC4388 session remembers by `txnId`. Each id is
+/// at most [`MAX_TXN_ID_LEN`] bytes and the session holds one `data` of at
+/// most 4 KiB, so this bounds what a session can make the server keep.
 const MAX_TXNS: usize = 256;
 
 /// An MSC4388 session. The clock is tokio's, so a test can run the two
@@ -365,6 +370,17 @@ async fn x_write(
     Path((id, txn_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
+    // The session keeps the `txnId` of each write it accepts. A path
+    // segment can be tens of kilobytes, so an id is bounded before it is
+    // kept, as a transaction id is elsewhere.
+    if txn_id.len() > MAX_TXN_ID_LEN {
+        return MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            format!("a transaction id is at most {MAX_TXN_ID_LEN} bytes"),
+        )
+        .into_response();
+    }
     let parsed: WriteBody = match x_body(&body) {
         Ok(parsed) => parsed,
         Err(error) => return error.into_response(),
@@ -414,11 +430,12 @@ fn content(headers: &HeaderMap, body: &Bytes) -> Result<HeaderValue, MatrixError
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .filter(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|text| text.split(';').next())
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
+            value.len() <= MAX_CONTENT_TYPE
+                && value
+                    .to_str()
+                    .ok()
+                    .and_then(|text| text.split(';').next())
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"))
         })
         .cloned()
         .ok_or_else(|| {

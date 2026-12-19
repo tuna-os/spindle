@@ -26,7 +26,7 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**348 routes implemented; 0 known gaps in scope.**
+**349 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
@@ -354,7 +354,7 @@ neither implemented nor counted.
 - `GET /_matrix/client/v3/register/available`
 - `POST /_matrix/client/v3/register/email/requestToken`
 
-### Server, discovery & operations — 67 implemented, 0 planned
+### Server, discovery & operations — 68 implemented, 0 planned
 
 - `GET /.well-known/matrix/client`
 - `GET /.well-known/matrix/server`
@@ -406,6 +406,7 @@ neither implemented nor counted.
 - `GET /account`
 - `GET /account/`
 - `GET/POST /account/3pid/validate`
+- `POST /account/cross-signing-reset`
 - `POST /account/deactivate`
 - `POST /account/emails/add`
 - `POST /account/emails/remove`

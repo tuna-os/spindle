@@ -46,9 +46,9 @@ concurrency:
 jobs:
   # What this run starts, decided by scripts/compliance-plan.sh. A pull
   # request or push that touches only prose (Markdown, docs/) starts this
-  # job and nothing else: the Prose workflow and CI's checks are what read
-  # it. A push to main runs the per-PR jobs plus a rotating slice of the
-  # three heavy rigs (element-call-e2e, mesh-seam, rust-sdk-suite) --
+  # job and nothing else: CI's checks are what read it. A push to main
+  # runs the per-PR jobs plus a rotating slice of the three heavy rigs
+  # (element-call-e2e, mesh-seam, rust-sdk-suite) --
   # COMPLIANCE_ROUND_ROBIN_SIZE of them, a repository variable, one when
   # unset, turned by the run number -- and the nightly and dispatched runs
   # start all of them. Sixty runners are shared by every project in the

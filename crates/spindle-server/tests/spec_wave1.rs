@@ -207,7 +207,8 @@ async fn rooms_and_users_can_be_reported_when_they_exist() {
             &json!({ "reason": "spam" }),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // MSC4277: masked, same answer as for an existing room.
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let (status, body) = server
         .post(
@@ -225,7 +226,8 @@ async fn rooms_and_users_can_be_reported_when_they_exist() {
             &json!({ "reason": "rude" }),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // MSC4277: masked, same answer as for an existing user.
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

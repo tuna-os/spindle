@@ -48,15 +48,20 @@ jobs:
             code=false
             while IFS= read -r path; do
               case $path in
-                *.md | *.mdx | docs/* | .ste-budget) ;;
+                *.md | *.mdx | docs/*) ;;
                 *) code=true; break ;;
               esac
             done <<< "$files"
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
-  rust:
-    name: Rust quality gate
+  # The old single `rust` job took 30+ minutes end to end. It is three legs
+  # that run in parallel (#1194) and an aggregate that keeps the required
+  # check name `Rust quality gate`. Each leg has its own cache key so the
+  # legs do not overwrite one another's cache. Every step of the old job is
+  # in exactly one leg; scripts/ci-steps-check.py holds that.
+  rust-lint:
+    name: Rust lint
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -90,6 +95,8 @@ jobs:
           toolchain: 1.90.0
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: lint
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Check code
@@ -98,8 +105,60 @@ jobs:
         run: CARGO_TARGET_DIR=target cargo check --manifest-path contrib/corpus-state-res/Cargo.toml
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  rust-test:
+    name: Rust tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # 20 was marginal: main's own runs took 12-19 min, and the integration
+    # suite keeps growing. A timeout cancels the job instead of failing a
+    # test, so it reports nothing useful. Raise it rather than cut coverage.
+    # 35 went marginal too: green runs took 32-33 min and main's CI was
+    # cancelled at the limit on 2026-12-14 and 2026-12-17.
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # The workspace test binaries no longer fit beside the runner
+      # image's preinstalled toolchains: linking died with "No space
+      # left on device" / ld bus errors on run after run, and the
+      # server under test refused to start under its own 2 GiB
+      # disk-pressure floor. None of these toolchains is used here.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      # `rust-toolchain.toml` pins the version and rustup honours it over
+      # whatever this step installs, so naming a different one here does
+      # nothing -- this job read `toolchain: 1.85.0` for months while
+      # building on 1.89. It could not have built on 1.85: `rust-version`
+      # in Cargo.toml is 1.89, and cargo refuses outright below it. Left
+      # unset so there is one place the version is declared.
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.90.0
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: test
       - name: Test
         run: cargo test --workspace --all-features
+
+      # The importer tests that need a real PostgreSQL skip in the step
+      # above. This step runs them (#1022). It starts the same pinned image
+      # as `just import-pg` and runs the same test filter as
+      # `just test-import-pg`. The build is warm, so it costs little.
+      - name: Importer tests against PostgreSQL
+        env:
+          SPINDLE_SYNAPSE_TEST_POSTGRES: host=127.0.0.1 port=5435 user=import password=import dbname=postgres
+        run: |
+          docker run -d --name spindle-import-pg -e POSTGRES_USER=import -e POSTGRES_PASSWORD=import \
+            -p 127.0.0.1:5435:5432 postgres:16-alpine@sha256:e0e53cfa0884f3cc216a621033e4f38dceb49e52218ac77facc8e48f02973093
+          for _ in $(seq 1 30); do docker exec spindle-import-pg pg_isready -U import -q && break; sleep 1; done
+          cargo test -p spindle-server --all-features --lib import::synapse::full
 
       # #21's disk-full drill. The two tests fill a real filesystem, so they
       # are ignored by the step above and run here against a 64 MiB tmpfs
@@ -118,6 +177,46 @@ jobs:
           pip install --quiet jsonschema==4.26.0 pyyaml==6.0.3
           python3 scripts/openapi-check.py --binary target/debug/spindle --spec tmp/matrix-spec
 
+
+      # The spec-gaps page is generated from the router and the pinned
+      # matrix-spec, so a route added or a pin bumped without regenerating
+      # it cannot merge. The OpenAPI step above already fetched the spec.
+      - name: Check the spec-gaps page matches the router and the pin
+        run: python3 scripts/spec-drift.py --check
+
+  repo-checks:
+    name: Repository checks
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # The workspace test binaries no longer fit beside the runner
+      # image's preinstalled toolchains: linking died with "No space
+      # left on device" / ld bus errors on run after run, and the
+      # server under test refused to start under its own 2 GiB
+      # disk-pressure floor. None of these toolchains is used here.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      # `rust-toolchain.toml` pins the version and rustup honours it over
+      # whatever this step installs, so naming a different one here does
+      # nothing -- this job read `toolchain: 1.85.0` for months while
+      # building on 1.89. It could not have built on 1.85: `rust-version`
+      # in Cargo.toml is 1.89, and cargo refuses outright below it. Left
+      # unset so there is one place the version is declared.
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.90.0
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: repo
       # The benchmark publishing scripts run on push to main, which is the
       # worst place to find out they are broken: the failure lands after the
       # change is in, and the site keeps serving whatever it served last.
@@ -131,11 +230,6 @@ jobs:
       - name: Check the dashboard matches the router
         run: python3 scripts/coverage-dashboard.py --check
 
-      # The spec-gaps page is generated from the router and the pinned
-      # matrix-spec, so a route added or a pin bumped without regenerating
-      # it cannot merge. The OpenAPI step above already fetched the spec.
-      - name: Check the spec-gaps page matches the router and the pin
-        run: python3 scripts/spec-drift.py --check
 
       # The MSC ledger is the one place that says what of the proposals is
       # served. A flag advertised or an unstable route served without a
@@ -280,6 +374,44 @@ jobs:
         run: |
           python3 scripts/actions-pinned.py
           python3 scripts/actions-pinned-test.py
+
+      # The three Rust legs together must hold every step the old single job
+      # had (#1194); a step dropped in an edit would stop gating silently.
+      - name: Check the Rust legs of CI kept every step
+        run: |
+          python3 scripts/ci-steps-check.py
+          python3 scripts/ci-steps-check-test.py
+
+  # The required check. It is the one name branch protection knows, so it
+  # must report on every run: `always()` makes it run when a leg failed or
+  # was skipped, and a prose-only change (the legs skip) passes.
+  rust:
+    name: Rust quality gate
+    needs: [changes, rust-lint, rust-test, repo-checks]
+    if: always()
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Every leg passed, or there was no code to check
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          LINT: ${{ needs.rust-lint.result }}
+          TEST: ${{ needs.rust-test.result }}
+          REPO: ${{ needs.repo-checks.result }}
+        run: |
+          # A failed or cancelled `changes` leaves CODE empty and runs no
+          # leg, so trusting CODE alone would turn the gate green unchecked.
+          if [ "$CHANGES" != success ]; then
+            echo "changes job result: $CHANGES"
+            exit 1
+          fi
+          if [ "$CODE" != true ]; then
+            echo "no code changed; nothing to gate"
+            exit 0
+          fi
+          echo "lint=$LINT test=$TEST repo=$REPO"
+          [ "$LINT" = success ] && [ "$TEST" = success ] && [ "$REPO" = success ]
 
   # The files under deploy/ run nowhere in the Rust gate, so they would rot
   # unseen. Compose, Caddy, Helm and systemd each check their own file with

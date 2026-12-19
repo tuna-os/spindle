@@ -27,7 +27,16 @@ pub struct Devices {
     /// the snapshot it stored, so concurrent gaps cost one refetch, not one
     /// each. Weak, so a user nobody is updating holds no entry.
     turns: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Users whose delegated provider has approved replacing their
+    /// cross-signing keys (MSC4312), and when that approval lapses. Held in
+    /// memory on purpose: a restart closes every window, which is the safe
+    /// way for an approval to fail.
+    reset_approvals: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
+
+/// How long an approval to replace cross-signing keys stays open, as
+/// Synapse's `allow_cross_signing_reset` window does.
+pub const CROSS_SIGNING_RESET_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Devices {
     #[must_use]
@@ -36,7 +45,31 @@ impl Devices {
             store,
             chain: std::sync::Mutex::new(()),
             turns: std::sync::Mutex::new(HashMap::new()),
+            reset_approvals: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record that the provider approved a cross-signing reset for
+    /// `user_id`, for [`CROSS_SIGNING_RESET_WINDOW`].
+    pub fn approve_cross_signing_reset(&self, user_id: &str) {
+        let mut approvals = self
+            .reset_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        approvals.retain(|_, until| *until > now);
+        approvals.insert(user_id.to_owned(), now + CROSS_SIGNING_RESET_WINDOW);
+    }
+
+    /// Spend an approval: `true` once per approval, and only inside its window.
+    pub fn take_cross_signing_reset(&self, user_id: &str) -> bool {
+        let mut approvals = self
+            .reset_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        approvals
+            .remove(user_id)
+            .is_some_and(|until| until > std::time::Instant::now())
     }
 
     /// Store a device's identity keys, replacing what was there.
@@ -604,10 +637,13 @@ impl Devices {
         )
     }
 
-    /// Queue one message for a device, holding at most `cap` for it: past
-    /// the cap the oldest queued messages go. A queue is drained only by
-    /// its device syncing, and the writers are other servers and other
-    /// accounts, so an unbounded queue is storage a stranger controls.
+    /// Queue one message for a device, holding at most `cap` for it. At
+    /// the cap the oldest message of the writer holding the most rows
+    /// goes, so a writer that floods the queue loses its own messages
+    /// first. A writer is a remote server, or a local account. A queue is
+    /// drained only by its device syncing, and the writers are other
+    /// servers and other accounts, so an unbounded queue is storage a
+    /// stranger controls.
     /// The keys under one device are in sequence order, so the oldest are
     /// the first in the scan.
     ///
@@ -621,19 +657,48 @@ impl Devices {
         seq: u64,
         message: &Value,
         cap: usize,
+        local_server: &str,
     ) -> Result<(), StoreError> {
         let prefix = keys::device_scoped(Keyspace::ToDevice, user_id, device_id, &[]);
-        let held: Vec<Vec<u8>> = ReadView::scan_prefix(self.store.as_ref(), &prefix)?
+        let mut held: Vec<(Vec<u8>, String)> = ReadView::scan_prefix(self.store.as_ref(), &prefix)?
             .into_iter()
-            .map(|(key, _)| key)
+            .map(|(key, bytes)| {
+                let writer = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|row| row["sender"].as_str().map(str::to_owned))
+                    .map_or_else(String::new, |sender| {
+                        to_device_writer(&sender, local_server)
+                    });
+                (key, writer)
+            })
             .collect();
+        let incoming = message["sender"]
+            .as_str()
+            .map_or_else(String::new, |sender| to_device_writer(sender, local_server));
         // One slot is needed for the new message; a queue already at the
-        // cap gives up its oldest for it.
-        for key in held
-            .iter()
-            .take(held.len().saturating_sub(cap.saturating_sub(1)))
-        {
-            Store::delete(self.store.as_ref(), key)?;
+        // cap gives up one row for it.
+        while held.len() >= cap.max(1) {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for (_, writer) in &held {
+                *counts.entry(writer.as_str()).or_default() += 1;
+            }
+            // The incoming message counts for its writer, so a writer
+            // that would hold the most after this write pays for it.
+            *counts.entry(incoming.as_str()).or_default() += 1;
+            let Some(heaviest) = counts
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                .map(|(writer, _)| (*writer).to_owned())
+            else {
+                break;
+            };
+            // Oldest row of that writer; with none held, the oldest row.
+            let at = held
+                .iter()
+                .position(|(_, writer)| *writer == heaviest)
+                .unwrap_or(0);
+            let (key, _) = held.remove(at);
+            Store::delete(self.store.as_ref(), &key)?;
         }
         self.queue_to_device(user_id, device_id, seq, message)
     }
@@ -810,6 +875,15 @@ fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
     String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
 }
 
+/// Who a to-device row counts against at the cap: the sender's server for
+/// a remote sender, the account itself for a local one.
+fn to_device_writer(sender: &str, local_server: &str) -> String {
+    match sender.split_once(':') {
+        Some((_, server)) if server != local_server => server.to_owned(),
+        _ => sender.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,11 +907,19 @@ mod tests {
                     seq,
                     &json!({ "seq": seq }),
                     3,
+                    "example.org",
                 )
                 .unwrap();
         }
         devices
-            .queue_to_device_capped("@alice:example.org", "LAPTOP", 1, &json!({ "seq": 1 }), 3)
+            .queue_to_device_capped(
+                "@alice:example.org",
+                "LAPTOP",
+                1,
+                &json!({ "seq": 1 }),
+                3,
+                "example.org",
+            )
             .unwrap();
         let kept: Vec<u64> = devices
             .pending_to_device_in(0, u64::MAX)
@@ -847,5 +929,35 @@ mod tests {
             .map(|row| row.message["seq"].as_u64().unwrap())
             .collect();
         assert_eq!(kept, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn a_flooding_sender_evicts_its_own_messages_first() {
+        let (_dir, devices) = devices();
+        let queue = |seq: u64, sender: &str| {
+            devices
+                .queue_to_device_capped(
+                    "@alice:example.org",
+                    "PHONE",
+                    seq,
+                    &json!({ "seq": seq, "sender": sender }),
+                    4,
+                    "example.org",
+                )
+                .unwrap();
+        };
+        queue(1, "@bob:example.org");
+        queue(2, "@carol:remote.test");
+        for seq in 3..=20 {
+            queue(seq, "@mallory:evil.test");
+        }
+        let kept: Vec<u64> = devices
+            .pending_to_device_in(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.message["seq"].as_u64().unwrap())
+            .collect();
+        assert!(kept.contains(&1) && kept.contains(&2), "kept {kept:?}");
+        assert_eq!(kept.len(), 4);
     }
 }

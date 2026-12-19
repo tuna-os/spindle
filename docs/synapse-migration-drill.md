@@ -126,6 +126,11 @@ Spindle. Correct the rig before you continue.
    and the same TLS certificate.
 5. Do not let clients connect yet. Sign in with the test account.
    Make sure that the account, its rooms and its devices are present.
+6. Look for accounts that Synapse shadow-banned. Spindle has no shadow
+   ban, so the importer makes each of them a suspended account. The
+   account can sign in and read, but a write answers `M_USER_SUSPENDED`.
+   The report lists the number under `shadow_banned_users`. Lift or keep
+   each suspension.
 
 ### 4.5 Federation after the cut-over
 

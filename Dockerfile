@@ -15,7 +15,7 @@
 # ship a compiler or runtime nobody reviewed, with no diff here to show
 # it. The tag stays for the reader and for Dependabot, which rewrites the
 # tag and the digest together. complement/Dockerfile pins the same two.
-FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
+FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
 # Extra cargo features. The default is the release image's set, so that a
 # local `docker build .` makes the image release.yml publishes (its
 # FEATURES env passes the same value): `mas-import` and `synapse-import`,

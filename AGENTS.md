@@ -68,15 +68,6 @@ Pull requests also run the Complement subset (`complement-suite`) and
 the debug rigs (`debug-rigs`). Branch protection needs those two and the
 quality gate. Complement needs Docker.
 
-The `Prose` workflow lints all Markdown for Simplified Technical English.
-The `.ste-budget` file holds the highest count of findings that it
-accepts. Never increase that number. To check a page, get the linter
-from `tuna-os/.github` and run it from the repository root:
-
-```sh
-node <path-to-tuna-os/.github>/.github/actions/ste-lint/ste-lint.mjs --summary
-```
-
 ## What a change must have
 
 - A test that fails before the fix. Show the failure on the old code.

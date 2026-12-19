@@ -147,6 +147,23 @@ async fn msc4380_blocked_user_cannot_be_invited_by_any_client_route() {
         .await;
     assert!(is_blocked(status, &body), "createRoom: {status} {body}");
 
+    let (status, body) = h
+        .send(
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            &alice,
+            &json!({ "initial_state": [{
+                "type": "m.room.member",
+                "state_key": "@bob:example.org",
+                "content": { "membership": "invite" },
+            }] }),
+        )
+        .await;
+    assert!(
+        is_blocked(status, &body),
+        "createRoom initial_state: {status} {body}"
+    );
+
     let (_, sync) = h
         .send("GET", "/_matrix/client/v3/sync", &bob, &json!({}))
         .await;
@@ -154,6 +171,19 @@ async fn msc4380_blocked_user_cannot_be_invited_by_any_client_route() {
         sync["rooms"]["invite"]
             .as_object()
             .is_none_or(serde_json::Map::is_empty)
+    );
+
+    // The block hides an invite that is stored. Lifting it shows that
+    // none of the refused requests stored one.
+    block(&h, &bob, &json!({})).await;
+    let (_, sync) = h
+        .send("GET", "/_matrix/client/v3/sync", &bob, &json!({}))
+        .await;
+    assert!(
+        sync["rooms"]["invite"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "{sync}"
     );
 }
 

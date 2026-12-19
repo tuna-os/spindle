@@ -218,7 +218,11 @@ const TABLE: &[Route] = &[
     Route {
         method: "POST",
         path: "/_matrix/client/v3/rooms/{room_id}/report/{event_id}",
-        reach: Reach::Refused,
+        reach: Reach::Exempt(
+            "MSC4277: report endpoints answer 200 {} whether or not the subject exists, \
+             so a stranger learns nothing about the room or event (anti-enumeration, \
+             approved by James 2026-12-11)",
+        ),
     },
     Route {
         method: "POST",

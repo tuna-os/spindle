@@ -140,7 +140,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/v3/account/whoami" = { none = "account-read" }
 "GET /_matrix/client/v3/admin/whois/{user_id}" = { none = "account-read" }
 "GET /_matrix/client/v3/capabilities" = { none = "fixed" }
-"POST /_matrix/client/v3/createRoom" = { spends = ["Budget::RoomCreation"] }
+"POST /_matrix/client/v3/createRoom" = { spends = ["Budget::RoomCreation", "Budget::Invite", "Budget::Invited"] }
 "POST /_matrix/client/v3/delete_devices" = { none = "account-write" }
 "GET /_matrix/client/v3/devices" = { none = "account-read" }
 "DELETE /_matrix/client/v3/devices/{device_id}" = { none = "account-write" }
@@ -230,14 +230,14 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "PUT /_matrix/client/v3/rooms/{room_id}/send/{event_type}/{txn_id}" = { spends = ["Budget::Message", "rings_per_minute"] }
 "GET /_matrix/client/v3/rooms/{room_id}/state" = { none = "account-read" }
 "GET /_matrix/client/v3/rooms/{room_id}/state/{event_type}" = { none = "account-read" }
-"PUT /_matrix/client/v3/rooms/{room_id}/state/{event_type}" = { spends = ["Budget::Message"] }
+"PUT /_matrix/client/v3/rooms/{room_id}/state/{event_type}" = { spends = ["Budget::Message", "Budget::Invite", "Budget::Invited"] }
 "GET /_matrix/client/v3/rooms/{room_id}/state/{event_type}/" = { none = "account-read" }
-"PUT /_matrix/client/v3/rooms/{room_id}/state/{event_type}/" = { spends = ["Budget::Message"] }
+"PUT /_matrix/client/v3/rooms/{room_id}/state/{event_type}/" = { spends = ["Budget::Message", "Budget::Invite", "Budget::Invited"] }
 "GET /_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}" = { none = "account-read" }
-"PUT /_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}" = { spends = ["Budget::Message"] }
+"PUT /_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}" = { spends = ["Budget::Message", "Budget::Invite", "Budget::Invited"] }
 "PUT /_matrix/client/v3/rooms/{room_id}/typing/{user_id}" = { none = "account-write" }
 "POST /_matrix/client/v3/rooms/{room_id}/unban" = { none = "account-write" }
-"POST /_matrix/client/v3/rooms/{room_id}/upgrade" = { none = "account-write" }
+"POST /_matrix/client/v3/rooms/{room_id}/upgrade" = { spends = ["Budget::RoomCreation"] }
 "POST /_matrix/client/v3/rtc/livekit/delegate_delayed_leave" = { none = "account-write" }
 "POST /_matrix/client/v3/rtc/livekit/get_token" = { spends = ["LIVEKIT_TOKEN_PER_USER"] }
 "POST /_matrix/client/v3/search" = { none = "account-read" }
@@ -467,6 +467,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /account/3pid/validate" = { none = "capability" }
 "POST /account/3pid/validate" = { none = "capability" }
 "POST /account/deactivate" = { spends = ["FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
+"POST /account/cross-signing-reset" = { none = "session" }
 "POST /account/emails/add" = { spends = ["EMAIL_PER_USER", "FAILED_LOGIN_PER_ACCOUNT", "FAILED_LOGIN_PER_SOURCE"] }
 "POST /account/emails/remove" = { none = "session" }
 "GET /account/emails/verify" = { none = "capability" }
@@ -682,11 +683,13 @@ text = "A request with no account adds to it."
 "Keyspace::SearchMarker" = { none = "one-per" }
 "Keyspace::EventPosition" = { none = "follows" }
 "Keyspace::PositionMarker" = { none = "one-per" }
+"Keyspace::RoomClassTransition" = { none = "history" }
 "delayed.rs Counts.per_room" = { none = "follows" }
 "delayed.rs Counts.per_user" = { none = "follows" }
 "delayed.rs Delayed.restarts" = { none = "follows" }
 "delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "A cache that only saves requests. A token that is not remembered costs one more check, and a live entry is never evicted." }
 "delegated.rs Delegated.verdicts" = { none = "account" }
+"devices.rs Devices.reset_approvals" = { sweep = "approve_cross_signing_reset", untested = true, shared_by = "account", at_cap = "expire" }
 "devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true, shared_by = "account", at_cap = "expire" }
 "email.rs MemoryMailer.sent" = { none = "operator" }
 "federation.rs Discovery.destinations" = { sweep = "destination", untested = true, shared_by = "origin", at_cap = "expire" }

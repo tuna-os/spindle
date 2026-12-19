@@ -1140,3 +1140,66 @@ async fn msc3824_register_action_becomes_prompt_create_when_the_provider_lists_i
     assert_eq!(page.status, 303);
     assert_eq!(prompt(&page.location), None);
 }
+
+/// An address an administrator bound through the admin API is a verified
+/// address for `link_existing_by_email`: the provider's `preferred_username`
+/// is an email address here, so no localpart can be provisioned from it.
+#[tokio::test]
+async fn an_admin_bound_email_links_an_existing_account_by_email() {
+    let server = Instance::start().await;
+    let register = |username: &'static str| {
+        let server = &server;
+        async move {
+            let (status, body) = server
+                .api(
+                    reqwest::Method::POST,
+                    "/_matrix/client/v3/register",
+                    Some(json!({ "username": username, "password": "hunter2hunter2",
+                                 "auth": { "type": "m.login.dummy" } })),
+                )
+                .await;
+            assert_eq!(status, 200, "{body}");
+            body["access_token"].as_str().unwrap().to_owned()
+        }
+    };
+    let admin_token = register("root").await;
+    register("james").await;
+    assert!(
+        spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name)
+            .set_admin("root", true)
+            .unwrap()
+    );
+    let james = server.user("james");
+
+    let response = server
+        .client
+        .put(server.url(&format!("/_synapse/admin/v2/users/{james}")))
+        .header("authorization", format!("Bearer {admin_token}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({ "threepids": [
+                { "medium": "email", "address": "james@reilly.asia" }
+            ] })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+
+    let mut claims = person("james-subject", "james@reilly.asia");
+    claims["email"] = json!("james@reilly.asia");
+    claims["email_verified"] = json!(true);
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/trusting",
+        plain(claims),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert!(browser.signed_in());
+    let home = browser.get(&server, &server.url("/account/")).await;
+    assert!(home.body.contains(&james), "{}", home.body);
+}

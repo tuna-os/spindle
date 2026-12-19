@@ -171,8 +171,13 @@ login answers with a dedicated errcode. It departs in these places:
   to the audit log. A rejection deactivates the account. The name stays
   taken, as for any deactivation, because releasing it would let a stranger
   inherit the identity.
-- **Not built.** The operator console page, and the `approval_notice_medium`
-  hint in the login error.
+- **Operator console.** The console's pending-registrations page lists the
+  accounts and lets an Approver approve or reject one. This is the one write
+  in the otherwise read-only homeserver module of the operator: the operator
+  calls the homeserver's approve or reject route, and only after the
+  homeserver accepts it appends a `RegistrationDecided` event to its journal.
+  The routes need the Approver role and the CSRF token.
+- **Not built.** The `approval_notice_medium` hint in the login error.
 
 ## 11. Federation: the Server-Server API
 
@@ -204,7 +209,7 @@ about it is non-standard, and no peer needs to know Spindle exists.
 
 **Status.** Two parts of this table are designed only. The server does not
 serve `3pid/onbind` or `/exchange_third_party_invite`
-([spec-gaps.md](docs/spec-gaps.md)). The client `/hierarchy` and room summary
+([spec-gaps.md](../docs/spec-gaps.md)). The client `/hierarchy` and room summary
 read only rooms that this server holds, and they do not ask other servers
 (#823).
 
@@ -239,6 +244,17 @@ capped separately, per room and per origin over a window
 fails verification, Spindle does not get it again for
 `dependency_failure_ttl_secs`. In that time, Spindle refuses at once each event
 that names it, and sends no request to a peer.
+
+**Incoming JSON (MSC4458).** Spindle parses each federation body into a
+`serde_json::Value` first. The hash, the signature and the stored form come
+from the Canonical JSON of that value, never from the bytes on the wire. A
+repeated object key is dropped at parse time and the last value stays, so the
+choice is "drop", not "reject": the one remaining form is what the hash and
+signature checks see, and a peer cannot make two readers see two values. A
+float, an exponent, an integer outside the Canonical JSON range and an unpaired
+UTF-16 surrogate are refused. A valid surrogate pair decodes to its codepoint.
+`crates/spindle-server/tests/inbound_json.rs` runs the proposal's vectors and
+the same cases through `PUT /send`.
 
 ### 11.5 Joining an existing large room
 

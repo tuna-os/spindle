@@ -68,6 +68,11 @@ the API family. Then check all of these boundaries:
 - `auth.rs`: use `Authenticated` or another explicit extractor when the route
   needs an identity. A handler that should authenticate must not parse a bearer
   token in an ad hoc way.
+- Handler state: give a handler only the state that it uses. Write a small
+  state type with `impl FromRef<AppState>` and take it with `State<_>`.
+  `presence_routes.rs` does this with `PresenceState`. The router keeps
+  `AppState`, and a test can make the small type alone. Use `AppState` only
+  when the handler uses many subsystems, and write the reason in a comment.
 - `surface.rs`: update the advertised Matrix surface only after the code
   makes the route available and tests cover it.
 - `crates/spindle-server/tests/` or the owning module tests: prove the route's
