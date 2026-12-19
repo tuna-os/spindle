@@ -1533,8 +1533,8 @@ fn signup_page_html(
         .map_or(String::new(), |url| {
             format!(
                 "<label class=\"check\"><input type=\"checkbox\" name=\"accept_terms\" \
-                 value=\"yes\" required> I accept the <a href=\"{}\" rel=\"noopener\" \
-                 target=\"_blank\">{}</a></label>",
+                 value=\"yes\" required> <span>I accept the <a href=\"{}\" rel=\"noopener\" \
+                 target=\"_blank\">{}</a></span></label>",
                 escape(url),
                 escape(&state.config.registration.terms_name),
             )
