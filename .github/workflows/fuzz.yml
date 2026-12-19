@@ -50,6 +50,9 @@ jobs:
         with:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
 
       # Release mode: at 2,000 cases the debug build spends most of a
       # hundred seconds on the trie suite alone, and the point of the run

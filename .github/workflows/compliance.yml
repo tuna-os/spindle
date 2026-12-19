@@ -46,9 +46,9 @@ concurrency:
 jobs:
   # What this run starts, decided by scripts/compliance-plan.sh. A pull
   # request or push that touches only prose (Markdown, docs/) starts this
-  # job and nothing else: the Prose workflow and CI's checks are what read
-  # it. A push to main runs the per-PR jobs plus a rotating slice of the
-  # three heavy rigs (element-call-e2e, mesh-seam, rust-sdk-suite) --
+  # job and nothing else: CI's checks are what read it. A push to main
+  # runs the per-PR jobs plus a rotating slice of the three heavy rigs
+  # (element-call-e2e, mesh-seam, rust-sdk-suite) --
   # COMPLIANCE_ROUND_ROBIN_SIZE of them, a repository variable, one when
   # unset, turned by the run number -- and the nightly and dispatched runs
   # start all of them. Sixty runners are shared by every project in the
@@ -130,6 +130,9 @@ jobs:
         with:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
@@ -285,15 +288,13 @@ jobs:
 
       # Built here rather than inside complement.sh so the layer cache
       # applies; the script skips its own build when COMPLEMENT_IMAGE is
-      # already set, which is exactly what that variable is for.
-
-      # Built here rather than inside complement.sh so the layer cache
-      # applies; the script skips its own build when COMPLEMENT_IMAGE is
       # already set, which is exactly what that variable is for. The
       # dependency layer is keyed on Cargo.lock alone, so it is the same
       # layer on every run until a dependency actually moves; a runner has
       # no layer cache of its own, so this job exports one and the nightly
-      # jobs below import it.
+      # jobs below import it. Pull requests only read that cache: if they
+      # exported too, every PR would add its own buildkit blobs to the
+      # repository's cache quota.
       - name: Build the Complement image
         id: image
         uses: docker/build-push-action@v7.4.0
@@ -303,7 +304,7 @@ jobs:
           tags: complement-spindle:latest
           load: true
           cache-from: type=gha,scope=complement-image
-          cache-to: type=gha,mode=max,ignore-error=true,scope=complement-image
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,ignore-error=true,scope=complement-image' || '' }}
 
       # Complement's startup contract is that the image builds, comes up
       # from SERVER_NAME and a mounted CA, and answers
@@ -948,6 +949,8 @@ jobs:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
           workspaces: |
             . -> target
             tmp/neutrino-iroh -> target
@@ -1026,6 +1029,8 @@ jobs:
           toolchain: 1.90.0
       - uses: Swatinem/rust-cache@v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
           workspaces: |
             . -> target
             tmp/matrix-rust-sdk -> target

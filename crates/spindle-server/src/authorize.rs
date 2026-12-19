@@ -50,14 +50,21 @@ impl StoredEvent {
     /// MSC4291: a v12 create event carries no `room_id` field, because the
     /// room's ID is that event's hash. The ID is still a property of the
     /// event -- it just lives outside the bytes, so the caller supplies it
-    /// and the field, where present, wins.
+    /// and the field, where present, wins. Only a create event gets that
+    /// fallback. For any other event a missing `room_id` is an error, so an
+    /// auth event cannot be silently placed in the candidate's room and slip
+    /// past the MSC4307 same-room check.
     ///
     /// # Errors
     ///
     /// Returns a description of the first field that is missing or the
     /// wrong shape.
     pub fn parse_in(event_id: &str, room_id: &str, json: &Value) -> Result<Self, String> {
-        let named = json["room_id"].as_str().unwrap_or(room_id);
+        let named = match json["room_id"].as_str() {
+            Some(named) => named,
+            None if json["type"] == "m.room.create" && json["state_key"] == "" => room_id,
+            None => return Err("`room_id` is missing or not a string".to_owned()),
+        };
         Self::parse_with_room_id(event_id, named, json)
     }
 

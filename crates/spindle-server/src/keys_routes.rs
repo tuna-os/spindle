@@ -452,6 +452,30 @@ async fn upload_cross_signing(
                 )
                     .into_response());
             }
+        } else if !manages && crate::oidc::provider(&state).is_ok() {
+            // Built-in provider (MSC4312): the user may approve on its
+            // account page instead of typing the password, so the OAuth
+            // stages sit beside the password one.
+            let oauth_stages = ["m.oauth", "org.matrix.cross_signing_reset"];
+            let oauth_attempt = request.auth.as_ref().is_some_and(|auth| {
+                auth["session"].is_string()
+                    && auth["type"]
+                        .as_str()
+                        .is_some_and(|stage| oauth_stages.contains(&stage))
+            });
+            if oauth_attempt {
+                if !state.devices.take_cross_signing_reset(&identity.user_id) {
+                    return Ok(builtin_reset_challenge(&state, None).into_response());
+                }
+            } else if let Some(challenge) = crate::routes::password_uia(
+                &state,
+                &crate::routes::localpart_of(&identity.user_id),
+                &headers,
+                request.auth.as_ref(),
+                "cross_signing_reset",
+            )? {
+                return Ok(builtin_reset_challenge(&state, Some(&challenge.0)).into_response());
+            }
         } else if let Some(challenge) = crate::routes::password_uia(
             &state,
             &crate::routes::localpart_of(&identity.user_id),
@@ -480,6 +504,33 @@ async fn upload_cross_signing(
     state.rooms.wake_sync_waiters();
     crate::e2ee_federation::announce_signing_keys(&state, &identity.user_id);
     Ok(Json(json!({})).into_response())
+}
+
+/// The 401 for a replacement under the built-in provider: the password
+/// flow `password_uia` offers, plus the two OAuth stages that complete once
+/// the user approves on the account page.
+fn builtin_reset_challenge(
+    state: &AppState,
+    password: Option<&Value>,
+) -> (StatusCode, Json<Value>) {
+    let session = password
+        .as_ref()
+        .and_then(|challenge| challenge["session"].as_str())
+        .unwrap_or("cross_signing_reset")
+        .to_owned();
+    let params = json!({ "url": crate::account::management_uri(state) });
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "session": session,
+            "flows": [
+                { "stages": ["m.login.password"] },
+                { "stages": ["m.oauth"] },
+                { "stages": ["org.matrix.cross_signing_reset"] },
+            ],
+            "params": { "m.oauth": params, "org.matrix.cross_signing_reset": params },
+        })),
+    )
 }
 
 /// `POST /_matrix/client/v3/keys/signatures/upload`
@@ -1022,6 +1073,7 @@ async fn send_to_device(
                         seq,
                         &message,
                         state.config.limits.to_device_per_device,
+                        &state.config.server.name,
                     )
                     .map_err(|error| MatrixError::internal(&error.to_string()))?;
             }

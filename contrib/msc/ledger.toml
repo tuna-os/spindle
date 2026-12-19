@@ -30,7 +30,7 @@ number = 3866
 title = "Account approval for registration"
 status = "partial"
 evidence = ["crates/spindle-server/tests/registration_approval.rs", "SPEC.md"]
-notes = "With `[registration] require_approval`, a registration that finishes its stages creates an account that has no session and answers a login with `ORG.MATRIX.MSC3866_USER_AWAITING_APPROVAL`. An admin lists, approves or rejects pending accounts under `/_spindle/admin/v1/registrations/pending`, each action audited. Not built: the operator console page, the MSC's notice-medium hints in the login error, and the `approved` field in the Synapse-shaped user PUT. SPEC.md section 10.6 records the departures."
+notes = "With `[registration] require_approval`, a registration that finishes its stages creates an account that has no session and answers a login with `ORG.MATRIX.MSC3866_USER_AWAITING_APPROVAL`. An admin lists, approves or rejects pending accounts under `/_spindle/admin/v1/registrations/pending`, each action audited. Approvers can approve or reject a pending account from the operator console; the operator forwards the call to the homeserver admin route and journals a `RegistrationDecided` event. Not built: the MSC's notice-medium hints in the login error, and the `approved` field in the Synapse-shaped user PUT. SPEC.md section 10.6 records the departures."
 
 [[msc]]
 number = 3995
@@ -308,8 +308,8 @@ number = 4312
 title = "Resetting cross-signing keys in the OAuth world"
 status = "served"
 stable = "1.17"
-evidence = ["crates/spindle-server/tests/delegated_auth.rs", "crates/spindle-server/tests/key_backup.rs"]
-notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. A local-auth session answers a replacement with the password stage."
+evidence = ["crates/spindle-server/tests/delegated_auth.rs", "crates/spindle-server/tests/cross_signing_oauth_reset.rs", "crates/spindle-server/tests/key_backup.rs"]
+notes = "Under delegation, an upload to /keys/device_signing/upload that would replace a stored key draws 401 with two single-stage flows, `m.oauth` and the unstable `org.matrix.cross_signing_reset`, and the account page URL in `params`. The stage completes with no parameters after the provider calls `/_synapse/mas/allow_cross_signing_reset`; that opens a ten-minute window, kept in memory, which the completing upload spends. A first upload needs no approval. With the built-in provider, a replacement draws three single-stage flows (`m.login.password`, `m.oauth`, `org.matrix.cross_signing_reset`) with the account page URL in `params`; the user approves with a CSRF-protected form on that page (`POST /account/cross-signing-reset`), which opens the same single-use window, and the password stage still works. With neither provider, a replacement draws the password stage."
 
 [[msc]]
 number = 2666
@@ -527,8 +527,8 @@ number = 4307
 title = "Validate that `auth_events` are in the correct room"
 status = "served"
 stable = "1.16"
-evidence = ["crates/spindle-server/tests/auth_events_room.rs"]
-notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found."
+evidence = ["crates/spindle-server/tests/auth_events_correct_room.rs", "crates/spindle-server/tests/auth_events_room.rs"]
+notes = "The authorization rules (vendored ruma-state-res, `event_auth.rs`) refuse an event whose `auth_events` name an event of another room. `tests/auth_events_room.rs` proves it. Event bodies are also keyed by room, so a cited event of another room is not found. `StoredEvent::parse_in` assumes the caller's room only for a create event (MSC4291), so any other auth event with no `room_id` is refused. MSC4242 state-DAG rooms carry no `auth_events` on the wire, so the rule does not apply there."
 
 [[msc]]
 number = 4458

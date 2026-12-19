@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Tests for ci-steps-check.py: the real workflow passes, each break fails."""
+import importlib.util
+import pathlib
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("ci_steps_check", HERE / "ci-steps-check.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+TEXT = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
+
+
+class Steps(unittest.TestCase):
+    def test_workflow_is_clean(self):
+        self.assertEqual(mod.check(TEXT), [])
+
+    def test_dropped_step_fails(self):
+        out = mod.check(TEXT.replace("      - name: Disk-full drill\n", "      - name: Renamed\n"))
+        self.assertTrue(any("dropped: Disk-full drill" in p for p in out), out)
+
+    def test_step_in_two_legs_fails(self):
+        extra = "      - name: Lint\n        run: true\n"
+        out = mod.check(TEXT.replace("      - name: Check spelling\n", extra + "      - name: Check spelling\n"))
+        self.assertTrue(any("Lint" in p for p in out), out)
+
+    def test_missing_leg_fails(self):
+        out = mod.check(TEXT.replace("  rust-lint:\n", "  rust-lint-x:\n"))
+        self.assertTrue(any("rust-lint: job missing" in p for p in out), out)
+
+
+if __name__ == "__main__":
+    unittest.main()

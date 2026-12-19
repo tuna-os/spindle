@@ -19,6 +19,8 @@
 //! | `directory` | aliases, the published-room list, blocked rooms |
 //! | `media` | the local media store, with Synapse's media IDs |
 //!
+//! A shadow ban becomes a suspension.
+//!
 //! **Restart-safe.** A JSON checkpoint beside the store records each finished
 //! phase and room, and it is written only after the store has been synced,
 //! so it never claims more than the store holds. Every phase can also be
@@ -97,6 +99,9 @@ pub struct Options {
     pub dry_run: bool,
     /// Supplementary imports never establish a fresh notification boundary.
     pub allow_nonempty: bool,
+    /// A delta catch-up into a store that holds an earlier import (ADR 0009).
+    /// It reuses the fence of the base import and never creates one.
+    pub catch_up: bool,
     /// Synapse's signing key file contents, `ed25519 <version> <seed>`.
     pub signing_key: Option<String>,
     /// A known login password for a localpart (the E2EE rig's users).
@@ -163,6 +168,11 @@ pub struct RoomReport {
     pub frayed: u64,
     pub orphaned: u64,
     pub redactions_applied: u64,
+    /// Redaction events the source held for the room when it was imported.
+    /// A catch-up compares this with the source to find a late redaction
+    /// (ADR 0009). `None` is a checkpoint from before the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_redactions: Option<BTreeSet<String>>,
     /// State at the start of retained history came from Synapse's state
     /// groups rather than from folding forward from `m.room.create`.
     pub seeded_from_source: bool,
@@ -218,6 +228,63 @@ pub struct ExcludedRoom {
     pub reason: String,
 }
 
+/// The phases that read mutable Synapse tables (ADR 0009). Synapse changes
+/// their rows in place, so a diff by row identity misses changes. A catch-up
+/// runs each of them again in full.
+const MUTABLE_PHASES: [&str; 9] = [
+    "users",
+    "devices",
+    "cross_signing",
+    "backups",
+    "account_data",
+    "pushers",
+    "receipts",
+    "directory",
+    "media",
+];
+
+/// True when a phase that depends on imported rooms ran while a catch-up
+/// still defers some rooms (ADR 0009). Such a phase is not done.
+/// A catch-up fails on a redaction that the source holds and the checkpoint
+/// did not record for an imported room (ADR 0009). Applying it would
+/// rewrite an imported event in silence.
+fn late_redactions(
+    room_id: &str,
+    recorded: Option<&BTreeSet<String>>,
+    source: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let Some(recorded) = recorded else {
+        return Err(Error::Checkpoint(format!(
+            "{room_id}: the checkpoint did not record the redactions of the room, \
+             so a catch-up cannot prove that none is late; run a full import"
+        )));
+    };
+    if let Some(late) = source.difference(recorded).next() {
+        return Err(Error::Checkpoint(format!(
+            "{room_id}: late redaction {late} appeared after the room was imported; \
+             a catch-up does not apply it"
+        )));
+    }
+    Ok(())
+}
+
+/// A catch-up fails on an imported room whose source gained or lost events
+/// since the checkpoint (ADR 0009). The run has no delta replay yet, and it
+/// must not report a room as current when it skipped the new events.
+fn changed_room(room_id: &str, recorded: u64, source: u64) -> Result<(), Error> {
+    if recorded == source {
+        return Ok(());
+    }
+    Err(Error::Checkpoint(format!(
+        "{room_id}: the source holds {source} events and the checkpoint recorded \
+         {recorded}; a catch-up cannot bring a changed room up to date yet"
+    )))
+}
+
+fn phase_waits_for_deferred_rooms(name: &str, report: &Report) -> bool {
+    matches!(name, "receipts" | "directory" | "media") && !report.needs_final.is_empty()
+}
+
 /// The import's own account of what it did. Also the checkpoint.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Report {
@@ -229,6 +296,11 @@ pub struct Report {
     pub domains: BTreeMap<String, Domain>,
     pub rooms: BTreeMap<String, RoomReport>,
     pub excluded_rooms: BTreeMap<String, ExcludedRoom>,
+    /// Rooms a catch-up left unwritten because their head needs seeding
+    /// from source state. Only the final run, from the frozen source,
+    /// seeds a head (ADR 0009). A later run imports them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub needs_final: BTreeSet<String>,
     /// Rooms with no local joined member: not retained by design.
     pub rooms_without_local_members: u64,
     /// Synapse data the import does not carry, by table, with the reason.
@@ -242,6 +314,41 @@ pub struct Report {
 }
 
 impl Report {
+    /// Record the head-seeding rule of ADR 0009. Returns true when the
+    /// room must stay unwritten until the final run; otherwise the room
+    /// leaves `needs_final`.
+    fn defer_to_final(&mut self, room_id: &str, catch_up: bool, seeded_from_source: bool) -> bool {
+        if catch_up && seeded_from_source {
+            self.needs_final.insert(room_id.to_owned());
+            true
+        } else {
+            self.needs_final.remove(room_id);
+            false
+        }
+    }
+
+    /// Forget that the mutable phases ran, so a catch-up imports them again.
+    /// Each phase resets its own domain counters and writes idempotently,
+    /// so an interrupted catch-up may repeat them.
+    fn force_mutable_phases(&mut self) {
+        for name in MUTABLE_PHASES {
+            self.phases_done.remove(name);
+        }
+    }
+
+    /// True when a phase still has to run: no earlier run finished it.
+    fn phase_pending(&self, name: &str) -> bool {
+        !self.phases_done.contains(name)
+    }
+
+    /// Record a phase as done, unless it depends on rooms that a catch-up
+    /// still defers (ADR 0009). The final run must run that phase again.
+    fn phase_finished(&mut self, name: &str) {
+        if !phase_waits_for_deferred_rooms(name, self) {
+            self.phases_done.insert(name.to_owned());
+        }
+    }
+
     fn prepare_mode(&mut self, dry_run: bool) {
         if self.dry_run != dry_run {
             // A dry run wrote nothing. Its completed phases and room plans
@@ -250,6 +357,7 @@ impl Report {
             self.domains.clear();
             self.rooms.clear();
             self.excluded_rooms.clear();
+            self.needs_final.clear();
             self.validation = None;
             self.notification_boundary = None;
             self.notification_boundary_mode = super::notifications::Mode::DryRun;
@@ -353,6 +461,217 @@ pub fn save_checkpoint(path: &Path, report: &Report) -> Result<(), Error> {
         let _ = directory.sync_all();
     }
     Ok(())
+}
+
+/// Whether a run removes what the source dropped. The phases only write,
+/// so a row deleted in Synapse would stay in the target. A dry run writes
+/// nothing.
+fn is_catching_up(options: &Options) -> bool {
+    options.catch_up && !options.dry_run
+}
+
+/// Delete the devices of the given users that the source no longer holds.
+fn prune_devices(
+    options: &Options,
+    accounts: &crate::accounts::Accounts<'_, FjallStore>,
+    users: &BTreeSet<String>,
+    known: &BTreeSet<(String, String)>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for user_id in users {
+        let localpart = localpart(user_id);
+        for device in accounts.devices_of(localpart).map_err(write_error)? {
+            if !known.contains(&(user_id.clone(), device.device_id.clone())) {
+                accounts
+                    .delete_device(localpart, &device.device_id)
+                    .map_err(write_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove the pushers of the given users that the source no longer holds.
+fn prune_pushers(
+    options: &Options,
+    pushers: &crate::pushers::Pushers,
+    users: &BTreeSet<String>,
+    held: &BTreeSet<(String, String, String)>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for user_id in users {
+        for pusher in pushers.list(user_id).map_err(write_error)? {
+            let (Some(app_id), Some(pushkey)) =
+                (pusher["app_id"].as_str(), pusher["pushkey"].as_str())
+            else {
+                continue;
+            };
+            if !held.contains(&(user_id.clone(), app_id.to_owned(), pushkey.to_owned())) {
+                pushers
+                    .remove(user_id, app_id, pushkey)
+                    .map_err(write_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete the backed-up sessions that the source dropped from a version
+/// it still lists. Synapse deletes sessions in place, and the phase only
+/// writes, so a catch-up would keep keys that a fresh import does not hold.
+fn prune_backup_sessions(
+    backups: &crate::backups::Backups,
+    versions: &[(String, u64)],
+    wanted: &BTreeSet<(String, u64, String, String)>,
+) -> Result<(), Error> {
+    for (user_id, version) in versions {
+        for (room_id, room) in backups.keys(user_id, *version).map_err(write_error)? {
+            let Some(sessions) = room["sessions"].as_object() else {
+                continue;
+            };
+            for session_id in sessions.keys() {
+                let key = (
+                    user_id.clone(),
+                    *version,
+                    room_id.clone(),
+                    session_id.clone(),
+                );
+                if !wanted.contains(&key) {
+                    backups
+                        .delete_keys(user_id, *version, Some(&room_id), Some(session_id))
+                        .map_err(write_error)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete the local media that the source no longer offers: the user or
+/// an admin deleted it, or an admin quarantined it. The phase only writes,
+/// so without this the target keeps what a fresh import would not hold.
+/// A local upload outside the scope of a scoped run is left alone. A record
+/// the target quarantined or protected stops the run instead: held media is
+/// evidence, and the rehearsal target must not lose it in silence.
+fn prune_media(
+    options: &Options,
+    runtime: &tokio::runtime::Runtime,
+    media: &crate::media::Media,
+    users: &BTreeSet<String>,
+    wanted: &BTreeSet<String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for (media_id, record) in media.records().map_err(write_error)? {
+        // A remote record has a `/` in its ID; it is a cache, not imported.
+        if media_id.contains('/') || wanted.contains(&media_id) {
+            continue;
+        }
+        if options.only_users.is_some()
+            && is_local(&record.uploaded_by, &options.server_name)
+            && !users.contains(&record.uploaded_by)
+        {
+            continue;
+        }
+        // Automatic removals must spare held media (`delete_unheld`); the
+        // rehearsal target holds no such writes by design (ADR 0009), so one
+        // the source dropped stops the run instead of being spared in
+        // silence, which would hide the end-state gap.
+        if record.held() {
+            return Err(Error::Checkpoint(format!(
+                "media {media_id}: quarantined or protected on the target \
+                 but the source dropped it; a catch-up does not delete held media"
+            )));
+        }
+        runtime
+            .block_on(media.delete(&media_id))
+            .map_err(write_error)?;
+    }
+    Ok(())
+}
+
+/// Drop the aliases of imported rooms that the source no longer holds for
+/// that room. An alias the source moved to another room goes too: `create`
+/// refuses a name that is taken, so the old record must go before the new
+/// one is written.
+fn prune_aliases(
+    options: &Options,
+    directory: &crate::directory::Directory,
+    rooms: &BTreeSet<String>,
+    wanted: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for room_id in rooms {
+        for alias in directory.for_room(room_id).map_err(write_error)? {
+            if wanted.get(&alias).is_some_and(|room| room == room_id) {
+                continue;
+            }
+            if let Some(record) = directory.resolve(&alias).map_err(write_error)? {
+                directory
+                    .delete(&alias, &record.created_by)
+                    .map_err(write_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unpublish every room the source does not publish. This includes a room
+/// the importer never wrote: the target of a catch-up is a rehearsal
+/// target (ADR 0009), so its directory must match the source.
+fn prune_published(
+    options: &Options,
+    directory: &crate::directory::Directory,
+    published: &BTreeSet<String>,
+) -> Result<(), Error> {
+    if !is_catching_up(options) {
+        return Ok(());
+    }
+    for room_id in directory.published().map_err(write_error)? {
+        if !published.contains(&room_id) {
+            directory.unpublish(&room_id).map_err(write_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write one alias. In a catch-up (`replace`) a record that differs from the
+/// source, in room or creator, is replaced. That covers an alias that was
+/// moved from a room the importer does not hold. Otherwise a record for the
+/// same room stands and any other record refuses the alias.
+fn place_alias(
+    directory: &crate::directory::Directory,
+    alias: &str,
+    room_id: &str,
+    creator: &str,
+    replace: bool,
+) -> Result<(), crate::directory::DirectoryError> {
+    use crate::directory::DirectoryError;
+    match directory.create(alias, room_id, creator) {
+        Err(DirectoryError::Taken(_)) => {
+            let Some(record) = directory.resolve(alias)? else {
+                return Err(DirectoryError::Taken(alias.to_owned()));
+            };
+            let same_room = record.room_id == room_id;
+            if replace && (!same_room || record.created_by != creator) {
+                directory.delete(alias, &record.created_by)?;
+                return directory.create(alias, room_id, creator);
+            }
+            if same_room {
+                Ok(())
+            } else {
+                Err(DirectoryError::Taken(alias.to_owned()))
+            }
+        }
+        other => other,
+    }
 }
 
 /// The handles one run writes through.
@@ -537,6 +856,9 @@ pub fn run(
         ));
     }
     report.prepare_mode(options.dry_run);
+    if options.catch_up {
+        report.force_mutable_phases();
+    }
     if !options.dry_run {
         if report.notification_boundary_mode == super::notifications::Mode::ManagedFresh
             && report.notification_boundary.is_none()
@@ -546,13 +868,26 @@ pub fn run(
                 "managed notification boundary proof missing".to_owned(),
             ));
         }
-        report.notification_boundary = super::notifications::begin(
-            store,
-            &notification_scope(options)?,
-            report.notification_boundary.as_ref(),
-            resuming,
-            options.allow_nonempty,
-        )?;
+        report.notification_boundary = if options.catch_up {
+            if options.allow_nonempty {
+                return Err(Error::Checkpoint(
+                    "a catch-up cannot also be a supplementary import".to_owned(),
+                ));
+            }
+            Some(super::notifications::begin_catch_up(
+                store,
+                &notification_scope(options)?,
+                report.notification_boundary.as_ref(),
+            )?)
+        } else {
+            super::notifications::begin(
+                store,
+                &notification_scope(options)?,
+                report.notification_boundary.as_ref(),
+                resuming,
+                options.allow_nonempty,
+            )?
+        };
         report.notification_boundary_mode = if report.notification_boundary.is_some() {
             super::notifications::Mode::ManagedFresh
         } else if options.allow_nonempty {
@@ -621,6 +956,7 @@ pub fn run(
     let total = rooms.len();
     for (index, room_id) in rooms.iter().enumerate() {
         if run.report.rooms.contains_key(room_id) {
+            run.check_late_redactions(room_id)?;
             if !run.options.dry_run && run.report.rooms[room_id].imported_events > 0 {
                 let count =
                     run.index_positions(room_id, run.report.rooms[room_id].imported_events)?;
@@ -704,7 +1040,7 @@ impl Run<'_, '_> {
 
     /// Run one phase unless an earlier run finished it, then checkpoint.
     fn phase(&mut self, name: &str, work: fn(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        if self.report.phases_done.contains(name) {
+        if !self.report.phase_pending(name) {
             eprintln!("phase {name}: done in an earlier run");
             return Ok(());
         }
@@ -713,7 +1049,10 @@ impl Run<'_, '_> {
         if !self.options.dry_run {
             self.sync()?;
         }
-        self.report.phases_done.insert(name.to_owned());
+        // Receipts, aliases, publication and media skip a room that is
+        // not in the target. While a catch-up defers rooms, the phase has
+        // not covered them, so the final run must run it again.
+        self.report.phase_finished(name);
         save_checkpoint(&self.options.checkpoint, &self.report)?;
         eprintln!("phase {name}: {:.1}s", started.elapsed().as_secs_f64());
         Ok(())
@@ -937,6 +1276,7 @@ impl Run<'_, '_> {
             "deactivated_users",
             "admins",
             "erased_users",
+            "shadow_banned_users",
             "profiles",
         ]);
         let erased: BTreeSet<String> = self
@@ -947,7 +1287,8 @@ impl Run<'_, '_> {
             .collect();
         let rows = self.snapshot.query(
             "SELECT name, COALESCE(is_guest, 0)::int, COALESCE(deactivated, 0)::int, COALESCE(admin, 0)::int, \
-                    appservice_id, COALESCE(locked, FALSE), COALESCE(suspended, FALSE) \
+                    appservice_id, COALESCE(locked, FALSE), COALESCE(suspended, FALSE), \
+                    COALESCE(shadow_banned, FALSE) \
              FROM users ORDER BY name",
             &[],
         )?;
@@ -973,7 +1314,12 @@ impl Run<'_, '_> {
             let admin = row.get::<_, i32>(3) != 0;
             let appservice: Option<String> = row.get(4);
             let locked: bool = row.get(5);
-            let suspended: bool = row.get(6);
+            let synapse_suspended: bool = row.get(6);
+            let shadow_banned: bool = row.get(7);
+            // Spindle has no shadow ban. A suspended account can sign in and read,
+            // and a write answers `M_USER_SUSPENDED`: the nearest, stricter state,
+            // which the operator can lift.
+            let suspended = synapse_suspended || shadow_banned;
             self.domain("users").source += 1;
             if guest {
                 self.domain("users")
@@ -989,6 +1335,9 @@ impl Run<'_, '_> {
             let is_erased = erased.contains(&user_id);
             if is_erased {
                 self.domain("erased_users").source += 1;
+            }
+            if shadow_banned {
+                self.domain("shadow_banned_users").source += 1;
             }
             if appservice.is_some() {
                 *self
@@ -1032,6 +1381,9 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             if is_erased {
                 self.domain("erased_users").imported += 1;
+            }
+            if shadow_banned {
+                self.domain("shadow_banned_users").imported += 1;
             }
             self.domain("users").imported += 1;
             if deactivated {
@@ -1129,6 +1481,7 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             self.domain("devices").imported += 1;
         }
+        prune_devices(self.options, &accounts, &self.users, &known)?;
 
         let rows = self.snapshot.query(
             "SELECT user_id, device_id, key_json FROM e2e_device_keys_json \
@@ -1389,6 +1742,7 @@ impl Run<'_, '_> {
              FROM e2e_room_keys ORDER BY user_id, version, room_id, session_id",
             &[],
         )?;
+        let mut wanted: BTreeSet<(String, u64, String, String)> = BTreeSet::new();
         for row in rows {
             let user_id: String = row.get(0);
             if !self.user_in_scope(&user_id) {
@@ -1398,6 +1752,12 @@ impl Run<'_, '_> {
             if self.options.dry_run {
                 continue;
             }
+            wanted.insert((
+                user_id.clone(),
+                row.get::<_, i64>(3).try_into().unwrap_or(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ));
             let data = json!({
                 "first_message_index": row.get::<_, i32>(4),
                 "forwarded_count": row.get::<_, i32>(5),
@@ -1416,6 +1776,25 @@ impl Run<'_, '_> {
                 )
                 .map_err(write_error)?;
             self.domain("key_backup_sessions").imported += 1;
+        }
+        // Prune before the version rows are written: a delete bumps the
+        // etag, and the version row then restores the etag of the source.
+        if is_catching_up(self.options) {
+            let rows = self.snapshot.query(
+                "SELECT user_id, version FROM e2e_room_keys_versions ORDER BY user_id, version",
+                &[],
+            )?;
+            let versions: Vec<(String, u64)> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, String>(0),
+                        row.get::<_, i64>(1).try_into().unwrap_or(0),
+                    )
+                })
+                .filter(|(user_id, _)| self.user_in_scope(user_id))
+                .collect();
+            prune_backup_sessions(&self.target.backups, &versions, &wanted)?;
         }
         let rows = self.snapshot.query(
             "SELECT user_id, version, algorithm, auth_data, deleted::int, etag \
@@ -1581,6 +1960,7 @@ impl Run<'_, '_> {
 
     fn import_pushers(&mut self) -> Result<(), Error> {
         self.reset(&["pushers"]);
+        let mut held: BTreeSet<(String, String, String)> = BTreeSet::new();
         let rows = self.snapshot.query(
             "SELECT user_name, app_id, pushkey, kind, app_display_name, device_display_name, \
                     profile_tag, lang, data, COALESCE(enabled, TRUE), device_id \
@@ -1623,7 +2003,9 @@ impl Run<'_, '_> {
                 .set(&user_id, &app_id, &pushkey, &pusher)
                 .map_err(write_error)?;
             self.domain("pushers").imported += 1;
+            held.insert((user_id, app_id, pushkey));
         }
+        prune_pushers(self.options, &self.target.pushers, &self.users, &held)?;
         Ok(())
     }
 
@@ -1701,6 +2083,47 @@ impl Run<'_, '_> {
             .ok_or_else(|| "pg_control_system() returned no row".to_owned())
     }
 
+    /// Ids of the redaction events the source holds for a room: accepted
+    /// events only, as the replay reads them.
+    fn source_redactions(&mut self, room_id: &str) -> Result<BTreeSet<String>, Error> {
+        Ok(self
+            .snapshot
+            .query(
+                "SELECT event.event_id FROM redactions \
+                 INNER JOIN events AS event ON event.event_id = redactions.event_id \
+                 WHERE event.room_id = $1 AND NOT event.outlier \
+                   AND event.rejection_reason IS NULL",
+                &[&room_id],
+            )?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+
+    /// In a catch-up, fail before the run writes more for an imported room
+    /// that has a late redaction.
+    fn check_late_redactions(&mut self, room_id: &str) -> Result<(), Error> {
+        if !self.options.catch_up || self.options.dry_run {
+            return Ok(());
+        }
+        let rows = self.snapshot.query(
+            "SELECT count(*) FROM events WHERE room_id = $1",
+            &[&room_id],
+        )?;
+        let count: i64 = rows.first().map_or(0, |row| row.get(0));
+        changed_room(
+            room_id,
+            self.report.rooms[room_id].source_events,
+            u64::try_from(count).unwrap_or(0),
+        )?;
+        let source = self.source_redactions(room_id)?;
+        late_redactions(
+            room_id,
+            self.report.rooms[room_id].source_redactions.as_ref(),
+            &source,
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     fn import_room(&mut self, room_id: &str, position: usize, total: usize) -> Result<(), Error> {
         let started = Instant::now();
@@ -1718,6 +2141,7 @@ impl Run<'_, '_> {
             version: version.clone(),
             source_events: source.events.len() as u64,
             state_slots: source.current_state.len() as u64,
+            source_redactions: Some(self.source_redactions(room_id)?),
             ..RoomReport::default()
         };
 
@@ -1903,6 +2327,16 @@ impl Run<'_, '_> {
             })
             .collect();
         drop(outcome);
+        // A source that still moves gives a different head on each read,
+        // so a catch-up writes nothing for a room that needs seeding.
+        if self.report.defer_to_final(
+            room_id,
+            self.options.catch_up,
+            room_report.seeded_from_source,
+        ) {
+            eprintln!("room {room_id}: needs the final run: its head needs seeding");
+            return save_checkpoint(&self.options.checkpoint, &self.report);
+        }
         if !room_report.divergence.is_empty() {
             let slots = room_report.divergence.len();
             let reason = format!(
@@ -2191,6 +2625,9 @@ impl Run<'_, '_> {
 
     fn import_directory(&mut self) -> Result<(), Error> {
         self.reset(&["room_aliases", "published_rooms", "blocked_rooms"]);
+        let mut wanted: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliases: Vec<(String, String, String)> = Vec::new();
+        let mut source_published: BTreeSet<String> = BTreeSet::new();
         let rows = self.snapshot.query(
             "SELECT room_alias, room_id, COALESCE(creator, '') FROM room_aliases ORDER BY 1",
             &[],
@@ -2205,21 +2642,23 @@ impl Run<'_, '_> {
                     .skip("its room was not imported");
                 continue;
             }
-            if self.options.dry_run {
-                continue;
-            }
-            match self.target.directory.create(&alias, &room_id, &creator) {
+            wanted.insert(alias.clone(), room_id.clone());
+            aliases.push((alias, room_id, creator));
+        }
+        if self.options.dry_run {
+            aliases.clear();
+        }
+        // Before the writes: a moved alias must not still be taken.
+        prune_aliases(
+            self.options,
+            &self.target.directory,
+            &self.imported_rooms,
+            &wanted,
+        )?;
+        let replace = self.options.catch_up;
+        for (alias, room_id, creator) in aliases {
+            match place_alias(&self.target.directory, &alias, &room_id, &creator, replace) {
                 Ok(()) => self.domain("room_aliases").imported += 1,
-                Err(crate::directory::DirectoryError::Taken(_))
-                    if self
-                        .target
-                        .directory
-                        .resolve(&alias)
-                        .map_err(write_error)?
-                        .is_some_and(|record| record.room_id == room_id) =>
-                {
-                    self.domain("room_aliases").imported += 1;
-                }
                 Err(error) => {
                     eprintln!("alias {alias}: {error}");
                     self.domain("room_aliases").skip("refused by the directory");
@@ -2233,6 +2672,7 @@ impl Run<'_, '_> {
         for row in rows {
             let room_id: String = row.get(0);
             self.domain("published_rooms").source += 1;
+            source_published.insert(room_id.clone());
             if !self.room_in_target(&room_id) {
                 self.domain("published_rooms").skip("room not imported");
                 continue;
@@ -2246,6 +2686,8 @@ impl Run<'_, '_> {
                 .map_err(write_error)?;
             self.domain("published_rooms").imported += 1;
         }
+
+        prune_published(self.options, &self.target.directory, &source_published)?;
 
         let rows = self
             .snapshot
@@ -2267,6 +2709,20 @@ impl Run<'_, '_> {
             .map_err(write_error)?;
             self.domain("blocked_rooms").imported += 1;
         }
+        Ok(())
+    }
+
+    /// Skip a media file the phase cannot verify, or fail when catching up.
+    /// The source still offers the ID, so a catch-up that skipped it could
+    /// neither keep the target copy (a fresh run holds nothing) nor drop it
+    /// (the file may be unreadable only here). It stops instead (ADR 0009).
+    fn skip_unverified_media(&mut self, media_id: &str, reason: &str) -> Result<(), Error> {
+        if is_catching_up(self.options) {
+            return Err(Error::Checkpoint(format!(
+                "media {media_id}: {reason}; a catch-up stops rather than guess"
+            )));
+        }
+        self.domain("media").skip(reason);
         Ok(())
     }
 
@@ -2303,6 +2759,7 @@ impl Run<'_, '_> {
             .build()
             .map_err(write_error)?;
         let mut images = BTreeSet::new();
+        let mut wanted = BTreeSet::new();
         let total = rows.len();
         for (index, row) in rows.into_iter().enumerate() {
             let media_id: String = row.get(0);
@@ -2332,6 +2789,10 @@ impl Run<'_, '_> {
                 self.domain("media").skip("media ID not usable as a path");
                 continue;
             }
+            // `wanted` is what the database offers, not what the files
+            // verified: a file the run cannot read must never make its ID
+            // prunable, or a wrong media store would delete the target copy.
+            wanted.insert(media_id.clone());
             let path = root
                 .join("local_content")
                 .join(&media_id[0..2])
@@ -2340,8 +2801,7 @@ impl Run<'_, '_> {
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.domain("media")
-                        .skip("file missing from the media store");
+                    self.skip_unverified_media(&media_id, "file missing from the media store")?;
                     continue;
                 }
                 Err(error) => {
@@ -2349,16 +2809,17 @@ impl Run<'_, '_> {
                 }
             };
             if length.is_some_and(|length| usize::try_from(length).ok() != Some(bytes.len())) {
-                self.domain("media")
-                    .skip("file length differs from Synapse's record");
+                self.skip_unverified_media(&media_id, "file length differs from Synapse's record")?;
                 continue;
             }
             if let Some(expected) = &sha256 {
                 use sha2::Digest as _;
                 let actual = hex_lower(&sha2::Sha256::digest(&bytes));
                 if !expected.eq_ignore_ascii_case(&actual) {
-                    self.domain("media")
-                        .skip("file SHA-256 differs from Synapse's record");
+                    self.skip_unverified_media(
+                        &media_id,
+                        "file SHA-256 differs from Synapse's record",
+                    )?;
                     continue;
                 }
             }
@@ -2386,6 +2847,14 @@ impl Run<'_, '_> {
                 self.progress(&format!("media {}/{total}", index + 1));
             }
         }
+
+        prune_media(
+            self.options,
+            &runtime,
+            &self.target.media,
+            &self.users,
+            &wanted,
+        )?;
 
         // Thumbnails are derived. Spindle makes its own on first request and
         // caches them; generating the sizes Synapse had now means the first
@@ -3189,6 +3658,1257 @@ fn split_rule_id(rule_id: &str) -> Option<(&'static str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    /// A checkpoint from before `needs_final` loads, and a dry run drops
+    /// the list with the rest of the plan it cleared.
+    #[test]
+    fn needs_final_defaults_empty_and_clears_on_mode_change() {
+        // An empty list is not serialized, so this is an older checkpoint.
+        let old = serde_json::to_string(&super::Report::default()).unwrap();
+        assert!(!old.contains("needs_final"));
+        let mut report: super::Report = serde_json::from_str(&old).unwrap();
+        assert!(report.needs_final.is_empty());
+        report.needs_final.insert("!a:x".to_owned());
+        report.prepare_mode(true);
+        assert!(report.needs_final.is_empty());
+    }
+
+    /// A catch-up defers a room that needs head seeding, and a later
+    /// non-catch-up run clears it. A room that needs no seeding is never
+    /// deferred.
+    #[test]
+    fn room_dependent_phases_are_not_done_while_rooms_are_deferred() {
+        let mut report = Report::default();
+        assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+        report.defer_to_final("!a:x", true, true);
+        for name in ["receipts", "directory", "media"] {
+            assert!(phase_waits_for_deferred_rooms(name, &report));
+        }
+        assert!(!phase_waits_for_deferred_rooms("users", &report));
+        // The final run imports the room, so the phases may complete.
+        report.defer_to_final("!a:x", false, true);
+        assert!(!phase_waits_for_deferred_rooms("receipts", &report));
+    }
+
+    #[test]
+    fn a_late_redaction_fails_the_catch_up() {
+        let set = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (*id).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let recorded = set(&["$r1"]);
+        assert!(late_redactions("!a:x", Some(&recorded), &set(&["$r1"])).is_ok());
+        assert!(late_redactions("!a:x", Some(&recorded), &set(&[])).is_ok());
+        let error = late_redactions("!a:x", Some(&recorded), &set(&["$r1", "$r2"]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("$r2") && error.contains("!a:x"), "{error}");
+        // A checkpoint with no record cannot prove anything.
+        assert!(late_redactions("!a:x", None, &set(&[])).is_err());
+    }
+
+    #[test]
+    fn a_changed_room_fails_the_catch_up() {
+        assert!(changed_room("!a:x", 5, 5).is_ok());
+        let error = changed_room("!a:x", 5, 7).unwrap_err().to_string();
+        assert!(error.contains("!a:x") && error.contains('7'), "{error}");
+        assert!(changed_room("!a:x", 5, 4).is_err());
+    }
+
+    #[test]
+    fn a_catch_up_forgets_the_mutable_phases_only() {
+        let mut report = Report::default();
+        for name in MUTABLE_PHASES.into_iter().chain(["signing_key"]) {
+            report.phases_done.insert(name.to_owned());
+        }
+        report.force_mutable_phases();
+        assert_eq!(
+            report.phases_done.into_iter().collect::<Vec<_>>(),
+            ["signing_key"]
+        );
+    }
+
+    /// Run the phases in order through the gating that `Run::phase` uses,
+    /// with a fake worker that records what it ran. The worker fails on
+    /// phase number `stop_at`, as an interruption does. The checkpoint
+    /// round-trips through JSON after each phase, as on disk.
+    fn drive(
+        report: &mut Report,
+        phases: &[&str],
+        stop_at: Option<usize>,
+        executed: &mut Vec<String>,
+    ) -> Result<(), ()> {
+        for (index, name) in phases.iter().enumerate() {
+            if !report.phase_pending(name) {
+                continue;
+            }
+            if stop_at == Some(index) {
+                return Err(());
+            }
+            executed.push((*name).to_owned());
+            report.phase_finished(name);
+            *report = serde_json::from_str(&serde_json::to_string(&*report).unwrap()).unwrap();
+        }
+        Ok(())
+    }
+
+    /// An interrupted catch-up resumes to the same end state as an
+    /// uninterrupted one (ADR 0009). The resume runs every mutable phase
+    /// again, including one that finished before the interruption.
+    #[test]
+    fn an_interrupted_catch_up_resumes_to_the_same_phases() {
+        let phases: Vec<&str> = ["signing_key"].into_iter().chain(MUTABLE_PHASES).collect();
+        let mut earlier = Report::default();
+        drive(&mut earlier, &phases, None, &mut Vec::new()).unwrap();
+        assert_eq!(earlier.phases_done.len(), phases.len());
+
+        // The catch-up run forgets the mutable phases, then runs.
+        let mut straight = earlier.clone();
+        straight.force_mutable_phases();
+        let mut straight_ran = Vec::new();
+        drive(&mut straight, &phases, None, &mut straight_ran).unwrap();
+        assert_eq!(straight_ran, MUTABLE_PHASES);
+
+        // The same catch-up stops after four mutable phases, then resumes.
+        let mut interrupted = earlier.clone();
+        interrupted.force_mutable_phases();
+        let mut first = Vec::new();
+        drive(&mut interrupted, &phases, Some(5), &mut first).unwrap_err();
+        assert_eq!(first, MUTABLE_PHASES[..4]);
+        let mut resumed = interrupted;
+        resumed.force_mutable_phases();
+        let mut second = Vec::new();
+        drive(&mut resumed, &phases, None, &mut second).unwrap();
+        assert_eq!(
+            second, MUTABLE_PHASES,
+            "the resume repeats every mutable phase"
+        );
+        assert_eq!(resumed.phases_done, straight.phases_done);
+        assert_eq!(resumed.phases_done.len(), phases.len());
+    }
+
+    /// Without a catch-up, a resume skips a phase that finished.
+    #[test]
+    fn a_plain_resume_skips_finished_phases() {
+        let phases: Vec<&str> = ["signing_key"].into_iter().chain(MUTABLE_PHASES).collect();
+        let mut report = Report::default();
+        drive(&mut report, &phases, Some(3), &mut Vec::new()).unwrap_err();
+        let mut ran = Vec::new();
+        drive(&mut report, &phases, None, &mut ran).unwrap();
+        assert_eq!(ran, phases[3..]);
+    }
+
+    /// A phase that skips deferred rooms is not recorded, so the final run
+    /// repeats it.
+    #[test]
+    fn deferred_rooms_keep_their_phases_pending() {
+        let phases: Vec<&str> = ["signing_key"].into_iter().chain(MUTABLE_PHASES).collect();
+        let mut report = Report::default();
+        report.needs_final.insert("!a:x".to_owned());
+        drive(&mut report, &phases, None, &mut Vec::new()).unwrap();
+        for name in ["receipts", "directory", "media"] {
+            assert!(report.phase_pending(name), "{name}");
+        }
+        assert!(!report.phase_pending("users"));
+    }
+
+    #[test]
+    fn catch_up_defers_seeded_rooms_until_the_final_run() {
+        let mut report = super::Report::default();
+        assert!(report.defer_to_final("!a:x", true, true));
+        assert!(report.needs_final.contains("!a:x"));
+        assert!(!report.defer_to_final("!b:x", true, false));
+        assert!(!report.needs_final.contains("!b:x"));
+        assert!(!report.defer_to_final("!a:x", false, true));
+        assert!(report.needs_final.is_empty());
+    }
+
+    /// `import_users` against a real `PostgreSQL`, with only the tables it
+    /// reads (as session-local temporary tables, so nothing persists).
+    /// Skipped without `SPINDLE_SYNAPSE_TEST_POSTGRES`, a connection string.
+    #[test]
+    fn a_shadow_banned_account_is_imported_suspended_and_counted() {
+        let Ok(config) = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let mut client = postgres::Client::connect(&config, postgres::NoTls)
+            .expect("the test PostgreSQL database connects");
+        client
+            .batch_execute(
+                "CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
+                     admin smallint, appservice_id text, locked boolean, suspended boolean, \
+                     shadow_banned boolean); \
+                 CREATE TEMP TABLE erased_users (user_id text); \
+                 CREATE TEMP TABLE profiles (full_user_id text, displayname text, \
+                     avatar_url text, fields jsonb); \
+                 INSERT INTO users VALUES \
+                     ('@banned:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, TRUE), \
+                     ('@plain:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, FALSE), \
+                     ('@old:fixture.example', 0, 0, 0, NULL, FALSE, TRUE, NULL);",
+            )
+            .unwrap();
+        let mut reader = super::super::postgres::Reader::from_client(client);
+        let mut snapshot = reader.snapshot().unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let options = Options {
+            server_name: "fixture.example".to_owned(),
+            checkpoint: directory.path().join("checkpoint.json"),
+            media_root: None,
+            only_rooms: None,
+            only_users: None,
+            exclude_rooms: BTreeMap::new(),
+            dry_run: false,
+            allow_nonempty: false,
+            catch_up: false,
+            signing_key: None,
+            password_for: Box::new(|_| None),
+        };
+        let target = Target {
+            store: Arc::clone(&store),
+            rooms: crate::rooms::Rooms::new(Arc::clone(&store), &options.server_name),
+            account_data: crate::account_data::AccountData::new(Arc::clone(&store)),
+            devices: crate::devices::Devices::new(Arc::clone(&store)),
+            backups: crate::backups::Backups::new(Arc::clone(&store)),
+            profiles: crate::profiles::Profiles::new(Arc::clone(&store)),
+            pushers: crate::pushers::Pushers::new(Arc::clone(&store)),
+            directory: crate::directory::Directory::new(Arc::clone(&store), &options.server_name),
+            media: crate::media::Media::new(
+                Arc::clone(&store),
+                crate::blobs::Blobs::Local {
+                    root: directory.path().join("media"),
+                },
+                &options.server_name,
+            ),
+        };
+        let mut run = Run {
+            options: &options,
+            snapshot: &mut snapshot,
+            target: &target,
+            report: Report::default(),
+            started: Instant::now(),
+            users: [
+                "@banned:fixture.example",
+                "@plain:fixture.example",
+                "@old:fixture.example",
+            ]
+            .map(str::to_owned)
+            .into(),
+            imported_rooms: BTreeSet::new(),
+            keys: None,
+        };
+        run.import_users().unwrap();
+
+        let accounts = crate::accounts::Accounts::new(store.as_ref(), "fixture.example");
+        let suspended = |localpart: &str| accounts.account(localpart).unwrap().unwrap().suspended;
+        assert!(suspended("banned"), "a shadow ban became a suspension");
+        assert!(suspended("old"), "Synapse's own suspension is kept");
+        assert!(!suspended("plain"), "an ordinary account stays active");
+        let domain = &run.report.domains["shadow_banned_users"];
+        assert_eq!((domain.source, domain.imported), (1, 1));
+        assert_eq!(run.report.domains["users"].imported, 3);
+    }
+
+    // ----- end-state equivalence (ADR 0009) --------------------------------
+
+    const FIXTURE_SERVER: &str = "fixture.example";
+
+    /// The Synapse tables the fixture phases read, as session-local
+    /// temporary tables, so nothing persists. Receipts need a room that holds events, so their test makes one.
+    const FIXTURE_SCHEMA: &str = "\
+        CREATE TEMP TABLE users (name text, is_guest smallint, deactivated smallint, \
+            admin smallint, appservice_id text, locked boolean, suspended boolean, \
+            shadow_banned boolean); \
+        CREATE TEMP TABLE erased_users (user_id text); \
+        CREATE TEMP TABLE profiles (full_user_id text, displayname text, avatar_url text, \
+            fields jsonb); \
+        CREATE TEMP TABLE devices (user_id text, device_id text, display_name text, \
+            hidden boolean); \
+        CREATE TEMP TABLE e2e_device_keys_json (user_id text, device_id text, key_json text); \
+        CREATE TEMP TABLE e2e_one_time_keys_json (user_id text, device_id text, \
+            algorithm text, key_id text, key_json text); \
+        CREATE TEMP TABLE e2e_fallback_keys_json (user_id text, device_id text, \
+            algorithm text, key_id text, key_json text, used boolean); \
+        CREATE TEMP TABLE device_inbox (user_id text, device_id text, message_json text, \
+            stream_id bigint); \
+        CREATE TEMP TABLE account_data (user_id text, account_data_type text, content text); \
+        CREATE TEMP TABLE room_account_data (user_id text, room_id text, \
+            account_data_type text, content text); \
+        CREATE TEMP TABLE room_tags (user_id text, room_id text, tag text, content text); \
+        CREATE TEMP TABLE push_rules (user_name text, rule_id text, priority_class smallint, \
+            priority integer, conditions text, actions text); \
+        CREATE TEMP TABLE push_rules_enable (user_name text, rule_id text, enabled smallint); \
+        CREATE TEMP TABLE pushers (user_name text, app_id text, pushkey text, kind text, \
+            app_display_name text, device_display_name text, profile_tag text, lang text, \
+            data text, enabled boolean, device_id text); \
+        CREATE TEMP TABLE room_aliases (room_alias text, room_id text, creator text); \
+        CREATE TEMP TABLE rooms (room_id text, is_public boolean); \
+        CREATE TEMP TABLE blocked_rooms (room_id text, user_id text); \
+        CREATE TEMP TABLE e2e_cross_signing_keys (user_id text, keytype text, keydata text, \
+            stream_id bigint); \
+        CREATE TEMP TABLE e2e_cross_signing_signatures (user_id text, key_id text, \
+            target_user_id text, target_device_id text, signature text); \
+        CREATE TEMP TABLE e2e_room_keys (user_id text, room_id text, session_id text, \
+            version bigint, first_message_index integer, forwarded_count integer, \
+            is_verified boolean, session_data text); \
+        CREATE TEMP TABLE e2e_room_keys_versions (user_id text, version bigint, algorithm text, \
+            auth_data text, deleted smallint, etag bigint); \
+        CREATE TEMP TABLE receipts_linearized (room_id text, receipt_type text, \
+            user_id text, event_id text, thread_id text); \
+        CREATE TEMP TABLE remote_media_cache (media_id text); \
+        CREATE TEMP TABLE local_media_repository (media_id text, media_type text, \
+            media_length integer, upload_name text, user_id text, quarantined_by text, \
+            url_cache text, sha256 text, created_ts bigint); \
+        CREATE TEMP TABLE local_media_repository_thumbnails (media_id text, \
+            thumbnail_width integer, thumbnail_height integer, thumbnail_method text);";
+
+    const FIXTURE_ROOMS: [&str; 2] = ["!one:fixture.example", "!two:fixture.example"];
+
+    fn fixture_options(directory: &Path, catch_up: bool) -> Options {
+        Options {
+            server_name: FIXTURE_SERVER.to_owned(),
+            checkpoint: directory.join("checkpoint.json"),
+            media_root: Some(directory.join("source_media")),
+            only_rooms: None,
+            only_users: None,
+            exclude_rooms: BTreeMap::new(),
+            dry_run: false,
+            allow_nonempty: catch_up,
+            catch_up,
+            signing_key: None,
+            password_for: Box::new(|_| None),
+        }
+    }
+
+    fn fixture_target(store: &Arc<FjallStore>, directory: &Path) -> Target {
+        Target {
+            store: Arc::clone(store),
+            rooms: crate::rooms::Rooms::new(Arc::clone(store), FIXTURE_SERVER),
+            account_data: crate::account_data::AccountData::new(Arc::clone(store)),
+            devices: crate::devices::Devices::new(Arc::clone(store)),
+            backups: crate::backups::Backups::new(Arc::clone(store)),
+            profiles: crate::profiles::Profiles::new(Arc::clone(store)),
+            pushers: crate::pushers::Pushers::new(Arc::clone(store)),
+            directory: crate::directory::Directory::new(Arc::clone(store), FIXTURE_SERVER),
+            media: crate::media::Media::new(
+                Arc::clone(store),
+                crate::blobs::Blobs::Local {
+                    root: directory.join("media"),
+                },
+                FIXTURE_SERVER,
+            ),
+        }
+    }
+
+    /// Load `rows` into a fresh source session and run one phase against
+    /// `store`, as a first run or as a catch-up. `None` when the fixture
+    /// database is not configured.
+    fn run_fixture_phase(
+        store: &Arc<FjallStore>,
+        directory: &Path,
+        rows: &str,
+        catch_up: bool,
+        phase: &str,
+    ) -> Option<()> {
+        let result = try_fixture_phase(store, directory, rows, catch_up, phase)?;
+        result.unwrap();
+        Some(())
+    }
+
+    /// As [`run_fixture_phase`], but the caller sees the phase result, so a
+    /// test can assert that a catch-up fails instead of writing.
+    fn try_fixture_phase(
+        store: &Arc<FjallStore>,
+        directory: &Path,
+        rows: &str,
+        catch_up: bool,
+        phase: &str,
+    ) -> Option<Result<(), super::Error>> {
+        try_fixture_phase_in(
+            store,
+            directory,
+            rows,
+            catch_up,
+            phase,
+            FIXTURE_ROOMS.map(str::to_owned).into(),
+        )
+    }
+
+    /// As [`try_fixture_phase`], for rooms the test made in `store` and so
+    /// cannot name in advance.
+    fn try_fixture_phase_in(
+        store: &Arc<FjallStore>,
+        directory: &Path,
+        rows: &str,
+        catch_up: bool,
+        phase: &str,
+        imported_rooms: BTreeSet<String>,
+    ) -> Option<Result<(), super::Error>> {
+        let config = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES").ok()?;
+        let mut client = postgres::Client::connect(&config, postgres::NoTls)
+            .expect("the test PostgreSQL database connects");
+        client
+            .batch_execute(&format!("{FIXTURE_SCHEMA} {rows}"))
+            .unwrap();
+        let mut reader = super::super::postgres::Reader::from_client(client);
+        let mut snapshot = reader.snapshot().unwrap();
+        let options = fixture_options(directory, catch_up);
+        let target = fixture_target(store, directory);
+        let mut run = Run {
+            options: &options,
+            snapshot: &mut snapshot,
+            target: &target,
+            report: Report::default(),
+            started: Instant::now(),
+            users: ["@alice:fixture.example", "@bob:fixture.example"]
+                .map(str::to_owned)
+                .into(),
+            imported_rooms,
+            keys: None,
+        };
+        Some(match phase {
+            "users" => run.import_users(),
+            "devices" => run.import_devices(),
+            "cross_signing" => run.import_cross_signing(),
+            "backups" => run.import_backups(),
+            "account_data" => run.import_account_data(),
+            "pushers" => run.import_pushers(),
+            "directory" => run.import_directory(),
+            "media" => run.import_media(),
+            "receipts" => run.import_receipts(),
+            other => panic!("no fixture for phase {other}"),
+        })
+    }
+
+    /// Store A takes `initial` and then a catch-up on `last`. Store B takes
+    /// `last` once. Returns both, or `None` without a fixture database.
+    fn catch_up_and_fresh(
+        initial: &str,
+        last: &str,
+        phase: &str,
+    ) -> Option<(
+        tempfile::TempDir,
+        Arc<FjallStore>,
+        tempfile::TempDir,
+        Arc<FjallStore>,
+    )> {
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Arc::new(FjallStore::open(dir_a.path()).unwrap());
+        run_fixture_phase(&a, dir_a.path(), initial, false, phase)?;
+        run_fixture_phase(&a, dir_a.path(), last, true, phase)?;
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
+        run_fixture_phase(&b, dir_b.path(), last, false, phase)?;
+        Some((dir_a, a, dir_b, b))
+    }
+
+    /// A room in `store` where alice has sent two messages. Returns the
+    /// room and the two event ids, which differ between stores.
+    fn room_with_two_events(store: &Arc<FjallStore>) -> (String, [String; 2]) {
+        let document = ruma::signatures::Ed25519KeyPair::generate();
+        let key = ruma::signatures::Ed25519KeyPair::from_der(&document, "0".to_owned()).unwrap();
+        let rooms = crate::rooms::Rooms::new(Arc::clone(store), FIXTURE_SERVER);
+        let alice = "@alice:fixture.example";
+        let room = rooms
+            .create(
+                alice,
+                &key,
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        let send = |body: &str| {
+            rooms
+                .send(
+                    &room,
+                    alice,
+                    &key,
+                    "m.room.message",
+                    &serde_json::json!({"msgtype": "m.text", "body": body}),
+                )
+                .unwrap()
+        };
+        let events = [send("one"), send("two")];
+        (room, events)
+    }
+
+    fn receipt_rows(room: &str, receipt_type: &str, event: &str) -> String {
+        format!(
+            "INSERT INTO receipts_linearized VALUES \
+             ('{room}', '{receipt_type}', '@alice:fixture.example', '{event}', NULL);"
+        )
+    }
+
+    /// The receipts of alice as `(type, index of the event it names)`, so
+    /// two stores with different event ids compare.
+    fn receipt_state(store: &Arc<FjallStore>, room: &str, events: &[String; 2]) -> Vec<String> {
+        let rooms = crate::rooms::Rooms::new(Arc::clone(store), FIXTURE_SERVER);
+        ["m.read", "m.read.private"]
+            .into_iter()
+            .map(|kind| {
+                let at = rooms
+                    .receipt(room, "@alice:fixture.example", kind)
+                    .unwrap()
+                    .and_then(|receipt| events.iter().position(|id| *id == receipt.event_id));
+                format!("{kind}: {at:?}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_catch_up_of_receipts_matches_a_fresh_import() {
+        let rooms_of = |room: &str| BTreeSet::from([room.to_owned()]);
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Arc::new(FjallStore::open(dir_a.path()).unwrap());
+        let (room_a, events_a) = room_with_two_events(&a);
+        // The first run saw both receipts on the first event. The source
+        // then moved the public one to the second event, in place.
+        let initial = format!(
+            "{} {}",
+            receipt_rows(&room_a, "m.read", &events_a[0]),
+            receipt_rows(&room_a, "m.read.private", &events_a[0])
+        );
+        let last = format!(
+            "{} {}",
+            receipt_rows(&room_a, "m.read", &events_a[1]),
+            receipt_rows(&room_a, "m.read.private", &events_a[0])
+        );
+        let first = try_fixture_phase_in(
+            &a,
+            dir_a.path(),
+            &initial,
+            false,
+            "receipts",
+            rooms_of(&room_a),
+        );
+        if first.is_none() {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        }
+        first.unwrap().unwrap();
+        try_fixture_phase_in(&a, dir_a.path(), &last, true, "receipts", rooms_of(&room_a))
+            .unwrap()
+            .unwrap();
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
+        let (room_b, events_b) = room_with_two_events(&b);
+        let fresh = format!(
+            "{} {}",
+            receipt_rows(&room_b, "m.read", &events_b[1]),
+            receipt_rows(&room_b, "m.read.private", &events_b[0])
+        );
+        try_fixture_phase_in(
+            &b,
+            dir_b.path(),
+            &fresh,
+            false,
+            "receipts",
+            rooms_of(&room_b),
+        )
+        .unwrap()
+        .unwrap();
+
+        let state_a = receipt_state(&a, &room_a, &events_a);
+        assert_eq!(state_a, receipt_state(&b, &room_b, &events_b));
+        assert_eq!(state_a, ["m.read: Some(1)", "m.read.private: Some(0)"]);
+    }
+
+    fn accounts_state(store: &FjallStore) -> Vec<String> {
+        let accounts = crate::accounts::Accounts::new(store, FIXTURE_SERVER);
+        ["alice", "bob"]
+            .into_iter()
+            .map(|localpart| {
+                let account = accounts.account(localpart).unwrap().unwrap();
+                format!(
+                    "{localpart}: deactivated={} admin={} locked={} suspended={}",
+                    account.deactivated, account.admin, account.locked, account.suspended
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_catch_up_of_users_matches_a_fresh_import() {
+        let initial = "INSERT INTO users VALUES \
+                ('@alice:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, FALSE), \
+                ('@bob:fixture.example', 0, 0, 1, NULL, FALSE, FALSE, FALSE); \
+             INSERT INTO profiles VALUES \
+                ('@alice:fixture.example', 'Alice', NULL, '{}'), \
+                ('@bob:fixture.example', 'Bob', NULL, '{}');";
+        let last = "INSERT INTO users VALUES \
+                ('@alice:fixture.example', 0, 0, 0, NULL, FALSE, FALSE, FALSE), \
+                ('@bob:fixture.example', 0, 1, 0, NULL, FALSE, FALSE, FALSE); \
+             INSERT INTO profiles VALUES \
+                ('@alice:fixture.example', 'Alice Liddell', NULL, '{}'), \
+                ('@bob:fixture.example', 'Bob', NULL, '{}');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "users") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        assert_eq!(accounts_state(&a), accounts_state(&b));
+        let profile = |store: &Arc<FjallStore>, user: &str| {
+            let profile = crate::profiles::Profiles::new(Arc::clone(store))
+                .get(user)
+                .unwrap();
+            (profile.displayname, profile.avatar_url)
+        };
+        for user in ["@alice:fixture.example", "@bob:fixture.example"] {
+            assert_eq!(profile(&a, user), profile(&b, user), "{user}");
+        }
+        assert_eq!(
+            profile(&a, "@alice:fixture.example").0.as_deref(),
+            Some("Alice Liddell")
+        );
+    }
+
+    #[test]
+    fn a_catch_up_of_devices_matches_a_fresh_import() {
+        let initial = "INSERT INTO devices VALUES \
+                ('@alice:fixture.example', 'ONE', 'Phone', FALSE), \
+                ('@alice:fixture.example', 'TWO', 'Laptop', FALSE), \
+                ('@bob:fixture.example', 'THREE', NULL, FALSE);";
+        let last = "INSERT INTO devices VALUES \
+                ('@alice:fixture.example', 'ONE', 'Old phone', FALSE), \
+                ('@bob:fixture.example', 'THREE', NULL, FALSE);";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "devices") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let devices = |store: &Arc<FjallStore>| {
+            let accounts = crate::accounts::Accounts::new(store.as_ref(), FIXTURE_SERVER);
+            ["alice", "bob"]
+                .map(|localpart| {
+                    accounts
+                        .devices_of(localpart)
+                        .unwrap()
+                        .into_iter()
+                        .map(|device| (device.device_id, device.display_name))
+                        .collect::<Vec<_>>()
+                })
+                .to_vec()
+        };
+        assert_eq!(devices(&a), devices(&b));
+    }
+
+    #[test]
+    fn a_catch_up_of_cross_signing_matches_a_fresh_import() {
+        let initial = "INSERT INTO e2e_cross_signing_keys VALUES \
+                ('@alice:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:ALICE1\":\"QUJDRA\"},\"user_id\":\"@alice:fixture.example\"}', 11), \
+                ('@alice:fixture.example', 'self_signing', \
+                 '{\"keys\":{\"ed25519:ALICESELF\":\"U0VMRg\"},\"user_id\":\"@alice:fixture.example\"}', 12), \
+                ('@bob:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:BOB1\":\"QkJC\"},\"user_id\":\"@bob:fixture.example\"}', 13); \
+             INSERT INTO e2e_cross_signing_signatures VALUES \
+                ('@alice:fixture.example', 'ed25519:ALICE1', '@alice:fixture.example', \
+                 'ed25519:ALICESELF', 'c2lnLXNlbGY'), \
+                ('@alice:fixture.example', 'ed25519:ALICESELF', '@bob:fixture.example', \
+                 'ed25519:BOB1', 'c2lnLW9sZA');";
+        // Alice replaces her master key, so the old row goes away with the
+        // self-signature it made. She signs Bob's key again with new bytes.
+        let last = "INSERT INTO e2e_cross_signing_keys VALUES \
+                ('@alice:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:ALICE2\":\"RUZGQg\"},\"user_id\":\"@alice:fixture.example\"}', 21), \
+                ('@alice:fixture.example', 'self_signing', \
+                 '{\"keys\":{\"ed25519:ALICESELF\":\"U0VMRg\"},\"user_id\":\"@alice:fixture.example\"}', 12), \
+                ('@bob:fixture.example', 'master', \
+                 '{\"keys\":{\"ed25519:BOB1\":\"QkJC\"},\"user_id\":\"@bob:fixture.example\"}', 13); \
+             INSERT INTO e2e_cross_signing_signatures VALUES \
+                ('@alice:fixture.example', 'ed25519:ALICESELF', '@bob:fixture.example', \
+                 'ed25519:BOB1', 'c2lnLW5ldw');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "cross_signing")
+        else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let devices = crate::devices::Devices::new(Arc::clone(store));
+            [
+                ("@alice:fixture.example", "master"),
+                ("@alice:fixture.example", "self_signing"),
+                ("@bob:fixture.example", "master"),
+            ]
+            .map(|(user, key_type)| devices.cross_signing_key(user, key_type).unwrap())
+            .to_vec()
+        };
+        assert_eq!(state(&a), state(&b));
+        let alice_master = state(&a)[0].clone().unwrap();
+        let keys = alice_master["keys"].as_object().unwrap();
+        assert!(keys.contains_key("ed25519:ALICE2"));
+        assert!(!keys.contains_key("ed25519:ALICE1"));
+        assert!(state(&a)[1].clone().unwrap()["signatures"].is_null());
+        assert_eq!(
+            state(&a)[2].clone().unwrap()["signatures"],
+            json!({"@alice:fixture.example": {"ed25519:ALICESELF": "c2lnLW5ldw"}})
+        );
+    }
+
+    #[test]
+    fn a_catch_up_of_backups_matches_a_fresh_import() {
+        let initial = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pk1\"}', 0, 7), \
+                ('@bob:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pkB\"}', 0, 3); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 5, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'S2', 1, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"bbb\"}'), \
+                ('@bob:fixture.example', '!two:fixture.example', 'T1', 1, 4, 2, FALSE, \
+                 '{\"ciphertext\":\"ccc\"}');";
+        // S1 improves in place, S3 joins version 1, version 2 opens, and
+        // version 1 carries rotated auth data. The replacement rule takes
+        // the better S1; the version rows overwrite as a whole.
+        let last = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', \
+                 '{\"public_key\":\"pk1-rotated\"}', 0, 42), \
+                ('@alice:fixture.example', 2, 'm.megolm_backup.v1', '{\"public_key\":\"pk2\"}', 0, 1), \
+                ('@bob:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pkB\"}', 0, 3); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 2, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa-better\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'S2', 1, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"bbb\"}'), \
+                ('@alice:fixture.example', '!two:fixture.example', 'S3', 1, 9, 0, FALSE, \
+                 '{\"ciphertext\":\"ddd\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'N1', 2, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"eee\"}'), \
+                ('@bob:fixture.example', '!two:fixture.example', 'T1', 1, 4, 2, FALSE, \
+                 '{\"ciphertext\":\"ccc\"}');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "backups") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let backups = crate::backups::Backups::new(Arc::clone(store));
+            let versions = ["@alice:fixture.example", "@bob:fixture.example"]
+                .map(|user| {
+                    [1u64, 2]
+                        .map(|version| {
+                            backups
+                                .version(user, version)
+                                .unwrap()
+                                .map(|info| (info.algorithm, info.auth_data, info.etag, info.count))
+                        })
+                        .to_vec()
+                })
+                .to_vec();
+            let keys = [
+                ("@alice:fixture.example", 1u64),
+                ("@alice:fixture.example", 2),
+                ("@bob:fixture.example", 1),
+            ]
+            .map(|(user, version)| backups.keys(user, version).unwrap())
+            .to_vec();
+            (versions, keys)
+        };
+        assert_eq!(state(&a), state(&b));
+        let backups = crate::backups::Backups::new(Arc::clone(&a));
+        let v1 = backups
+            .version("@alice:fixture.example", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v1.count, 3);
+        assert_eq!(v1.etag, 42);
+        let latest = backups
+            .latest_version("@alice:fixture.example")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.version, 2);
+        let v1_keys = backups.keys("@alice:fixture.example", 1).unwrap();
+        assert_eq!(
+            v1_keys["!one:fixture.example"]["sessions"]["S1"]["session_data"],
+            json!({"ciphertext": "aaa-better"})
+        );
+    }
+
+    #[test]
+    fn pruning_backup_sessions_keeps_only_the_sessions_the_source_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let backups = crate::backups::Backups::new(Arc::clone(&store));
+        let user = "@alice:fixture.example";
+        let data = json!({"first_message_index": 0, "forwarded_count": 0, "is_verified": true});
+        for session in ["S1", "S2"] {
+            backups.put_key(user, 1, "!one:x", session, &data).unwrap();
+        }
+        let wanted = BTreeSet::from([(user.to_owned(), 1, "!one:x".to_owned(), "S1".to_owned())]);
+        prune_backup_sessions(&backups, &[(user.to_owned(), 1)], &wanted).unwrap();
+        let held = backups.keys(user, 1).unwrap();
+        assert!(held["!one:x"]["sessions"].get("S1").is_some());
+        assert!(held["!one:x"]["sessions"].get("S2").is_none());
+    }
+
+    #[test]
+    fn a_catch_up_of_backups_drops_sessions_the_source_deleted() {
+        let initial = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pk1\"}', 0, 7), \
+                ('@alice:fixture.example', 2, 'm.megolm_backup.v1', '{\"public_key\":\"pk2\"}', 0, 2); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 5, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'S2', 1, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"bbb\"}'), \
+                ('@alice:fixture.example', '!one:fixture.example', 'N1', 2, 0, 0, TRUE, \
+                 '{\"ciphertext\":\"eee\"}');";
+        // The source deleted S2 from version 1 and every key of version 2,
+        // which stays listed as deleted.
+        let last = "INSERT INTO e2e_room_keys_versions VALUES \
+                ('@alice:fixture.example', 1, 'm.megolm_backup.v1', '{\"public_key\":\"pk1\"}', 0, 9), \
+                ('@alice:fixture.example', 2, 'm.megolm_backup.v1', '{\"public_key\":\"pk2\"}', 1, 3); \
+             INSERT INTO e2e_room_keys VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'S1', 1, 5, 1, FALSE, \
+                 '{\"ciphertext\":\"aaa\"}');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "backups") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let backups = crate::backups::Backups::new(Arc::clone(store));
+            let user = "@alice:fixture.example";
+            (
+                [1u64, 2].map(|version| {
+                    backups
+                        .version(user, version)
+                        .unwrap()
+                        .map(|info| (info.etag, info.count))
+                }),
+                [1u64, 2].map(|version| backups.keys(user, version).unwrap()),
+            )
+        };
+        assert_eq!(state(&a), state(&b));
+        let backups = crate::backups::Backups::new(Arc::clone(&a));
+        let kept = backups.keys("@alice:fixture.example", 1).unwrap();
+        assert!(kept["!one:fixture.example"]["sessions"].get("S2").is_none());
+        assert!(
+            backups
+                .keys("@alice:fixture.example", 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_catch_up_of_account_data_matches_a_fresh_import() {
+        let initial = "INSERT INTO account_data VALUES \
+                ('@alice:fixture.example', 'org.example.theme', '{\"mode\":\"light\"}'); \
+             INSERT INTO room_account_data VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'org.example.pin', '{\"n\":1}'); \
+             INSERT INTO push_rules VALUES \
+                ('@alice:fixture.example', 'global/room/!one:fixture.example', 3, 1, '[]', \
+                 '[\"dont_notify\"]');";
+        let last = "INSERT INTO account_data VALUES \
+                ('@alice:fixture.example', 'org.example.theme', '{\"mode\":\"dark\"}'); \
+             INSERT INTO room_account_data VALUES \
+                ('@alice:fixture.example', '!one:fixture.example', 'org.example.pin', '{\"n\":1}'); \
+             INSERT INTO push_rules VALUES \
+                ('@alice:fixture.example', 'global/room/!one:fixture.example', 3, 1, '[]', \
+                 '[\"notify\"]');";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "account_data") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let data = crate::account_data::AccountData::new(Arc::clone(store));
+            let user = "@alice:fixture.example";
+            (
+                data.get(user, "", "org.example.theme").unwrap(),
+                data.get(user, "!one:fixture.example", "org.example.pin")
+                    .unwrap(),
+                data.get(user, "", crate::push_rules::TYPE).unwrap(),
+            )
+        };
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(state(&a).0, Some(json!({"mode": "dark"})));
+    }
+
+    #[test]
+    fn a_catch_up_of_pushers_matches_a_fresh_import() {
+        let row = |pushkey: &str, name: &str| {
+            format!(
+                "('@alice:fixture.example', 'app', '{pushkey}', 'http', 'App', '{name}', '', \
+                 'en', '{{}}', TRUE, NULL)"
+            )
+        };
+        let initial = format!(
+            "INSERT INTO pushers VALUES {}, {};",
+            row("keep", "Phone"),
+            row("gone", "Tablet")
+        );
+        let last = format!("INSERT INTO pushers VALUES {};", row("keep", "New phone"));
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial.as_str(), &last, "pushers")
+        else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            crate::pushers::Pushers::new(Arc::clone(store))
+                .list("@alice:fixture.example")
+                .unwrap()
+        };
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(state(&a).len(), 1);
+    }
+
+    #[test]
+    fn a_catch_up_of_the_directory_matches_a_fresh_import() {
+        let initial = "INSERT INTO room_aliases VALUES \
+                ('#a:fixture.example', '!one:fixture.example', '@alice:fixture.example'), \
+                ('#b:fixture.example', '!one:fixture.example', '@alice:fixture.example'), \
+                ('#c:fixture.example', '!two:fixture.example', '@bob:fixture.example'); \
+             INSERT INTO rooms VALUES ('!one:fixture.example', TRUE), \
+                ('!two:fixture.example', TRUE);";
+        let last = "INSERT INTO room_aliases VALUES \
+                ('#a:fixture.example', '!one:fixture.example', '@alice:fixture.example'), \
+                ('#c:fixture.example', '!one:fixture.example', '@bob:fixture.example'); \
+             INSERT INTO rooms VALUES ('!one:fixture.example', TRUE), \
+                ('!two:fixture.example', FALSE);";
+        let Some((_a_dir, a, _b_dir, b)) = catch_up_and_fresh(initial, last, "directory") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        };
+        let state = |store: &Arc<FjallStore>| {
+            let directory = crate::directory::Directory::new(Arc::clone(store), FIXTURE_SERVER);
+            (
+                FIXTURE_ROOMS.map(|room| directory.for_room(room).unwrap()),
+                directory.published().unwrap(),
+            )
+        };
+        assert_eq!(state(&a), state(&b));
+    }
+
+    /// Without `PostgreSQL`: the removal step of a catch-up, the part the
+    /// phases did not do before. The catch-up test lives inside each prune
+    /// function, so a first run and a dry run remove nothing and a catch-up
+    /// removes what the source dropped. The calls from `import_devices`,
+    /// `import_pushers` and `import_directory` need a source snapshot, so
+    /// only the gated equivalence tests reach them.
+    #[test]
+    fn a_catch_up_of_media_matches_a_fresh_import() {
+        let initial = "INSERT INTO local_media_repository VALUES \
+                ('aaaaa1', 'text/plain', 3, 'a.txt', '@alice:fixture.example', NULL, NULL, NULL, 1), \
+                ('bbbbb2', 'text/plain', 3, 'b.txt', '@alice:fixture.example', NULL, NULL, NULL, 2), \
+                ('ccccc3', 'text/plain', 3, 'c.txt', '@bob:fixture.example', NULL, NULL, NULL, 3);";
+        // bbbbb2 is quarantined, ccccc3 is deleted, ddddd4 is uploaded.
+        let last = "INSERT INTO local_media_repository VALUES \
+                ('aaaaa1', 'text/plain', 3, 'a.txt', '@alice:fixture.example', NULL, NULL, NULL, 1), \
+                ('bbbbb2', 'text/plain', 3, 'b.txt', '@alice:fixture.example', '@admin:fixture.example', NULL, NULL, 2), \
+                ('ddddd4', 'text/plain', 3, 'd.txt', '@bob:fixture.example', NULL, NULL, NULL, 4);";
+        let write_sources = |directory: &Path, ids: &[&str]| {
+            for id in ids {
+                let path = directory
+                    .join("source_media/local_content")
+                    .join(&id[0..2])
+                    .join(&id[2..4]);
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join(&id[4..]), &id.as_bytes()[0..3]).unwrap();
+            }
+        };
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Arc::new(FjallStore::open(dir_a.path()).unwrap());
+        write_sources(dir_a.path(), &["aaaaa1", "bbbbb2", "ccccc3", "ddddd4"]);
+        if run_fixture_phase(&a, dir_a.path(), initial, false, "media").is_none() {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        }
+        run_fixture_phase(&a, dir_a.path(), last, true, "media").unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Arc::new(FjallStore::open(dir_b.path()).unwrap());
+        write_sources(dir_b.path(), &["aaaaa1", "bbbbb2", "ccccc3", "ddddd4"]);
+        run_fixture_phase(&b, dir_b.path(), last, false, "media").unwrap();
+        let state = |store: &Arc<FjallStore>, directory: &Path| {
+            let media = crate::media::Media::new(
+                Arc::clone(store),
+                crate::blobs::Blobs::Local {
+                    root: directory.join("media"),
+                },
+                FIXTURE_SERVER,
+            );
+            media
+                .records()
+                .unwrap()
+                .into_iter()
+                .map(|(id, record)| {
+                    (
+                        id,
+                        record.hash,
+                        record.content_type,
+                        record.filename,
+                        record.size,
+                        record.uploaded_by,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let ids: Vec<String> = state(&a, dir_a.path())
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(ids, ["aaaaa1", "ddddd4"]);
+        assert_eq!(state(&a, dir_a.path()), state(&b, dir_b.path()));
+    }
+
+    /// A catch-up whose source row outlives its file stops instead of
+    /// deleting the target copy: the database still offers the ID, so the run
+    /// can neither keep it (a fresh run holds nothing) nor drop it (the file
+    /// may be missing only here). Needs `PostgreSQL`; skips without it.
+    #[test]
+    fn a_catch_up_with_a_missing_media_file_fails_and_keeps_the_target_copy() {
+        let rows = "INSERT INTO local_media_repository VALUES \
+                ('aaaaa1', 'text/plain', 3, 'a.txt', '@alice:fixture.example', NULL, NULL, NULL, 1);";
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let path = directory.path().join("source_media/local_content/aa/aa");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("a1"), b"aaa").unwrap();
+        if run_fixture_phase(&store, directory.path(), rows, false, "media").is_none() {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return;
+        }
+        std::fs::remove_file(path.join("a1")).unwrap();
+        let error = try_fixture_phase(&store, directory.path(), rows, true, "media")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("aaaaa1"), "{error}");
+        let media = crate::media::Media::new(
+            Arc::clone(&store),
+            crate::blobs::Blobs::Local {
+                root: directory.path().join("media"),
+            },
+            FIXTURE_SERVER,
+        );
+        assert!(
+            media.record("aaaaa1").unwrap().is_some(),
+            "the target copy stands when the catch-up cannot verify the source file"
+        );
+    }
+
+    #[test]
+    fn a_catch_up_removes_what_the_source_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let user = "@alice:fixture.example";
+        let users: BTreeSet<String> = [user.to_owned()].into();
+        let first_run = fixture_options(directory.path(), false);
+        let catch_up = fixture_options(directory.path(), true);
+        let mut dry_catch_up = fixture_options(directory.path(), true);
+        dry_catch_up.dry_run = true;
+
+        let accounts = crate::accounts::Accounts::new(store.as_ref(), FIXTURE_SERVER);
+        accounts.register_hashed("alice", "x").unwrap();
+        accounts.put_device("alice", "KEEP", None).unwrap();
+        accounts.put_device("alice", "GONE", None).unwrap();
+        let known: BTreeSet<(String, String)> = [(user.to_owned(), "KEEP".to_owned())].into();
+        let device_ids = || -> Vec<String> {
+            let mut ids: Vec<String> = accounts
+                .devices_of("alice")
+                .unwrap()
+                .into_iter()
+                .map(|device| device.device_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        for options in [&first_run, &dry_catch_up] {
+            prune_devices(options, &accounts, &users, &known).unwrap();
+            assert_eq!(device_ids(), ["GONE", "KEEP"]);
+        }
+        prune_devices(&catch_up, &accounts, &users, &known).unwrap();
+        assert_eq!(device_ids(), ["KEEP"]);
+
+        for pushkey in ["keep", "gone"] {
+            target
+                .pushers
+                .set(
+                    user,
+                    "app",
+                    pushkey,
+                    &json!({"app_id": "app", "pushkey": pushkey}),
+                )
+                .unwrap();
+        }
+        let held: BTreeSet<(String, String, String)> =
+            [(user.to_owned(), "app".to_owned(), "keep".to_owned())].into();
+        for options in [&first_run, &dry_catch_up] {
+            prune_pushers(options, &target.pushers, &users, &held).unwrap();
+            assert!(target.pushers.holds(user, "app", "gone").unwrap());
+        }
+        prune_pushers(&catch_up, &target.pushers, &users, &held).unwrap();
+        assert!(target.pushers.holds(user, "app", "keep").unwrap());
+        assert!(!target.pushers.holds(user, "app", "gone").unwrap());
+
+        let room = FIXTURE_ROOMS[0];
+        let rooms: BTreeSet<String> = [room.to_owned()].into();
+        let wanted: BTreeMap<String, String> =
+            [("#keep:fixture.example".to_owned(), room.to_owned())].into();
+        for alias in ["#keep:fixture.example", "#gone:fixture.example"] {
+            target.directory.create(alias, room, user).unwrap();
+        }
+        target.directory.publish(room, "synapse-import").unwrap();
+        for options in [&first_run, &dry_catch_up] {
+            prune_aliases(options, &target.directory, &rooms, &wanted).unwrap();
+            prune_published(options, &target.directory, &BTreeSet::new()).unwrap();
+            assert_eq!(target.directory.for_room(room).unwrap().len(), 2);
+            assert!(target.directory.is_published(room).unwrap());
+        }
+        prune_aliases(&catch_up, &target.directory, &rooms, &wanted).unwrap();
+        prune_published(&catch_up, &target.directory, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            target.directory.for_room(room).unwrap(),
+            ["#keep:fixture.example"]
+        );
+        assert!(!target.directory.is_published(room).unwrap());
+    }
+
+    /// Without `PostgreSQL`: media that the source deleted or quarantined
+    /// after an earlier run goes from the target in a catch-up. A first run
+    /// and a dry run leave it alone.
+    #[test]
+    fn a_catch_up_removes_media_the_source_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for id in ["keep01", "gone02", "other03"] {
+            let uploader = if id == "other03" {
+                "@carol:fixture.example"
+            } else {
+                "@alice:fixture.example"
+            };
+            runtime
+                .block_on(target.media.put_imported(
+                    id,
+                    id.as_bytes(),
+                    "text/plain",
+                    None,
+                    uploader,
+                ))
+                .unwrap();
+        }
+        let users: BTreeSet<String> = ["@alice:fixture.example".to_owned()].into();
+        let wanted: BTreeSet<String> = ["keep01".to_owned()].into();
+        let ids = || -> Vec<String> {
+            let mut ids: Vec<String> = target
+                .media
+                .records()
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let first_run = fixture_options(directory.path(), false);
+        let mut dry_catch_up = fixture_options(directory.path(), true);
+        dry_catch_up.dry_run = true;
+        for options in [&first_run, &dry_catch_up] {
+            prune_media(options, &runtime, &target.media, &users, &wanted).unwrap();
+            assert_eq!(ids(), ["gone02", "keep01", "other03"]);
+        }
+        // Carol is outside the scope of this run, so her upload stays.
+        let mut catch_up = fixture_options(directory.path(), true);
+        catch_up.only_users = Some(users.clone());
+        prune_media(&catch_up, &runtime, &target.media, &users, &wanted).unwrap();
+        assert_eq!(ids(), ["keep01", "other03"]);
+    }
+
+    /// Without `PostgreSQL`: a catch-up does not delete media the target
+    /// quarantined or protected. Held media is evidence, so the run stops
+    /// instead of destroying it in silence.
+    #[test]
+    fn a_catch_up_refuses_to_delete_held_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for id in ["held01", "kept02"] {
+            runtime
+                .block_on(target.media.put_imported(
+                    id,
+                    id.as_bytes(),
+                    "text/plain",
+                    None,
+                    "@alice:fixture.example",
+                ))
+                .unwrap();
+        }
+        target
+            .media
+            .set_quarantine("held01", Some("@admin:fixture.example"))
+            .unwrap();
+        target
+            .media
+            .set_protected("kept02", Some("@admin:fixture.example"))
+            .unwrap();
+        let users: BTreeSet<String> = ["@alice:fixture.example".to_owned()].into();
+        let catch_up = fixture_options(directory.path(), true);
+        let error = prune_media(&catch_up, &runtime, &target.media, &users, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("held01") || error.contains("kept02"),
+            "{error}"
+        );
+        for id in ["held01", "kept02"] {
+            assert!(
+                target.media.record(id).unwrap().is_some(),
+                "{id} stands: a catch-up never deletes held media"
+            );
+        }
+    }
+
+    /// Without `PostgreSQL`: the source moved an alias from one imported
+    /// room to another. `create` refuses a taken name, so the catch-up must
+    /// drop the old record first; a first run keeps refusing it.
+    #[test]
+    fn a_catch_up_moves_an_alias_to_the_room_the_source_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let target = fixture_target(&store, directory.path());
+        let (one, two) = (FIXTURE_ROOMS[0], FIXTURE_ROOMS[1]);
+        let alias = "#c:fixture.example";
+        let creator = "@bob:fixture.example";
+        let rooms: BTreeSet<String> = [one.to_owned(), two.to_owned()].into();
+        let wanted: BTreeMap<String, String> = [(alias.to_owned(), one.to_owned())].into();
+
+        place_alias(&target.directory, alias, two, creator, false).unwrap();
+        assert!(place_alias(&target.directory, alias, one, creator, false).is_err());
+        assert_eq!(target.directory.for_room(two).unwrap(), [alias]);
+
+        let catch_up = fixture_options(directory.path(), true);
+        prune_aliases(&catch_up, &target.directory, &rooms, &wanted).unwrap();
+        assert!(
+            target.directory.for_room(two).unwrap().is_empty(),
+            "the prune drops an alias the source moved to another room"
+        );
+        place_alias(&target.directory, alias, one, creator, true).unwrap();
+        assert_eq!(target.directory.for_room(one).unwrap(), [alias]);
+        assert!(target.directory.for_room(two).unwrap().is_empty());
+
+        // An alias on a room the importer does not hold is replaced as well.
+        place_alias(&target.directory, alias, two, "@eve:fixture.example", true).unwrap();
+        assert_eq!(target.directory.for_room(two).unwrap(), [alias]);
+        assert_eq!(
+            target.directory.resolve(alias).unwrap().unwrap().created_by,
+            "@eve:fixture.example"
+        );
+    }
+
     #[test]
     fn legacy_report_is_explicitly_unmanaged_and_not_a_completed_fence() {
         let mut value = serde_json::to_value(super::Report::default()).unwrap();
@@ -3214,6 +4934,7 @@ mod tests {
             exclude_rooms: std::collections::BTreeMap::new(),
             dry_run: false,
             allow_nonempty: false,
+            catch_up: false,
             signing_key: None,
             password_for: Box::new(|_| None),
         };

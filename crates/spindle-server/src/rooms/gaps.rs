@@ -1082,6 +1082,38 @@ impl Rooms {
         Ok(())
     }
 
+    /// Whether a redaction the Synapse import carries takes effect, by the
+    /// rule a received one is held to. Synapse stores every redaction a
+    /// member sends and decides when the target is read, so a redaction in
+    /// its timeline is not one it served; and it never redacts a create
+    /// event.
+    ///
+    /// The `redact` power is judged against the state the redaction was sent
+    /// in, and read only when the two senders are on different servers.
+    ///
+    /// # Errors
+    /// Returns [`RoomError`] if either event or that state cannot be read.
+    #[cfg(feature = "synapse-import")]
+    pub(super) fn imported_redaction_applies(
+        &self,
+        room_id: &str,
+        target: &str,
+        redaction_id: &str,
+    ) -> Result<bool, RoomError> {
+        let target_body = self.read_event(room_id, &EventId::new(target))?;
+        if target_body["type"].as_str() == Some("m.room.create") {
+            return Ok(false);
+        }
+        let redaction = self.read_event(room_id, &EventId::new(redaction_id))?;
+        let sender = redaction["sender"].as_str().unwrap_or_default();
+        let target_sender = target_body["sender"].as_str().unwrap_or_default();
+        if redaction_applies(false, sender, target_sender) {
+            return Ok(true);
+        }
+        let state = self.state_before_event(room_id, redaction_id)?;
+        Ok(self.may_redact(room_id, &state, sender, &HashMap::new()))
+    }
+
     /// Note a redaction whose target this server does not hold, in a room
     /// with a gap still open: backfill applies it when the target arrives,
     /// so history filled after its redaction is never served unredacted.
@@ -1117,6 +1149,14 @@ impl Rooms {
         body: &Value,
         redaction_id: &str,
     ) -> Result<Value, RoomError> {
+        // A create event is left as it is. Before room version 11 a
+        // redaction keeps only `creator` of its content, and the room's
+        // version is read from that content (`version_in`): the room would
+        // read as version 1 after the next start. From version 11 a
+        // redaction keeps the whole content, so nothing is lost here.
+        if body["type"].as_str() == Some("m.room.create") {
+            return Ok(body.clone());
+        }
         let ruma::CanonicalJsonValue::Object(object) =
             ruma::CanonicalJsonValue::try_from(body.clone())
                 .map_err(|error| RoomError::Build(error.to_string()))?

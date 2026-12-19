@@ -18,3 +18,6 @@ tmp/
 # `[storage] path` unset writes its store and its media here.
 /crates/*/data/
 /data/
+
+# Local pip --user installs (helper-script dependencies) are not source.
+/.local/

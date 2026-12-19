@@ -407,6 +407,54 @@ async function pagePeople(main, route) {
   }
 }
 
+// Listing is open to every role; approving or rejecting is the Approver-only
+// write the operator makes on the homeserver's behalf (CSRF-checked, journalled).
+async function pagePending(main, route) {
+  put(main, pageHeading("Pending registrations"));
+  if (needsConnection(main)) return;
+  const connection = route.parts[0] || connectionsWithCredential()[0].id;
+  put(main, connectionPicker(connection, (id) => { location.hash = `#/pending/${encodeURIComponent(id)}`; }));
+  const status = h("p", { class: "muted" }, "Loading pending registrations…");
+  put(main, status);
+  try {
+    const result = await api(`/connections/${encodeURIComponent(connection)}/registrations/pending`);
+    status.textContent = `${result.total} account${result.total === 1 ? "" : "s"} waiting for approval.`;
+    const canDecide = hasRole("approver");
+    const decide = async (userId, verb) => {
+      if (verb === "reject" && !confirm(`Reject ${userId}? The account will be removed.`)) return;
+      try {
+        await write(`/connections/${encodeURIComponent(connection)}/registrations/pending/${encodeURIComponent(userId)}/${verb}`);
+        main.replaceChildren();
+        await pagePending(main, route);
+      } catch (error) {
+        announce(error.message);
+        put(main, failurePanel(error, "Pending registrations"));
+      }
+    };
+    put(main, table(
+      "Pending registrations",
+      canDecide ? ["Account", "Decision"] : ["Account"],
+      result.pending.map((p) => {
+        const row = [h("span", { class: "mono" }, p.user_id)];
+        if (canDecide) {
+          const approve = h("button", { type: "button" }, "Approve");
+          const reject = h("button", { type: "button" }, "Reject");
+          approve.addEventListener("click", () => decide(p.user_id, "approve"));
+          reject.addEventListener("click", () => decide(p.user_id, "reject"));
+          row.push(h("span", {}, approve, " ", reject));
+        }
+        return row;
+      }),
+      "No registration is waiting.",
+    ));
+    if (!canDecide) put(main, h("p", { class: "muted" }, "An approver role is needed to approve or reject."));
+    announce(status.textContent);
+  } catch (error) {
+    status.remove();
+    put(main, failurePanel(error, "Pending registrations"));
+  }
+}
+
 async function pagePerson(main, connection, userId) {
   main.querySelector("h1").textContent = userId;
   put(main, h("p", {}, h("a", { href: `#/people/${encodeURIComponent(connection)}` }, "Back to people")));
@@ -1036,6 +1084,7 @@ const PAGES = {
   changes: { title: "Changes", render: pageChanges },
   investigate: { title: "Investigate", render: pageInvestigate },
   people: { title: "People & access", render: pagePeople },
+  pending: { title: "Pending registrations", render: pagePending },
   rooms: { title: "Rooms & safety", render: pageRooms },
   audit: { title: "Audit", render: pageAudit },
 };
