@@ -495,7 +495,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # A PR shard runs about a quarter of the suite; the single unfiltered
+    # shard on other events needs the full limit.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     strategy:
       fail-fast: false
       matrix:
