@@ -65,11 +65,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    # 35 became marginal as the integration suite grew past 200 test binaries
-    # and timed out before `cargo deny check`. A timeout cancels the job
-    # instead of failing a test, so it reports nothing useful. Raise it rather
-    # than cut coverage.
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7.0.1
         with:
