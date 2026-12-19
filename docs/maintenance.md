@@ -282,11 +282,16 @@ runner-minutes. Dispatch it once per lane:
 | lane | workflow | job | cutoff |
 |---|---|---|---|
 | Rust quality gate | `ci.yml` | `Rust quality gate` | `4337f1a70d9b6280f6430d97429bc89c5ccc383a` |
-| Complement | `compliance.yml` | `complement-suite` | `e7877d661331e9f0f86bebe4e328c109c40876a8` |
+| Complement | `compliance.yml` | `complement-suite` | `e7877d661331e9f0f86bebe4e328c109c40876a8` (set `event` to `pull_request`) |
 
 Only the lane's own jobs are timed (wall time is the first lane job's
-start to the last one's end), only runs of `push` to `main` are used so both
-sides run the same work, and a run whose split legs were skipped (a
+start to the last one's end), only one event type is used so both sides run the same work, and
+only the newest 10 runs per side count (`--window`, to bound API calls and
+skip old runs of a smaller suite). Use `push` (to `main`) for `ci.yml`. Use
+`pull_request` for `compliance.yml`: it shards four ways and filters the
+suite only on pull requests, while a push to `main` runs one unsharded
+shard. For pull requests the side is the run's creation time against the
+cutoff commit's date, not the compare API. A run whose split legs were skipped (a
 prose-only change) is left out. The last log line is the verdict: `PASS` needs median wall down 40% or more
 and median runner-minutes up 25% or less, with at least `min_runs` (3) runs
 on each side. `FAIL` and `INSUFFICIENT_DATA` fail the job. The table also

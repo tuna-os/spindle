@@ -81,4 +81,51 @@ assert line.startswith("::error::lane ci.yml FAIL wall +0%"), line
 _, line, _ = lane.report("ci.yml", before, [], 3)
 assert line.startswith("::error::lane ci.yml INSUFFICIENT_DATA"), line
 
+# fetch(): bounded scan, pull_request sorted by date, rate limit not swallowed.
+import urllib.error
+
+calls = []
+
+
+def fake_get_factory(runs, compare_err=None):
+    def fake(path, token):
+        calls.append(path)
+        if "/commits/" in path:
+            return {"commit": {"committer": {"date": "2026-12-01T00:30:00Z"}}}
+        if "/workflows/" in path:
+            return {"workflow_runs": runs}
+        if "/compare/" in path:
+            if compare_err:
+                raise urllib.error.HTTPError(path, compare_err, "x", {}, None)
+            return {"status": "ahead"}
+        return {"jobs": [job(JOB, 0, 10)]}
+    return fake
+
+
+many = [{"id": i, "head_sha": "s", "created_at": ts(60 + i)} for i in range(100)]
+lane._get = fake_get_factory(many)
+calls.clear()
+b, a = lane.fetch("o/r", "ci.yml", JOB, "c", "t", window=3)
+assert len(a) == 3 and not b
+assert sum("/jobs" in c for c in calls) == 3, calls
+
+# pull_request: no branch filter, no compare, side by created_at.
+prs = [{"id": 1, "head_sha": "s", "created_at": "2026-12-01T01:00:00Z"},
+       {"id": 2, "head_sha": "s", "created_at": "2026-11-30T01:00:00Z"}]
+lane._get = fake_get_factory(prs)
+calls.clear()
+b, a = lane.fetch("o/r", "ci.yml", JOB, "c", "t", event="pull_request")
+assert len(a) == 1 and len(b) == 1, (a, b)
+assert not any("/compare/" in c or "branch=" in c for c in calls), calls
+
+# 403 on compare is raised, 404 is skipped.
+lane._get = fake_get_factory(many[:1], compare_err=403)
+try:
+    lane.fetch("o/r", "ci.yml", JOB, "c", "t")
+    raise SystemExit("403 was swallowed")
+except urllib.error.HTTPError:
+    pass
+lane._get = fake_get_factory(many[:1], compare_err=404)
+assert lane.fetch("o/r", "ci.yml", JOB, "c", "t") == ([], [])
+
 print("ci-lane-times-test: ok")

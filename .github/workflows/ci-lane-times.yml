@@ -4,6 +4,7 @@
 # Cutoffs (the commit that landed each split):
 #   ci.yml          4337f1a70d9b6280f6430d97429bc89c5ccc383a  job: Rust quality gate
 #   compliance.yml  e7877d661331e9f0f86bebe4e328c109c40876a8  job: complement-suite
+#                   (set event to pull_request: a push to main runs one unsharded shard)
 name: ci-lane-times
 
 on:
@@ -18,6 +19,9 @@ on:
       cutoff:
         description: Commit that landed the split
         default: 4337f1a70d9b6280f6430d97429bc89c5ccc383a
+      event:
+        description: push (ci.yml) or pull_request (compliance.yml shards 4 ways only there)
+        default: push
       min_runs:
         description: Runs needed on each side
         default: "3"
@@ -42,8 +46,10 @@ jobs:
           WORKFLOW: ${{ inputs.workflow }}
           JOB: ${{ inputs.job }}
           CUTOFF: ${{ inputs.cutoff }}
+          EVENT: ${{ inputs.event }}
           MIN_RUNS: ${{ inputs.min_runs }}
         run: |
           python3 scripts/ci-lane-times-test.py
           python3 scripts/ci-lane-times.py --repo "$REPO" --workflow "$WORKFLOW" \
-            --job "$JOB" --cutoff "$CUTOFF" --min-runs "$MIN_RUNS"
+            --job "$JOB" --cutoff "$CUTOFF" --min-runs "$MIN_RUNS" \
+            --event "$EVENT"

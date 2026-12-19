@@ -17,8 +17,9 @@ Which side a run is on: the compare API, `cutoff...head_sha`. "ahead" or
 it) is on neither side and is left out. Comparing created_at against the
 cutoff's date would put such a branch on the wrong side.
 
-Scope: the lane's own jobs (LANES), on push events to main only, so both
-sides run the same work. Standard library only.
+Scope: the lane's own jobs (LANES), one event type (push to main, or
+pull_request for the sharded Complement lane), so both sides run the same
+work, the newest --window runs per side. Standard library only.
 """
 
 from __future__ import annotations
@@ -147,47 +148,70 @@ def _get(path: str, token: str):
         return json.load(r)
 
 
-def fetch(repo, workflow, job, cutoff, token, event="push", branch="main", pages=10):
+def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
+          window=10, pages=10):
     """Network side: sort completed runs into before and after.
 
-    One event and one branch only: a pull request runs a filtered subset
-    and a push to main or a nightly runs the full set, so mixing them
-    would compare different work. Squash merges also leave a pull
-    request's commit diverged from the cutoff, so pull-request runs would
-    land on the after side alone. Pushes to main are linear and comparable.
+    One event only: a pull request runs a filtered subset and a push to main
+    runs the full set, so mixing them would compare different work.
+    compliance.yml shards four ways only on pull_request (a push to main runs
+    one unsharded shard), so measure that lane with event=pull_request.
+
+    push: filter by branch and sort with the compare API (main is linear).
+    pull_request: `branch` would filter by the PR's head branch, and compare
+    marks a PR branch forked before the cutoff "diverged", so there the side
+    is the run's created_at against the cutoff commit's date, and no branch
+    filter applies.
+
+    Runs come newest first. Each side keeps at most `window` runs, and the
+    scan stops once both are full, so old runs (a smaller suite) do not skew
+    the before median and the request count stays near 2 * window.
     """
-    runs = []
-    for page in range(1, pages + 1):
-        data = _get(
-            f"/repos/{repo}/actions/workflows/{workflow}/runs"
-            f"?status=completed&event={event}&branch={branch}&per_page=100&page={page}",
-            token,
-        )["workflow_runs"]
-        runs += data
-        if len(data) < 100:
-            break
+    cutoff_date = None
+    if event == "pull_request":
+        cutoff_date = _ts(
+            _get(f"/repos/{repo}/commits/{cutoff}", token)["commit"]["committer"]["date"]
+        )
     lane = LANES.get(workflow)
     before, after = [], []
-    for run in runs:
-        try:
-            status = _get(
-                f"/repos/{repo}/compare/{cutoff}...{run['head_sha']}?per_page=1",
-                token,
-            )["status"]
-        except urllib.error.HTTPError:
-            continue  # a commit that no longer exists (force-pushed away)
-        if status in ("ahead", "identical"):
-            side = after
-        elif status == "behind":
-            side = before
-        else:
-            continue
-        jobs = _get(
-            f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", token
-        )["jobs"]
-        n = run_numbers(run, jobs, job, lane)
-        if n:
-            side.append(n)
+    for page in range(1, pages + 1):
+        q = f"status=completed&event={event}&per_page=100&page={page}"
+        if event == "push":
+            q += f"&branch={branch}"
+        data = _get(f"/repos/{repo}/actions/workflows/{workflow}/runs?{q}", token)[
+            "workflow_runs"
+        ]
+        for run in data:
+            if len(before) >= window and len(after) >= window:
+                return before, after
+            if cutoff_date is not None:
+                side = after if _ts(run["created_at"]) >= cutoff_date else before
+            else:
+                try:
+                    status = _get(
+                        f"/repos/{repo}/compare/{cutoff}...{run['head_sha']}?per_page=1",
+                        token,
+                    )["status"]
+                except urllib.error.HTTPError as e:
+                    if e.code in (404, 422):
+                        continue  # a commit that no longer exists (force-pushed away)
+                    raise  # 403/429 is the rate limit: fail loudly
+                if status in ("ahead", "identical"):
+                    side = after
+                elif status == "behind":
+                    side = before
+                else:
+                    continue
+            if len(side) >= window:
+                continue
+            jobs = _get(
+                f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", token
+            )["jobs"]
+            n = run_numbers(run, jobs, job, lane)
+            if n:
+                side.append(n)
+        if len(data) < 100:
+            break
     return before, after
 
 
@@ -198,7 +222,9 @@ def main(argv=None) -> int:
     p.add_argument("--job", required=True)
     p.add_argument("--cutoff", required=True)
     p.add_argument("--min-runs", type=int, default=3)
-    p.add_argument("--event", default="push")
+    p.add_argument("--event", default="push", choices=["push", "pull_request"])
+    p.add_argument("--window", type=int, default=10,
+                   help="most recent runs kept on each side")
     p.add_argument("--branch", default="main")
     args = p.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN")
@@ -206,7 +232,7 @@ def main(argv=None) -> int:
         print("::error::GITHUB_TOKEN is not set")
         return 2
     before, after = fetch(args.repo, args.workflow, args.job, args.cutoff, token,
-                          args.event, args.branch)
+                          args.event, args.branch, args.window)
     table, line, word = report(args.workflow, before, after, args.min_runs)
     print(table)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
