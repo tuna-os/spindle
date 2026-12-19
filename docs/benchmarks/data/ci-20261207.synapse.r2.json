@@ -1,0 +1,177 @@
+{
+  "base_url": "http://127.0.0.1:8098",
+  "benchmarks": {
+    "context_deep/200": {
+      "lower_ns": 3925605.0,
+      "mean_ns": 4224670.0,
+      "samples": 25,
+      "upper_ns": 4515613.0
+    },
+    "context_deep/3200": {
+      "lower_ns": 3769926.0,
+      "mean_ns": 3956806.0,
+      "samples": 25,
+      "upper_ns": 4164764.0
+    },
+    "context_deep/800": {
+      "lower_ns": 3814070.0,
+      "mean_ns": 4046504.0,
+      "samples": 25,
+      "upper_ns": 4423431.0
+    },
+    "join/200": {
+      "lower_ns": 38443265.0,
+      "mean_ns": 41933202.0,
+      "samples": 25,
+      "upper_ns": 44021560.0
+    },
+    "join/3200": {
+      "lower_ns": 39615546.0,
+      "mean_ns": 43488788.0,
+      "samples": 25,
+      "upper_ns": 45843268.0
+    },
+    "join/800": {
+      "lower_ns": 39001943.0,
+      "mean_ns": 43226149.0,
+      "samples": 25,
+      "upper_ns": 46169047.0
+    },
+    "messages_page/200": {
+      "lower_ns": 4734851.0,
+      "mean_ns": 5233089.0,
+      "samples": 25,
+      "upper_ns": 5702198.0
+    },
+    "messages_page/3200": {
+      "lower_ns": 4792277.0,
+      "mean_ns": 5208312.0,
+      "samples": 25,
+      "upper_ns": 5774448.0
+    },
+    "messages_page/800": {
+      "lower_ns": 4851485.0,
+      "mean_ns": 5198575.0,
+      "samples": 25,
+      "upper_ns": 5554565.0
+    },
+    "send/200": {
+      "lower_ns": 23648649.0,
+      "mean_ns": 25187492.0,
+      "samples": 25,
+      "upper_ns": 26607588.0
+    },
+    "send/3200": {
+      "lower_ns": 23350553.0,
+      "mean_ns": 24663193.0,
+      "samples": 25,
+      "upper_ns": 27807347.0
+    },
+    "send/800": {
+      "lower_ns": 23113697.0,
+      "mean_ns": 24786336.0,
+      "samples": 25,
+      "upper_ns": 26747196.0
+    },
+    "sliding_window/200": {
+      "lower_ns": 6252172.0,
+      "mean_ns": 6590823.0,
+      "samples": 25,
+      "upper_ns": 6944361.0
+    },
+    "sliding_window/3200": {
+      "lower_ns": 6025648.0,
+      "mean_ns": 6458088.0,
+      "samples": 25,
+      "upper_ns": 7001574.0
+    },
+    "sliding_window/800": {
+      "lower_ns": 6018761.0,
+      "mean_ns": 6435336.0,
+      "samples": 25,
+      "upper_ns": 8635990.0
+    },
+    "state/200": {
+      "lower_ns": 1551060.0,
+      "mean_ns": 1699660.0,
+      "samples": 25,
+      "upper_ns": 1786630.0
+    },
+    "state/3200": {
+      "lower_ns": 1606015.0,
+      "mean_ns": 1726946.0,
+      "samples": 25,
+      "upper_ns": 2294717.0
+    },
+    "state/800": {
+      "lower_ns": 1484687.0,
+      "mean_ns": 1637719.0,
+      "samples": 25,
+      "upper_ns": 2583426.0
+    },
+    "sync_delta/200": {
+      "lower_ns": 8469455.0,
+      "mean_ns": 9095982.0,
+      "samples": 25,
+      "upper_ns": 9662215.0
+    },
+    "sync_delta/3200": {
+      "lower_ns": 8499099.0,
+      "mean_ns": 9130633.0,
+      "samples": 25,
+      "upper_ns": 9583428.0
+    },
+    "sync_delta/800": {
+      "lower_ns": 8456204.0,
+      "mean_ns": 9273076.0,
+      "samples": 25,
+      "upper_ns": 10429171.0
+    },
+    "sync_initial/200": {
+      "lower_ns": 2284594.0,
+      "mean_ns": 2496959.0,
+      "samples": 25,
+      "upper_ns": 2629759.0
+    },
+    "sync_initial/3200": {
+      "lower_ns": 2288803.0,
+      "mean_ns": 2491945.0,
+      "samples": 25,
+      "upper_ns": 2678094.0
+    },
+    "sync_initial/800": {
+      "lower_ns": 2201205.0,
+      "mean_ns": 2468544.0,
+      "samples": 25,
+      "upper_ns": 2663397.0
+    },
+    "sync_poll/200": {
+      "lower_ns": 2243774.0,
+      "mean_ns": 2429842.0,
+      "samples": 25,
+      "upper_ns": 2880235.0
+    },
+    "sync_poll/3200": {
+      "lower_ns": 2412383.0,
+      "mean_ns": 2471171.0,
+      "samples": 25,
+      "upper_ns": 2639071.0
+    },
+    "sync_poll/800": {
+      "lower_ns": 2324680.0,
+      "mean_ns": 2527450.0,
+      "samples": 25,
+      "upper_ns": 2824441.0
+    }
+  },
+  "clients": null,
+  "dimension": "events",
+  "round": 2,
+  "samples": 25,
+  "server": "synapse",
+  "sizes": [
+    200,
+    800,
+    3200
+  ]
+}
