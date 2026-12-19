@@ -102,6 +102,19 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features
 
+      # The importer tests that need a real PostgreSQL skip in the step
+      # above. This step runs them (#1022). It starts the same pinned image
+      # as `just import-pg` and runs the same test filter as
+      # `just test-import-pg`. The build is warm, so it costs little.
+      - name: Importer tests against PostgreSQL
+        env:
+          SPINDLE_SYNAPSE_TEST_POSTGRES: host=127.0.0.1 port=5435 user=import password=import dbname=postgres
+        run: |
+          docker run -d --name spindle-import-pg -e POSTGRES_USER=import -e POSTGRES_PASSWORD=import \
+            -p 127.0.0.1:5435:5432 postgres:16-alpine@sha256:e0e53cfa0884f3cc216a621033e4f38dceb49e52218ac77facc8e48f02973093
+          for _ in $(seq 1 30); do docker exec spindle-import-pg pg_isready -U import -q && break; sleep 1; done
+          cargo test -p spindle-server --all-features --lib import::synapse::full
+
       # #21's disk-full drill. The two tests fill a real filesystem, so they
       # are ignored by the step above and run here against a 64 MiB tmpfs
       # the script mounts. The runner has the sudo a contributor's machine
