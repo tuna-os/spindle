@@ -252,6 +252,10 @@ jobs:
     if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # Per-step outcomes, so the gate in `complement-suite` can name the step
+    # that failed in a log tail that is readable after the job's cleanup.
+    outputs:
+      outcomes: ${{ steps.outcomes.outputs.summary }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -306,12 +310,14 @@ jobs:
       # /_matrix/client/versions -- so that is what is checked, rather than
       # that somebody committed a Dockerfile.
       - name: Require the Complement assets
+        id: assets
         run: |
           test -f complement/Dockerfile
           test -f complement/allowlist.txt
           test -x complement/entrypoint.sh
 
       - name: Start it the way Complement does
+        id: start
         shell: bash
         run: |
           set -euo pipefail
@@ -350,6 +356,7 @@ jobs:
           fi
 
       - name: Check the endpoint Complement probes
+        id: probe
         run: |
           set -euo pipefail
           curl -fsS http://localhost:18008/_matrix/client/versions | tee /dev/stderr | grep -q '"versions"'
@@ -362,6 +369,7 @@ jobs:
       # root and prove nothing. What matters is the process that stays up, which
       # the entrypoint exec's into after dropping privileges.
       - name: Check the server process does not run as root
+        id: non-root
         run: |
           set -euo pipefail
           uid=$(docker exec spindle-ci stat -c '%u' /proc/1)
@@ -373,6 +381,7 @@ jobs:
       # Complement starts the image repeatedly from the same entrypoint, so a
       # second run over existing storage has to work too.
       - name: Check it restarts over its own storage
+        id: restart
         run: |
           set -euo pipefail
           docker restart spindle-ci
@@ -385,6 +394,7 @@ jobs:
           test "$(docker inspect -f '{{.State.Health.Status}}' spindle-ci)" = healthy
 
       - name: Missing SERVER_NAME must fail loudly
+        id: missing-server-name
         shell: bash
         run: |
           set -euo pipefail
@@ -432,6 +442,7 @@ jobs:
         run: scripts/complement.sh tmp/state-res-interop.jsonl
 
       - name: Require every room version to agree
+        id: require
         if: ${{ !cancelled() && steps.state-res-interop.outcome == 'success' }}
         run: |
           python3 scripts/complement-require.py TestContestedForkResolvesLikeThePeer \
@@ -444,6 +455,31 @@ jobs:
           name: state-resolution-interop
           path: tmp/state-res-*.jsonl
           if-no-files-found: ignore
+
+      # Which step failed, in one line the gate in `complement-suite` repeats
+      # in its own error: the contracts job's log is mostly post-job cleanup.
+      - name: Report which steps failed
+        id: outcomes
+        if: always()
+        env:
+          OUTCOMES: >-
+            image=${{ steps.image.outcome }}
+            assets=${{ steps.assets.outcome }}
+            start=${{ steps.start.outcome }}
+            probe=${{ steps.probe.outcome }}
+            non-root=${{ steps.non-root.outcome }}
+            restart=${{ steps.restart.outcome }}
+            missing-server-name=${{ steps.missing-server-name.outcome }}
+            state-res-homogeneous=${{ steps.state-res-homogeneous.outcome }}
+            state-res-interop=${{ steps.state-res-interop.outcome }}
+            require=${{ steps.require.outcome }}
+        run: |
+          echo "summary=$OUTCOMES" >> "$GITHUB_OUTPUT"
+          for kv in $OUTCOMES; do
+            if [[ "${kv#*=}" == failure ]]; then
+              echo "::error::complement-contracts step ${kv%%=*} was failure"
+            fi
+          done
 
   # The protected subset, split across four runners on pull requests
   # (#1194): the suite is most of this workflow's wall time and its tests
@@ -598,9 +634,10 @@ jobs:
         env:
           SHARDS: ${{ needs.complement-shard.result }}
           CONTRACTS: ${{ needs.complement-contracts.result }}
+          CONTRACT_STEPS: ${{ needs.complement-contracts.outputs.outcomes }}
         run: |
           [[ "$SHARDS" == success && "$CONTRACTS" == success ]] || {
-            echo "::error::complement-shard was $SHARDS and complement-contracts was $CONTRACTS"
+            echo "::error::complement-shard was $SHARDS and complement-contracts was $CONTRACTS ($CONTRACT_STEPS)"
             exit 1
           }
 
