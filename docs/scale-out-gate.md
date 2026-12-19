@@ -78,9 +78,10 @@ node is unable to reach.
 
 This gate is deferred because no target operator has supplied objectives,
 and horizontal scale-out is still not a goal
-([ROADMAP](../ROADMAP.md#deliberately-not-now)). #693 is closed as deferred
-and will be reopened, or a new gate issue filed, when an operator sends a
-report that meets
+([ROADMAP](../ROADMAP.md#deliberately-not-now)). The maintainer ruled this
+deferral in [#693](https://github.com/tuna-os/spindle/issues/693#issuecomment-7861368798).
+Work on the gate resumes, by reopening #693 or filing a new gate issue, when
+an operator sends a report that meets
 [What a target operator must supply](#what-a-target-operator-must-supply) and
 ceilings are measured with the driver on a separate host as in
 [How to measure a ceiling](#how-to-measure-a-ceiling).
