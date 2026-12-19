@@ -93,6 +93,34 @@ def read_allowlist(path: Path) -> list[str]:
     return names
 
 
+def shard(allowlist: list[str], spec: str) -> list[str]:
+    """The top-level tests of the I-th of N shards of the protected subset.
+
+    Shards are balanced by how many allowlisted entries a top-level test
+    carries, which tracks its subtest count and so, roughly, its run time
+    (a time measurement would differ between runs and hosts). Largest first
+    onto the lightest shard, ties broken by name, so every shard computes
+    the same split from the same allowlist and together they cover each
+    top-level test exactly once.
+    """
+    index, _, count = spec.partition("/")
+    index, count = int(index), int(count)
+    if not 1 <= index <= count:
+        raise SystemExit(f"complement-check: bad shard {spec!r}, want I/N with 1 <= I <= N")
+    weights: dict[str, int] = {}
+    for name in allowlist:
+        top = name.split("/")[0]
+        weights[top] = weights.get(top, 0) + 1
+    loads = [0] * count
+    mine: list[str] = []
+    for top in sorted(weights, key=lambda t: (-weights[t], t)):
+        lightest = loads.index(min(loads))
+        loads[lightest] += weights[top]
+        if lightest == index - 1:
+            mine.append(top)
+    return sorted(mine)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("results", type=Path)
@@ -106,12 +134,16 @@ def main() -> int:
         action="store_true",
         help="print a go test -run regex covering the allowlist, and exit",
     )
+    parser.add_argument(
+        "--shard",
+        default="1/1",
+        metavar="I/N",
+        help="with --print-run-filter, only the I-th of N balanced shards",
+    )
     arguments = parser.parse_args()
 
     if arguments.print_run_filter:
-        top_level = sorted(
-            {name.split("/")[0] for name in read_allowlist(arguments.allowlist)}
-        )
+        top_level = shard(read_allowlist(arguments.allowlist), arguments.shard)
         print(f"^({'|'.join(top_level)})$" if top_level else "^$")
         return 0
 

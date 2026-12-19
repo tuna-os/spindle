@@ -307,6 +307,49 @@ def test_a_peer_side_entry_without_a_reason_is_refused():
     assert "has no reason" in result.stderr, result.stderr
 
 
+def shard_filters(allowlist: str, count: int) -> list[str]:
+    with tempfile.TemporaryDirectory() as work:
+        names = Path(work) / "allowlist.txt"
+        names.write_text(allowlist, encoding="utf-8")
+        filters = []
+        for index in range(1, count + 1):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--allowlist", str(names),
+                 "--print-run-filter", "--shard", f"{index}/{count}", "x"],
+                capture_output=True, text=True, check=False,
+            )
+            assert result.returncode == 0, result.stderr
+            filters.append(result.stdout.strip())
+        return filters
+
+
+def shard_members(pattern: str) -> set[str]:
+    if pattern == "^$":
+        return set()
+    return set(pattern.removeprefix("^(").removesuffix(")$").split("|"))
+
+
+def test_shards_cover_every_protected_test_exactly_once():
+    allowlist = "".join(
+        f"TestBig/{n}\n" for n in range(9)
+    ) + "TestA\nTestA/one\nTestB\nTestC/x\nTestD\nTestE\n"
+    members = [shard_members(f) for f in shard_filters(allowlist, 3)]
+    union = set().union(*members)
+    assert union == {"TestBig", "TestA", "TestB", "TestC", "TestD", "TestE"}, members
+    assert sum(len(m) for m in members) == len(union), f"a test is in two shards: {members}"
+    # The heavy test sits alone, so the shards are not lopsided by name order.
+    assert all("TestBig" not in m or len(m) == 1 for m in members), members
+
+
+def test_more_shards_than_tests_leaves_an_empty_shard_that_matches_nothing():
+    filters = shard_filters("TestA\nTestB\n", 3)
+    assert filters.count("^$") == 1, filters
+
+
+def test_a_shard_of_one_is_the_whole_filter():
+    assert shard_filters("TestA\nTestB/x\n", 1) == ["^(TestA|TestB)$"]
+
+
 def main() -> int:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     failures = 0
