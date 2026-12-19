@@ -285,10 +285,6 @@ jobs:
 
       # Built here rather than inside complement.sh so the layer cache
       # applies; the script skips its own build when COMPLEMENT_IMAGE is
-      # already set, which is exactly what that variable is for.
-
-      # Built here rather than inside complement.sh so the layer cache
-      # applies; the script skips its own build when COMPLEMENT_IMAGE is
       # already set, which is exactly what that variable is for. The
       # dependency layer is keyed on Cargo.lock alone, so it is the same
       # layer on every run until a dependency actually moves; a runner has
