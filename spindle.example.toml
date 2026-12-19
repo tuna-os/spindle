@@ -686,6 +686,10 @@ registrations = []
 # it never counts as unread.
 #
 # dummy_events = true
+# MSC4267: forget a room on a local user's behalf when they leave, are
+# kicked or are banned, as if they had called /forget. Clients are told
+# through the m.forget_forced_upon_leave capability. Off by default.
+# forget_on_leave = false
 # Merge any room with more forward extremities than this (at least 2).
 # max_forward_extremities = 10
 # Merge a room that received an event while forked once its oldest

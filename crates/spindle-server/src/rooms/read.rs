@@ -122,6 +122,14 @@ impl Rooms {
     /// storage error if the indexes cannot be read.
     pub fn read_scope(&self, user_id: &str, room_id: &str) -> Result<ReadScope, RoomError> {
         let refused = || RoomError::Forbidden(format!("{user_id} is not in {room_id}"));
+        // Forgetting is the user asking for the room to stop being
+        // retrievable, not merely for it to leave the sync list. This is
+        // checked before the world-readable branch: a public room is still
+        // forgotten for this account, and only an invite or a join (which
+        // clears the marker) brings it back.
+        if self.is_forgotten(user_id, room_id)? {
+            return Err(refused());
+        }
         if self.may_read(user_id, room_id).is_ok() {
             return Ok(ReadScope::Whole);
         }

@@ -489,6 +489,7 @@ fn open_rooms(
     rooms.set_max_resident_rooms(config.storage.max_resident_rooms);
     rooms.set_log_tail_window(config.storage.log_tail_window);
     rooms.set_search_index(config.search.index);
+    rooms.set_forget_on_leave(config.rooms.forget_on_leave);
     Ok(Arc::new(rooms))
 }
 
