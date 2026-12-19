@@ -86,6 +86,116 @@ def run_numbers(run: dict, jobs: list[dict], required_job: str, lane: list[str] 
     return wall, runner
 
 
+def fold_name(name: str) -> str:
+    """One key for all matrix shards, so runs with different shard counts compare."""
+    return "Complement shard*" if name.startswith("Complement shard") else name
+
+
+def run_breakdown(jobs: list[dict], required_job: str, lane: list[str] | None = None):
+    """Per-job queue and run minutes, plus busy and idle minutes, for one run.
+
+    Call it only for a run that run_numbers accepted. Returns
+    {"jobs": {key: (queue|None, run)}, "busy": m, "idle": m}. Queue is
+    started_at minus created_at, run is completed_at minus started_at. Shards
+    fold into one key; their queue and run are the slowest shard's, since that
+    one decides when the lane ends. Busy is the length of the union of the lane
+    jobs' intervals, idle is wall minus busy: time when no lane job ran, which
+    is queueing or waiting between legs and the aggregate.
+    """
+    lane = lane or [required_job]
+    mine = [j for j in jobs if any(j.get("name", "").startswith(p) for p in lane)]
+    per: dict[str, tuple[float | None, float]] = {}
+    spans = []
+    for j in mine:
+        s, e = _ts(j["started_at"]), _ts(j["completed_at"])
+        spans.append((s, e))
+        queue = None
+        if j.get("created_at"):
+            queue = (s - _ts(j["created_at"])).total_seconds() / 60
+        run = (e - s).total_seconds() / 60
+        key = fold_name(j["name"])
+        if key in per:
+            pq, pr = per[key]
+            queue = queue if pq is None else pq if queue is None else max(pq, queue)
+            run = max(pr, run)
+        per[key] = (queue, run)
+    busy = 0.0
+    cur_s = cur_e = None
+    for s, e in sorted(spans):
+        if cur_e is None or s > cur_e:
+            if cur_e is not None:
+                busy += (cur_e - cur_s).total_seconds()
+            cur_s, cur_e = s, e
+        elif e > cur_e:
+            cur_e = e
+    if cur_e is not None:
+        busy += (cur_e - cur_s).total_seconds()
+    busy /= 60
+    wall = (max(e for _, e in spans) - min(s for s, _ in spans)).total_seconds() / 60
+    return {"jobs": per, "busy": busy, "idle": wall - busy}
+
+
+def side_detail(runs: list[tuple]):
+    """Median queue/run per job key, and median busy/idle, over a side's runs."""
+    details = [r[2] for r in runs if len(r) > 2]
+    if not details:
+        return None
+    keys = sorted({k for d in details for k in d["jobs"]})
+    jobs = {}
+    for k in keys:
+        qs = [d["jobs"][k][0] for d in details if k in d["jobs"] and d["jobs"][k][0] is not None]
+        rs = [d["jobs"][k][1] for d in details if k in d["jobs"]]
+        jobs[k] = (statistics.median(qs) if qs else None, statistics.median(rs))
+    return {
+        "jobs": jobs,
+        "busy": statistics.median(d["busy"] for d in details),
+        "idle": statistics.median(d["idle"] for d in details),
+    }
+
+
+def detail_table(workflow: str, before: list, after: list) -> str:
+    """Second markdown table: where the lane's time goes, per side and job."""
+    def f(x):
+        return "n/a" if x is None else f"{x:.1f}"
+
+    rows = [
+        f"### Lane `{workflow}` breakdown",
+        "",
+        "| side | job | median queue (min) | median run (min) |",
+        "|---|---|---|---|",
+    ]
+    for side, runs in (("before", before), ("after", after)):
+        d = side_detail(runs)
+        if not d:
+            continue
+        for k, (q, r) in d["jobs"].items():
+            rows.append(f"| {side} | {k} | {f(q)} | {f(r)} |")
+    rows += ["", "| side | median busy (min) | median idle (min) |", "|---|---|---|"]
+    for side, runs in (("before", before), ("after", after)):
+        d = side_detail(runs)
+        if d:
+            rows.append(f"| {side} | {f(d['busy'])} | {f(d['idle'])} |")
+    return "\n".join(rows) + "\n"
+
+
+def detail_line(workflow: str, before: list, after: list) -> str:
+    """The one-line breakdown printed just before the verdict line."""
+    def f(x):
+        return "n/a" if x is None else f"{x:.0f}"
+
+    a, b = side_detail(after), side_detail(before)
+    if not a or not b:
+        return f"::notice::lane {workflow} breakdown n/a"
+    aj = "; ".join(
+        f"{k} run {f(r)}m queue {f(q)}m" for k, (q, r) in a["jobs"].items()
+    )
+    bj = "; ".join(f"{k} run {f(r)}m" for k, (_, r) in b["jobs"].items())
+    return (
+        f"::notice::lane {workflow} after: {aj}; busy {f(a['busy'])}m "
+        f"idle {f(a['idle'])}m (before: {bj}; busy {f(b['busy'])}m)"
+    )
+
+
 def side_stats(numbers: list[tuple[float, float]]):
     if not numbers:
         return None
@@ -209,7 +319,9 @@ def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
             )["jobs"]
             n = run_numbers(run, jobs, job, lane)
             if n:
-                side.append(n)
+                # The breakdown rides as a third element; the verdict reads
+                # only the first two.
+                side.append(n + (run_breakdown(jobs, job, lane),))
         if len(data) < 100:
             break
     return before, after
@@ -234,11 +346,14 @@ def main(argv=None) -> int:
     before, after = fetch(args.repo, args.workflow, args.job, args.cutoff, token,
                           args.event, args.branch, args.window)
     table, line, word = report(args.workflow, before, after, args.min_runs)
+    breakdown = detail_table(args.workflow, before, after)
     print(table)
+    print(breakdown)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
-            f.write(table + "\n")
+            f.write(table + "\n" + breakdown + "\n")
+    print(detail_line(args.workflow, before, after))
     print(line)
     return 0 if word == "PASS" else 1
 

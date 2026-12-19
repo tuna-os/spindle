@@ -81,6 +81,44 @@ assert line.startswith("::error::lane ci.yml FAIL wall +0%"), line
 _, line, _ = lane.report("ci.yml", before, [], 3)
 assert line.startswith("::error::lane ci.yml INSUFFICIENT_DATA"), line
 
+# Breakdown: queue and run per job, shards folded, busy as interval union.
+def bjob(name, created, start, end):
+    j = job(name, start, end)
+    j["created_at"] = ts(created)
+    return j
+
+
+bd = lane.run_breakdown(
+    [bjob(JOB, 20, 24, 25), bjob("Rust lint", 0, 2, 8), bjob("Rust tests", 0, 5, 20),
+     bjob("Complement shard 1", 0, 1, 11), bjob("Complement shard 2", 0, 3, 9),
+     bjob("nix-build", 0, 0, 99)],
+    JOB, LANE + ["Complement shard"],
+)
+assert bd["jobs"]["Rust lint"] == (2.0, 6.0), bd
+assert bd["jobs"]["Rust tests"] == (5.0, 15.0)
+assert bd["jobs"]["Complement shard*"] == (3.0, 10.0)  # slowest shard
+assert bd["jobs"][JOB] == (4.0, 1.0)
+# Union: [1,20] overlaps; the aggregate [24,25] is separate. Busy 19+1, wall 24.
+assert bd["busy"] == 20.0 and bd["idle"] == 4.0, bd
+assert lane.fold_name("Complement shard 3") == "Complement shard*"
+
+# Medians per side, with the breakdown riding as a third tuple element.
+def mk(q, r, busy, idle):
+    return (30.0, 30.0, {"jobs": {"Rust tests": (q, r)}, "busy": busy, "idle": idle})
+
+
+aft = [mk(1, 10, 10, 1), mk(3, 20, 12, 3), mk(5, 30, 14, 5)]
+sd = lane.side_detail(aft)
+assert sd["jobs"]["Rust tests"] == (3, 20) and sd["busy"] == 12 and sd["idle"] == 3
+tbl = lane.detail_table("ci.yml", before, aft)
+assert "| after | Rust tests | 3.0 | 20.0 |" in tbl and "| after | 12.0 | 3.0 |" in tbl, tbl
+dl = lane.detail_line("ci.yml", [mk(0, 40, 40, 0)] * 3, aft)
+assert dl == ("::notice::lane ci.yml after: Rust tests run 20m queue 3m; busy 12m idle 3m "
+              "(before: Rust tests run 40m; busy 40m)"), dl
+# Three-element runs leave the verdict unchanged.
+assert lane.verdict(aft, aft, 3)[0] == "FAIL"
+assert lane.report("ci.yml", before, [(15.0, 36.0, {})] * 3, 3)[1].startswith("::notice::lane ci.yml PASS wall -50%")
+
 # fetch(): bounded scan, pull_request sorted by date, rate limit not swallowed.
 import urllib.error
 
