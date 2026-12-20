@@ -56,3 +56,17 @@ jobs:
           version: v1.32.0
           advanced-security: false
           annotations: true
+
+  # Report-only: lists `pip install` lines that break the org pinning policy
+  # (hashed requirements in jobs with a write token, secret or release;
+  # exact versions elsewhere). Warnings only until the tree stays clean.
+  pinned-installs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/pinned-installs-test.py
+      - run: python3 scripts/pinned-installs.py
