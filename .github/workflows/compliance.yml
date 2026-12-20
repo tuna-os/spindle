@@ -68,6 +68,9 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
+      # actions: read lists this workflow's earlier runs for the nightly gate;
+      # without it the call is a 403 and the gate fails open.
+      actions: read
       contents: read
       pull-requests: read
     outputs:
