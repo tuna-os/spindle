@@ -121,7 +121,11 @@ async fn the_metrics_listener_serves_prometheus_text_and_traces_reach_the_collec
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_spindle"))
+    // Nextest sets NEXTEST_BIN_EXE_spindle to the extracted binary when running
+    // from an archive, where the compile-time CARGO_BIN_EXE_spindle is absent.
+    let bin = std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")));
+    let mut child = Command::new(bin)
         .arg(&config)
         .env(
             "OTEL_EXPORTER_OTLP_ENDPOINT",

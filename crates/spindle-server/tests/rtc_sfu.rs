@@ -903,8 +903,12 @@ fn operator_cli_switch_and_status() {
     );
     std::fs::write(&config_path, &config_text).unwrap();
 
+    // Nextest sets NEXTEST_BIN_EXE_spindle to the extracted binary when running
+    // from an archive, where the compile-time CARGO_BIN_EXE_spindle is absent.
+    let bin = std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")));
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_spindle"))
+        Command::new(&bin)
             .args(args)
             .output()
             .expect("the spindle binary runs")

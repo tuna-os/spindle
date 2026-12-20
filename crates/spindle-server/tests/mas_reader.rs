@@ -26,8 +26,15 @@ const MAS_BCRYPT_PEPPERED: &str = "$2b$10$c/EX8bTbEMfTn4oCvcQyBOR1zPyLmGzZ2pMXoE
 const PROVIDER: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 const PROVIDER_ULID: &str = "01H455VB4PEX5VSKNK084SN02Q";
 
+/// Nextest sets `NEXTEST_BIN_EXE_spindle` to the extracted binary when running
+/// from an archive, where the compile-time `CARGO_BIN_EXE_spindle` is absent.
+fn spindle_bin() -> std::ffi::OsString {
+    std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")))
+}
+
 fn spindle(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_spindle"))
+    Command::new(spindle_bin())
         .args(args)
         .output()
         .expect("the spindle binary runs")

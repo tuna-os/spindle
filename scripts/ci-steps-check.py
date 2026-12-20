@@ -39,8 +39,9 @@ EXPECTED = {
     ],
     # The old `Test` step, run from the archive: every test lands in exactly
     # one hash partition.
-    "rust-test-shard": ["actions/checkout", "dtolnay/rust-toolchain", "Install cargo-nextest",
-                        "actions/download-artifact", "Run the tests of this shard"],
+    "rust-test-shard": ["actions/checkout", "Free runner disk", "dtolnay/rust-toolchain",
+                        "Install cargo-nextest", "actions/download-artifact",
+                        "Run the tests of this shard"],
     "repo-checks": CHECKOUT + [
         "Check the benchmark publishing tooling",
         "Check the dashboard matches the router",

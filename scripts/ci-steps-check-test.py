@@ -27,6 +27,11 @@ class Steps(unittest.TestCase):
         out = mod.check(TEXT.replace("      - name: Doc tests\n", "      - name: Renamed\n"))
         self.assertTrue(any("dropped: Doc tests" in p for p in out), out)
 
+    def test_dropped_shard_free_disk_fails(self):
+        head, shard = TEXT.split("  rust-test-shard:\n", 1)
+        out = mod.check(head + "  rust-test-shard:\n" + shard.replace("      - name: Free runner disk\n", "      - name: Renamed\n", 1))
+        self.assertTrue(any("rust-test-shard: step dropped: Free runner disk" in p for p in out), out)
+
     def test_step_in_two_legs_fails(self):
         extra = "      - name: Lint\n        run: true\n"
         out = mod.check(TEXT.replace("      - name: Check spelling\n", extra + "      - name: Check spelling\n"))
