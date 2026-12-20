@@ -34,4 +34,24 @@ check() {
 check draft false
 check ready true
 check error true
+
+# The nightly gate: a scheduled run is skipped only when a scheduled run
+# already succeeded on this SHA; push and dispatch are never skipped.
+plan() { # EVENT SCHEDULE_DONE -> "code nightly"
+  PATH="$tmp/bin:$PATH" GH_STUB=error EVENT=$1 REPO=o/r SHA=abc RUN_NUMBER=1 \
+    SCHEDULE_DONE=$2 CHANGED=crates/spindle-server/src/lib.rs \
+    GITHUB_OUTPUT="$tmp/out" "$here/compliance-plan.sh"
+  echo "$(grep '^code=' "$tmp/out") $(grep '^nightly=' "$tmp/out")"
+  rm -f "$tmp/out"
+}
+gate() {
+  local got
+  got=$(plan "$1" "$2")
+  [[ $got == "$3" ]] || { echo "FAIL: $1/$2 gave $got, want $3"; fail=1; }
+}
+gate schedule 0 "code=true nightly=true"
+gate schedule 1 "code=false nightly=false"
+gate schedule bogus "code=true nightly=true"
+gate workflow_dispatch 3 "code=true nightly=true"
+gate push 3 "code=true nightly=false"
 exit $fail

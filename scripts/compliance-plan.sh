@@ -11,6 +11,18 @@
 #                     MatrixRTC code (FEDERATION_RTC below), nightly and on
 #                     dispatch
 #
+#   nightly=true|false
+#                     whether the nightly-only rigs run (bridges' interop,
+#                     hub-mode, complement-crypto): a scheduled or dispatched
+#                     run that is not skipped by the gate below
+#
+# A scheduled run is skipped when an earlier scheduled run of this same
+# workflow already succeeded on this SHA: an unchanged main would repeat
+# the same full matrix. Only a successful `schedule` run counts. A push
+# run covers a slice and omits the nightly-only rigs, so it must not
+# suppress the nightly. Push, pull_request and workflow_dispatch are never
+# skipped, and a failed lookup runs everything.
+#
 # The heavy rigs (ROTATING below) each build a tree of their own and take
 # a quarter of an hour; they are coverage of the same server, not of
 # different code, so a push to main runs a rotating slice of them and the
@@ -23,6 +35,8 @@
 #   PR           the pull request number (pull_request)
 #   BEFORE, SHA  the pushed range (push)
 #   RUN_NUMBER   github.run_number: what the rotation turns on
+#   SCHEDULE_DONE  number of successful scheduled runs on SHA; skips the API
+#                  (for testing)
 #   SIZE         rigs per push (repo variable COMPLIANCE_ROUND_ROBIN_SIZE)
 #   CHANGED      newline-separated paths; skips the API (for testing)
 set -euo pipefail
@@ -108,7 +122,19 @@ is_draft() {
   [[ $draft == true ]]
 }
 
+# True when a scheduled run of this workflow already succeeded on SHA.
+# A failed or malformed lookup is not a success: run everything.
+nightly_done() {
+  local n=${SCHEDULE_DONE-}
+  if [[ -z $n ]]; then
+    n=$(gh api "repos/$REPO/actions/workflows/compliance.yml/runs?head_sha=$SHA&event=schedule&status=success&per_page=1" \
+      --jq .total_count 2>/dev/null) || return 1
+  fi
+  [[ $n =~ ^[0-9]+$ ]] && ((n > 0))
+}
+
 code=true
+nightly=false
 rotation='[]'
 federation_rtc=false
 case $EVENT in
@@ -138,13 +164,19 @@ case $EVENT in
     fi
     ;;
   *)
-    rotation=$(json "${ROTATING[@]}")
-    federation_rtc=true
+    if [[ $EVENT == schedule ]] && nightly_done; then
+      code=false
+    else
+      nightly=true
+      rotation=$(json "${ROTATING[@]}")
+      federation_rtc=true
+    fi
     ;;
 esac
 
 {
   echo "code=$code"
+  echo "nightly=$nightly"
   echo "rotation=$rotation"
   echo "federation_rtc=$federation_rtc"
 } >>"${GITHUB_OUTPUT:-/dev/stdout}"
