@@ -284,6 +284,13 @@ runner-minutes. Dispatch it once per lane:
 | Rust quality gate | `ci.yml` | `Rust quality gate` | `4337f1a70d9b6280f6430d97429bc89c5ccc383a` |
 | Complement | `compliance.yml` | `complement-suite` | `e7877d661331e9f0f86bebe4e328c109c40876a8` (set `event` to `pull_request`) |
 
+`--before-cutoff <sha>` (input `before_cutoff`) ends the before side at an
+earlier commit than `--cutoff`; runs between the two are left out, which
+keeps a slower intermediate split out of both sides. Setting `workflow` to
+`both` measures `ci.yml` (before `4337f1a7`, after `01ed6087`, push) and
+`compliance.yml` (cutoff `e7877d66`, pull_request) in one dispatch, as two
+jobs.
+
 Only the lane's own jobs are timed (wall time is the first lane job's
 start to the last one's end), only one event type is used so both sides run the same work, and
 only the newest 10 runs per side count (`--window`, to bound API calls and

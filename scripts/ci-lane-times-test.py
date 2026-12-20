@@ -166,4 +166,68 @@ except urllib.error.HTTPError:
 lane._get = fake_get_factory(many[:1], compare_err=404)
 assert lane.fetch("o/r", "ci.yml", JOB, "c", "t") == ([], [])
 
+# fold_name and run_breakdown fold Rust test shards like Complement shards.
+assert lane.fold_name("Rust tests shard 2") == "Rust tests shard*"
+assert lane.fold_name("Complement shard 1") == "Complement shard*"
+assert lane.fold_name("Rust tests") == "Rust tests"
+bd = lane.run_breakdown(
+    [bjob(JOB, 20, 21, 22), bjob("Rust tests", 0, 1, 10),
+     bjob("Rust tests shard 1", 10, 11, 15), bjob("Rust tests shard 2", 10, 14, 18)],
+    JOB, ["Rust quality gate", "Rust tests"])
+assert bd["jobs"]["Rust tests shard*"] == (4.0, 4.0), bd
+assert "Rust tests shard 1" not in bd["jobs"]
+
+# fetch() with before_cutoff: runs between the cutoffs are skipped.
+# Push: the fake compare answers by base, per head_sha.
+STATUS = {("new", "s_after"): "ahead", ("new", "s_mid"): "behind",
+          ("new", "s_old"): "behind", ("old", "s_mid"): "ahead",
+          ("old", "s_old"): "behind"}
+calls = []
+
+
+def push_get(path, token):
+    calls.append(path)
+    if "/workflows/" in path:
+        return {"workflow_runs": [{"id": i, "head_sha": sha, "created_at": ts(0)}
+                                  for i, sha in enumerate(["s_after", "s_mid", "s_old"])]}
+    if "/compare/" in path:
+        base, head = path.split("/compare/")[1].split("?")[0].split("...")
+        return {"status": STATUS[(base, head)]}
+    return {"jobs": [job(JOB, 0, 10)]}
+
+
+lane._get = push_get
+b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t", before_cutoff="old")
+assert len(a) == 1 and len(b) == 1, (a, b)
+assert sum("/jobs" in c for c in calls) == 2, calls  # s_mid was never fetched
+# Once the before side is full, the second compare is not made.
+calls.clear()
+b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t", before_cutoff="old", window=1)
+assert sum("/compare/old" in c for c in calls) == 2, calls  # s_mid, s_old... then stop
+# Without before_cutoff the old behaviour stands: behind means before.
+calls.clear()
+b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t")
+assert len(a) == 1 and len(b) == 2 and not any("/compare/old" in c for c in calls)
+
+# pull_request: dates decide, the middle is skipped.
+DATES = {"new": "2026-12-02T00:00:00Z", "old": "2026-12-01T00:00:00Z"}
+
+
+def pr_get(path, token):
+    if "/commits/" in path:
+        return {"commit": {"committer": {"date": DATES[path.rsplit("/", 1)[1]]}}}
+    if "/workflows/" in path:
+        return {"workflow_runs": [
+            {"id": 1, "head_sha": "s", "created_at": "2026-12-03T00:00:00Z"},
+            {"id": 2, "head_sha": "s", "created_at": "2026-12-01T12:00:00Z"},
+            {"id": 3, "head_sha": "s", "created_at": "2026-11-30T00:00:00Z"}]}
+    return {"jobs": [job(JOB, 0, 10)]}
+
+
+lane._get = pr_get
+b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t", event="pull_request", before_cutoff="old")
+assert len(a) == 1 and len(b) == 1, (a, b)
+b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t", event="pull_request")
+assert len(a) == 1 and len(b) == 2, (a, b)
+
 print("ci-lane-times-test: ok")
