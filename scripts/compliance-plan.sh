@@ -96,12 +96,26 @@ json() {
   printf '[%s]' "$out"
 }
 
+# A draft pull request starts no rig: the Rust quality gate in ci.yml is
+# the feedback a draft iterates on, and the ready_for_review run on the
+# same head starts everything. A skipped job satisfies the required
+# checks, and a draft cannot merge. A failed lookup is not a draft: when
+# in doubt, run everything.
+is_draft() {
+  [[ $EVENT == pull_request ]] || return 1
+  local draft
+  draft=$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null) || return 1
+  [[ $draft == true ]]
+}
+
 code=true
 rotation='[]'
 federation_rtc=false
 case $EVENT in
   pull_request | push)
-    if files=$(changed); then
+    if is_draft; then
+      code=false
+    elif files=$(changed); then
       if docs_only <<<"$files"; then
         code=false
       fi

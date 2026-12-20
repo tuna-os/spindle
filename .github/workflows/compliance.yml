@@ -2,6 +2,7 @@ name: Matrix compliance
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   # The whole suite, once a night, whether or not main moved (#25 asks for
@@ -39,9 +40,14 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A newer push to main cancels the older run: each merge used to pay for a
+# full run even when the next merge superseded it, and the nightly full
+# compliance run is the backstop for what a cancelled run skipped.
+# Scheduled and dispatched runs get a group of their own (the run id), so
+# they are never cancelled and never cancel a push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   # What this run starts, decided by scripts/compliance-plan.sh. A pull
