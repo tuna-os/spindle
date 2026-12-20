@@ -859,7 +859,11 @@ fn spawn_spindle(
         .open(stderr_path)
         .unwrap();
     let log_stdout = log.try_clone().unwrap();
-    std::process::Command::new(env!("CARGO_BIN_EXE_spindle"))
+    // Nextest sets NEXTEST_BIN_EXE_spindle to the extracted binary when running
+    // from an archive, where the compile-time CARGO_BIN_EXE_spindle is absent.
+    let bin = std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")));
+    std::process::Command::new(bin)
         .arg(config_path)
         .stdout(log_stdout)
         .stderr(log)

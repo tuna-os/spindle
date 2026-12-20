@@ -30,8 +30,15 @@ fn config_for(work: &TempDir, data: &str) -> std::path::PathBuf {
     config_path
 }
 
+/// Nextest sets `NEXTEST_BIN_EXE_spindle` to the extracted binary when running
+/// from an archive, where the compile-time `CARGO_BIN_EXE_spindle` is absent.
+fn spindle_bin() -> std::ffi::OsString {
+    std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")))
+}
+
 fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_spindle"))
+    Command::new(spindle_bin())
         .args(args)
         .output()
         .expect("the spindle binary runs")
@@ -352,7 +359,7 @@ const MAS_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$bWFzLW1pZ3JhdGlvbi0xNg$CE
 
 fn run_with_stdin(args: &[&std::ffi::OsStr], stdin: &str) -> std::process::Output {
     use std::io::Write as _;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_spindle"))
+    let mut child = Command::new(spindle_bin())
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
