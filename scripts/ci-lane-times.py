@@ -88,7 +88,10 @@ def run_numbers(run: dict, jobs: list[dict], required_job: str, lane: list[str] 
 
 def fold_name(name: str) -> str:
     """One key for all matrix shards, so runs with different shard counts compare."""
-    return "Complement shard*" if name.startswith("Complement shard") else name
+    for prefix in ("Complement shard", "Rust tests shard"):
+        if name.startswith(prefix):
+            return prefix + "*"
+    return name
 
 
 def run_breakdown(jobs: list[dict], required_job: str, lane: list[str] | None = None):
@@ -258,8 +261,18 @@ def _get(path: str, token: str):
         return json.load(r)
 
 
+def _compare(repo, base, head, token):
+    """Compare status of head against base, or None for a vanished commit."""
+    try:
+        return _get(f"/repos/{repo}/compare/{base}...{head}?per_page=1", token)["status"]
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 422):
+            return None  # a commit that no longer exists (force-pushed away)
+        raise  # 403/429 is the rate limit: fail loudly
+
+
 def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
-          window=10, pages=10):
+          window=10, pages=10, before_cutoff=None):
     """Network side: sort completed runs into before and after.
 
     One event only: a pull request runs a filtered subset and a push to main
@@ -273,15 +286,26 @@ def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
     is the run's created_at against the cutoff commit's date, and no branch
     filter applies.
 
+    before_cutoff (default: cutoff) moves the end of the before side back.
+    Runs between before_cutoff and cutoff (an intermediate split, such as
+    #1204 between the pre-#1194 baseline and #1222) are on neither side.
+    With the default the two cutoffs are the same and nothing is skipped.
+
     Runs come newest first. Each side keeps at most `window` runs, and the
     scan stops once both are full, so old runs (a smaller suite) do not skew
     the before median and the request count stays near 2 * window.
     """
-    cutoff_date = None
+    before_cutoff = before_cutoff or cutoff
+    cutoff_date = before_date = None
     if event == "pull_request":
         cutoff_date = _ts(
             _get(f"/repos/{repo}/commits/{cutoff}", token)["commit"]["committer"]["date"]
         )
+        before_date = cutoff_date
+        if before_cutoff != cutoff:
+            before_date = _ts(
+                _get(f"/repos/{repo}/commits/{before_cutoff}", token)["commit"]["committer"]["date"]
+            )
     lane = LANES.get(workflow)
     before, after = [], []
     for page in range(1, pages + 1):
@@ -295,20 +319,26 @@ def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
             if len(before) >= window and len(after) >= window:
                 return before, after
             if cutoff_date is not None:
-                side = after if _ts(run["created_at"]) >= cutoff_date else before
+                created = _ts(run["created_at"])
+                if created >= cutoff_date:
+                    side = after
+                elif created < before_date:
+                    side = before
+                else:
+                    continue  # between the two cutoffs
             else:
-                try:
-                    status = _get(
-                        f"/repos/{repo}/compare/{cutoff}...{run['head_sha']}?per_page=1",
-                        token,
-                    )["status"]
-                except urllib.error.HTTPError as e:
-                    if e.code in (404, 422):
-                        continue  # a commit that no longer exists (force-pushed away)
-                    raise  # 403/429 is the rate limit: fail loudly
+                status = _compare(repo, cutoff, run["head_sha"], token)
                 if status in ("ahead", "identical"):
                     side = after
-                elif status == "behind":
+                elif status is None:
+                    continue
+                elif before_cutoff == cutoff:
+                    if status != "behind":
+                        continue
+                    side = before
+                elif len(before) >= window:
+                    continue  # no need to classify a run the before side cannot take
+                elif _compare(repo, before_cutoff, run["head_sha"], token) == "behind":
                     side = before
                 else:
                     continue
@@ -333,6 +363,8 @@ def main(argv=None) -> int:
     p.add_argument("--workflow", required=True)
     p.add_argument("--job", required=True)
     p.add_argument("--cutoff", required=True)
+    p.add_argument("--before-cutoff", default=None,
+                   help="end of the before side, if earlier than --cutoff")
     p.add_argument("--min-runs", type=int, default=3)
     p.add_argument("--event", default="push", choices=["push", "pull_request"])
     p.add_argument("--window", type=int, default=10,
@@ -344,7 +376,8 @@ def main(argv=None) -> int:
         print("::error::GITHUB_TOKEN is not set")
         return 2
     before, after = fetch(args.repo, args.workflow, args.job, args.cutoff, token,
-                          args.event, args.branch, args.window)
+                          args.event, args.branch, args.window,
+                          before_cutoff=args.before_cutoff or None)
     table, line, word = report(args.workflow, before, after, args.min_runs)
     breakdown = detail_table(args.workflow, before, after)
     print(table)

@@ -5,13 +5,18 @@
 #   ci.yml          4337f1a70d9b6280f6430d97429bc89c5ccc383a  job: Rust quality gate
 #   compliance.yml  e7877d661331e9f0f86bebe4e328c109c40876a8  job: complement-suite
 #                   (set event to pull_request: a push to main runs one unsharded shard)
+#
+# workflow=both measures the two lanes in one dispatch with fixed cutoffs:
+# ci.yml: before is every run behind 4337f1a7 (the first split), after is
+# every run from 01ed6087 (the sharded tests) on, and the runs in between
+# are left out; compliance.yml: pull_request runs, cutoff e7877d66. The other inputs are ignored then.
 name: ci-lane-times
 
 on:
   workflow_dispatch:
     inputs:
       workflow:
-        description: Workflow file to measure
+        description: Workflow file to measure, or "both" for ci.yml and compliance.yml
         default: ci.yml
       job:
         description: The required job that must have succeeded
@@ -22,6 +27,9 @@ on:
       event:
         description: push (ci.yml) or pull_request (compliance.yml shards 4 ways only there)
         default: push
+      before_cutoff:
+        description: End of the before side, if earlier than cutoff (skips runs between)
+        default: ""
       min_runs:
         description: Runs needed on each side
         default: "3"
@@ -33,6 +41,7 @@ permissions:
 jobs:
   measure:
     name: Measure lane times
+    if: inputs.workflow != 'both'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -48,8 +57,55 @@ jobs:
           CUTOFF: ${{ inputs.cutoff }}
           EVENT: ${{ inputs.event }}
           MIN_RUNS: ${{ inputs.min_runs }}
+          BEFORE_CUTOFF: ${{ inputs.before_cutoff }}
         run: |
           python3 scripts/ci-lane-times-test.py
+          args=()
+          if [ -n "$BEFORE_CUTOFF" ]; then
+            args+=(--before-cutoff "$BEFORE_CUTOFF")
+          fi
           python3 scripts/ci-lane-times.py --repo "$REPO" --workflow "$WORKFLOW" \
             --job "$JOB" --cutoff "$CUTOFF" --min-runs "$MIN_RUNS" \
-            --event "$EVENT"
+            --event "$EVENT" "${args[@]}"
+
+  measure-ci:
+    name: Measure ci.yml lane
+    if: inputs.workflow == 'both'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MIN_RUNS: ${{ inputs.min_runs }}
+        run: |
+          python3 scripts/ci-lane-times-test.py
+          python3 scripts/ci-lane-times.py --repo "$REPO" --workflow ci.yml \
+            --job "Rust quality gate" \
+            --before-cutoff 4337f1a70d9b6280f6430d97429bc89c5ccc383a \
+            --cutoff 01ed608767120f2831c538fd697a07e8c1f31c56 \
+            --min-runs "$MIN_RUNS" --event push
+
+  measure-compliance:
+    name: Measure compliance.yml lane
+    if: inputs.workflow == 'both'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MIN_RUNS: ${{ inputs.min_runs }}
+        run: |
+          python3 scripts/ci-lane-times.py --repo "$REPO" --workflow compliance.yml \
+            --job "complement-suite" \
+            --cutoff e7877d661331e9f0f86bebe4e328c109c40876a8 \
+            --min-runs "$MIN_RUNS" --event pull_request
