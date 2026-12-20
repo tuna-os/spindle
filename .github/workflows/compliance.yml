@@ -9,11 +9,14 @@ on:
   # a nightly full run with retained logs; the push run above only covers
   # days something merged, and only a slice of the heavy rigs). Off the
   # hour so it does not queue behind every other project's on-the-hour
-  # job. The protected-subset filter below is keyed on the pull_request
+  # job, and outside 02-08 UTC where every other scheduled workflow here
+  # sits. A scheduled run is skipped when one already succeeded on the same
+  # SHA (scripts/compliance-plan.sh). The protected-subset filter below is
+  # keyed on the pull_request
   # event, and the plan job starts every rig on a schedule, so a scheduled
   # run is a full one.
   schedule:
-    - cron: '23 3 * * *'
+    - cron: '41 9 * * *'
   workflow_dispatch:
     inputs:
       element_call_specs:
@@ -43,10 +46,10 @@ env:
 # A newer push to main cancels the older run: each merge used to pay for a
 # full run even when the next merge superseded it, and the nightly full
 # compliance run is the backstop for what a cancelled run skipped.
-# Scheduled and dispatched runs get a group of their own (the run id), so
+# Scheduled and dispatched runs queue in a group per event and ref, so
 # they are never cancelled and never cancel a push.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
@@ -65,10 +68,14 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
+      # actions: read lists this workflow's earlier runs for the nightly gate;
+      # without it the call is a 403 and the gate fails open.
+      actions: read
       contents: read
       pull-requests: read
     outputs:
       code: ${{ steps.plan.outputs.code }}
+      nightly: ${{ steps.plan.outputs.nightly }}
       rotation: ${{ steps.plan.outputs.rotation }}
       federation_rtc: ${{ steps.plan.outputs.federation_rtc }}
     steps:
@@ -661,7 +668,8 @@ jobs:
   # while Synapse remains in the room, then requires all three to converge.
   # Nightly and on demand: the feature is off by default and off in production.
   hub-mode-interop:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    needs: plan
+    if: needs.plan.outputs.nightly == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -757,7 +765,8 @@ jobs:
   # ratchet like complement-suite's. What does fail the job is a run in
   # which nothing passed: the rig broke, which is worth a red run.
   complement-crypto:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    needs: plan
+    if: needs.plan.outputs.nightly == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -823,8 +832,8 @@ jobs:
     # Not `needs` alone: the suite job fails on a ratchet regression, and
     # its ledger is uploaded either way, so a red baseline is still a
     # baseline. Only a cancelled run has nothing to compare against.
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    needs: complement-suite
+    if: ${{ !cancelled() && needs.plan.outputs.nightly == 'true' }}
+    needs: [plan, complement-suite]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     continue-on-error: true
@@ -901,8 +910,8 @@ jobs:
     # Not `needs` alone: the suite job fails on a ratchet regression, and
     # its ledger is uploaded either way, so a red baseline is still a
     # baseline. Only a cancelled run has nothing to compare against.
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    needs: complement-suite
+    if: ${{ !cancelled() && needs.plan.outputs.nightly == 'true' }}
+    needs: [plan, complement-suite]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     continue-on-error: true
