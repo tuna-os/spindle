@@ -86,6 +86,7 @@ jobs:
     # public main results. Only main may deploy the benchmark site.
     if: github.ref == 'refs/heads/main'
     needs: measure
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     # deploy-pages publishes the artifact and proves who it is with an
     # OIDC token; that is all this job does.
