@@ -68,6 +68,22 @@ Pull requests also run the Complement subset (`complement-suite`) and
 the debug rigs (`debug-rigs`). Branch protection needs those two and the
 quality gate. Complement needs Docker.
 
+A pilot also runs these checks on Pipelines-as-Code on the tuna-os
+cluster, beside the GitHub jobs, to measure what they cost there. The
+pipelines are in `.tekton/`. Each reports as `Pipelines as Code CI /
+<name>`, and none is required:
+
+| Check | Pipeline | Mirrors |
+|---|---|---|
+| `spindle-rust` | `.tekton/rust.yaml` | `Rust quality gate` (`ci.yml`) |
+| `spindle-debug-rigs` | `.tekton/debug-rigs.yaml` | `debug-rigs` (`compliance.yml`) |
+| `spindle-complement` | `.tekton/complement.yaml` | `complement-suite`, its shards and the image contracts (`compliance.yml`) |
+| `spindle-ratchet` | `.tekton/ratchet.yaml` | `Ratchet` (`ratchet.yml`) |
+
+A pull request runs the pipelines from main's `.tekton/`. When you change
+a step in one of those jobs, change the pipeline too. Comment
+`/retest <name>` to run a check again.
+
 ## What a change must have
 
 - A test that fails before the fix. Show the failure on the old code.

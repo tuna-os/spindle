@@ -1,0 +1,377 @@
+# Pipelines-as-Code: ci.yml's `Rust quality gate` (the legs `Rust lint`,
+# `Rust tests` and `Repository checks`), run on the tuna-os k3s cluster
+# (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot. It reports as
+# the check "Pipelines as Code CI / spindle-rust".
+#
+# Same steps as the three legs, in the same order (scripts/ci-steps-check.py
+# holds ci.yml's legs; keep this file in step with them), on Ubuntu 24.04 as
+# a non-root user (uid 1001, like GitHub's runner) with the pinned toolchain
+# from rust-toolchain.toml. Differences forced by a pod:
+#   - PostgreSQL for the importer tests is a sidecar, not `docker run`;
+#   - the disk-full drill fills /dev/shm (64 MiB in a pod) instead of a
+#     tmpfs it mounts with sudo (scripts/disk-full-drill.sh supports that);
+#   - typos, cargo-machete, cargo-deny and semgrep are the same pinned
+#     versions, installed once onto the cache volume.
+# A pull request whose every changed path is prose (*.md, *.mdx, docs/)
+# passes without building, as ci.yml's `changes` job decides.
+#
+# Caches live on the PVC spindle-ci-cache (on bihar): a git mirror, rustup,
+# CARGO_HOME, the tools, and two cargo target slots per leg taken under
+# flock (a third concurrent run builds in its pod). Compiled crates come
+# from the shared sccache (WebDAV, namespace build-cache).
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: spindle-rust
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    pipelinesascode.tekton.dev/on-target-branch: "[main]"
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+spec:
+  params:
+    - {name: repo_url, value: "{{ repo_url }}"}
+    - {name: revision, value: "{{ revision }}"}
+    - {name: target_branch, value: "{{ target_branch }}"}
+    - {name: event, value: "{{ event_type }}"}
+  taskRunTemplate:
+    serviceAccountName: pac-runner
+  timeouts:
+    pipeline: 90m
+  workspaces:
+    - name: cache
+      persistentVolumeClaim: {claimName: spindle-ci-cache}
+  pipelineSpec:
+    params:
+      - {name: repo_url}
+      - {name: revision}
+      - {name: target_branch}
+      - {name: event}
+      # "true" runs everything whatever the diff (manual runs).
+      - {name: force, default: "false"}
+      # The clone step of every task (the same in each .tekton file): the
+      # revision from a bare mirror on the cache volume to /workspace/src,
+      # and /workspace/run: "false" when every file the pull request changes
+      # since its merge base is prose (*.md, *.mdx, docs/), as ci.yml's
+      # `changes` job and scripts/compliance-plan.sh decide.
+      - name: clone-script
+        default: |
+          #!/bin/bash
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          retry() { for a in 1 2 3 4; do "$@" && return 0; [ "$a" = 4 ] && return 1; sleep $((a * 10)); done; }
+          dir="$CACHE/git/spindle.git"
+          mkdir -p "$CACHE/git"
+          (
+            flock 9
+            if [ ! -d "$dir" ]; then
+              git init -q --bare "$dir.tmp"
+              git -C "$dir.tmp" config gc.auto 0
+              mv "$dir.tmp" "$dir"
+            fi
+            retry git -C "$dir" fetch -q --no-tags "$REPO" "$REV" "+refs/heads/$BASE:refs/heads/$BASE"
+          ) 9>"$dir.lock"
+          mkdir -p /workspace/src
+          cd /workspace/src
+          git init -q
+          echo "$dir/objects" > .git/objects/info/alternates
+          git fetch -q --no-tags "$dir" "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git checkout -q --detach "$REV"
+          git log -1 --oneline
+          run=true
+          if [ "$EVENT" = pull_request ] && [ "$FORCE" != true ]; then
+            base=$(git merge-base "origin/$BASE" HEAD)
+            changed=$(git diff --name-only "$base" HEAD)
+            echo "pull request changes $(wc -l <<< "$changed") file(s) since $base"
+            if [ -n "$changed" ] && ! grep -qvE '\.mdx?$|^docs/' <<< "$changed"; then
+              echo "Every changed path is prose: nothing here to check."
+              run=false
+            fi
+          fi
+          echo "$run" > /workspace/run
+      # Root half of each leg: the packages GitHub's image has, the runner
+      # user (uid 1001), and the toolchain from rust-toolchain.toml with
+      # sccache, onto the cache volume under a lock. Sourced by each leg.
+      - name: setup-script
+        default: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          mkdir -p "$CACHE/apt/archives/partial"
+          # The package lists too, refreshed every six hours: `apt-get
+          # update` over bihar's link took minutes.
+          (
+            flock 9
+            lists="$CACHE/apt/lists"
+            if [ -n "$(find "$lists/stamp" -mmin -360 2>/dev/null)" ]; then
+              cp -a "$lists/." /var/lib/apt/lists/
+            else
+              apt-get -qq update
+              rm -rf "$lists"; cp -a /var/lib/apt/lists "$lists"; touch "$lists/stamp"
+            fi
+            apt-get -o Dir::Cache::Archives="$CACHE/apt/archives" install -y -qq --no-install-recommends \
+              python3 python3-venv python3-pip rpm ${APT_EXTRA:-} >/dev/null
+          ) 9>"$CACHE/apt.lock"
+          id runner >/dev/null 2>&1 || useradd -m -u 1001 -s /bin/bash runner
+          mkdir -p /home/runner && chown runner: /home/runner
+          for d in rustup cargo tools sccache targets; do
+            mkdir -p "$CACHE/$d"
+            [ "$(stat -c %u "$CACHE/$d")" = 1001 ] || chown -R runner: "$CACHE/$d"
+          done
+          chown -R runner: /workspace/src
+          as_runner() { setpriv --reuid=runner --regid=runner --init-groups env HOME=/home/runner USER=runner PATH="$CARGO_HOME/bin:/home/runner/venv/bin:$PATH" "$@"; }
+          as_runner bash -s <<'SETUP'
+          set -euo pipefail
+          cd /workspace/src
+          (
+            flock 9
+            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+              curl -sSf https://sh.rustup.rs | sh -s -- -y -q --no-modify-path --profile minimal --default-toolchain none
+            fi
+            # rust-toolchain.toml names the channel and the components.
+            rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal -c clippy -c rustfmt >/dev/null
+            if [ ! -x "$RUSTC_WRAPPER" ]; then
+              mkdir -p "$(dirname "$RUSTC_WRAPPER")"
+              t=$(mktemp -d)
+              curl -LsSf -o "$t/sccache.tgz" "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz"
+              echo "$SCCACHE_SHA256  $t/sccache.tgz" | sha256sum -c -
+              tar xzf "$t/sccache.tgz" -C "$t"
+              install -m 0755 "$t/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl/sccache" "$RUSTC_WRAPPER.tmp"
+              mv "$RUSTC_WRAPPER.tmp" "$RUSTC_WRAPPER"
+              rm -rf "$t"
+            fi
+          ) 9>"$CACHE/rustup.lock"
+          rustc --version
+          # The runner's pip installs into its own Python: a venv first on PATH.
+          python3 -m venv /home/runner/venv
+          SETUP
+          # A cargo target directory for the whole leg: a warm slot on the
+          # volume if one is free, else a private one in the pod (sccache
+          # supplies the compiled crates), so runs never queue for a slot.
+          slot=""
+          for s in 0 1; do
+            exec 8>"$CACHE/targets/$LEG-$s.lock"
+            if flock -n 8; then slot=$s; break; fi
+            exec 8>&-
+          done
+          if [ -n "$slot" ]; then
+            t="$CACHE/targets/$LEG-$slot"
+            mkdir -p "$t"
+            if [ "$(du -sm "$t" | cut -f1)" -gt 60000 ]; then
+              echo "target slot $LEG-$slot is over 60 GB; emptying it"
+              rm -rf "$t"; mkdir -p "$t"
+            fi
+            chown runner: "$t"
+            ln -sfn "$t" /workspace/src/target
+            echo "target slot $LEG-$slot"
+          else
+            echo "both $LEG target slots busy; building in a private target directory"
+          fi
+    workspaces:
+      - {name: cache}
+    tasks:
+      - name: lint
+        workspaces: [{name: cache, workspace: cache}]
+        params: &params
+          - {name: repo_url, value: $(params.repo_url)}
+          - {name: revision, value: $(params.revision)}
+          - {name: target_branch, value: $(params.target_branch)}
+          - {name: event, value: $(params.event)}
+          - {name: force, value: $(params.force)}
+          - {name: clone-script, value: $(params.clone-script)}
+          - {name: setup-script, value: $(params.setup-script)}
+        taskSpec:
+          params: &taskparams [{name: repo_url}, {name: revision}, {name: target_branch}, {name: event}, {name: force}, {name: clone-script}, {name: setup-script}]
+          workspaces: [{name: cache}]
+          stepTemplate: &steptemplate
+            env:
+              - {name: CACHE, value: $(workspaces.cache.path)}
+              - {name: REPO, value: $(params.repo_url)}
+              - {name: REV, value: $(params.revision)}
+              - {name: BASE, value: $(params.target_branch)}
+              - {name: EVENT, value: $(params.event)}
+              - {name: FORCE, value: $(params.force)}
+              - {name: SETUP_SCRIPT, value: $(params.setup-script)}
+              - {name: RUSTUP_HOME, value: $(workspaces.cache.path)/rustup}
+              - {name: CARGO_HOME, value: $(workspaces.cache.path)/cargo}
+              - {name: CARGO_TERM_COLOR, value: always}
+              - {name: CARGO_INCREMENTAL, value: "0"}
+              - {name: CARGO_PROFILE_DEV_DEBUG, value: line-tables-only}
+              - {name: CARGO_PROFILE_TEST_DEBUG, value: line-tables-only}
+              # Shared Rust compile cache (sccache over WebDAV, namespace
+              # build-cache). Named exactly `sccache`: renamed, it does not
+              # recognise itself under clippy-driver and recurses forever.
+              - {name: SCCACHE_VERSION, value: v0.21.0}
+              - {name: SCCACHE_SHA256, value: 178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80}
+              - {name: RUSTC_WRAPPER, value: $(workspaces.cache.path)/sccache/v0.21.0/sccache}
+              - {name: SCCACHE_WEBDAV_ENDPOINT, value: "http://sccache.build-cache.svc.cluster.local:8080/"}
+              - {name: SCCACHE_WEBDAV_KEY_PREFIX, value: spindle}
+              - {name: CARGO_BUILD_JOBS, value: "8"}
+          steps:
+            - &clone
+              name: clone
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              computeResources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+              script: $(params.clone-script)
+            - name: lint
+              image: mirror.gcr.io/library/buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: 500m, memory: 1Gi}
+                limits: {cpu: "8", memory: 12Gi}
+              env:
+                - {name: LEG, value: lint}
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+                [ "$(cat /workspace/run)" = true ] || { echo "No code changed; nothing to gate."; exit 0; }
+                eval "$SETUP_SCRIPT"
+                as_runner bash -s <<'LEG'
+                set -euxo pipefail
+                cargo fmt --all --check
+                cargo check --workspace --all-targets
+                CARGO_TARGET_DIR=target cargo check --manifest-path contrib/corpus-state-res/Cargo.toml
+                cargo clippy --workspace --all-targets --all-features -- -D warnings
+                "$RUSTC_WRAPPER" --show-stats | head -12 || true
+                LEG
+
+      - name: test
+        workspaces: [{name: cache, workspace: cache}]
+        params: *params
+        taskSpec:
+          params: *taskparams
+          workspaces: [{name: cache}]
+          stepTemplate: *steptemplate
+          # The importer tests' PostgreSQL: the image and port `just
+          # import-pg` and ci.yml's `docker run` use.
+          # The tests' stores on a memory-backed volume: on the node's disk
+          # a fresh store's first sync was slow enough to fail a test that
+          # holds an event's age under 2.5 s (metrics.rs). Larger than the
+          # server's 2 GiB disk-pressure floor.
+          volumes:
+            - {name: fast-tmp, emptyDir: {medium: Memory, sizeLimit: 8Gi}}
+          sidecars:
+            - name: postgres
+              image: mirror.gcr.io/library/postgres:16-alpine@sha256:e0e53cfa0884f3cc216a621033e4f38dceb49e52218ac77facc8e48f02973093
+              args: ["-c", "port=5435", "-c", "listen_addresses=127.0.0.1"]
+              env:
+                - {name: POSTGRES_USER, value: import}
+                - {name: POSTGRES_PASSWORD, value: import}
+              computeResources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+          steps:
+            - *clone
+            - name: test
+              image: mirror.gcr.io/library/buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: "1", memory: 2Gi}
+                limits: {cpu: "8", memory: 20Gi}
+              volumeMounts:
+                - {name: fast-tmp, mountPath: /fast-tmp}
+              env:
+                - {name: LEG, value: test}
+                - {name: TMPDIR, value: /fast-tmp}
+                # A test thread per CPU of GitHub's runner (4). The default,
+                # one per host CPU (24 on bihar), against an 8-CPU limit got
+                # the threads throttled for longer than the tests' short
+                # windows (typing.rs's 50 ms expiry, metrics.rs's 2.5 s age).
+                - {name: RUST_TEST_THREADS, value: "4"}
+                - {name: APT_EXTRA, value: postgresql-client}
+                - {name: SPINDLE_SYNAPSE_TEST_POSTGRES, value: host=127.0.0.1 port=5435 user=import password=import dbname=postgres}
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+                [ "$(cat /workspace/run)" = true ] || { echo "No code changed; nothing to gate."; exit 0; }
+                eval "$SETUP_SCRIPT"
+                for _ in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5435 -U import -q && break; sleep 1; done
+                mkdir -p /dev/shm/disk-full && chown runner: /dev/shm/disk-full
+                chmod 1777 /fast-tmp
+                as_runner bash -s <<'LEG'
+                set -euxo pipefail
+                cargo test --workspace --all-features
+                cargo test -p spindle-server --all-features --lib import::synapse::full
+                # The drill fills a filesystem small enough to fill; a pod's
+                # /dev/shm is 64 MiB, so no tmpfs (and no sudo) is needed.
+                SPINDLE_DISK_FULL_DIR=/dev/shm/disk-full scripts/disk-full-drill.sh
+                pip install --quiet jsonschema==4.26.0 pyyaml==6.0.3
+                python3 scripts/openapi-check.py --binary target/debug/spindle --spec tmp/matrix-spec
+                python3 scripts/spec-drift.py --check
+                "$RUSTC_WRAPPER" --show-stats | head -12 || true
+                LEG
+
+      - name: repo-checks
+        workspaces: [{name: cache, workspace: cache}]
+        params: *params
+        taskSpec:
+          params: *taskparams
+          workspaces: [{name: cache}]
+          stepTemplate: *steptemplate
+          steps:
+            - *clone
+            - name: repo-checks
+              image: mirror.gcr.io/library/buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb
+              workingDir: /workspace/src
+              computeResources:
+                requests: {cpu: 500m, memory: 1Gi}
+                limits: {cpu: "6", memory: 8Gi}
+              env:
+                - {name: LEG, value: repo}
+                - {name: TYPOS_VERSION, value: v1.53.0}
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+                [ "$(cat /workspace/run)" = true ] || { echo "No code changed; nothing to gate."; exit 0; }
+                eval "$SETUP_SCRIPT"
+                as_runner bash -s <<'LEG'
+                set -euxo pipefail
+                tools="$CACHE/tools"
+                # The pinned tools, once per version, onto the volume.
+                (
+                  flock 9
+                  cargo install cargo-machete --locked --version 0.9.2 --quiet
+                  cargo install cargo-deny --locked --version 0.20.2 --quiet
+                  if [ ! -x "$tools/semgrep-1.175.0/bin/semgrep" ]; then
+                    rm -rf "$tools/semgrep-1.175.0"
+                    python3 -m venv "$tools/semgrep-1.175.0"
+                    "$tools/semgrep-1.175.0/bin/pip" install --quiet semgrep==1.175.0
+                  fi
+                  if [ ! -x "$tools/typos-$TYPOS_VERSION/typos" ]; then
+                    mkdir -p "$tools/typos-$TYPOS_VERSION"
+                    curl -LsSf "https://github.com/crate-ci/typos/releases/download/$TYPOS_VERSION/typos-$TYPOS_VERSION-x86_64-unknown-linux-musl.tar.gz" |
+                      tar xz -C "$tools/typos-$TYPOS_VERSION" ./typos
+                  fi
+                ) 9>"$CACHE/tools.lock"
+                scripts/check-benchmark-tooling.sh
+                python3 scripts/coverage-dashboard.py --check
+                python3 scripts/msc-ledger.py --check
+                python3 scripts/msc-ledger-test.py
+                python3 scripts/limits-ledger.py --check
+                python3 scripts/limits-ledger-test.py
+                python3 scripts/upstream-pins.py --check
+                python3 scripts/ruma-drift.py --check
+                python3 scripts/ruma-drift-test.py
+                python3 scripts/readme-numbers.py --check
+                cargo machete
+                PATH="$tools/semgrep-1.175.0/bin:$PATH" python3 scripts/authorization-rule.py
+                # cargo-deny fetches its advisory database into CARGO_HOME:
+                # one run at a time.
+                flock "$CACHE/tools.lock" cargo deny check
+                python3 scripts/complement-check-test.py
+                python3 scripts/synapse-fixture-test.py
+                python3 scripts/migration-workspace-test.py
+                python3 scripts/parity-gate-test.py
+                python3 scripts/federated-benchmark-test.py
+                python3 scripts/ess-kubernetes-driver-test.py
+                pip install --quiet pyyaml==6.0.3
+                python3 scripts/check-observability-pack.py
+                python3 scripts/config-drift.py
+                python3 scripts/untested-routes.py
+                "$tools/typos-$TYPOS_VERSION/typos"
+                python3 scripts/actions-pinned.py
+                python3 scripts/actions-pinned-test.py
+                python3 scripts/ci-steps-check.py
+                python3 scripts/ci-steps-check-test.py
+                LEG

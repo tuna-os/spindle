@@ -1,0 +1,356 @@
+# Pipelines-as-Code: compliance.yml's `debug-rigs` job ("Matrix
+# compliance"), run on the tuna-os k3s cluster (namespace pac-tuna-os)
+# beside the GitHub job, as a non-required pilot. It reports as the check
+# "Pipelines as Code CI / spindle-debug-rigs".
+#
+# The pull-request rigs, in the job's order, each run whether or not the
+# one before passed (one red rig does not hide another) and judged
+# together at the end: the protocol compliance fixtures, the Synapse
+# reader, the MAS importer against MAS 1.23.0's schema, the server build,
+# Element Web through Playwright's Chromium, and synadm. The rigs the job
+# runs only on push, nightly and dispatch (hookshot, mautrix-echo, the
+# full-mesh call) stay in compliance.yml.
+#
+# The MAS importer's PostgreSQL is a sidecar and MAS's own `database
+# migrate` runs as a step in MAS's pinned image, where the job uses
+# `docker run`; nothing here needs Docker or a privileged pod. Runs as a
+# non-root user (uid 1001) like GitHub's runner. A pull request whose every
+# changed path is prose passes without building, as
+# scripts/compliance-plan.sh decides.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: spindle-debug-rigs
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    pipelinesascode.tekton.dev/on-target-branch: "[main]"
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+spec:
+  params:
+    - {name: repo_url, value: "{{ repo_url }}"}
+    - {name: revision, value: "{{ revision }}"}
+    - {name: target_branch, value: "{{ target_branch }}"}
+    - {name: event, value: "{{ event_type }}"}
+  taskRunTemplate:
+    serviceAccountName: pac-runner
+  timeouts:
+    pipeline: 60m
+  workspaces:
+    - name: cache
+      persistentVolumeClaim: {claimName: spindle-ci-cache}
+  pipelineSpec:
+    params:
+      - {name: repo_url}
+      - {name: revision}
+      - {name: target_branch}
+      - {name: event}
+      - {name: force, default: "false"}
+      # The clone step of every task (the same in each .tekton file): the
+      # revision from a bare mirror on the cache volume to /workspace/src,
+      # and /workspace/run: "false" when every file the pull request changes
+      # since its merge base is prose (*.md, *.mdx, docs/), as ci.yml's
+      # `changes` job and scripts/compliance-plan.sh decide.
+      - name: clone-script
+        default: |
+          #!/bin/bash
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          retry() { for a in 1 2 3 4; do "$@" && return 0; [ "$a" = 4 ] && return 1; sleep $((a * 10)); done; }
+          dir="$CACHE/git/spindle.git"
+          mkdir -p "$CACHE/git"
+          (
+            flock 9
+            if [ ! -d "$dir" ]; then
+              git init -q --bare "$dir.tmp"
+              git -C "$dir.tmp" config gc.auto 0
+              mv "$dir.tmp" "$dir"
+            fi
+            retry git -C "$dir" fetch -q --no-tags "$REPO" "$REV" "+refs/heads/$BASE:refs/heads/$BASE"
+          ) 9>"$dir.lock"
+          mkdir -p /workspace/src
+          cd /workspace/src
+          git init -q
+          echo "$dir/objects" > .git/objects/info/alternates
+          git fetch -q --no-tags "$dir" "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git checkout -q --detach "$REV"
+          git log -1 --oneline
+          run=true
+          if [ "$EVENT" = pull_request ] && [ "$FORCE" != true ]; then
+            base=$(git merge-base "origin/$BASE" HEAD)
+            changed=$(git diff --name-only "$base" HEAD)
+            echo "pull request changes $(wc -l <<< "$changed") file(s) since $base"
+            if [ -n "$changed" ] && ! grep -qvE '\.mdx?$|^docs/' <<< "$changed"; then
+              echo "Every changed path is prose: nothing here to check."
+              run=false
+            fi
+          fi
+          echo "$run" > /workspace/run
+      # Root half of each leg: the packages GitHub's image has, the runner
+      # user (uid 1001), and the toolchain from rust-toolchain.toml with
+      # sccache, onto the cache volume under a lock. Sourced by each leg.
+      - name: setup-script
+        default: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          mkdir -p "$CACHE/apt/archives/partial"
+          # The package lists too, refreshed every six hours: `apt-get
+          # update` over bihar's link took minutes.
+          (
+            flock 9
+            lists="$CACHE/apt/lists"
+            if [ -n "$(find "$lists/stamp" -mmin -360 2>/dev/null)" ]; then
+              cp -a "$lists/." /var/lib/apt/lists/
+            else
+              apt-get -qq update
+              rm -rf "$lists"; cp -a /var/lib/apt/lists "$lists"; touch "$lists/stamp"
+            fi
+            apt-get -o Dir::Cache::Archives="$CACHE/apt/archives" install -y -qq --no-install-recommends \
+              python3 python3-venv python3-pip rpm ${APT_EXTRA:-} >/dev/null
+          ) 9>"$CACHE/apt.lock"
+          id runner >/dev/null 2>&1 || useradd -m -u 1001 -s /bin/bash runner
+          mkdir -p /home/runner && chown runner: /home/runner
+          for d in rustup cargo tools sccache targets; do
+            mkdir -p "$CACHE/$d"
+            [ "$(stat -c %u "$CACHE/$d")" = 1001 ] || chown -R runner: "$CACHE/$d"
+          done
+          chown -R runner: /workspace/src
+          as_runner() { setpriv --reuid=runner --regid=runner --init-groups env HOME=/home/runner USER=runner PATH="$CARGO_HOME/bin:/home/runner/venv/bin:$PATH" "$@"; }
+          as_runner bash -s <<'SETUP'
+          set -euo pipefail
+          cd /workspace/src
+          (
+            flock 9
+            if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+              curl -sSf https://sh.rustup.rs | sh -s -- -y -q --no-modify-path --profile minimal --default-toolchain none
+            fi
+            # rust-toolchain.toml names the channel and the components.
+            rustup toolchain install "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal -c clippy -c rustfmt >/dev/null
+            if [ ! -x "$RUSTC_WRAPPER" ]; then
+              mkdir -p "$(dirname "$RUSTC_WRAPPER")"
+              t=$(mktemp -d)
+              curl -LsSf -o "$t/sccache.tgz" "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz"
+              echo "$SCCACHE_SHA256  $t/sccache.tgz" | sha256sum -c -
+              tar xzf "$t/sccache.tgz" -C "$t"
+              install -m 0755 "$t/sccache-$SCCACHE_VERSION-x86_64-unknown-linux-musl/sccache" "$RUSTC_WRAPPER.tmp"
+              mv "$RUSTC_WRAPPER.tmp" "$RUSTC_WRAPPER"
+              rm -rf "$t"
+            fi
+          ) 9>"$CACHE/rustup.lock"
+          rustc --version
+          # The runner's pip installs into its own Python: a venv first on PATH.
+          python3 -m venv /home/runner/venv
+          SETUP
+          # A cargo target directory for the whole leg: a warm slot on the
+          # volume if one is free, else a private one in the pod (sccache
+          # supplies the compiled crates), so runs never queue for a slot.
+          slot=""
+          for s in 0 1; do
+            exec 8>"$CACHE/targets/$LEG-$s.lock"
+            if flock -n 8; then slot=$s; break; fi
+            exec 8>&-
+          done
+          if [ -n "$slot" ]; then
+            t="$CACHE/targets/$LEG-$slot"
+            mkdir -p "$t"
+            if [ "$(du -sm "$t" | cut -f1)" -gt 60000 ]; then
+              echo "target slot $LEG-$slot is over 60 GB; emptying it"
+              rm -rf "$t"; mkdir -p "$t"
+            fi
+            chown runner: "$t"
+            ln -sfn "$t" /workspace/src/target
+            echo "target slot $LEG-$slot"
+          else
+            echo "both $LEG target slots busy; building in a private target directory"
+          fi
+    workspaces:
+      - {name: cache}
+    tasks:
+      - name: debug-rigs
+        workspaces: [{name: cache, workspace: cache}]
+        params:
+          - {name: repo_url, value: $(params.repo_url)}
+          - {name: revision, value: $(params.revision)}
+          - {name: target_branch, value: $(params.target_branch)}
+          - {name: event, value: $(params.event)}
+          - {name: force, value: $(params.force)}
+          - {name: clone-script, value: $(params.clone-script)}
+          - {name: setup-script, value: $(params.setup-script)}
+        taskSpec:
+          params: [{name: repo_url}, {name: revision}, {name: target_branch}, {name: event}, {name: force}, {name: clone-script}, {name: setup-script}]
+          workspaces: [{name: cache}]
+          volumes:
+            - {name: home, emptyDir: {}}
+            - {name: fast-tmp, emptyDir: {medium: Memory, sizeLimit: 4Gi}}
+          stepTemplate:
+            volumeMounts:
+              - {name: home, mountPath: /home/runner}
+            env:
+              - {name: CACHE, value: $(workspaces.cache.path)}
+              - {name: REPO, value: $(params.repo_url)}
+              - {name: REV, value: $(params.revision)}
+              - {name: BASE, value: $(params.target_branch)}
+              - {name: EVENT, value: $(params.event)}
+              - {name: FORCE, value: $(params.force)}
+              - {name: SETUP_SCRIPT, value: $(params.setup-script)}
+              - {name: RUSTUP_HOME, value: $(workspaces.cache.path)/rustup}
+              - {name: CARGO_HOME, value: $(workspaces.cache.path)/cargo}
+              - {name: CARGO_TERM_COLOR, value: always}
+              - {name: CARGO_INCREMENTAL, value: "0"}
+              - {name: CARGO_PROFILE_DEV_DEBUG, value: line-tables-only}
+              - {name: CARGO_PROFILE_TEST_DEBUG, value: line-tables-only}
+              # Shared Rust compile cache (sccache over WebDAV, namespace
+              # build-cache). Named exactly `sccache`: renamed, it does not
+              # recognise itself under clippy-driver and recurses forever.
+              - {name: SCCACHE_VERSION, value: v0.21.0}
+              - {name: SCCACHE_SHA256, value: 178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80}
+              - {name: RUSTC_WRAPPER, value: $(workspaces.cache.path)/sccache/v0.21.0/sccache}
+              - {name: SCCACHE_WEBDAV_ENDPOINT, value: "http://sccache.build-cache.svc.cluster.local:8080/"}
+              - {name: SCCACHE_WEBDAV_KEY_PREFIX, value: spindle}
+              - {name: CARGO_BUILD_JOBS, value: "8"}
+              - {name: NODE_VERSION, value: v22.24.0}
+              # A test thread per CPU of GitHub's runner, not per host CPU.
+              - {name: RUST_TEST_THREADS, value: "4"}
+              - {name: PLAYWRIGHT_BROWSERS_PATH, value: $(workspaces.cache.path)/tools/ms-playwright}
+          # The MAS importer's PostgreSQL, as the job's `docker run`.
+          sidecars:
+            - name: postgres
+              image: mirror.gcr.io/library/postgres:16-alpine@sha256:e0e53cfa0884f3cc216a621033e4f38dceb49e52218ac77facc8e48f02973093
+              args: ["-c", "port=5434", "-c", "listen_addresses=127.0.0.1"]
+              env:
+                - {name: POSTGRES_PASSWORD, value: mas}
+                - {name: POSTGRES_DB, value: mas}
+              computeResources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+          steps:
+            - name: clone
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              computeResources:
+                requests: {cpu: 10m, memory: 64Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+              script: $(params.clone-script)
+            # The fixtures and the Synapse reader (built with mas-import as
+            # well, so the MAS step reuses the build), and Node for the
+            # browser rig.
+            - name: fixtures
+              image: mirror.gcr.io/library/buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb
+              workingDir: /workspace/src
+              onError: continue
+              computeResources:
+                requests: {cpu: 500m, memory: 1Gi}
+                limits: {cpu: "6", memory: 8Gi}
+              env:
+                - {name: LEG, value: debug-rigs}
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+                [ "$(cat /workspace/run)" = true ] || { echo "Every changed path is prose: no rig to run."; exit 0; }
+                eval "$SETUP_SCRIPT"
+                node="$CACHE/tools/node-$NODE_VERSION"
+                (
+                  flock 9
+                  if [ ! -x "$node/bin/node" ]; then
+                    t=$(mktemp -d)
+                    curl -fsSL -o "$t/node.tar.xz" "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.xz"
+                    curl -fsSL "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt" | grep " node-$NODE_VERSION-linux-x64.tar.xz\$" | sed "s|node-.*|$t/node.tar.xz|" | sha256sum -c -
+                    mkdir -p "$node.tmp" && tar xJf "$t/node.tar.xz" -C "$node.tmp" --strip-components=1
+                    mv "$node.tmp" "$node"; rm -rf "$t"
+                  fi
+                ) 9>"$CACHE/tools.lock"
+                rc=0
+                as_runner bash -s <<'RIGS' || rc=$?
+                set -uo pipefail
+                failed=0
+                step() { echo "::: $1"; shift; if "$@"; then return 0; else echo "::: FAILED"; failed=1; return 1; fi; }
+                step "Run Matrix protocol compliance fixtures" cargo test --test matrix_compliance
+                step "Check the Synapse reader still builds and passes" cargo test --features synapse-import,mas-import --test synapse_reader
+                printf 'database:\n  uri: postgresql://postgres:mas@127.0.0.1:5434/mas\n' > /home/runner/mas.yaml
+                exit $failed
+                RIGS
+                exit $rc
+            # MAS's own `database migrate`, from the image the rehearsal rig
+            # pins, writes MAS 1.23.0's schema into the empty PostgreSQL.
+            - name: mas-migrate
+              image: ghcr.io/element-hq/matrix-authentication-service:1.23.0@sha256:e82b2e4a5f9c7ca74096743349160795f5b5a792556fb85c6b5166a9180a5985
+              onError: continue
+              args: [database, migrate]
+              env:
+                - {name: MAS_CONFIG, value: /home/runner/mas.yaml}
+              computeResources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 500m, memory: 1Gi}
+            - name: rigs
+              image: mirror.gcr.io/library/buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb
+              workingDir: /workspace/src
+              onError: continue
+              computeResources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "4", memory: 8Gi}
+              # The servers' stores on a memory-backed volume: on the node's
+              # disk a fresh store took longer to open than the rigs wait
+              # for a server (10 s). Larger than the server's 2 GiB
+              # disk-pressure floor.
+              volumeMounts:
+                - {name: fast-tmp, mountPath: /fast-tmp}
+              env:
+                - {name: LEG, value: debug-rigs}
+                - {name: TMPDIR, value: /fast-tmp}
+              script: |
+                #!/bin/bash
+                set -euo pipefail
+                [ "$(cat /workspace/run)" = true ] || { echo "Every changed path is prose: no rig to run."; exit 0; }
+                eval "$SETUP_SCRIPT"
+                export PATH="$CACHE/tools/node-$NODE_VERSION/bin:$PATH"
+                export MAS_MIGRATE_EXIT="$(steps.step-mas-migrate.exitCode.path)"
+                # Playwright's system libraries need root: apt, as
+                # `playwright install --with-deps` does on the runner. The
+                # list comes from Playwright itself (--dry-run); installed
+                # here from the cached lists and archives.
+                export npm_config_cache="$CACHE/npm"
+                ( cd scripts/element-web-e2e
+                  ver=$(sed -n 's/.*"playwright": *"\([^"]*\)".*/\1/p' package.json)
+                  pkgs=$(npx -y "playwright@$ver" install-deps --dry-run chromium |
+                    sed -n 's/.*--no-install-recommends \([^"&;]*\).*/\1/p' | head -1)
+                  [ -n "$pkgs" ] || { echo "no package list from playwright install-deps --dry-run"; exit 1; }
+                  flock "$CACHE/apt.lock" apt-get -o Dir::Cache::Archives="$CACHE/apt/archives" \
+                    install -y -qq --no-install-recommends $pkgs >/dev/null )
+                mkdir -p "$CACHE/npm" && chown -R runner: "$CACHE/npm"
+                chmod 1777 /fast-tmp
+                as_runner bash -s <<'RIGS'
+                set -uo pipefail
+                failed=0
+                step() { echo "::: $1"; shift; if "$@"; then return 0; else echo "::: FAILED"; failed=1; return 1; fi; }
+                mas() {
+                  [ "$(cat "$MAS_MIGRATE_EXIT")" = 0 ] || { echo "MAS's database migrate failed (step mas-migrate)"; return 1; }
+                  SPINDLE_MAS_TEST_POSTGRES="host=127.0.0.1 port=5434 user=postgres password=mas dbname=mas" \
+                    cargo test --features synapse-import,mas-import --test mas_reader -- --nocapture
+                }
+                step "Check the MAS importer against MAS 1.23.0's schema" mas
+                build=0; playwright=0; synadm=0
+                step "Build the server" cargo build -p spindle-server --bin spindle || build=1
+                pw() ( cd scripts/element-web-e2e && npm ci && npx playwright install chromium )
+                step "Install the pinned Playwright and its Chromium" pw || playwright=1
+                if [ $build = 0 ] && [ $playwright = 0 ]; then
+                  SPINDLE_BIN=target/debug/spindle step "Meet in a room through Element Web" scripts/element-web-e2e/run.sh
+                fi
+                step "Install synadm" pip install --quiet synadm==0.49.2 || synadm=1
+                if [ $build = 0 ] && [ $synadm = 0 ]; then
+                  SPINDLE_BIN=target/debug/spindle step "Drive the admin API the way an operator does" contrib/synadm/run.sh
+                fi
+                exit $failed
+                RIGS
+            - name: verdict
+              image: mirror.gcr.io/library/buildpack-deps:noble-scm@sha256:986ae9dd1f0bac31a239bf062859957b41ce5df0d193207ac8c61f67610f9b09
+              computeResources:
+                requests: {cpu: 10m, memory: 16Mi}
+                limits: {cpu: 100m, memory: 64Mi}
+              script: |
+                #!/bin/bash
+                [ "$(cat /workspace/run)" = true ] || { echo "Every changed path is prose: no rig ran."; exit 0; }
+                failed=0
+                check() { local code; code=$(cat "$2" 2>/dev/null || echo "no exit code"); echo "$1: $code"; [ "$code" = 0 ] || failed=1; }
+                check fixtures "$(steps.step-fixtures.exitCode.path)"
+                check mas-migrate "$(steps.step-mas-migrate.exitCode.path)"
+                check rigs "$(steps.step-rigs.exitCode.path)"
+                exit "$failed"
