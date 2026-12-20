@@ -30,6 +30,7 @@ EXPECTED = {
         "Build the test archive",
         "Doc tests",
         "Upload the test archive",
+        "Remove the test archive",
         "Importer tests against PostgreSQL",
         "Disk-full drill",
         "Check responses against the matrix-spec OpenAPI",

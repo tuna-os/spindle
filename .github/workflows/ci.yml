@@ -115,6 +115,12 @@ jobs:
     # 35 went marginal too: green runs took 32-33 min and main's CI was
     # cancelled at the limit on 2026-12-14 and 2026-12-17.
     timeout-minutes: 50
+    # The nextest archive holds a copy of every test binary on top of the
+    # target directory, which already filled this runner's disk without it.
+    # Debug info is most of both, and no step here reads it.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -173,6 +179,10 @@ jobs:
           path: nextest.tar.zst
           retention-days: 1
           if-no-files-found: error
+      # The shards download their own copy; this one only costs disk for
+      # the steps below.
+      - name: Remove the test archive
+        run: rm -f nextest.tar.zst
 
       # The importer tests that need a real PostgreSQL skip in the shards. This step runs them (#1022). It starts the same pinned image
       # as `just import-pg` and runs the same test filter as
