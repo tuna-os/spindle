@@ -1,7 +1,8 @@
 # Pipelines-as-Code: compliance.yml's Complement jobs ("Matrix
 # compliance": `Complement image contracts`, `Complement shard 1..4` and
 # their verdict `complement-suite`), run on the tuna-os k3s cluster
-# (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot. It reports as
+# (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot that runs
+# only on demand: comment `/pilot-complement` (or `/pilot-all`) on a pull request. It reports as
 # the check "Pipelines as Code CI / spindle-complement".
 #
 # Complement drives homeserver containers through the Docker API, so each
@@ -20,7 +21,8 @@ kind: PipelineRun
 metadata:
   name: spindle-complement
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    # On demand only: a pull-request comment `/pilot-complement` (or `/pilot-all`).
+    pipelinesascode.tekton.dev/on-comment: "^/pilot-(complement|all)$"
     pipelinesascode.tekton.dev/on-target-branch: "[main]"
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "5"

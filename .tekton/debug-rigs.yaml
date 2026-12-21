@@ -1,6 +1,7 @@
 # Pipelines-as-Code: compliance.yml's `debug-rigs` job ("Matrix
 # compliance"), run on the tuna-os k3s cluster (namespace pac-tuna-os)
-# beside the GitHub job, as a non-required pilot. It reports as the check
+# beside the GitHub job, as a non-required pilot that runs
+# only on demand: comment `/pilot-debug-rigs` (or `/pilot-all`) on a pull request. It reports as the check
 # "Pipelines as Code CI / spindle-debug-rigs".
 #
 # The pull-request rigs, in the job's order, each run whether or not the
@@ -22,7 +23,8 @@ kind: PipelineRun
 metadata:
   name: spindle-debug-rigs
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    # On demand only: a pull-request comment `/pilot-debug-rigs` (or `/pilot-all`).
+    pipelinesascode.tekton.dev/on-comment: "^/pilot-(debug-rigs|all)$"
     pipelinesascode.tekton.dev/on-target-branch: "[main]"
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "5"

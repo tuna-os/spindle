@@ -68,10 +68,16 @@ Pull requests also run the Complement subset (`complement-suite`) and
 the debug rigs (`debug-rigs`). Branch protection needs those two and the
 quality gate. Complement needs Docker.
 
-A pilot also runs these checks on Pipelines-as-Code on the tuna-os
+A pilot can also run these checks on Pipelines-as-Code on the tuna-os
 cluster, beside the GitHub jobs, to measure what they cost there. The
 pipelines are in `.tekton/`. Each reports as `Pipelines as Code CI /
-<name>`, and none is required:
+<name>`, and none is required. They run only on demand: comment
+`/pilot-<name>` (for example `/pilot-rust`) or `/pilot-all` on a pull
+request. From 2026-12-20 to 2026-12-21 they ran on every pull request;
+measured then, the cluster took 26-40 min for `spindle-rust` and 24-31 min
+for `spindle-debug-rigs`, against 20-23 min for all of `ci.yml` and 8-9 min
+for `compliance.yml` on GitHub, so the duplicate runs only took cluster
+capacity from other repositories:
 
 | Check | Pipeline | Mirrors |
 |---|---|---|
@@ -81,8 +87,9 @@ pipelines are in `.tekton/`. Each reports as `Pipelines as Code CI /
 | `spindle-ratchet` | `.tekton/ratchet.yaml` | `Ratchet` (`ratchet.yml`) |
 
 A pull request runs the pipelines from main's `.tekton/`. When you change
-a step in one of those jobs, change the pipeline too. Comment
-`/retest <name>` to run a check again.
+a step in one of those jobs, change the pipeline too. Do not put
+`on-event: [pull_request]` back on a pilot while the GitHub job is the
+required check.
 
 ## What a change must have
 
