@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail unless each LCOV report records hit Synapse importer lines."""
+"""Fail unless each LCOV report records hit lines for both importers."""
 
 from __future__ import annotations
 
@@ -8,9 +8,10 @@ from pathlib import Path
 import sys
 
 SYNAPSE_IMPORTER_PATH = "crates/spindle-server/src/import/synapse/"
+MAS_IMPORTER_PATH = "crates/spindle-server/src/import/mas/"
 
 
-def covered_importer_lines(report: Path) -> int:
+def covered_importer_lines(report: Path, importer_path: str) -> int:
     source: str | None = None
     covered = 0
 
@@ -32,7 +33,7 @@ def covered_importer_lines(report: Path) -> int:
                 raise ValueError(
                     f"{report}:{line_number}: malformed DA hit count"
                 ) from error
-            if source and SYNAPSE_IMPORTER_PATH in source and hits > 0:
+            if source and importer_path in source and hits > 0:
                 covered += 1
 
     return covered
@@ -45,13 +46,17 @@ def main() -> int:
 
     try:
         for report in arguments.reports:
-            count = covered_importer_lines(report)
-            if count == 0:
-                raise ValueError(
-                    f"{report}: no covered Synapse importer lines "
-                    f"under {SYNAPSE_IMPORTER_PATH}"
-                )
-            print(f"{report}: {count} covered Synapse importer lines")
+            for name, importer_path in (
+                ("Synapse", SYNAPSE_IMPORTER_PATH),
+                ("MAS", MAS_IMPORTER_PATH),
+            ):
+                count = covered_importer_lines(report, importer_path)
+                if count == 0:
+                    raise ValueError(
+                        f"{report}: no covered {name} importer lines "
+                        f"under {importer_path}"
+                    )
+                print(f"{report}: {count} covered {name} importer lines")
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1

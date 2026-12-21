@@ -28,14 +28,29 @@ def write_report(path: Path, source: str, hit_count: int) -> None:
     )
 
 
+def write_importer_reports(
+    path: Path, synapse_hits: int, mas_hits: int
+) -> None:
+    path.write_text(
+        "TN:\n"
+        "SF:crates/spindle-server/src/import/synapse/full.rs\n"
+        f"DA:17,{synapse_hits}\n"
+        "end_of_record\n"
+        "TN:\n"
+        "SF:crates/spindle-server/src/import/mas/postgres.rs\n"
+        f"DA:19,{mas_hits}\n"
+        "end_of_record\n",
+        encoding="utf-8",
+    )
+
+
 def test_each_report_must_include_hit_synapse_importer_lines() -> None:
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         drill = root / "drill.lcov"
         merged = root / "merged.lcov"
-        source = "crates/spindle-server/src/import/synapse/full.rs"
-        write_report(drill, source, 1)
-        write_report(merged, source, 0)
+        write_importer_reports(drill, 1, 1)
+        write_importer_reports(merged, 0, 1)
 
         result = run_check(drill, merged)
 
@@ -49,9 +64,8 @@ def test_hit_synapse_importer_lines_pass() -> None:
         root = Path(work)
         drill = root / "drill.lcov"
         merged = root / "merged.lcov"
-        source = "/workspace/crates/spindle-server/src/import/synapse/full.rs"
-        write_report(drill, source, 1)
-        write_report(merged, source, 2)
+        write_importer_reports(drill, 1, 1)
+        write_importer_reports(merged, 2, 1)
 
         result = run_check(drill, merged)
 
@@ -69,8 +83,20 @@ def test_non_importer_coverage_does_not_pass() -> None:
     assert "Synapse importer" in result.stderr, result.stderr
 
 
+def test_synapse_hits_without_mas_hits_fail() -> None:
+    with tempfile.TemporaryDirectory() as work:
+        report = Path(work) / "drill.lcov"
+        write_importer_reports(report, 12, 0)
+
+        result = run_check(report)
+
+    assert result.returncode != 0, result.stdout
+    assert "MAS importer" in result.stderr, result.stderr
+
+
 if __name__ == "__main__":
     test_each_report_must_include_hit_synapse_importer_lines()
     test_hit_synapse_importer_lines_pass()
     test_non_importer_coverage_does_not_pass()
+    test_synapse_hits_without_mas_hits_fail()
     print("lcov-import-check tests passed")

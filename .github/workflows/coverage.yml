@@ -1,7 +1,7 @@
 name: Coverage
 
-# What the workspace suite and the Postgres-backed Synapse import reach,
-# measured rather than assumed. The workspace total stays the gate; the
+# What the workspace suite and the Postgres-backed Synapse and MAS imports
+# reach, measured rather than assumed. The workspace total stays the gate; the
 # merged total makes importer coverage visible. Weekly, because instrumented
 # builds cost a full rebuild and a pull request already runs the suite.
 
@@ -25,10 +25,24 @@ jobs:
     name: Line and function coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      # llvm-cov reads coverage mappings, not DWARF debug information.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # The workspace test binaries no longer fit beside the runner
+      # image's preinstalled toolchains: linking died with "No space
+      # left on device" / ld bus errors on run after run, and the
+      # server under test refused to start under its own 2 GiB
+      # disk-pressure floor. None of these toolchains is used here.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.90.0
@@ -48,6 +62,7 @@ jobs:
         run: |
           cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          df -h /
       - name: Run the Synapse import drill instrumented
         run: |
           set -euo pipefail
@@ -73,6 +88,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/workspace-profraw"
           mv "${workspace_profiles[@]}" "$RUNNER_TEMP/workspace-profraw/"
           cargo build -p spindle-server --all-features --bin spindle
+          df -h /
+          docker exec coverage-pg createdb -U drill -h 127.0.0.1 mas
+          printf 'database:\n  uri: postgresql://drill:drill@127.0.0.1:5436/mas\n' \
+            > "$RUNNER_TEMP/mas.yaml"
+          docker run --rm --network host -e MAS_CONFIG=/conf/config.yaml \
+            -v "$RUNNER_TEMP/mas.yaml:/conf/config.yaml:ro" \
+            ghcr.io/element-hq/matrix-authentication-service:1.23.0@sha256:e82b2e4a5f9c7ca74096743349160795f5b5a792556fb85c6b5166a9180a5985 \
+            database migrate
+          SPINDLE_MAS_TEST_POSTGRES='host=127.0.0.1 port=5436 user=drill password=drill dbname=mas' \
+            cargo test -p spindle-server --all-features --test mas_reader -- --nocapture
           cat > "$RUNNER_TEMP/drill.toml" <<TOML
           [server]
           name = "drill.example"
