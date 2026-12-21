@@ -6,6 +6,7 @@ if [ "$#" -ne 2 ]; then
   exit 2
 fi
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 POSTGRES_URL=$1
 WORK_DIR=$2
 mkdir -p "$WORK_DIR"
@@ -26,7 +27,7 @@ trap stop_synapse EXIT
 
 mkdir -p "$SYNAPSE_DIR"
 python3 -m venv "$VENV"
-"$VENV/bin/pip" install --quiet "matrix-synapse[postgres]==1.161.0"
+"$VENV/bin/pip" install --quiet --require-hashes -r "$SCRIPT_DIR/requirements-synapse-import-drill.txt"
 
 psql "$POSTGRES_URL" -v ON_ERROR_STOP=1 -q \
   -c "DROP DATABASE IF EXISTS synapse_drill WITH (FORCE)" \

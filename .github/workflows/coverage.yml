@@ -41,7 +41,9 @@ jobs:
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked --version 0.9.0
       - name: Test the importer coverage check
-        run: python3 scripts/lcov-import-check-test.py
+        run: |
+          python3 scripts/lcov-import-check-test.py
+          python3 scripts/synapse-import-drill-lock-test.py
       - name: Run the suite instrumented
         run: |
           cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
