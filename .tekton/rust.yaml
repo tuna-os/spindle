@@ -1,6 +1,7 @@
 # Pipelines-as-Code: ci.yml's `Rust quality gate` (the legs `Rust lint`,
 # `Rust tests` and `Repository checks`), run on the tuna-os k3s cluster
-# (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot. It reports as
+# (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot that runs
+# only on demand: comment `/pilot-rust` (or `/pilot-all`) on a pull request. It reports as
 # the check "Pipelines as Code CI / spindle-rust".
 #
 # Same steps as the three legs, in the same order (scripts/ci-steps-check.py
@@ -24,7 +25,8 @@ kind: PipelineRun
 metadata:
   name: spindle-rust
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[pull_request]"
+    # On demand only: a pull-request comment `/pilot-rust` (or `/pilot-all`).
+    pipelinesascode.tekton.dev/on-comment: "^/pilot-(rust|all)$"
     pipelinesascode.tekton.dev/on-target-branch: "[main]"
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "5"
