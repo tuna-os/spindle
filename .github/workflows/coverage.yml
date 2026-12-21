@@ -77,8 +77,14 @@ jobs:
           scripts/synapse-import-drill.sh \
             'postgres://drill:drill@127.0.0.1:5436/postgres' \
             "$RUNNER_TEMP/synapse-import-drill"
+          export CARGO_LLVM_COV_TARGET_DIR="$GITHUB_WORKSPACE/target/llvm-cov-target"
           source <(cargo llvm-cov show-env --export-prefix)
+          # show-env re-exports the plain target dir; pin it back to the dir the workspace run used, so profiles and binaries share one place.
+          export CARGO_LLVM_COV_TARGET_DIR="$GITHUB_WORKSPACE/target/llvm-cov-target"
+          export CARGO_LLVM_COV_BUILD_DIR="$CARGO_LLVM_COV_TARGET_DIR"
           export CARGO_TARGET_DIR="$CARGO_LLVM_COV_TARGET_DIR"
+          echo "LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"
+          case "$LLVM_PROFILE_FILE" in "$CARGO_LLVM_COV_TARGET_DIR"/*) ;; *) echo 'LLVM_PROFILE_FILE is not under the llvm-cov target dir' >&2; exit 1;; esac
           shopt -s nullglob
           workspace_profiles=("$CARGO_LLVM_COV_TARGET_DIR"/*.profraw)
           if ((${#workspace_profiles[@]} == 0)); then
@@ -124,6 +130,7 @@ jobs:
           mv "$RUNNER_TEMP/workspace-profraw"/*.profraw "$CARGO_LLVM_COV_TARGET_DIR/"
       - name: Report workspace, drill, and merged totals
         run: |
+          # The default llvm-cov target dir is the one used by the drill.
           {
             echo '## Workspace (gate)'
             echo
