@@ -9,6 +9,17 @@ LOCK = ROOT / "requirements-synapse-import-drill.txt"
 
 
 class SynapseImportDrillLockTest(unittest.TestCase):
+    def test_non_admin_registration_is_non_interactive(self):
+        script = DRILL.read_text()
+        self.assertRegex(
+            script,
+            re.compile(
+                r'"\$VENV/bin/register_new_matrix_user" \\\n'
+                r'  -c "\$CONFIG" --user bob --password bob-drill-password --no-admin \\\n'
+                r'  http://127\.0\.0\.1:8008'
+            ),
+        )
+
     def test_drill_installs_from_hashed_lock(self):
         script = DRILL.read_text()
         self.assertIn(

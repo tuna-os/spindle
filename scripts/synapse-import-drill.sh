@@ -128,7 +128,7 @@ curl --fail --silent --show-error --max-time 2 \
   -c "$CONFIG" --user alice --password alice-drill-password --admin \
   http://127.0.0.1:8008
 "$VENV/bin/register_new_matrix_user" \
-  -c "$CONFIG" --user bob --password bob-drill-password \
+  -c "$CONFIG" --user bob --password bob-drill-password --no-admin \
   http://127.0.0.1:8008
 
 login() {
