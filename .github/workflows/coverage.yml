@@ -40,6 +40,8 @@ jobs:
           key: coverage
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked --version 0.9.0
+      - name: Test the importer coverage check
+        run: python3 scripts/lcov-import-check-test.py
       - name: Run the suite instrumented
         run: |
           cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
@@ -91,6 +93,7 @@ jobs:
             --validate-only
           cat "$RUNNER_TEMP/drill.json"
           cargo llvm-cov report --summary-only | tee coverage-drill.txt
+          cargo llvm-cov report --lcov --output-path lcov-drill.lcov
           mv "$RUNNER_TEMP/workspace-profraw"/*.profraw "$CARGO_LLVM_COV_TARGET_DIR/"
       - name: Report workspace, drill, and merged totals
         run: |
@@ -109,6 +112,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cargo llvm-cov report --summary-only | tee coverage-merged.txt
           cargo llvm-cov report --lcov --output-path lcov-merged.lcov
+          python3 scripts/lcov-import-check.py lcov-drill.lcov lcov-merged.lcov
           {
             echo
             echo '## Merged (workspace + import drill)'
@@ -125,5 +129,6 @@ jobs:
             lcov.info
             coverage-summary.txt
             coverage-drill.txt
+            lcov-drill.lcov
             lcov-merged.lcov
             coverage-merged.txt
