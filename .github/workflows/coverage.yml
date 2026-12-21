@@ -89,7 +89,7 @@ jobs:
           mv "${workspace_profiles[@]}" "$RUNNER_TEMP/workspace-profraw/"
           cargo build -p spindle-server --all-features --bin spindle
           df -h /
-          docker exec coverage-pg createdb -U drill -h 127.0.0.1 mas
+          docker exec -e PGPASSWORD=drill coverage-pg createdb -U drill -h 127.0.0.1 mas
           printf 'database:\n  uri: postgresql://drill:drill@127.0.0.1:5436/mas\n' \
             > "$RUNNER_TEMP/mas.yaml"
           docker run --rm --network host -e MAS_CONFIG=/conf/config.yaml \
