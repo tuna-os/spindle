@@ -1,10 +1,9 @@
 name: Coverage
 
-# What the test suite reaches, measured rather than assumed. Not a gate
-# yet: the first runs establish the number, and a floor belongs in this
-# file once there is one to hold (ROADMAP.md, the v0.1.0 table, says
-# evidence before promises). Weekly, because instrumented builds cost a full
-# rebuild and a pull request already runs the suite.
+# What the workspace suite and the Postgres-backed Synapse and MAS imports
+# reach, measured rather than assumed. The workspace total stays the gate; the
+# merged total makes importer coverage visible. Weekly, because instrumented
+# builds cost a full rebuild and a pull request already runs the suite.
 
 on:
   schedule:
@@ -25,11 +24,25 @@ jobs:
   measure:
     name: Line and function coverage
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
+    env:
+      # llvm-cov reads coverage mappings, not DWARF debug information.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # The workspace test binaries no longer fit beside the runner
+      # image's preinstalled toolchains: linking died with "No space
+      # left on device" / ld bus errors on run after run, and the
+      # server under test refused to start under its own 2 GiB
+      # disk-pressure floor. None of these toolchains is used here.
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.90.0
@@ -41,17 +54,105 @@ jobs:
           key: coverage
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked --version 0.9.0
+      - name: Test the importer coverage check
+        run: |
+          python3 scripts/lcov-import-check-test.py
+          python3 scripts/synapse-import-drill-lock-test.py
       - name: Run the suite instrumented
         run: |
           cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
-      - name: Put the summary where the run shows it
+          df -h /
+      - name: Run the Synapse import drill instrumented
         run: |
+          set -euo pipefail
+          docker run -d --name coverage-pg -e POSTGRES_USER=drill -e POSTGRES_PASSWORD=drill \
+            -p 127.0.0.1:5436:5432 postgres:16-alpine@sha256:e0e53cfa0884f3cc216a621033e4f38dceb49e52218ac77facc8e48f02973093
+          trap 'docker rm -f coverage-pg >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 60); do
+            docker exec coverage-pg pg_isready -U drill -h 127.0.0.1 -q && break
+            sleep 1
+          done
+          docker exec coverage-pg pg_isready -U drill -h 127.0.0.1
+          scripts/synapse-import-drill.sh \
+            'postgres://drill:drill@127.0.0.1:5436/postgres' \
+            "$RUNNER_TEMP/synapse-import-drill"
+          export CARGO_LLVM_COV_TARGET_DIR="$GITHUB_WORKSPACE/target/llvm-cov-target"
+          source <(cargo llvm-cov show-env --export-prefix)
+          # show-env re-exports the plain target dir; pin it back to the dir the workspace run used, so profiles and binaries share one place.
+          export CARGO_LLVM_COV_TARGET_DIR="$GITHUB_WORKSPACE/target/llvm-cov-target"
+          export CARGO_LLVM_COV_BUILD_DIR="$CARGO_LLVM_COV_TARGET_DIR"
+          export CARGO_TARGET_DIR="$CARGO_LLVM_COV_TARGET_DIR"
+          echo "LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE"
+          case "$LLVM_PROFILE_FILE" in "$CARGO_LLVM_COV_TARGET_DIR"/*) ;; *) echo 'LLVM_PROFILE_FILE is not under the llvm-cov target dir' >&2; exit 1;; esac
+          shopt -s nullglob
+          workspace_profiles=("$CARGO_LLVM_COV_TARGET_DIR"/*.profraw)
+          if ((${#workspace_profiles[@]} == 0)); then
+            echo "Workspace coverage profiles were not generated" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/workspace-profraw"
+          mv "${workspace_profiles[@]}" "$RUNNER_TEMP/workspace-profraw/"
+          cargo build -p spindle-server --all-features --bin spindle
+          df -h /
+          docker exec -e PGPASSWORD=drill coverage-pg createdb -U drill -h 127.0.0.1 mas
+          printf 'database:\n  uri: postgresql://drill:drill@127.0.0.1:5436/mas\n' \
+            > "$RUNNER_TEMP/mas.yaml"
+          docker run --rm --network host -e MAS_CONFIG=/conf/config.yaml \
+            -v "$RUNNER_TEMP/mas.yaml:/conf/config.yaml:ro" \
+            ghcr.io/element-hq/matrix-authentication-service:1.23.0@sha256:e82b2e4a5f9c7ca74096743349160795f5b5a792556fb85c6b5166a9180a5985 \
+            database migrate
+          SPINDLE_MAS_TEST_POSTGRES='host=127.0.0.1 port=5436 user=drill password=drill dbname=mas' \
+            cargo test -p spindle-server --all-features --test mas_reader -- --nocapture
+          cat > "$RUNNER_TEMP/drill.toml" <<TOML
+          [server]
+          name = "drill.example"
+
+          [storage]
+          path = "$RUNNER_TEMP/spindle-import-storage"
+          TOML
+          export SPINDLE_SYNAPSE_PASSWORD=drill
+          export SPINDLE_SYNAPSE_SIGNING_KEY_FILE="$RUNNER_TEMP/synapse-import-drill/synapse/drill.example.signing.key"
+          "$CARGO_TARGET_DIR/debug/spindle" import-synapse \
+            "$RUNNER_TEMP/drill.toml" \
+            'host=127.0.0.1 port=5436 user=drill dbname=synapse_drill' \
+            --media "$RUNNER_TEMP/synapse-import-drill/synapse/media_store" \
+            --checkpoint "$RUNNER_TEMP/drill.json"
+          "$CARGO_TARGET_DIR/debug/spindle" import-synapse \
+            "$RUNNER_TEMP/drill.toml" \
+            'host=127.0.0.1 port=5436 user=drill dbname=synapse_drill' \
+            --media "$RUNNER_TEMP/synapse-import-drill/synapse/media_store" \
+            --checkpoint "$RUNNER_TEMP/drill.json" \
+            --validate-only
+          cat "$RUNNER_TEMP/drill.json"
+          cargo llvm-cov report --summary-only | tee coverage-drill.txt
+          cargo llvm-cov report --lcov --output-path lcov-drill.lcov
+          mv "$RUNNER_TEMP/workspace-profraw"/*.profraw "$CARGO_LLVM_COV_TARGET_DIR/"
+      - name: Report workspace, drill, and merged totals
+        run: |
+          # The default llvm-cov target dir is the one used by the drill.
           {
-            echo '## Coverage'
+            echo '## Workspace (gate)'
             echo
             echo '```'
             cat coverage-summary.txt
+            echo '```'
+            echo
+            echo '## Import drill'
+            echo
+            echo '```'
+            cat coverage-drill.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --summary-only | tee coverage-merged.txt
+          cargo llvm-cov report --lcov --output-path lcov-merged.lcov
+          python3 scripts/lcov-import-check.py lcov-drill.lcov lcov-merged.lcov
+          {
+            echo
+            echo '## Merged (workspace + import drill)'
+            echo
+            echo '```'
+            cat coverage-merged.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the report
@@ -61,3 +162,7 @@ jobs:
           path: |
             lcov.info
             coverage-summary.txt
+            coverage-drill.txt
+            lcov-drill.lcov
+            lcov-merged.lcov
+            coverage-merged.txt
