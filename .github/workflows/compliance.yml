@@ -257,14 +257,53 @@ jobs:
   # them deliberately; a flaky test promoted automatically would teach
   # everyone to ignore this gate.
   #
-  # One job for what runs against the Complement image besides the suite --
-  # the image's own startup contract and the state-resolution interop rooms
-  # -- so the image is built once for them. The suite itself is sharded
-  # below and judged by `complement-suite`. After the build each part runs
-  # whether or not the one before it passed.
+  # One image build feeds the contracts and all suite shards. Building in
+  # each runner repeats the same work five times; the saved image crosses job
+  # boundaries while each part still runs whether or not another part passed.
+  complement-build:
+    name: Complement image build
+    needs: plan
+    if: needs.plan.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      # Build once with the layer cache; nightly jobs import the cache this
+      # job exports. Pull requests only read it to avoid filling the cache
+      # quota with each PR's blobs.
+      - name: Build the Complement image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: complement/Dockerfile
+          tags: complement-spindle:latest
+          load: true
+          cache-from: type=gha,scope=complement-image
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,ignore-error=true,scope=complement-image' || '' }}
+
+      - name: Save the Complement image
+        run: |
+          set -euo pipefail
+          docker save complement-spindle:latest | gzip > complement-image.tar.gz
+
+      - name: Upload the Complement image
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: complement-image
+          path: complement-image.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  # The image's own startup contract and the state-resolution interop rooms
+  # run beside the sharded suite and are judged by `complement-suite`.
   complement-contracts:
     name: Complement image contracts
-    needs: plan
+    needs: [plan, complement-build]
     if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -301,27 +340,15 @@ jobs:
           key: complement-${{ runner.os }}-${{ hashFiles('scripts/complement.sh') }}
           restore-keys: complement-${{ runner.os }}-
 
-      - uses: docker/setup-buildx-action@v4.4.1
-
-      # Built here rather than inside complement.sh so the layer cache
-      # applies; the script skips its own build when COMPLEMENT_IMAGE is
-      # already set, which is exactly what that variable is for. The
-      # dependency layer is keyed on Cargo.lock alone, so it is the same
-      # layer on every run until a dependency actually moves; a runner has
-      # no layer cache of its own, so this job exports one and the nightly
-      # jobs below import it. Pull requests only read that cache: if they
-      # exported too, every PR would add its own buildkit blobs to the
-      # repository's cache quota.
-      - name: Build the Complement image
-        id: image
-        uses: docker/build-push-action@v7.4.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          context: .
-          file: complement/Dockerfile
-          tags: complement-spindle:latest
-          load: true
-          cache-from: type=gha,scope=complement-image
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,ignore-error=true,scope=complement-image' || '' }}
+          name: complement-image
+
+      - name: Load the Complement image
+        id: image
+        run: |
+          set -euo pipefail
+          gzip -dc complement-image.tar.gz | docker load
 
       # Complement's startup contract is that the image builds, comes up
       # from SERVER_NAME and a mounted CA, and answers
@@ -503,14 +530,13 @@ jobs:
   # (#1194): the suite is most of this workflow's wall time and its tests
   # are independent, so each shard runs a balanced quarter of the
   # allowlist's top-level tests (scripts/complement-check.py --shard). The
-  # image is built in each shard from the layer cache the contracts job
-  # exports. Pushes and the nightly run the whole suite, which is not
-  # enumerable from the allowlist, so there is one shard and no filter. A
-  # shard only runs and uploads its ledger: the verdict is the
-  # `complement-suite` job below, over all the ledgers together.
+  # image is loaded from the shared build artifact. Pushes and the nightly
+  # run the whole suite, which is not enumerable from the allowlist, so there
+  # is one shard and no filter. A shard only runs and uploads its ledger: the
+  # verdict is the `complement-suite` job below, over all the ledgers together.
   complement-shard:
     name: Complement shard ${{ matrix.shard }}
-    needs: plan
+    needs: [plan, complement-build]
     if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
     # A PR shard runs about a quarter of the suite; the single unfiltered
@@ -551,24 +577,15 @@ jobs:
           key: complement-${{ runner.os }}-${{ hashFiles('scripts/complement.sh') }}
           restore-keys: complement-${{ runner.os }}-
 
-      - uses: docker/setup-buildx-action@v4.4.1
-
-      # Built here rather than inside complement.sh so the layer cache
-      # applies; the script skips its own build when COMPLEMENT_IMAGE is
-      # already set, which is exactly what that variable is for. The
-      # dependency layer is keyed on Cargo.lock alone, so it is the same
-      # layer on every run until a dependency actually moves; a runner has
-      # no layer cache of its own, so the contracts job exports one and the
-      # shards and the nightly jobs import it.
-      - name: Build the Complement image
-        id: image
-        uses: docker/build-push-action@v7.4.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          context: .
-          file: complement/Dockerfile
-          tags: complement-spindle:latest
-          load: true
-          cache-from: type=gha,scope=complement-image
+          name: complement-image
+
+      - name: Load the Complement image
+        id: image
+        run: |
+          set -euo pipefail
+          gzip -dc complement-image.tar.gz | docker load
 
       - name: Compute the protected-subset filter for pull requests
         id: filter
