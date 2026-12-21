@@ -59,6 +59,15 @@ jobs:
             'postgres://drill:drill@127.0.0.1:5436/postgres' \
             "$RUNNER_TEMP/synapse-import-drill"
           source <(cargo llvm-cov show-env --export-prefix)
+          export CARGO_TARGET_DIR="$CARGO_LLVM_COV_TARGET_DIR"
+          shopt -s nullglob
+          workspace_profiles=("$CARGO_LLVM_COV_TARGET_DIR"/*.profraw)
+          if ((${#workspace_profiles[@]} == 0)); then
+            echo "Workspace coverage profiles were not generated" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/workspace-profraw"
+          mv "${workspace_profiles[@]}" "$RUNNER_TEMP/workspace-profraw/"
           cargo build -p spindle-server --all-features --bin spindle
           cat > "$RUNNER_TEMP/drill.toml" <<TOML
           [server]
@@ -81,13 +90,21 @@ jobs:
             --checkpoint "$RUNNER_TEMP/drill.json" \
             --validate-only
           cat "$RUNNER_TEMP/drill.json"
-      - name: Report workspace and merged totals
+          cargo llvm-cov report --summary-only | tee coverage-drill.txt
+          mv "$RUNNER_TEMP/workspace-profraw"/*.profraw "$CARGO_LLVM_COV_TARGET_DIR/"
+      - name: Report workspace, drill, and merged totals
         run: |
           {
             echo '## Workspace (gate)'
             echo
             echo '```'
             cat coverage-summary.txt
+            echo '```'
+            echo
+            echo '## Import drill'
+            echo
+            echo '```'
+            cat coverage-drill.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           cargo llvm-cov report --summary-only | tee coverage-merged.txt
@@ -107,5 +124,6 @@ jobs:
           path: |
             lcov.info
             coverage-summary.txt
+            coverage-drill.txt
             lcov-merged.lcov
             coverage-merged.txt
