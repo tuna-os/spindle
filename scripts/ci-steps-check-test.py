@@ -2,6 +2,7 @@
 """Tests for ci-steps-check.py: the real workflow passes, each break fails."""
 import importlib.util
 import pathlib
+import re
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -9,11 +10,90 @@ spec = importlib.util.spec_from_file_location("ci_steps_check", HERE / "ci-steps
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 TEXT = (HERE.parent / ".github" / "workflows" / "ci.yml").read_text()
+COMPLIANCE_TEXT = (
+    HERE.parent / ".github" / "workflows" / "compliance.yml"
+).read_text()
+
+
+def replace_in_job(text, job_id, old, new):
+    lines = text.splitlines(keepends=True)
+    start = next(
+        index for index, line in enumerate(lines) if line == f"  {job_id}:\n"
+    )
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if re.match(r"^  [\w-]+:\s*$", lines[index])
+        ),
+        len(lines),
+    )
+    job = "".join(lines[start:end])
+    return "".join(lines[:start]) + job.replace(old, new, 1) + "".join(lines[end:])
 
 
 class Steps(unittest.TestCase):
     def test_workflow_is_clean(self):
         self.assertEqual(mod.check(TEXT), [])
+
+    def test_complement_image_is_built_once_and_shared(self):
+        self.assertEqual(mod.check_complement_image(COMPLIANCE_TEXT), [])
+
+    def test_complement_contracts_must_load_the_shared_image(self):
+        workflow = replace_in_job(
+            COMPLIANCE_TEXT,
+            "complement-contracts",
+            "          name: complement-image\n",
+            "          name: wrong-image\n",
+        )
+        problems = mod.check_complement_image(workflow)
+        self.assertTrue(
+            any("complement-contracts" in problem for problem in problems),
+            problems,
+        )
+
+    def test_every_complement_shard_must_load_the_shared_image(self):
+        workflow = replace_in_job(
+            COMPLIANCE_TEXT,
+            "complement-shard",
+            "          name: complement-image\n",
+            "          name: wrong-image\n",
+        )
+        problems = mod.check_complement_image(workflow)
+        self.assertTrue(
+            any("complement-shard" in problem for problem in problems),
+            problems,
+        )
+
+    def test_consumers_must_download_before_loading(self):
+        for consumer in ("complement-contracts", "complement-shard"):
+            with self.subTest(consumer=consumer):
+                workflow = replace_in_job(
+                    COMPLIANCE_TEXT,
+                    consumer,
+                    "      - name: Load the Complement image\n",
+                    "      - name: Renamed image load\n",
+                )
+                problems = mod.check_complement_image(workflow)
+                self.assertTrue(
+                    any(f"{consumer}: must load" in problem for problem in problems),
+                    problems,
+                )
+
+                workflow = replace_in_job(
+                    COMPLIANCE_TEXT,
+                    consumer,
+                    "      - uses: actions/download-artifact@v8.0.2\n",
+                    "      - uses: actions/checkout@v7.0.1\n",
+                )
+                problems = mod.check_complement_image(workflow)
+                self.assertTrue(
+                    any(
+                        f"{consumer}: must download" in problem
+                        for problem in problems
+                    ),
+                    problems,
+                )
 
     def test_dropped_step_fails(self):
         out = mod.check(TEXT.replace("      - name: Disk-full drill\n", "      - name: Renamed\n"))
