@@ -40,7 +40,7 @@ use ruma::state_res::events::Event as _;
 use serde_json::{Value, json};
 use spindle_core::{EventId, RoomLog, Sideline, StateKey, StateRoot, StateSnapshot};
 
-use super::{RoomError, Rooms, canonical_to_json, event_body_key, power_level};
+use super::{ReadScope, RoomError, Rooms, canonical_to_json, event_body_key, power_level};
 use crate::authorize::StoredEvent;
 use crate::user_ids::server_of;
 
@@ -126,20 +126,20 @@ pub(super) struct Stitch<'a> {
     pub(super) room_id: &'a str,
     pub(super) log: &'a RoomLog,
     pub(super) spans: &'a BTreeMap<i64, Span>,
-    pub(super) visible: &'a (dyn Fn(i64) -> bool + Sync),
+    pub(super) visible: &'a ReadScope,
 }
 
 impl Stitch<'_> {
     /// A segment is visible when both of its sides are: the stretch just
     /// below the anchor and the anchor itself.
     fn segment_visible(&self, anchor: i64) -> bool {
-        (self.visible)(anchor.saturating_sub(1)) && (self.visible)(anchor)
+        self.visible.admits(anchor.saturating_sub(1)) && self.visible.admits(anchor)
     }
 
-    /// Whether a segment event is shown: visible, and not also in the log
-    /// (a late fork could place it there; the log's copy wins).
-    fn shows(&self, anchor: i64, event_id: &str) -> bool {
-        self.segment_visible(anchor) && self.log.get(&EventId::new(event_id)).is_none()
+    /// Whether a segment event is absent from the log. A late fork could
+    /// place it there; the log's copy wins.
+    fn unlogged(&self, event_id: &str) -> bool {
+        self.log.get(&EventId::new(event_id)).is_none()
     }
 
     /// The token for the gap just above the item at `position`: where a
@@ -193,7 +193,7 @@ impl Stitch<'_> {
             if below_floor(li) {
                 return Ok(());
             }
-            if (self.visible)(li)
+            if self.visible.admits_entry(self.log, &entry)
                 && !visit(Item {
                     position: li,
                     event_id: entry.event_id.as_str().to_owned(),
@@ -243,7 +243,7 @@ impl Stitch<'_> {
             if past_ceiling(li) {
                 return Ok(());
             }
-            if (self.visible)(li)
+            if self.visible.admits_entry(self.log, &entry)
                 && !visit(Item {
                     position: li,
                     event_id: entry.event_id.as_str().to_owned(),
@@ -281,7 +281,7 @@ impl Stitch<'_> {
                 if below_floor(position) {
                     return Ok(false);
                 }
-                if self.shows(anchor, &event_id) && !visit(Item { position, event_id })? {
+                if self.unlogged(&event_id) && !visit(Item { position, event_id })? {
                     return Ok(false);
                 }
             }
@@ -312,7 +312,7 @@ impl Stitch<'_> {
                 if past_ceiling(position) {
                     return Ok(false);
                 }
-                if self.shows(anchor, &event_id) && !visit(Item { position, event_id })? {
+                if self.unlogged(&event_id) && !visit(Item { position, event_id })? {
                     return Ok(false);
                 }
             }
@@ -600,6 +600,26 @@ impl Rooms {
             &spindle_core::keys::federation_gap_position(room_id, event_id),
         )?
         .and_then(|bytes| Some(i64::from_be_bytes(bytes.get(..8)?.try_into().ok()?))))
+    }
+
+    /// Where a backfilled gap event sits: its anchor, and the state after
+    /// it. `None` for an event no segment holds.
+    ///
+    /// # Errors
+    /// Returns [`RoomError`] if the index or the row cannot be read.
+    pub(super) fn gap_placement(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<Option<(i64, StateRoot)>, RoomError> {
+        let Some((anchor, seq)) = self.gap_position(room_id, event_id)?.and_then(band::decode)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .gap_rows(room_id, anchor, seq, seq)?
+            .pop()
+            .map(|(_, _, root)| (anchor, root)))
     }
 
     /// The anchor of the gap a backfilled event fills, if it is one.
@@ -919,7 +939,7 @@ impl Rooms {
         event_id: &str,
         before_limit: usize,
         after_limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
         spans: &BTreeMap<i64, Span>,
     ) -> Result<Option<StitchedContext>, RoomError> {
         let segment = match self.gap_position(room_id, event_id)? {
@@ -940,7 +960,7 @@ impl Rooms {
                 visible,
             };
             let (target, root) = if let Some(entry) = log.get(&EventId::new(event_id)) {
-                if !visible(entry.li.get()) {
+                if !visible.admits_entry(log, &entry) {
                     return Ok(None);
                 }
                 (entry.li.get(), entry.state_root)

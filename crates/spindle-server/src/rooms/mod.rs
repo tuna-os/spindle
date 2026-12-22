@@ -175,6 +175,7 @@ mod partial;
 mod policy;
 mod read;
 mod retention;
+mod server_visibility;
 mod state_delta;
 mod synapse_positions;
 mod unread;
@@ -3138,9 +3139,7 @@ impl Rooms {
         after: usize,
         bound: Option<i64>,
     ) -> Result<Context, RoomError> {
-        self.context_visible(room_id, event_id, before, after, &|li| {
-            bound.is_none_or(|bound| li <= bound)
-        })
+        self.context_visible(room_id, event_id, before, after, &bounded(bound))
     }
 
     /// As [`Self::context_within`], with the positions `visible` admits: a
@@ -3157,7 +3156,7 @@ impl Rooms {
         event_id: &str,
         before_limit: usize,
         after_limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
     ) -> Result<Context, RoomError> {
         let spans = self.gap_spans(room_id)?;
         let found = if spans.is_empty() {
@@ -3217,7 +3216,7 @@ impl Rooms {
         event_id: &str,
         before_limit: usize,
         after_limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
     ) -> Result<Option<(Vec<String>, Vec<String>, i64, i64, spindle_core::StateRoot)>, RoomError>
     {
         self.with_room_read(room_id, |_, log| {
@@ -3225,7 +3224,7 @@ impl Rooms {
                 return Ok(None);
             };
             let target = entry.li.get();
-            if !visible(target) {
+            if !visible.admits_entry(log, &entry) {
                 return Ok(None);
             }
             let state_root = entry.state_root;
@@ -3235,13 +3234,13 @@ impl Rooms {
             let before: Vec<String> = log
                 .entries_in(..target)
                 .rev()
-                .filter(|entry| visible(entry.li.get()))
+                .filter(|entry| visible.admits_entry(log, entry))
                 .take(before_limit)
                 .map(|entry| entry.event_id.as_str().to_owned())
                 .collect();
             let after: Vec<String> = log
                 .entries_in(target.saturating_add(1)..)
-                .filter(|entry| visible(entry.li.get()))
+                .filter(|entry| visible.admits_entry(log, entry))
                 .take(after_limit)
                 .map(|entry| entry.event_id.as_str().to_owned())
                 .collect();
@@ -3597,9 +3596,7 @@ impl Rooms {
         limit: usize,
         bound: Option<i64>,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
-        self.messages_visible(room_id, from, limit, &|li| {
-            bound.is_none_or(|bound| li <= bound)
-        })
+        self.messages_visible(room_id, from, limit, &bounded(bound))
     }
 
     /// As [`Self::messages`], showing only the positions `visible` admits.
@@ -3619,7 +3616,7 @@ impl Rooms {
         room_id: &str,
         from: Option<i64>,
         limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
         self.page_visible(
             room_id,
@@ -3651,7 +3648,7 @@ impl Rooms {
         room_id: &str,
         page: Page,
         limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
         let Page {
             from,
@@ -3734,7 +3731,7 @@ impl Rooms {
         to: Option<i64>,
         direction: Direction,
         limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
     ) -> Result<(Vec<(i64, String)>, Option<i64>), RoomError> {
         // Against the open log, not a fresh `load()`. Reloading rebuilt the
         // whole `RoomLog` from storage on every page, which made the one
@@ -3747,7 +3744,7 @@ impl Rooms {
             let mut next = None;
             let mut take = |entry: &spindle_core::LogEntry, gap_after: i64| {
                 let li = entry.li.get();
-                if !visible(li) {
+                if !visible.admits_entry(log, entry) {
                     return true;
                 }
                 if wanted.len() == limit {
@@ -3822,7 +3819,7 @@ impl Rooms {
         room_id: &str,
         from: Option<i64>,
         limit: usize,
-        visible: &(dyn Fn(i64) -> bool + Sync),
+        visible: &ReadScope,
         plan: &SearchPlan<'_>,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
         let SearchPlan { needle, matches } = *plan;
@@ -3830,8 +3827,11 @@ impl Rooms {
             Ok(log
                 .entries()
                 .rev()
+                .filter(|entry| {
+                    from.is_none_or(|from| entry.li.get() < from)
+                        && visible.admits_entry(log, entry)
+                })
                 .map(|entry| (entry.li.get(), entry.event_id.as_str().to_owned()))
-                .filter(|(li, _)| from.is_none_or(|from| *li < from) && visible(*li))
                 .collect())
         })?;
         // The index only marks candidates that cannot match. They stay in
@@ -4273,7 +4273,7 @@ impl Rooms {
             let (events, limited, prev_batch, fresh, changed_state) = match range {
                 None => {
                     let (events, limited, prev_batch) =
-                        self.timeline_tail(room_id, timeline_limit)?;
+                        self.member_tail(room_id, user_id, timeline_limit)?;
                     (events, limited, prev_batch, true, Vec::new())
                 }
                 Some((since, until)) => {
@@ -4653,6 +4653,8 @@ impl Rooms {
         if rows.is_empty() && self.membership_li(room_id, user_id)?.is_some() {
             self.backfill_member_history(room_id, user_id)?;
             rows = self.member_history(room_id, user_id)?;
+        } else if self.complete_member_history(room_id, user_id, &rows)? {
+            rows = self.member_history(room_id, user_id)?;
         }
         let mut intervals = Vec::new();
         let mut open: Option<i64> = None;
@@ -4689,6 +4691,68 @@ impl Rooms {
                 Some((li, String::from_utf8_lossy(&value).into_owned()))
             })
             .collect())
+    }
+
+    /// File the member events of `user_id` that precede the oldest one the
+    /// index holds; whether there were any.
+    ///
+    /// An imported room is indexed by its current member events alone, and a
+    /// room older than the index from its next one on. The oldest row of
+    /// either can be a change of name by someone who had been there for
+    /// years, and read as a join it would open their stint at it. Each step
+    /// asks the state before a member event for the one it replaced, so
+    /// the cost is the user's own events and not the room's; a complete
+    /// index ends at the first question.
+    fn complete_member_history(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        rows: &[(i64, String)],
+    ) -> Result<bool, RoomError> {
+        let Some(mut oldest) = rows.first().map(|(li, _)| *li) else {
+            return Ok(false);
+        };
+        let key = StateKey::new("m.room.member", user_id);
+        let mut added = false;
+        loop {
+            let replaced = self.with_room_read(room_id, |rooms, log| {
+                let Some(before) = log.entry_at_or_before(oldest.saturating_sub(1)) else {
+                    return Ok(None);
+                };
+                let id = StateSnapshot::get_persisted(
+                    before.state_root,
+                    &key,
+                    &mut |root| rooms.load_node(root),
+                    log.table(),
+                )
+                .map_err(|error| {
+                    RoomError::Build(format!("cannot read a past membership: {error:?}"))
+                })?;
+                Ok(id.and_then(|id| {
+                    log.get(&EventId::new(id.as_str()))
+                        .map(|entry| (entry.li.get(), entry.event_id))
+                }))
+            })?;
+            // One the log does not hold, or a purged one, says no more.
+            let Some((li, event_id)) = replaced.filter(|(li, _)| *li < oldest) else {
+                return Ok(added);
+            };
+            let event = match self.read_event(room_id, &event_id) {
+                Ok(event) => event,
+                Err(RoomError::MissingBody(_)) => return Ok(added),
+                Err(error) => return Err(error),
+            };
+            let Some(membership) = event["content"]["membership"].as_str() else {
+                return Ok(added);
+            };
+            spindle_store::Store::put(
+                self.store.as_ref(),
+                &spindle_core::keys::member_history(user_id, room_id, li),
+                membership.as_bytes(),
+            )?;
+            added = true;
+            oldest = li;
+        }
     }
 
     /// Fill the membership-history index for one user in one room from the
@@ -4843,6 +4907,37 @@ impl Rooms {
     ) -> Result<(Vec<Value>, bool, Option<i64>), RoomError> {
         let (events, more) = self.messages(room_id, None, limit)?;
         // Newest first, so the last one is where the window begins.
+        let first = events.last().map(|event| event.li);
+        let mut out: Vec<Value> = events
+            .into_iter()
+            .map(|event| stamp(event.json, &event.event_id))
+            .collect();
+        out.reverse();
+        Ok((out, more.is_some(), first))
+    }
+
+    /// [`Self::timeline_tail`] as `user_id` may read it: the tail a
+    /// member is sent on meeting a room. Under `joined` or `invited`
+    /// visibility the newest events can predate their join, and the tail
+    /// follows the same scope as `/messages`.
+    fn member_tail(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<Value>, bool, Option<i64>), RoomError> {
+        // Both callers are building the joined part of a sync, so the member's
+        // scope is asked for directly: `read_scope` would read the
+        // membership again for every room met.
+        let scope = match self.member_read_scope(user_id, room_id) {
+            Ok(scope) => scope,
+            Err(RoomError::Forbidden(_)) => return Ok((Vec::new(), false, None)),
+            Err(error) => return Err(error),
+        };
+        if scope == ReadScope::Whole {
+            return self.timeline_tail(room_id, limit);
+        }
+        let (events, more) = self.messages_visible(room_id, None, limit, &scope)?;
         let first = events.last().map(|event| event.li);
         let mut out: Vec<Value> = events
             .into_iter()
@@ -5012,7 +5107,8 @@ impl Rooms {
         if joined_at.is_some_and(|li| slice.contains(&li))
             || self.resynced_between(room_id, since, until)
         {
-            let (events, limited, prev_batch) = self.timeline_tail(room_id, timeline_limit)?;
+            let (events, limited, prev_batch) =
+                self.member_tail(room_id, user_id, timeline_limit)?;
             Ok((events, limited, prev_batch, true, Vec::new()))
         } else {
             // The newest `timeline_limit` events, as an initial
@@ -5752,8 +5848,15 @@ impl Rooms {
         &self,
         room_id: &str,
         limit: usize,
+        scope: &ReadScope,
     ) -> Result<(Vec<Value>, bool, Option<i64>), RoomError> {
-        let (events, more) = self.messages(room_id, None, limit + TIMELINE_DUMMY_SLACK)?;
+        // `scope` is the reader's: under `joined` or `invited` visibility
+        // the newest events can predate their join.
+        let (events, more) = if *scope == ReadScope::Whole {
+            self.messages(room_id, None, limit + TIMELINE_DUMMY_SLACK)?
+        } else {
+            self.messages_visible(room_id, None, limit + TIMELINE_DUMMY_SLACK, scope)?
+        };
         let oldest = events.last().map(|event| event.li);
         let mut kept = Vec::with_capacity(limit);
         let mut cut = false;
@@ -8718,6 +8821,11 @@ pub(crate) fn version_in(content: &Value) -> Result<RoomVersionId, RoomError> {
 fn rules_of(version: &RoomVersionId) -> Result<RoomVersionRules, RoomError> {
     spindle_core::rules_of(version)
         .ok_or_else(|| RoomError::Build(format!("no rules for room version {version}")))
+}
+
+/// The scope of a read bounded by one position, or by nothing.
+fn bounded(bound: Option<i64>) -> ReadScope {
+    bound.map_or(ReadScope::Whole, ReadScope::UpTo)
 }
 
 /// One slot of the room's current state: the forward extremities' states,

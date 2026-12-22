@@ -908,7 +908,11 @@ pub(crate) async fn event(
     let event = state.rooms.pdu(&room_id, &event_id).map_err(room_error)?;
     let pdus = state
         .rooms
-        .prune_erased_pdus(&room_id, vec![event])
+        .filter_pdus_for_server(&room_id, &origin, vec![(event_id, event)])
+        .map_err(room_error)?;
+    let pdus = state
+        .rooms
+        .prune_erased_pdus(&room_id, pdus)
         .map_err(room_error)?;
     Ok(Json(json!({
         "origin": state.config.server.name,
@@ -935,7 +939,7 @@ pub(crate) async fn backfill(
         .uri()
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
-    federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
+    let origin = federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     // `v` repeats; serde's map-shaped Query cannot carry that, so the pairs
     // are read directly.
     let mut from = Vec::new();
@@ -953,6 +957,10 @@ pub(crate) async fn backfill(
     let pdus = state
         .rooms
         .backfill(&room_id, &from, limit)
+        .map_err(room_error)?;
+    let pdus = state
+        .rooms
+        .filter_pdus_for_server(&room_id, &origin, pdus)
         .map_err(room_error)?;
     let pdus = state
         .rooms
@@ -987,7 +995,8 @@ pub(crate) async fn missing_events(
         .map_err(|error| MatrixError::bad_json(error.to_string()))?;
     let body: Value =
         serde_json::from_slice(&bytes).map_err(|error| MatrixError::bad_json(error.to_string()))?;
-    federation_room_origin(&state, &headers, "POST", &uri, Some(&body), &room_id).await?;
+    let origin =
+        federation_room_origin(&state, &headers, "POST", &uri, Some(&body), &room_id).await?;
     let ids = |key: &str| -> Vec<String> {
         body[key]
             .as_array()
@@ -1020,6 +1029,10 @@ pub(crate) async fn missing_events(
             min_depth,
             state_dag,
         )
+        .map_err(room_error)?;
+    let events = state
+        .rooms
+        .filter_pdus_for_server(&room_id, &origin, events)
         .map_err(room_error)?;
     let events = state
         .rooms

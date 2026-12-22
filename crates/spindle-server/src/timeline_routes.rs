@@ -277,7 +277,7 @@ fn relations(
     // Every edit, reply, reaction and thread reply hanging off an event --
     // and an `m.replace` carries the replacement's whole new body, so this
     // reads as much of a private room as `/messages` does.
-    may_read_room(state, user_id, room_id)?;
+    let reader = state.rooms.reader(user_id, room_id).map_err(room_error)?;
     // The same pagination tokens `/messages` takes (MSC4492), because they are the
     // same thing: a position in this room's linear index. A Synapse token
     // this room cannot place starts again from the newest (#568).
@@ -295,6 +295,10 @@ fn relations(
         .rooms
         .relations(room_id, event_id, rel_type, event_type, from, to, limit)
         .map_err(room_error)?;
+    // Relations are gathered by parent, not by position, so the reader's
+    // scope is applied to each: under `joined` visibility a reply sent
+    // before the caller joined is not theirs.
+    let chunk = reader.retain_visible(chunk).map_err(room_error)?;
 
     let chunk = state
         .rooms
@@ -367,7 +371,10 @@ async fn room_threads(
     // `threads` already takes the viewer, which is what made this one look
     // guarded. It is not: the viewer decides the `participated` filter, and
     // the only access check underneath is that the room exists.
-    may_read_room(&state, &identity.user_id, &room_id)?;
+    let reader = state
+        .rooms
+        .reader(&identity.user_id, &room_id)
+        .map_err(room_error)?;
     let participated_only = match query.include.as_deref() {
         None | Some("all") => false,
         Some("participated") => true,
@@ -399,6 +406,9 @@ async fn room_threads(
         .rooms
         .threads(&room_id, &identity.user_id, participated_only, from, limit)
         .map_err(room_error)?;
+    // As for relations: a thread root from before the caller's stint is
+    // not theirs under `joined` visibility.
+    let roots = reader.retain_visible(roots).map_err(room_error)?;
 
     let roots = state
         .rooms

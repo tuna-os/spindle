@@ -250,10 +250,27 @@ impl Harness {
 
     /// Alice's room with the peer's user joined via a federation transaction.
     async fn shared_room(&self, alice: &str, peer: &Peer) -> String {
+        self.shared_room_with(alice, peer, &json!({}), &[]).await.0
+    }
+
+    /// [`Self::shared_room`] made from `create`, with `before` said by
+    /// alice before the peer's user joins. Returns the room and the IDs of
+    /// what was said.
+    async fn shared_room_with(
+        &self,
+        alice: &str,
+        peer: &Peer,
+        create: &Value,
+        before: &[&str],
+    ) -> (String, Vec<String>) {
         let (_, body) = self
-            .send("POST", "/_matrix/client/v3/createRoom", alice, &json!({}))
+            .send("POST", "/_matrix/client/v3/createRoom", alice, create)
             .await;
         let room = body["room_id"].as_str().unwrap().to_owned();
+        let mut said = Vec::new();
+        for text in before {
+            said.push(self.say(&room, alice, text).await);
+        }
         // Public join rules rather than an invite: inviting the peer's user
         // would walk the real `v2/invite` handshake against a peer that is
         // only a signing identity, and all this room needs is for the
@@ -296,7 +313,7 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{response}");
-        room
+        (room, said)
     }
 
     async fn say(&self, room: &str, token: &str, text: &str) -> String {
@@ -625,4 +642,74 @@ async fn an_erased_senders_history_reaches_peers_redacted() {
         assert!(pdu["hashes"]["sha256"].is_string(), "{what}");
     }
     assert_eq!(bodies(&backfill["pdus"]), ["kept", "before"], "{backfill}");
+}
+
+/// Under `joined` history visibility a server whose users were not in the
+/// room at an event is sent that event redacted, on all three reads, as
+/// Synapse's `filter_events_for_server` sends it. What was said after its
+/// user joined goes whole.
+#[tokio::test]
+async fn joined_visibility_history_reaches_a_newly_joined_server_redacted() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let (room, said) = harness
+        .shared_room_with(
+            &alice,
+            &peer,
+            &json!({
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "joined" },
+                }],
+            }),
+            &["before-the-peer-joined"],
+        )
+        .await;
+    let secret = said[0].clone();
+    let last = harness.say(&room, &alice, "after-the-peer-joined").await;
+
+    let (status, event) = harness
+        .federation_get(&peer, &format!("/_matrix/federation/v1/event/{secret}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{event}");
+    let (status, backfill) = harness
+        .federation_get(
+            &peer,
+            &format!("/_matrix/federation/v1/backfill/{room}?v={last}&limit=100"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{backfill}");
+    let (status, missing) = harness
+        .federation_post(
+            &peer,
+            &format!("/_matrix/federation/v1/get_missing_events/{room}"),
+            &json!({ "earliest_events": [], "latest_events": [last], "limit": 100 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+
+    for (what, pdus) in [
+        ("event", &event["pdus"]),
+        ("backfill", &backfill["pdus"]),
+        ("get_missing_events", &missing["events"]),
+    ] {
+        assert!(
+            !pdus.to_string().contains("before-the-peer-joined"),
+            "{what} served history from before the peer joined: {pdus}"
+        );
+        let pdu = pdus
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pdu| reference_id(pdu) == secret)
+            .unwrap_or_else(|| panic!("{what} did not serve the hidden event: {pdus}"));
+        assert_eq!(pdu["content"], json!({}), "{what}");
+        assert!(pdu["signatures"]["example.org"].is_object(), "{what}");
+    }
+    assert!(
+        bodies(&backfill["pdus"]).contains(&"after-the-peer-joined".to_owned()),
+        "{backfill}"
+    );
 }

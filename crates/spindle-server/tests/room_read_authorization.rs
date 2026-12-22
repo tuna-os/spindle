@@ -22,6 +22,7 @@ use tower::ServiceExt;
 
 struct Harness {
     _dir: TempDir,
+    store: Arc<FjallStore>,
     app: axum::Router,
     txn: std::sync::atomic::AtomicU64,
 }
@@ -34,9 +35,11 @@ impl Harness {
             "[server]\nname = \"example.org\"\n[ratelimit]\nenabled = false\n",
         )
         .unwrap();
-        let app = spindle_server::app(config, store).expect("a signing key is established");
+        let app =
+            spindle_server::app(config, Arc::clone(&store)).expect("a signing key is established");
         Self {
             _dir: dir,
+            store,
             app,
             txn: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1017,4 +1020,406 @@ async fn a_real_former_member_still_reads_every_route_up_to_the_departure() {
             "{label} refused a former member: {body}"
         );
     }
+}
+
+/// A **current** member of a `joined` room reads from their join on, and
+/// nothing said before it, through every read and the sync that meets the
+/// room: the stint rule former members have.
+#[tokio::test]
+async fn a_current_member_of_a_joined_visibility_room_reads_nothing_before_their_join() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "joined" },
+                }],
+            }),
+        )
+        .await;
+    let before = harness.say(&room, &alice, "BEFOREBOB").await;
+    let (status, body) = harness
+        .put(
+            &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/reply-before"),
+            &alice,
+            &json!({
+                "msgtype": "m.text",
+                "body": "REPLYBEFOREBOB",
+                "m.relates_to": { "rel_type": "m.thread", "event_id": before },
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+    let after = harness.say(&room, &alice, "AFTERBOB").await;
+
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = bodies(&body);
+    assert!(seen.contains(&"AFTERBOB".to_owned()), "{body}");
+    assert!(!seen.contains(&"BEFOREBOB".to_owned()), "{body}");
+    assert!(!seen.contains(&"REPLYBEFOREBOB".to_owned()), "{body}");
+
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/event/{before}"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/context/{after}?limit=20"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("BEFOREBOB"), "{body}");
+
+    let (status, body) = harness
+        .post(
+            "/_matrix/client/v3/search",
+            &bob,
+            &json!({ "search_categories": { "room_events": { "search_term": "BEFOREBOB" } } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("\"BEFOREBOB\""), "{body}");
+
+    for uri in [
+        format!("/_matrix/client/v1/rooms/{room}/relations/{before}"),
+        format!("/_matrix/client/v1/rooms/{room}/threads"),
+    ] {
+        let (status, body) = harness.get(&uri, &bob).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(!body.to_string().contains("BEFOREBOB"), "{uri}: {body}");
+    }
+
+    let (status, body) = harness.get("/_matrix/client/v3/sync", &bob).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let timeline = &body["rooms"]["join"][&room]["timeline"]["events"];
+    assert!(
+        timeline.to_string().contains("AFTERBOB"),
+        "the sync carries what bob may read: {body}"
+    );
+    assert!(
+        !timeline.to_string().contains("BEFOREBOB"),
+        "the sync carried history from before bob's join: {body}"
+    );
+
+    // alice, in the room from the start, still reads all of it.
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50"),
+            &alice,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(bodies(&body).contains(&"BEFOREBOB".to_owned()), "{body}");
+}
+
+/// The join sync of an incremental `/sync` -- the room met for the first
+/// time inside the window -- is held to the same rule.
+#[tokio::test]
+async fn the_sync_that_joins_a_joined_visibility_room_carries_nothing_before_the_join() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "joined" },
+                }],
+            }),
+        )
+        .await;
+    harness.say(&room, &alice, "BEFOREBOB").await;
+    let (status, body) = harness.get("/_matrix/client/v3/sync", &bob).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let since = body["next_batch"].as_str().unwrap().to_owned();
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+    harness.say(&room, &alice, "AFTERBOB").await;
+
+    let (status, body) = harness
+        .get(&format!("/_matrix/client/v3/sync?since={since}"), &bob)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let timeline = body["rooms"]["join"][&room]["timeline"]["events"].to_string();
+    assert!(timeline.contains("AFTERBOB"), "{body}");
+    assert!(!timeline.contains("BEFOREBOB"), "{body}");
+}
+
+/// Under `invited` a current member reads from their invite on.
+#[tokio::test]
+async fn a_current_member_of_an_invited_visibility_room_reads_from_the_invite() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "invited" },
+                }],
+            }),
+        )
+        .await;
+    harness.say(&room, &alice, "BEFOREINVITE").await;
+    let (status, body) = harness
+        .post(
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            &alice,
+            &json!({ "user_id": "@bob:example.org" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    harness.say(&room, &alice, "WHILEINVITED").await;
+    let (status, body) = harness
+        .post(
+            &format!("/_matrix/client/v3/rooms/{room}/join"),
+            &bob,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = bodies(&body);
+    assert!(seen.contains(&"WHILEINVITED".to_owned()), "{body}");
+    assert!(!seen.contains(&"BEFOREINVITE".to_owned()), "{body}");
+}
+
+/// Whatever a member may not read of a `joined` room's past, they are sent
+/// its create event, where a client paging back stops, and the state in
+/// force now, which `/state` answers them with anyway. State that has been
+/// replaced since stays with the past it belongs to. A former member keeps
+/// the create event.
+#[tokio::test]
+async fn a_member_is_shown_the_create_event_and_the_state_in_force() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "joined" },
+                }],
+            }),
+        )
+        .await;
+    for topic in ["REPLACEDTOPIC", "TOPICINFORCE"] {
+        let (status, body) = harness
+            .put(
+                &format!("/_matrix/client/v3/rooms/{room}/state/m.room.topic"),
+                &alice,
+                &json!({ "topic": topic }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    harness.say(&room, &alice, "BEFOREBOB").await;
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+
+    let messages = format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50");
+    let create_of = |page: &Value| {
+        let last = page["chunk"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["type"], "m.room.create", "the oldest event: {page}");
+        last["event_id"].as_str().unwrap().to_owned()
+    };
+    let topics_of = |page: &Value| -> Vec<Value> {
+        page["chunk"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "m.room.topic")
+            .map(|event| event["content"]["topic"].clone())
+            .collect()
+    };
+    let (status, page) = harness.get(&messages, &bob).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let create = create_of(&page);
+    assert_eq!(topics_of(&page), ["TOPICINFORCE"], "{page}");
+    assert!(!page.to_string().contains("BEFOREBOB"), "{page}");
+
+    // By ID, and as the middle of a window: the same answer.
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/event/{create}"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/context/{create}?limit=50"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("BEFOREBOB"), "{body}");
+
+    // Once bob is out, the state in force is no longer his to follow.
+    let (status, body) = harness
+        .post(
+            &format!("/_matrix/client/v3/rooms/{room}/leave"),
+            &bob,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness
+        .put(
+            &format!("/_matrix/client/v3/rooms/{room}/state/m.room.topic"),
+            &alice,
+            &json!({ "topic": "TOPICAFTERBOB" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, page) = harness.get(&messages, &bob).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(create_of(&page), create);
+    assert!(topics_of(&page).is_empty(), "{page}");
+}
+
+/// Someone who was invited and declined was never in the room, so they are
+/// not sent its create event either.
+#[tokio::test]
+async fn a_declined_invite_does_not_show_the_create_event() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let carol = harness.register("carol").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "joined" },
+                }],
+            }),
+        )
+        .await;
+    let messages = format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50");
+    let (status, page) = harness.get(&messages, &alice).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let first = page["chunk"].as_array().unwrap().last().unwrap();
+    assert_eq!(first["type"], "m.room.create", "{page}");
+    let create = first["event_id"].as_str().unwrap().to_owned();
+
+    let (status, body) = harness
+        .post(
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            &alice,
+            &json!({ "user_id": "@carol:example.org" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness
+        .post(
+            &format!("/_matrix/client/v3/rooms/{room}/leave"),
+            &carol,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = harness.get(&messages, &carol).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/event/{create}"),
+            &carol,
+        )
+        .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+}
+
+/// An imported room, and one older than the membership-history index, has
+/// a row for a member's newest event and none for those before it. The
+/// newest is often a change of name, which is not where their stint began:
+/// they go on reading from their join.
+#[tokio::test]
+async fn a_member_with_a_partly_filled_history_reads_from_their_join() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "joined" },
+                }],
+            }),
+        )
+        .await;
+    harness.say(&room, &alice, "BEFOREBOB").await;
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+    harness.say(&room, &alice, "BEFORETHENAME").await;
+    for name in ["Bob", "Robert"] {
+        let (status, body) = harness
+            .put(
+                &format!("/_matrix/client/v3/rooms/{room}/state/m.room.member/@bob:example.org"),
+                &bob,
+                &json!({ "membership": "join", "displayname": name }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let prefix = spindle_core::keys::member_history_prefix("@bob:example.org", &room);
+    let rows = spindle_store::ReadView::scan_prefix(harness.store.as_ref(), &prefix).unwrap();
+    assert_eq!(rows.len(), 4, "the invite, the join and both names");
+    for (key, _) in &rows[..3] {
+        spindle_store::Store::delete(harness.store.as_ref(), key).unwrap();
+    }
+
+    let (status, page) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50"),
+            &bob,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(bodies(&page), ["BEFORETHENAME"], "{page}");
+    assert_eq!(
+        spindle_store::ReadView::scan_prefix(harness.store.as_ref(), &prefix).unwrap(),
+        rows,
+        "the index is whole again"
+    );
 }
