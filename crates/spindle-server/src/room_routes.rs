@@ -1194,13 +1194,25 @@ async fn finish_join(
         return answer;
     }
     let (seed_state, seed_rest) = join_seeds(response);
+    // The answering server is one the client can name, and the room starts
+    // here from what it says: nothing of it is taken unchecked.
+    let seed = crate::inbound::verify_seed(state, room_id, version, seed_state, seed_rest, &join)
+        .await
+        .map_err(|why| {
+            tracing::warn!(room = room_id, server, "a join answer was refused: {why}");
+            MatrixError::new(
+                StatusCode::BAD_GATEWAY,
+                "M_UNKNOWN",
+                format!("{server} answered the join with a room that does not verify: {why}"),
+            )
+        })?;
     let partial = partial_join(server, room_id, join_id, version, response);
     state
         .rooms
         .join_remote(
             room_id,
-            &seed_state,
-            &seed_rest,
+            &seed.state,
+            &seed.rest,
             &join,
             join_id,
             partial.as_ref(),

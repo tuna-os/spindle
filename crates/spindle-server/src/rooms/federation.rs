@@ -1569,10 +1569,10 @@ impl Rooms {
     ///
     /// Every event's ID is **recomputed from its content**: v11 IDs are
     /// reference hashes, so the resident server cannot hand us a body that
-    /// does not match the ID the rest of the room cites. Per-event origin
-    /// signature verification is deliberately deferred to the roadmap's
-    /// federation-hardening pass; the hash check is what keeps the seeded
-    /// room internally consistent.
+    /// does not match the ID the rest of the room cites. Nothing else is
+    /// checked here: the caller has already held every event to its
+    /// signatures and to the authorization rules
+    /// (`crate::inbound::verify_seed`).
     ///
     /// A `partial` join (MSC3706: the resident answered `members_omitted`)
     /// is recorded as such before anything is seeded (`partial`), and
@@ -1629,8 +1629,7 @@ impl Rooms {
                 return Err(RoomError::Append("event is not an object".to_owned()));
             };
             let pdu = Pdu::from_remote(version.clone(), canonical).map_err(|error| {
-                let mut shown = event.to_string();
-                shown.truncate(400);
+                let shown: String = event.to_string().chars().take(400).collect();
                 RoomError::Append(format!("seeded event refused: {error:?}: {shown}"))
             })?;
             Ok((pdu.event_id().as_str().to_owned(), event.clone()))

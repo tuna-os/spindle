@@ -48,7 +48,7 @@ use crate::signing::ServerKey;
 /// Servers asked in one pass for one room.
 const MAX_PEERS: usize = 4;
 /// IDs a `/state_ids` answer may name before it is not read at all.
-const MAX_STATE_IDS: usize = 500_000;
+pub(super) const MAX_STATE_IDS: usize = 500_000;
 /// The largest `/state` answer read: a room of a hundred thousand members
 /// is tens of megabytes of member events.
 const MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
@@ -393,25 +393,11 @@ async fn state_at_join(
         }
         unseen.push((id, canonical, body));
     }
-    let rules = spindle_core::rules_of(version)
-        .ok_or_else(|| Failure::Invalid("unknown room version".to_owned()))?;
-    let mut wanted_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (_, canonical, body) in &unseen {
-        let Ok(required) = ruma::signatures::required_server_signatures_to_verify_event(
-            canonical,
-            &rules.signatures,
-        ) else {
-            continue;
-        };
-        for server in required {
-            let ids = wanted_keys.entry(server.as_str().to_owned()).or_default();
-            for key_id in crate::federation::signing_key_ids(body, server.as_str()) {
-                if !ids.contains(&key_id) {
-                    ids.push(key_id);
-                }
-            }
-        }
-    }
+    let wanted_keys = signers(
+        version,
+        unseen.iter().map(|(_, canonical, body)| (canonical, body)),
+    )
+    .map_err(Failure::Invalid)?;
     let (fetched, dropped) =
         verify_unseen(peers, room_id, version, unseen, &wanted_keys, keys).await?;
     if !dropped.is_empty() {
@@ -428,6 +414,34 @@ async fn state_at_join(
         fetched,
         dropped,
     })
+}
+
+/// Every server whose signature the room version requires on these events,
+/// with the key IDs they were signed with: what
+/// [`Federation::prefetch_keys`] asks for.
+pub(super) fn signers<'a>(
+    version: &RoomVersionId,
+    events: impl Iterator<Item = (&'a ruma::CanonicalJsonObject, &'a Value)>,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let rules = spindle_core::rules_of(version).ok_or_else(|| "unknown room version".to_owned())?;
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (canonical, body) in events {
+        let Ok(required) = ruma::signatures::required_server_signatures_to_verify_event(
+            canonical,
+            &rules.signatures,
+        ) else {
+            continue;
+        };
+        for server in required {
+            let ids = wanted.entry(server.as_str().to_owned()).or_default();
+            for key_id in crate::federation::signing_key_ids(body, server.as_str()) {
+                if !ids.contains(&key_id) {
+                    ids.push(key_id);
+                }
+            }
+        }
+    }
+    Ok(wanted)
 }
 
 /// Check the bodies a `/state` answer carried that this server lacked,
@@ -608,7 +622,7 @@ struct Unchecked {
 /// signature-checks ten thousand events over canonical JSON; on one thread
 /// that was most of the resync (#766). Each item is judged alone, so the
 /// split changes nothing but the wall time.
-async fn on_every_core<T, U, F>(items: Vec<T>, work: F) -> Result<Vec<U>, Failure>
+pub(super) async fn on_every_core<T, U, F>(items: Vec<T>, work: F) -> Result<Vec<U>, Failure>
 where
     T: Send + 'static,
     U: Send + 'static,
@@ -661,7 +675,7 @@ fn holds(peers: &Peers<'_>, room_id: &str, id: &str) -> Result<bool, Failure> {
 
 /// The auth event IDs a body cites: plain IDs from room version 3, and
 /// `[id, hashes]` pairs before it.
-fn auth_event_ids(body: &Value) -> impl Iterator<Item = &str> {
+pub(super) fn auth_event_ids(body: &Value) -> impl Iterator<Item = &str> {
     body["auth_events"]
         .as_array()
         .into_iter()
