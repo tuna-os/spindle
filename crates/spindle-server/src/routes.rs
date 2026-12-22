@@ -435,6 +435,10 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             federation_gate,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::branding::allow_inline_assets,
+        ))
         .layer(axum::middleware::from_fn(cors))
         .layer(axum::middleware::from_fn(key_fetch_budget))
         .layer(axum::middleware::from_fn_with_state(

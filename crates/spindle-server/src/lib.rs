@@ -38,6 +38,7 @@ pub mod backup_stream;
 pub mod backups;
 pub mod blobs;
 pub mod blocking;
+pub mod branding;
 pub mod captcha;
 pub mod client_addr;
 pub mod config;
@@ -158,6 +159,9 @@ pub struct AppState {
     /// Present exactly when upstream identity providers are configured
     /// (#610): sign-in delegated to them, accounts linked here.
     pub upstream: Option<Arc<upstream::Upstream>>,
+    /// The loaded `[branding]` section; `None` leaves the built-in pages
+    /// as they are.
+    pub branding: Option<Arc<branding::Branding>>,
     pub federation: Arc<federation::Federation>,
     /// The one registry every counter in this server records into, and
     /// the one `/metrics` renders.
@@ -211,6 +215,7 @@ pub enum AppError {
     Appservice(String),
     Email(String),
     Upstream(String),
+    Branding(String),
     /// The store could not be read to resume the stream (#815).
     Store(String),
 }
@@ -223,6 +228,7 @@ impl std::fmt::Display for AppError {
             Self::FederationConfig(why) => write!(formatter, "federation config: {why}"),
             Self::PushConfig(why) => write!(formatter, "push config: {why}"),
             Self::Captcha(why) => write!(formatter, "captcha: {why}"),
+            Self::Branding(why) => write!(formatter, "{why}"),
             Self::Appservice(why) => write!(formatter, "appservice registration: {why}"),
             Self::Email(why) => write!(formatter, "email: {why}"),
             Self::Upstream(why) => write!(formatter, "upstream identity provider: {why}"),
@@ -585,6 +591,7 @@ fn app_state_with(
     let store_for_sfu = Arc::clone(&store);
     let state = AppState {
         transactions: Arc::new(policy::TransactionLocks::default()),
+        branding: branding_for(&config)?,
         config: Arc::new(config),
         store,
         limiter,
@@ -623,6 +630,15 @@ fn app_state_with(
     };
     probe_resident_rooms(&state);
     Ok(state)
+}
+
+/// The `[branding]` files, read once; `None` leaves the pages as shipped.
+fn branding_for(config: &Config) -> Result<Option<Arc<branding::Branding>>, AppError> {
+    let loaded = config.branding.as_ref().map(branding::Branding::load);
+    Ok(loaded
+        .transpose()
+        .map_err(AppError::Branding)?
+        .map(Arc::new))
 }
 
 /// Resident rooms are counted at scrape time, from the registry itself,
