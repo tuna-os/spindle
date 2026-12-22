@@ -9,7 +9,6 @@
 //! once for the fetch) structurally impossible rather than merely checked
 //! for.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +17,7 @@ use spindle_core::keys::{self, Keyspace};
 use spindle_store::{FjallStore, ReadView, Store};
 
 use crate::media::Media;
-use crate::netguard::{Cidr, VettingResolver, is_global};
+use crate::netguard::{Cidr, VettingResolver};
 
 /// How much of a page is read looking for its metadata. Everything a
 /// preview wants lives in `<head>`; a bound this size is about refusing to
@@ -273,22 +272,12 @@ impl Previews {
     /// the page's, and the `og:image` the page chose, which is the page
     /// author's choice and not the user's.
     fn vet_literal(&self, url: &reqwest::Url) -> Result<(), PreviewError> {
-        if let Ok(literal) = url
-            .host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            && !self.client_allows(literal)
-        {
+        if !crate::netguard::permits_host(&self.allowed, url) {
             return Err(PreviewError::Refused(
                 "that address is not previewable".to_owned(),
             ));
         }
         Ok(())
-    }
-
-    fn client_allows(&self, address: IpAddr) -> bool {
-        is_global(address) || self.allowed.iter().any(|cidr| cidr.contains(address))
     }
 
     async fn fetch_preview(&self, url: &reqwest::Url) -> Result<Value, PreviewError> {
@@ -507,7 +496,8 @@ fn decode_entities(text: &str) -> String {
 mod guard_tests {
     use std::net::IpAddr;
 
-    use super::{Cidr, extract_open_graph, is_global};
+    use super::{Cidr, extract_open_graph};
+    use crate::netguard::is_global;
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()

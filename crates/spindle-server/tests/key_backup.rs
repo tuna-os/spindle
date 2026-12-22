@@ -819,3 +819,74 @@ async fn signing_another_users_key_is_a_device_list_change_the_signer_alone_can_
         assert!(seen["signatures"]["@alice:example.org"].is_null(), "{seen}");
     }
 }
+
+/// A signature is its signer's to give. One filed under another user's
+/// name would replace the signature they really made, and break the trust
+/// of everyone who checks it.
+#[tokio::test]
+async fn an_upload_carries_only_the_callers_own_signatures() {
+    let harness = Harness::new();
+    let bob = harness.register("bob").await;
+    let mallory = harness.register("mallory").await;
+    let keys = |usage: &str, key: &str| {
+        json!({
+            "user_id": "@bob:example.org",
+            "usage": [usage],
+            "keys": { format!("ed25519:{key}"): key },
+            "signatures": { "@bob:example.org": { "ed25519:bobmaster": "genuine" } },
+        })
+    };
+    let (status, body) = harness
+        .send(
+            "POST",
+            "/_matrix/client/v3/keys/device_signing/upload",
+            &bob.token,
+            &json!({
+                "master_key": keys("master", "bobmaster"),
+                "self_signing_key": keys("self_signing", "bobself"),
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let forged = json!({ "signatures": {
+        "@bob:example.org": { "ed25519:bobmaster": "forged" },
+        "@mallory:example.org": { "ed25519:malloryuser": "mine" },
+    } });
+    let (status, body) = harness
+        .send(
+            "POST",
+            "/_matrix/client/v3/keys/signatures/upload",
+            &mallory.token,
+            &json!({ "@bob:example.org": { "bobmaster": forged, "bobself": forged } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["failures"]["@bob:example.org"]["bobself"].is_object(),
+        "only a master key is another user's to sign: {body}"
+    );
+
+    let (_, queried) = harness
+        .send(
+            "POST",
+            "/_matrix/client/v3/keys/query",
+            &mallory.token,
+            &json!({ "device_keys": { "@bob:example.org": [] } }),
+        )
+        .await;
+    let master = &queried["master_keys"]["@bob:example.org"]["signatures"];
+    assert_eq!(
+        master["@bob:example.org"]["ed25519:bobmaster"], "genuine",
+        "{queried}"
+    );
+    assert_eq!(
+        master["@mallory:example.org"]["ed25519:malloryuser"], "mine",
+        "{queried}"
+    );
+    let own = &queried["self_signing_keys"]["@bob:example.org"]["signatures"];
+    assert_eq!(
+        own["@bob:example.org"]["ed25519:bobmaster"], "genuine",
+        "{queried}"
+    );
+}

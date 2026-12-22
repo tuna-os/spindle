@@ -493,11 +493,12 @@ pub(crate) fn spend_password_attempt(
     state.limiter.check(&source, FAILED_LOGIN_PER_SOURCE)
 }
 
-/// A correct password clears both budgets, as the client login does.
+/// A correct password clears the account's budget and gives the address its
+/// attempt back, as the client login does.
 pub(crate) fn forget_password_attempts(state: &AppState, localpart: &str, source: &str) {
-    for key in budget_keys(localpart, source) {
-        state.limiter.forget(&key);
-    }
+    let [account, source] = budget_keys(localpart, source);
+    state.limiter.forget(&account);
+    state.limiter.refund(&source);
 }
 
 /// `@alice:server`, `Alice` and `alice` all mean the same localpart.

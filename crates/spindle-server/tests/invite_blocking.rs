@@ -258,3 +258,21 @@ async fn msc4380_unstable_account_data_type_blocks_too_and_versions_advertise_it
         true
     );
 }
+
+/// Scheduling an invite is asking for it, so the block answers then.
+#[tokio::test]
+async fn msc4380_a_delayed_invite_is_blocked_when_it_is_scheduled() {
+    let (h, alice, bob, room) = setup().await;
+    let uri =
+        |txn: &str| format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.room.member/{txn}");
+    let invite = json!({
+        "delay_ms": 60000,
+        "state_key": "@bob:example.org",
+        "content": { "membership": "invite" },
+    });
+    let (status, body) = h.send("PUT", &uri("one"), &alice, &invite).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    block(&h, &bob, &json!({ "default_action": "block" })).await;
+    let (status, body) = h.send("PUT", &uri("two"), &alice, &invite).await;
+    assert!(is_blocked(status, &body), "delayed: {status} {body}");
+}

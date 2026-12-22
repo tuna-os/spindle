@@ -692,7 +692,8 @@ impl<'a, S: Store> Accounts<'a, S> {
     ///
     /// # Errors
     ///
-    /// [`AccountError::AwaitingApproval`] for a pending account, or a storage
+    /// [`AccountError::AwaitingApproval`] for a pending account,
+    /// [`AccountError::Deactivated`] for a deactivated one, or a storage
     /// error.
     pub fn create_session(
         &self,
@@ -703,11 +704,15 @@ impl<'a, S: Store> Accounts<'a, S> {
     ) -> Result<Session, AccountError> {
         // The one place a session is minted, so an account awaiting approval
         // is refused here and no login path has to remember to ask.
-        if self
-            .account(localpart)?
-            .is_some_and(|account| account.pending_approval)
-        {
-            return Err(AccountError::AwaitingApproval);
+        // A deactivated one is refused here too: a login token, an OAuth code
+        // or a device grant issued before the deactivation outlives it.
+        if let Some(account) = self.account(localpart)? {
+            if account.pending_approval {
+                return Err(AccountError::AwaitingApproval);
+            }
+            if account.deactivated {
+                return Err(AccountError::Deactivated);
+            }
         }
         let device_id = device_id.unwrap_or_else(|| random_id("DEV"));
         let device = Device {
@@ -1603,6 +1608,8 @@ pub enum AccountError {
     Busy,
     /// The account is registered and waits for an administrator (MSC3866).
     AwaitingApproval,
+    /// The account is deactivated and gets no session.
+    Deactivated,
 }
 
 impl From<passwords::Busy> for AccountError {
@@ -1629,6 +1636,7 @@ impl std::fmt::Display for AccountError {
             Self::Hashing(message) => write!(formatter, "password hashing: {message}"),
             Self::Busy => write!(formatter, "too many passwords being checked; try again"),
             Self::AwaitingApproval => write!(formatter, "the account is awaiting approval"),
+            Self::Deactivated => write!(formatter, "the account is deactivated"),
         }
     }
 }

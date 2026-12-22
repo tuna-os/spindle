@@ -396,6 +396,11 @@ impl Devices {
     /// what the uploader attested to, and letting a signature upload alter
     /// it would let anyone "sign" a key into being a different key.
     ///
+    /// Only `signer`'s own signatures are taken: a signature filed under
+    /// somebody else's name is one they did not make, and storing it would
+    /// replace the one they did. On another user's keys the master key is
+    /// the only thing to sign, which is what a user-signing key is for.
+    ///
     /// Returns `false` if no such key exists to sign.
     ///
     /// # Errors
@@ -403,17 +408,20 @@ impl Devices {
     /// Returns [`StoreError`] if a read or write fails.
     pub fn add_signatures(
         &self,
+        signer: &str,
         user_id: &str,
         target: &str,
-        signed: &Value,
+        upload: &Value,
     ) -> Result<bool, StoreError> {
+        let own = signer == user_id;
         // A device first: device IDs are the common case (self-verifying
         // one's own devices with the self-signing key).
         let device_key = keys::device_scoped(Keyspace::DeviceKeys, user_id, target, &[]);
-        if let Some(bytes) = ReadView::get(self.store.as_ref(), &device_key)?
+        if own
+            && let Some(bytes) = ReadView::get(self.store.as_ref(), &device_key)?
             && let Ok(stored) = serde_json::from_slice::<Value>(&bytes)
         {
-            let merged = merge_signatures(stored, signed);
+            let merged = merge_signatures(stored, signer, upload);
             Store::put(
                 self.store.as_ref(),
                 &device_key,
@@ -424,7 +432,12 @@ impl Devices {
         // Then the cross-signing keys, matched by the key ID inside them —
         // that is how the spec addresses them (e.g. signing another user's
         // master key with one's user-signing key).
-        for key_type in ["master", "self_signing", "user_signing"] {
+        let signable: &[&str] = if own {
+            &["master", "self_signing", "user_signing"]
+        } else {
+            &["master"]
+        };
+        for key_type in signable {
             let Some(stored) = self.cross_signing_key(user_id, key_type)? else {
                 continue;
             };
@@ -433,7 +446,7 @@ impl Devices {
                     .any(|id| id == target || id.ends_with(&format!(":{target}")))
             });
             if holds_target {
-                let merged = merge_signatures(stored, signed);
+                let merged = merge_signatures(stored, signer, upload);
                 Store::put(
                     self.store.as_ref(),
                     &keys::cross_signing(user_id, key_type),
@@ -821,9 +834,10 @@ impl Devices {
     }
 }
 
-/// `stored` with `signed`'s signatures merged in, and nothing else changed.
-fn merge_signatures(mut stored: Value, signed: &Value) -> Value {
-    let Some(new_signatures) = signed["signatures"].as_object() else {
+/// `stored` with the signatures `signer` made in `upload` merged in, and
+/// nothing else changed.
+fn merge_signatures(mut stored: Value, signer: &str, upload: &Value) -> Value {
+    let Some(sigs) = upload["signatures"][signer].as_object() else {
         return stored;
     };
     if !stored["signatures"].is_object() {
@@ -832,14 +846,12 @@ fn merge_signatures(mut stored: Value, signed: &Value) -> Value {
     let existing = stored["signatures"]
         .as_object_mut()
         .expect("just made an object");
-    for (signer, sigs) in new_signatures {
-        let slot = existing
-            .entry(signer.clone())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let (Some(slot), Some(sigs)) = (slot.as_object_mut(), sigs.as_object()) {
-            for (key_id, signature) in sigs {
-                slot.insert(key_id.clone(), signature.clone());
-            }
+    let slot = existing
+        .entry(signer.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(slot) = slot.as_object_mut() {
+        for (key_id, signature) in sigs {
+            slot.insert(key_id.clone(), signature.clone());
         }
     }
     stored

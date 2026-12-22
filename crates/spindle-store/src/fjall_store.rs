@@ -319,6 +319,20 @@ impl FjallStore {
         self.disk_guard.check(&self.path)
     }
 
+    /// Refuse a key the engine cannot hold, before the engine sees it.
+    ///
+    /// fjall journals a single write before its memtable checks the key,
+    /// and that check is an assertion made with the journal locked. A key
+    /// that failed it would leave a misshapen record behind and poison the
+    /// lock, so every later write in the process would fail. Keys carry
+    /// identifiers that peers and clients choose, so this is input.
+    fn check_key(key: &[u8]) -> Result<(), StoreError> {
+        if key.is_empty() || u16::try_from(key.len()).is_err() {
+            return Err(StoreError::KeyLength { len: key.len() });
+        }
+        Ok(())
+    }
+
     /// Merge every segment into as few as the engine makes them,
     /// dropping the tombstones deletes left behind, so the bytes they
     /// held return to the filesystem in this call.
@@ -785,6 +799,10 @@ impl ReadView for FjallStore {
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        // Never stored, so absent; the engine would panic on the look-up.
+        if Self::check_key(key).is_err() {
+            return Ok(None);
+        }
         Ok(self.partition.get(key)?.map(|slice| slice.to_vec()))
     }
 
@@ -877,6 +895,9 @@ impl ReadView for FjallCheckpoint {
         self.2.clone()
     }
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if FjallStore::check_key(key).is_err() {
+            return Ok(None);
+        }
         Ok(self
             .0
             .get(&self.1, key)
@@ -978,6 +999,7 @@ impl Store for FjallStore {
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        Self::check_key(key)?;
         self.injected(false)?;
         self.check_disk_guard()?;
         self.latch(self.partition.insert(key, value).map_err(StoreError::from))?;
@@ -1001,6 +1023,7 @@ impl Store for FjallStore {
     }
 
     fn delete(&self, key: &[u8]) -> Result<(), StoreError> {
+        Self::check_key(key)?;
         self.injected(false)?;
         self.check_disk_guard()?;
         self.latch(self.partition.remove(key).map_err(StoreError::from))?;
@@ -1010,6 +1033,7 @@ impl Store for FjallStore {
     }
 
     fn delete_batch(&self, keys: &[Vec<u8>]) -> Result<(), StoreError> {
+        keys.iter().try_for_each(|key| Self::check_key(key))?;
         self.injected(false)?;
         self.check_disk_guard()?;
         let mut batch = self.db.batch();
@@ -1048,6 +1072,9 @@ impl Store for FjallStore {
     }
 
     fn commit_deferred(&self, writes: &[Record]) -> Result<(), StoreError> {
+        writes
+            .iter()
+            .try_for_each(|(key, _)| Self::check_key(key))?;
         self.injected(false)?;
         self.check_disk_guard()?;
         let mut batch = self.db.batch();
@@ -1058,6 +1085,9 @@ impl Store for FjallStore {
     }
 
     fn commit_ops_deferred(&self, ops: &[BatchOp]) -> Result<(), StoreError> {
+        ops.iter().try_for_each(|op| match op {
+            BatchOp::Put(key, _) | BatchOp::Delete(key) => Self::check_key(key),
+        })?;
         self.injected(false)?;
         self.check_disk_guard()?;
         let mut batch = self.db.batch();

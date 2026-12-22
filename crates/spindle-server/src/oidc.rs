@@ -1333,7 +1333,11 @@ fn password_sign_in(
             "Enter your username and password.",
         )));
     };
-    if login_csrf.is_some() && !web::signed_out_csrf_ok(headers, login_csrf) {
+    // A browser says where a form came from, and one that left the token out
+    // is another site signing its visitor in as somebody. A script that says
+    // nothing has no visitor to trick.
+    let from_browser = headers.contains_key("origin") || headers.contains_key("sec-fetch-site");
+    if (login_csrf.is_some() || from_browser) && !web::signed_out_csrf_ok(headers, login_csrf) {
         return Ok(Err((
             StatusCode::FORBIDDEN,
             "That form has expired. Please try again.",
@@ -2436,6 +2440,11 @@ fn session_error(error: crate::accounts::AccountError) -> OAuthError {
             StatusCode::FORBIDDEN,
             "access_denied",
             "the account is awaiting administrator approval",
+        ),
+        crate::accounts::AccountError::Deactivated => oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "the account is deactivated",
         ),
         other => MatrixError::internal(&other.to_string()).into(),
     }

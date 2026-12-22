@@ -317,3 +317,42 @@ async fn inviting_a_ghost_asks_its_service_first() {
         .await;
     assert_eq!(status, 200);
 }
+
+/// An exclusive alias namespace is a reservation against everyone else: a
+/// squatted alias answers before the service is asked, and takes the
+/// bridge's joiners.
+#[tokio::test]
+async fn an_alias_in_an_exclusive_namespace_is_the_services_alone() {
+    let (bridge, as_url) = Bridge::serve().await;
+    let server = Instance::start(&as_url, &bridge).await;
+    let mallory = server.register("mallory").await;
+    let (status, body) = server
+        .post(
+            "/_matrix/client/v3/createRoom",
+            &mallory,
+            &json!({ "room_alias_name": "_bridge_taken" }),
+        )
+        .await;
+    assert_eq!((status, &body["errcode"]), (400, &json!("M_EXCLUSIVE")));
+
+    let (status, body) = server
+        .post("/_matrix/client/v3/createRoom", &mallory, &json!({}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let uri = format!(
+        "http://{0}/_matrix/client/v3/directory/room/%23_bridge_taken:{0}",
+        server.name
+    );
+    let response = server
+        .client
+        .put(&uri)
+        .bearer_auth(&mallory)
+        .header("content-type", "application/json")
+        .body(json!({ "room_id": body["room_id"] }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("M_EXCLUSIVE"), "{body}");
+}

@@ -202,6 +202,29 @@ impl Node {
         body
     }
 
+    /// Send `to` a signed transaction and hand back whatever came of it,
+    /// for a test about what the receiver survives.
+    async fn send_raw(
+        &self,
+        to: &Node,
+        txn_id: &str,
+        body: Value,
+    ) -> reqwest::Result<reqwest::Response> {
+        let uri = format!("/_matrix/federation/v1/send/{txn_id}");
+        let header = self
+            .state
+            .federation
+            .sign_request("PUT", &uri, &to.name, Some(&body))
+            .unwrap();
+        self.client
+            .put(format!("http://{}{uri}", to.direct))
+            .header("authorization", header)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+    }
+
     /// Send `to` a transaction carrying `edus`.
     async fn send_edus(&self, to: &Node, txn_id: &str, edus: Vec<Value>) {
         let body = json!({
@@ -744,4 +767,70 @@ async fn an_unbanned_user_with_only_a_pending_invite_joins_through_the_resident(
         "the join the resident accepted is recorded here"
     );
     DELAYED_ROOMS.lock().unwrap().retain(|held| held != &room);
+}
+
+/// Device identifiers a peer sends become store keys, and the engine
+/// panics on a key over 65,535 bytes with its journal locked. A peer must
+/// not be able to name a device that costs this server its writes.
+#[tokio::test]
+async fn an_over_long_device_id_from_a_peer_costs_nothing() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    let long = "d".repeat(65_536);
+    for (txn, change) in [
+        ("keys", json!({ "keys": device_keys(&alice, "X") })),
+        ("deleted", json!({ "deleted": true })),
+    ] {
+        let mut content =
+            json!({ "user_id": alice, "device_id": long, "stream_id": 1, "prev_id": [] });
+        content
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        // The peer's request may die with the handler; what matters is
+        // what this server can still do.
+        let body = json!({
+            "origin": a.name, "origin_server_ts": 0, "pdus": [],
+            "edus": [{ "edu_type": "m.device_list_update", "content": content }],
+        });
+        let request = a.send_raw(&b, txn, body);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), request).await;
+    }
+    spindle_store::Store::put(b.state.store.as_ref(), b"probe", b"v")
+        .expect("the store still takes writes");
+    assert!(b.state.devices.all_device_keys(&alice).unwrap().is_empty());
+}
+
+/// The device cap holds for updates applied one at a time, not only for a
+/// fetched list: an unbroken chain never prompts the refetch that trims.
+#[tokio::test]
+async fn inline_updates_are_kept_to_the_configured_count() {
+    let a = Node::start().await;
+    let b = Node::start_with("[limits]\ndevices_per_remote_user = 2\n").await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    let start = 1_000_000_u64;
+    for n in 0..4_u64 {
+        let device = format!("D{n}");
+        let prev: Vec<u64> = (n > 0).then(|| start + n - 1).into_iter().collect();
+        a.send_edus(
+            &b,
+            &format!("u{n}"),
+            vec![json!({
+                "edu_type": "m.device_list_update",
+                "content": {
+                    "user_id": alice, "device_id": device,
+                    "stream_id": start + n, "prev_id": prev,
+                    "keys": device_keys(&alice, &device),
+                },
+            })],
+        )
+        .await;
+    }
+    let held = b.state.devices.all_device_keys(&alice).unwrap();
+    assert!(held.len() <= 2, "{:?}", held.keys());
 }

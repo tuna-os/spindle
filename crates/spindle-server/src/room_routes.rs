@@ -249,6 +249,7 @@ async fn create_room(
     }
     if let Some(localpart) = request.room_alias_name.as_deref() {
         let alias = format!("#{localpart}:{}", state.config.server.name);
+        crate::directory_routes::alias_is_free_to(&state, &alias, &identity.user_id)?;
         state
             .directory
             .create(&alias, &room_id, &identity.user_id)
@@ -350,6 +351,24 @@ fn spend_invite(state: &AppState, sender: &str, target: &str) -> Result<(), Matr
 /// so. Its state key is the invitee.
 fn is_invite(event_type: &str, content: &Value) -> bool {
     event_type == "m.room.member" && content["membership"] == "invite"
+}
+
+/// What an invite written as a state event owes: the invite budgets, and
+/// the invitee's own block. The same for one scheduled as for one sent now.
+pub(crate) fn judge_state_invite(
+    state: &AppState,
+    sender: &str,
+    event_type: &str,
+    state_key: &str,
+    content: &Value,
+) -> Result<(), MatrixError> {
+    if is_invite(event_type, content) {
+        spend_invite(state, sender, state_key)?;
+        if invite_is_blocked(state, state_key) {
+            return Err(MatrixError::invite_blocked());
+        }
+    }
+    Ok(())
 }
 
 /// Whether `target` is a user of this server who has turned invites off
@@ -1925,12 +1944,7 @@ async fn set_room_state(
 ) -> Result<Json<Value>, MatrixError> {
     limit_write(&state, Budget::Message, &identity.user_id)?;
     // An invite written as a bare state event is an invite all the same.
-    if is_invite(&event_type, &content) {
-        spend_invite(&state, &identity.user_id, &state_key)?;
-        if invite_is_blocked(&state, &state_key) {
-            return Err(MatrixError::invite_blocked());
-        }
-    }
+    judge_state_invite(&state, &identity.user_id, &event_type, &state_key, &content)?;
     if let Some(delay_ms) = query.delay {
         if !state
             .rooms

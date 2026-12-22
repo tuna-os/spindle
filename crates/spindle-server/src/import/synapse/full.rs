@@ -1717,11 +1717,11 @@ impl Run<'_, '_> {
             if self.options.dry_run {
                 continue;
             }
-            let signed = json!({ "signatures": { signer: { key_id: signature } } });
+            let signed = json!({ "signatures": { &signer: { key_id: signature } } });
             if self
                 .target
                 .devices
-                .add_signatures(&target_user, &target_device, &signed)
+                .add_signatures(&signer, &target_user, &target_device, &signed)
                 .map_err(write_error)?
             {
                 self.domain("cross_signing_signatures").imported += 1;

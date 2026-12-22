@@ -219,6 +219,19 @@ impl RateLimiter {
         windows.remove(key);
     }
 
+    /// Give back the one attempt a success spent, and no more: for a key
+    /// many callers share. Forgetting it would let anyone who holds one good
+    /// password clear a whole address's failures at will.
+    pub fn refund(&self, key: &str) {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(window) = windows.get_mut(key) {
+            window.count = window.count.saturating_sub(1);
+        }
+    }
+
     /// Drop windows that have fully elapsed.
     ///
     /// Without this the map grows once per distinct key seen — every address
@@ -561,6 +574,20 @@ pub const RESET_REQUEST_PER_ADDRESS: Limit = Limit::new(3, Duration::from_secs(6
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+
+    /// One good password must not wash away the failures counted against the
+    /// address it came from.
+    #[test]
+    fn a_refund_gives_back_one_attempt() {
+        let limiter = RateLimiter::new();
+        let now = Instant::now();
+        let limit = Limit::new(2, Duration::from_secs(60));
+        assert!(limiter.check_at("address", limit, now).is_ok());
+        assert!(limiter.check_at("address", limit, now).is_ok());
+        limiter.refund("address");
+        assert!(limiter.check_at("address", limit, now).is_ok());
+        assert!(limiter.check_at("address", limit, now).is_err());
+    }
 
     #[test]
     fn identifier_flood_cannot_allocate_or_reset_live_budgets() {

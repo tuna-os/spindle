@@ -2119,3 +2119,34 @@ async fn built_in_pages_carry_the_shell_and_security_headers() {
             .contains(&format!("<header class=\"brand\">{}</header>", server.name))
     );
 }
+
+/// Suspension takes away writes, and a profile change is written into
+/// every room the account is in.
+#[tokio::test]
+async fn a_suspended_account_cannot_change_its_profile_here() {
+    let server = Instance::builtin().await;
+    server.register("alice").await;
+    let mut browser = Browser::default();
+    browser.sign_in(&server, "alice", PASSWORD).await;
+    let page = browser
+        .get(&server, "/account/?action=org.matrix.profile")
+        .await;
+    let csrf = page.field("csrf");
+    assert!(
+        spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name)
+            .set_suspended("alice", true)
+            .unwrap()
+    );
+    let page = browser
+        .post(
+            &server,
+            "/account/profile",
+            &[
+                ("csrf", &csrf),
+                ("displayname", "Changed"),
+                ("avatar_url", ""),
+            ],
+        )
+        .await;
+    assert_eq!(page.status, 403, "{}", page.body);
+}

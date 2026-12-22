@@ -464,3 +464,17 @@ fn refreshing_retires_the_previous_access_token() {
     assert!(accounts.identify(&session.access_token).unwrap().is_none());
     assert!(accounts.identify(&renewed.access_token).unwrap().is_some());
 }
+
+/// A login token, an OAuth code and a device grant each mint their session
+/// some time after they were issued, and the account may be gone by then.
+#[test]
+fn a_deactivated_account_gets_no_session() {
+    let (_dir, store) = store();
+    let accounts = Accounts::new(&store, "example.org");
+    accounts.register("alice", "correct horse").unwrap();
+    accounts.set_deactivated("alice", true).unwrap();
+    assert!(matches!(
+        accounts.create_session("alice", None, None, false),
+        Err(AccountError::Deactivated)
+    ));
+}

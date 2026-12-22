@@ -391,6 +391,25 @@ impl Appservices {
             .any(|registration| registration.exclusively_claims(user_id))
     }
 
+    /// Whether a service holds an exclusive aliases-namespace claim on
+    /// `alias` and `user_id` is not one of the users it speaks for.
+    #[must_use]
+    pub fn alias_reserved_from(&self, alias: &str, user_id: &str, server_name: &str) -> bool {
+        let mut claimants = self
+            .list
+            .iter()
+            .filter(|registration| {
+                registration
+                    .namespaces
+                    .aliases
+                    .iter()
+                    .any(|namespace| namespace.exclusive && namespace.matches(alias))
+            })
+            .peekable();
+        claimants.peek().is_some()
+            && !claimants.any(|registration| registration.may_masquerade_as(user_id, server_name))
+    }
+
     /// The service (with a URL) that *exclusively* claims `user_id`, if
     /// any — the gate MSC3983/3984 key proxying runs behind. Exclusive,
     /// because that is the claim "these accounts exist only through me",

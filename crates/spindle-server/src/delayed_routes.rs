@@ -455,6 +455,15 @@ fn schedule_delayed_event(
     // After the transaction answer, so a retry spends nothing, and before
     // anything is scheduled: a delayed send spends what a send now does.
     crate::timeline_routes::spend_send(state, identity, &event_type)?;
+    if let Some(target) = &state_key {
+        crate::room_routes::judge_state_invite(
+            state,
+            &identity.user_id,
+            &event_type,
+            target,
+            &content,
+        )?;
+    }
     if !state
         .rooms
         .is_joined(&identity.user_id, &room_id)

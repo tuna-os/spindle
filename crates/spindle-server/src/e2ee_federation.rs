@@ -277,6 +277,12 @@ pub(crate) fn device_takes_mail(state: &AppState, user_id: &str, device_id: &str
         .is_ok_and(|device| device.is_some())
 }
 
+/// Whether an identifier a peer chose is short enough to keep: the spec's
+/// 255-byte limit on identifiers. These become parts of store keys.
+fn storable(id: &str) -> bool {
+    id.len() <= 255
+}
+
 fn deliver_to_device(state: &AppState, origin: &str, content: &Value) {
     let Some(sender) = content["sender"].as_str() else {
         return;
@@ -299,6 +305,7 @@ fn deliver_to_device(state: &AppState, origin: &str, content: &Value) {
     // was never swept and stayed for good.
     let replay = content["message_id"]
         .as_str()
+        .filter(|id| storable(id))
         .map(|id| spindle_core::keys::federation_edu_replay(origin, id));
     if let Some(key) = &replay
         && let Ok(Some(_)) = spindle_store::ReadView::get(state.store.as_ref(), key)
@@ -417,7 +424,7 @@ async fn apply_device_list_update(state: &AppState, origin: &str, content: &Valu
         );
         return;
     }
-    let Some(device_id) = content["device_id"].as_str() else {
+    let Some(device_id) = content["device_id"].as_str().filter(|id| storable(id)) else {
         return;
     };
     let _turn = state.devices.device_list_turn(user_id).await;
@@ -521,6 +528,16 @@ fn apply_device_change(
     if content["deleted"].as_bool().unwrap_or(false) {
         state.devices.remove_device_material(user_id, device_id)
     } else if content["keys"].is_object() {
+        // An unbroken chain never prompts the refetch that trims the list
+        // to the cap, so the cap is held here too. Past it only a device
+        // already kept can change.
+        let kept = state.devices.all_device_keys(user_id)?;
+        if !kept.contains_key(device_id)
+            && kept.len() >= state.config.limits.devices_per_remote_user
+        {
+            tracing::debug!(user_id, "a peer's user is at the device cap");
+            return Ok(());
+        }
         state
             .devices
             .upload_device_keys(user_id, device_id, &content["keys"])
@@ -621,7 +638,7 @@ fn store_remote_devices(
         .flatten()
         .take(state.config.limits.devices_per_remote_user);
     for device in kept {
-        let Some(device_id) = device["device_id"].as_str() else {
+        let Some(device_id) = device["device_id"].as_str().filter(|id| storable(id)) else {
             continue;
         };
         if device["keys"].is_object() {
