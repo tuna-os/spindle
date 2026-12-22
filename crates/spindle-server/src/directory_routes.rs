@@ -540,6 +540,11 @@ const SEARCH_LIMIT: usize = 10;
 /// The spec's default for each side of a result's context.
 const SEARCH_CONTEXT_EACH_SIDE: usize = 5;
 
+/// The most events on each side of a result's context. A page has many
+/// results, and each reads its own: without a cap one search reads a whole
+/// room once for every hit in it.
+const SEARCH_CONTEXT_MAX: usize = 20;
+
 /// The value at a dotted path into an event (`content.body`), if it is text.
 fn text_at<'a>(event: &'a Value, path: &str) -> Option<&'a str> {
     path.split('.')
@@ -1087,8 +1092,15 @@ fn search_context(
     wanted: &SearchContext,
     scope: &ReadScope,
 ) -> Value {
-    let before_limit = wanted.before_limit.unwrap_or(SEARCH_CONTEXT_EACH_SIDE);
-    let after_limit = wanted.after_limit.unwrap_or(SEARCH_CONTEXT_EACH_SIDE);
+    let each_side = |asked: Option<usize>| {
+        asked
+            .unwrap_or(SEARCH_CONTEXT_EACH_SIDE)
+            .min(SEARCH_CONTEXT_MAX)
+    };
+    let (before_limit, after_limit) = (
+        each_side(wanted.before_limit),
+        each_side(wanted.after_limit),
+    );
     let Ok(context) = state
         .rooms
         .reader_with(user_id, &hit.room_id, scope.clone())

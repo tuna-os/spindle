@@ -735,6 +735,37 @@ async fn a_former_member_searches_only_what_they_may_read_and_a_stranger_nothing
     );
 }
 
+/// A client names the context's size, and the server reads it again for
+/// every hit on the page.
+#[tokio::test]
+async fn a_results_context_has_a_ceiling() {
+    let h = Harness::new();
+    let alice = h.register("alice").await;
+    let room = h.create_room(&alice, json!({})).await;
+    for n in 0..30 {
+        h.say(&room, &alice, &format!("before {n}")).await;
+    }
+    h.say(&room, &alice, "needle").await;
+    for n in 0..30 {
+        h.say(&room, &alice, &format!("after {n}")).await;
+    }
+    let (status, page) = h
+        .search(
+            &alice,
+            json!({
+                "search_term": "needle",
+                "event_context": { "before_limit": 1_000_000, "after_limit": 1_000_000 },
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let context = &page["results"][0]["context"];
+    for side in ["events_before", "events_after"] {
+        assert_eq!(context[side].as_array().unwrap().len(), 20, "{side}");
+    }
+}
+
 #[tokio::test]
 async fn the_filter_and_the_context_are_honoured() {
     let h = Harness::new();
