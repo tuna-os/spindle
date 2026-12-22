@@ -334,6 +334,20 @@ impl BuiltinOidc {
         codes.insert(code, pending);
     }
 
+    /// Drop the codes and device grants `localpart` approved and no client
+    /// has redeemed: each would otherwise become a new session after the
+    /// account's sessions were ended.
+    pub fn forget_approvals_of(&self, localpart: &str) {
+        self.codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, held| held.localpart != localpart);
+        self.device_codes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, held| held.approved_by.as_deref() != Some(localpart));
+    }
+
     /// Start a device grant for `client_id` (RFC 8628 §3.1): the
     /// device code the client polls with, and the user code the
     /// person carries to the verification page.

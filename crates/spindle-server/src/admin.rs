@@ -1119,9 +1119,7 @@ async fn put_user(
             .set_password(&localpart, password)
             .map_err(|error| crate::routes::internal(&error))?;
         if request.logout_devices.unwrap_or(true) {
-            accounts
-                .logout_everywhere(&localpart)
-                .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            end_every_session(&state, &accounts, &localpart)?;
         }
     }
     if let Some(admin) = request.admin {
@@ -1219,6 +1217,19 @@ struct ResetPassword {
     logout_devices: Option<bool>,
 }
 
+/// Sign an account out everywhere: its devices, its browsers, and the
+/// sign-ins it approved that no client has collected.
+fn end_every_session(
+    state: &AppState,
+    accounts: &Accounts<'_, spindle_store::FjallStore>,
+    localpart: &str,
+) -> Result<(), MatrixError> {
+    accounts
+        .logout_everywhere(localpart)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    crate::web::end_browser_sessions_of(state, localpart, None)
+}
+
 /// `POST /users/{userId}/reset_password`
 async fn reset_password(
     State(state): State<AppState>,
@@ -1233,9 +1244,7 @@ async fn reset_password(
         .map_err(|error| crate::routes::internal(&error))?;
     let logout = request.logout_devices.unwrap_or(true);
     if logout {
-        accounts
-            .logout_everywhere(&localpart)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        end_every_session(&state, &accounts, &localpart)?;
     }
     audit(
         &state,
@@ -1284,9 +1293,7 @@ async fn set_password_hash(
             other => MatrixError::internal(&other.to_string()),
         })?;
     if request.logout_devices {
-        accounts
-            .logout_everywhere(&localpart)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        end_every_session(&state, &accounts, &localpart)?;
     }
     let algorithm = request
         .password_hash
