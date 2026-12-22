@@ -166,7 +166,7 @@ fn ids(body: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn relations_come_back_in_the_order_they_were_sent() {
+async fn relations_come_back_newest_first_unless_asked_forward() {
     let harness = Harness::new();
     let token = harness.register("alice").await;
     let room = harness.room(&token).await;
@@ -189,15 +189,18 @@ async fn relations_come_back_in_the_order_they_were_sent() {
         );
     }
 
-    // Oldest first, and asserted in order rather than as a set: the index key
-    // ends in `li`, so this order is the storage order and nothing sorts it.
-    let body = harness
-        .relations(
-            &token,
-            &format!("/_matrix/client/v1/rooms/{room}/relations/{target}"),
-        )
-        .await;
-    assert_eq!(ids(&body), sent, "relations came back out of order");
+    // Asserted in order rather than as a set. `dir` is `b` when it is left
+    // out, which is newest first.
+    let uri = format!("/_matrix/client/v1/rooms/{room}/relations/{target}");
+    let forward = harness.relations(&token, &format!("{uri}?dir=f")).await;
+    assert_eq!(ids(&forward), sent, "relations came back out of order");
+    sent.reverse();
+    for query in ["", "?dir=b"] {
+        let body = harness.relations(&token, &format!("{uri}{query}")).await;
+        assert_eq!(ids(&body), sent, "{query:?} is newest first");
+    }
+    let (status, body) = harness.get(&format!("{uri}?dir=x"), &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 #[tokio::test]
@@ -252,7 +255,7 @@ async fn relations_can_be_narrowed_by_type_and_by_event_type() {
         .await;
     assert_eq!(
         ids(&all),
-        vec![reaction.clone(), edit.clone(), threaded.clone()]
+        vec![threaded.clone(), edit.clone(), reaction.clone()]
     );
 
     for (rel_type, expected) in [
@@ -362,7 +365,7 @@ async fn a_redacted_relation_stops_relating() {
             &format!("/_matrix/client/v1/rooms/{room}/relations/{target}"),
         )
         .await;
-    assert_eq!(ids(&body), vec![kept.clone(), doomed.clone()]);
+    assert_eq!(ids(&body), vec![doomed.clone(), kept.clone()]);
 
     harness
         .put(
@@ -415,26 +418,26 @@ async fn relations_paginate_with_the_same_token_kind_as_messages() {
         );
     }
 
-    let mut seen = Vec::new();
-    let mut from: Option<String> = None;
-    for _ in 0..10 {
-        let path = match &from {
-            Some(cursor) => {
-                format!("/_matrix/client/v1/rooms/{room}/relations/{target}?limit=4&from={cursor}")
+    for dir in ["f", "b"] {
+        let mut seen = Vec::new();
+        let mut from = String::new();
+        for _ in 0..10 {
+            let path = format!(
+                "/_matrix/client/v1/rooms/{room}/relations/{target}?dir={dir}&limit=4{from}"
+            );
+            let body = harness.relations(&token, &path).await;
+            seen.extend(ids(&body));
+            match body["next_batch"].as_str() {
+                Some(next) => {
+                    assert!(next.starts_with('t'), "not a pagination token: {next}");
+                    from = format!("&from={next}");
+                }
+                None => break,
             }
-            None => format!("/_matrix/client/v1/rooms/{room}/relations/{target}?limit=4"),
-        };
-        let body = harness.relations(&token, &path).await;
-        seen.extend(ids(&body));
-        match body["next_batch"].as_str() {
-            Some(next) => {
-                assert!(next.starts_with('t'), "not a pagination token: {next}");
-                from = Some(next.to_owned());
-            }
-            None => break,
         }
+        assert_eq!(seen, sent, "dir={dir} lost or duplicated a relation");
+        sent.reverse();
     }
-    assert_eq!(seen, sent, "pagination lost or duplicated a relation");
 
     // A token no endpoint minted is refused. (A sync token is a position
     // here since MSC4492; `directionless_pagination_tokens.rs` covers it.)

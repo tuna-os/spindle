@@ -543,11 +543,11 @@ pub enum Direction {
 /// One page of `/relations`: the events, and the gaps on either side.
 #[derive(Debug)]
 pub struct RelationsPage {
-    /// The relations, oldest first.
+    /// The relations, in the direction asked for.
     pub chunk: Vec<Value>,
     /// The gap to continue from, absent at the end.
     pub next: Option<i64>,
-    /// The gap just below the page's first event (`prev_batch`).
+    /// The gap the page's first event was reached from (`prev_batch`).
     pub first: Option<i64>,
 }
 
@@ -2892,11 +2892,12 @@ impl Rooms {
         Ok(())
     }
 
-    /// Events related to `target`, oldest first.
+    /// Events related to `target`, in the order `direction` walks them.
     ///
-    /// Oldest first because that is the order the index already holds them in:
-    /// its key ends in `li`, so a prefix scan comes back sorted with nothing
-    /// doing the sorting. A DAG server has to order these itself.
+    /// The index already holds them oldest first: its key ends in `li`, so a
+    /// prefix scan comes back sorted with nothing doing the sorting, and the
+    /// other order is the same rows from the end. A DAG server has to order
+    /// these itself.
     ///
     /// A relation whose event has been redacted is skipped. `m.relates_to`
     /// lives in `content`, which redaction strips, so a redacted reaction
@@ -2917,6 +2918,7 @@ impl Rooms {
         event_type: Option<&str>,
         from: Option<i64>,
         to: Option<i64>,
+        direction: Direction,
         limit: usize,
     ) -> Result<RelationsPage, RoomError> {
         // The room has to exist, or an unknown room answers "no relations"
@@ -2924,7 +2926,11 @@ impl Rooms {
         self.with_room_read(room_id, |_, _| Ok(()))?;
 
         let prefix = spindle_core::keys::relation_prefix(room_id, target);
-        let rows = spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?;
+        let mut rows = spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?;
+        let forward = direction == Direction::Forward;
+        if !forward {
+            rows.reverse();
+        }
 
         let mut out = Vec::new();
         let mut next = None;
@@ -2933,13 +2939,14 @@ impl Rooms {
             let Some(li) = spindle_core::keys::li_from_key(&key) else {
                 continue;
             };
-            // Tokens are gaps, as in `/messages` (MSC4492): `from` sits just
-            // below the entry at `from`, so that entry is the page's first,
-            // and `to` is where the page stops, short of the entry at `to`.
-            if from.is_some_and(|from| li < from) {
+            // Tokens are gaps, as in `/messages` (MSC4492): each sits just
+            // below the entry at its position. So walking forward the entry
+            // at `from` is the page's first and the one at `to` is past its
+            // end, and walking backward it is the other way about.
+            if from.is_some_and(|from| (li < from) == forward) {
                 continue;
             }
-            if to.is_some_and(|to| li >= to) {
+            if to.is_some_and(|to| (li >= to) == forward) {
                 break;
             }
             let Some((stored_type, event_id)) = decode_relation(&value) else {
@@ -2960,11 +2967,13 @@ impl Rooms {
             if event_type.is_some_and(|wanted| event["type"] != wanted) {
                 continue;
             }
+            // The gap this entry is reached from: below it, or above it.
+            let gap = if forward { li } else { li.saturating_add(1) };
             if out.len() == limit {
-                next = Some(li);
+                next = Some(gap);
                 break;
             }
-            first.get_or_insert(li);
+            first.get_or_insert(gap);
             out.push(event);
         }
         Ok(RelationsPage {

@@ -282,20 +282,35 @@ async fn a_sync_token_pages_relations_and_bounds_them() {
     let r3 = harness.react(&room, &token, &target, "r3").await;
 
     let after = harness
-        .relations(&room, &token, &target, &format!("from={first}"))
+        .relations(&room, &token, &target, &format!("dir=f&from={first}"))
         .await;
     assert_eq!(Harness::ids(&after), [r2.clone(), r3.clone()]);
     let bounded = harness
-        .relations(&room, &token, &target, &format!("from={first}&to={second}"))
+        .relations(
+            &room,
+            &token,
+            &target,
+            &format!("dir=f&from={first}&to={second}"),
+        )
+        .await;
+    assert_eq!(Harness::ids(&bounded), std::slice::from_ref(&r2));
+    // The same stretch, walked the other way.
+    let bounded = harness
+        .relations(
+            &room,
+            &token,
+            &target,
+            &format!("dir=b&from={second}&to={first}"),
+        )
         .await;
     assert_eq!(Harness::ids(&bounded), std::slice::from_ref(&r2));
     let before = harness
-        .relations(&room, &token, &target, &format!("to={first}"))
+        .relations(&room, &token, &target, &format!("dir=f&to={first}"))
         .await;
     assert_eq!(Harness::ids(&before), std::slice::from_ref(&r1));
 
     // The response carries both ends, and either is a token for the room.
-    let all = harness.relations(&room, &token, &target, "").await;
+    let all = harness.relations(&room, &token, &target, "dir=f").await;
     assert_eq!(Harness::ids(&all), [r1, r2, r3]);
     let prev = all["prev_batch"].as_str().unwrap();
     assert!(prev.starts_with('t'), "{prev}");
@@ -315,7 +330,7 @@ async fn a_sync_token_pages_relations_and_bounds_them() {
         .await;
     assert_eq!(Harness::ids(&rest).len(), 2);
     harness
-        .messages(&room, &token, &format!("dir=f&from={next}"))
+        .messages(&room, &token, &format!("dir=b&from={next}"))
         .await;
 }
 
