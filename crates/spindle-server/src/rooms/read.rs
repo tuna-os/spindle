@@ -356,6 +356,12 @@ impl RoomReader<'_> {
                 )?;
             }
         }
+        self.rooms.mark_sticky(
+            &self.room_id,
+            events
+                .iter_mut()
+                .map(|event| (event.event_id.as_str(), &mut event.json)),
+        )?;
         Ok((events, next))
     }
 
@@ -553,6 +559,13 @@ impl RoomReader<'_> {
             context.events_before = prune(context.events_before)?;
             context.events_after = prune(context.events_after)?;
         }
+        for events in [
+            std::slice::from_mut(&mut context.event),
+            &mut context.events_before,
+            &mut context.events_after,
+        ] {
+            self.rooms.mark_sticky_events(&self.room_id, events)?;
+        }
         Ok(context)
     }
 
@@ -684,8 +697,11 @@ impl RoomReader<'_> {
             return Ok(None);
         }
         let event = self.rooms.event(&self.room_id, event_id)?;
+        let mut event = self
+            .rooms
+            .prune_erased_event(&self.user_id, &self.room_id, event)?;
         self.rooms
-            .prune_erased_event(&self.user_id, &self.room_id, event)
-            .map(Some)
+            .mark_sticky_events(&self.room_id, std::slice::from_mut(&mut event))?;
+        Ok(Some(event))
     }
 }

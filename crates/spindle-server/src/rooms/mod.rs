@@ -32,9 +32,8 @@ use spindle_store::{FjallStore, RoomStore, Store, StoreError};
 /// Native rooms are v11 (SPEC §11.6).
 pub const ROOM_VERSION: &str = "11";
 
-/// MSC4354's top-level event key, under its unstable name.
-pub const STICKY_KEY: &str = "msc4354_sticky";
-/// MSC4354: a sticky duration is capped at one hour.
+pub use sticky::{STICKY_KEY, UNSTABLE_STICKY_KEY};
+/// Sticky events: a sticky duration is capped at one hour.
 pub const MAX_STICKY_MS: u64 = 3_600_000;
 
 /// The membership index stores the membership verbatim, not a flag. `join` and
@@ -177,6 +176,7 @@ mod read;
 mod retention;
 mod server_visibility;
 mod state_delta;
+pub(crate) mod sticky;
 mod synapse_positions;
 mod unread;
 
@@ -489,6 +489,9 @@ pub struct SyncRoom {
     /// carries no state event, so the state before it is the state now and
     /// the cached render is exactly the block -- see `Rooms::initial_state`.
     pub cached_state: bool,
+    /// Whether the client is meeting the room: an initial sync, or the one
+    /// that joins it. It is then owed every unexpired sticky event.
+    pub fresh: bool,
 }
 
 /// One user's membership of a room before a stream range and at its end:
@@ -2658,6 +2661,10 @@ impl Rooms {
                 continue;
             }
             let event = self.event(room_id, &event_id)?;
+            // A redaction strips the key, and the stickiness with it.
+            if sticky::duration_of(&event).is_none() {
+                continue;
+            }
             out.push((event_id, event, expires - now));
         }
         Ok(out)
@@ -4313,6 +4320,7 @@ impl Rooms {
                 limited,
                 prev_batch,
                 cached_state,
+                fresh,
             });
         }
 
@@ -4327,6 +4335,10 @@ impl Rooms {
                     .map(|event| self.prune_erased_with(&erased, user_id, &room.room_id, event))
                     .collect::<Result<_, _>>()?;
             }
+        }
+
+        for room in rooms.iter_mut().chain(left.iter_mut()) {
+            self.mark_sticky_events(&room.room_id, &mut room.events)?;
         }
 
         // How stale was the freshest thing we just handed over? A client
@@ -4535,6 +4547,7 @@ impl Rooms {
                 limited: false,
                 prev_batch,
                 cached_state: false,
+                fresh: false,
             });
         }
         out.sort_by(|a, b| a.room_id.cmp(&b.room_id));
@@ -6929,6 +6942,11 @@ impl Rooms {
                     sticky_ms.min(MAX_STICKY_MS).try_into().unwrap_or_default(),
                 ),
             );
+            // Both names: see `rooms::sticky`.
+            canonical.insert(
+                UNSTABLE_STICKY_KEY.to_owned(),
+                CanonicalJsonValue::Object(sticky.clone()),
+            );
             canonical.insert(STICKY_KEY.to_owned(), CanonicalJsonValue::Object(sticky));
         }
         let pdu = Pdu::sign(version, canonical, &self.server_name, key)
@@ -9139,7 +9157,7 @@ pub(super) fn sticky_index_row(
     event: &Value,
     stream_id: u64,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let duration = event[STICKY_KEY]["duration_ms"].as_u64()?;
+    let duration = sticky::duration_of(event)?;
     let now = now_ms();
     let start = event["origin_server_ts"]
         .as_u64()

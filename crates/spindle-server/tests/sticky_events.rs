@@ -519,3 +519,196 @@ async fn a_sticky_event_crosses_federation_and_reaches_a_later_server() {
         "{on_c}"
     );
 }
+
+/// Spec v1.20's own names, end to end: the query parameter, the event key,
+/// the `/sync` section and the time left, beside the proposal's names that
+/// the clients shipped before v1.20 still read.
+#[tokio::test]
+async fn the_stable_names_work_beside_the_unstable_ones() {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let room = server.public_room(&alice).await;
+    let send = async |txn: &str, query: &str| {
+        server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}?{query}"),
+                Some(&alice.token),
+                Some(&json!({ "msgtype": "m.text", "body": txn })),
+            )
+            .await
+    };
+    let (status, body) = send("stable", "sticky_duration_ms=60000").await;
+    assert_eq!(status, 200, "{body}");
+    let id = body["event_id"].as_str().unwrap().to_owned();
+    let (status, body) = send("zero", "sticky_duration_ms=0").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["errcode"], json!("M_INVALID_PARAM"));
+
+    // The single-event, context and history endpoints all say what is left.
+    let context = server
+        .request(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/rooms/{room}/context/{id}"),
+            Some(&alice.token),
+            None,
+        )
+        .await
+        .1;
+    let messages = server
+        .request(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=1"),
+            Some(&alice.token),
+            None,
+        )
+        .await
+        .1;
+    let sync = server.sync(&alice, None).await;
+    let in_sync = room_of(&sync, &room)["timeline"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["event_id"] == json!(id))
+        .unwrap();
+    for (from, event) in [
+        ("event", &server.event(&room, &alice, &id).await),
+        ("context", &context["event"]),
+        ("messages", &messages["chunk"][0]),
+        ("sync", in_sync),
+    ] {
+        assert_eq!(event["event_id"], json!(id), "{from}: {event}");
+        for key in ["sticky", "msc4354_sticky"] {
+            assert_eq!(event[key]["duration_ms"], json!(60_000), "{from}: {event}");
+        }
+        let left = event["unsigned"]["sticky_duration_remaining_ms"].as_u64();
+        assert!(
+            left.is_some_and(|left| left > 0 && left <= 60_000),
+            "{from}: {event}"
+        );
+    }
+
+    // Outside the timeline window it is in both sections.
+    for n in 0..3 {
+        server
+            .send_ok(&room, &alice, &format!("noise{n}"), None)
+            .await;
+    }
+    let sync = server
+        .sync_with(&alice, None, Some(r#"{"room":{"timeline":{"limit":1}}}"#))
+        .await;
+    for section in ["sticky", "msc4354_sticky"] {
+        let handed = &room_of(&sync, &room)[section]["events"][0];
+        assert_eq!(handed["event_id"], json!(id), "{section}: {sync}");
+        assert!(handed["unsigned"]["sticky_duration_remaining_ms"].is_u64());
+    }
+}
+
+/// The spec's `delayed_event` body: sticky by its stable name, and refused
+/// on a state event, which the stable form cannot make sticky.
+#[tokio::test]
+async fn the_stable_delayed_body_takes_a_sticky_message_only() {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let room = server.public_room(&alice).await;
+    let schedule = async |txn: &str, extra: Value| {
+        let mut body = json!({
+            "delay_ms": 1,
+            "content": { "msgtype": "m.text", "body": txn },
+            "sticky_duration_ms": 60_000,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_matrix/client/v3/rooms/{room}/delayed_event/m.room.message/{txn}"),
+                Some(&alice.token),
+                Some(&body),
+            )
+            .await
+    };
+    let (status, body) = schedule("state", json!({ "state_key": "" })).await;
+    assert_eq!(
+        (status, &body["errcode"]),
+        (400, &json!("M_INVALID_PARAM")),
+        "{body}"
+    );
+    let (status, body) = schedule("later", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        eventually(async || {
+            let sync = server.sync(&alice, None).await;
+            room_of(&sync, &room)["timeline"]["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|event| {
+                    event["content"]["body"] == json!("later")
+                        && event["sticky"]["duration_ms"] == json!(60_000)
+                })
+        })
+        .await,
+        "the delayed event never became a sticky one"
+    );
+}
+
+/// A joiner is owed every unexpired sticky event even when the room was
+/// busy enough after the join to push the join out of the window, and the
+/// sender of one is a member that lazy loading must not leave out.
+#[tokio::test]
+async fn a_joiner_to_a_busy_room_still_receives_it_with_its_sender() {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let carol = server.register("carol").await;
+    let room = server.public_room(&alice).await;
+    server.join(&room, &carol, None).await;
+    let sticky = server.send_ok(&room, &carol, "here", Some(60_000)).await;
+    let before = server.sync(&bob, None).await;
+    server.join(&room, &bob, None).await;
+    for n in 0..5 {
+        server
+            .send_ok(&room, &alice, &format!("noise{n}"), None)
+            .await;
+    }
+    let sync = server
+        .sync_with(
+            &bob,
+            before["next_batch"].as_str(),
+            Some(r#"{"room":{"timeline":{"limit":1},"state":{"lazy_load_members":true}}}"#),
+        )
+        .await;
+    assert_eq!(sticky_ids(&sync, &room), vec![sticky], "{sync}");
+    assert!(
+        room_of(&sync, &room)["state"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["state_key"] == json!(carol.user_id)),
+        "the sticky event's sender is missing from the state: {sync}"
+    );
+}
+
+/// A redaction takes the stickiness, so the event is not handed out again.
+#[tokio::test]
+async fn a_redacted_sticky_event_is_no_longer_sticky() {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let room = server.public_room(&alice).await;
+    let sticky = server.send_ok(&room, &alice, "oops", Some(60_000)).await;
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &format!("/_matrix/client/v3/rooms/{room}/redact/{sticky}/r1"),
+            Some(&alice.token),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let sync = server
+        .sync_with(&alice, None, Some(r#"{"room":{"timeline":{"limit":1}}}"#))
+        .await;
+    assert!(sticky_ids(&sync, &room).is_empty(), "{sync}");
+}

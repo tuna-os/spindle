@@ -300,9 +300,13 @@ fn relations(
     // before the caller joined is not theirs.
     let chunk = reader.retain_visible(chunk).map_err(room_error)?;
 
-    let chunk = state
+    let mut chunk = state
         .rooms
         .prune_erased_events(user_id, room_id, chunk)
+        .map_err(room_error)?;
+    state
+        .rooms
+        .mark_sticky_events(room_id, &mut chunk)
         .map_err(room_error)?;
     let mut body = serde_json::Map::new();
     body.insert("chunk".to_owned(), Value::Array(chunk));
@@ -410,9 +414,13 @@ async fn room_threads(
     // not theirs under `joined` visibility.
     let roots = reader.retain_visible(roots).map_err(room_error)?;
 
-    let roots = state
+    let mut roots = state
         .rooms
         .prune_erased_events(&identity.user_id, &room_id, roots)
+        .map_err(room_error)?;
+    state
+        .rooms
+        .mark_sticky_events(&room_id, &mut roots)
         .map_err(room_error)?;
     let chunk: Vec<Value> = roots
         .into_iter()
@@ -607,6 +615,7 @@ async fn send_event(
     axum::extract::Query(query): axum::extract::Query<DelayQuery>,
     Json(content): Json<Value>,
 ) -> Result<Json<Value>, MatrixError> {
+    let sticky = query.sticky_ms()?;
     limit_send(&state, &identity, &event_type, &txn_id)?;
     // MSC4140 rides the existing send rather than adding a parallel one: the
     // event, its authorization and its transaction handling are identical,
@@ -635,7 +644,7 @@ async fn send_event(
                 None,
                 &content,
                 delay_ms,
-                query.sticky,
+                sticky,
             )
             .map_err(delay_error)?;
         return Ok(Json(json!({ "delay_id": delay_id })));
@@ -645,7 +654,7 @@ async fn send_event(
     // could not be used before anything was built", and the ordinary path
     // below runs exactly as it would in a build without the feature.
     #[cfg(feature = "hub-mode")]
-    if query.sticky.is_none()
+    if sticky.is_none()
         && let Some(response) = Box::pin(crate::hub::send_with_transaction(
             &state,
             &identity,
@@ -669,7 +678,7 @@ async fn send_event(
     // `/redact`, which builds the event in the room's own shape and applies
     // the redaction; appending the raw content would store an event that
     // redacts nothing in a v1-v10 room.
-    if event_type == "m.room.redaction" && query.sticky.is_none() {
+    if event_type == "m.room.redaction" && sticky.is_none() {
         let target = content
             .get("redacts")
             .and_then(Value::as_str)
@@ -700,7 +709,7 @@ async fn send_event(
                 state.key.pair(),
                 &event_type,
                 &content,
-                query.sticky,
+                sticky,
                 Some(&transaction),
             )
             .await

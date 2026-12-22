@@ -1226,6 +1226,28 @@ pub(crate) struct DelayQuery {
     /// MSC computes it.
     #[serde(rename = "org.matrix.msc4354.sticky_duration_ms")]
     pub(crate) sticky: Option<u64>,
+    /// The same as spec v1.20 names it. Read through [`Self::sticky_ms`],
+    /// because the spec gives it to message events and not to state.
+    sticky_duration_ms: Option<u64>,
+}
+
+impl DelayQuery {
+    /// How long a message event is to be sticky, under either name.
+    pub(crate) fn sticky_ms(&self) -> Result<Option<u64>, MatrixError> {
+        positive_sticky(self.sticky_duration_ms).map(|stable| stable.or(self.sticky))
+    }
+}
+
+/// `sticky_duration_ms` as the spec takes it: a positive integer.
+pub(crate) fn positive_sticky(duration: Option<u64>) -> Result<Option<u64>, MatrixError> {
+    if duration == Some(0) {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "sticky_duration_ms must be greater than zero",
+        ));
+    }
+    Ok(duration)
 }
 
 /// Turn a delay failure into the response a client can act on.
