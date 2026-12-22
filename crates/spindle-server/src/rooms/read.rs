@@ -13,13 +13,15 @@
 //! of those reads left for it to reach (#311).
 
 use serde_json::Value;
+use spindle_core::{EventId, LogEntry, RoomLog, StateKey};
 
 use super::{Context, RoomError, Rooms, TimelineEvent};
 
 /// How much of a room a caller may read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReadScope {
-    /// All of it: joined, or the room is world-readable.
+    /// All of it: joined under `shared` visibility, or the room is
+    /// world-readable.
     Whole,
     /// Up to and including this position: a former member of a `shared`
     /// room, reading what was said while they were there and before.
@@ -28,6 +30,11 @@ pub enum ReadScope {
     /// a `joined` or `invited` room, reading what was said while they were
     /// in it, one stint at a time (#268).
     Within(Vec<(i64, i64)>),
+    /// These stretches and the room's current state: a current member of a
+    /// `joined` or `invited` room. The state events that hold now are what
+    /// `GET /state` answers them with wherever in the room they were sent,
+    /// so the timeline does not hide them either.
+    Member(Vec<(i64, i64)>),
 }
 
 impl ReadScope {
@@ -37,10 +44,40 @@ impl ReadScope {
         match self {
             Self::Whole => true,
             Self::UpTo(bound) => li <= *bound,
-            Self::Within(stints) => stints
+            Self::Within(stints) | Self::Member(stints) => stints
                 .iter()
                 .any(|(first, last)| (*first..=*last).contains(&li)),
         }
+    }
+
+    /// Whether a log entry is inside what the caller may read: by its
+    /// position, or as one of the state events [`Self::admits_state`]
+    /// shows whatever their position.
+    pub(super) fn admits_entry(&self, log: &RoomLog, entry: &LogEntry) -> bool {
+        self.admits(entry.li.get())
+            || entry
+                .state_key
+                .as_ref()
+                .is_some_and(|key| self.admits_state(log, key, entry.event_id.as_str()))
+    }
+
+    /// Whether the state event `event_id`, which set `key`, is shown
+    /// wherever it sits in the room.
+    ///
+    /// The create event is, to anyone with a stretch of the room: it
+    /// precedes every join, the creator's too, and a client paging back
+    /// stops at it as the start of the room. It is found by its ID, not as
+    /// the first entry of the log: a room joined over federation holds it
+    /// wherever the seeded state put it. A current member is also shown the
+    /// state in force now, as Synapse shows it.
+    pub(super) fn admits_state(&self, log: &RoomLog, key: &StateKey, event_id: &str) -> bool {
+        let shown = match self {
+            Self::Whole => return true,
+            Self::UpTo(_) => false,
+            Self::Within(stints) => !stints.is_empty() && is_create(key),
+            Self::Member(_) => true,
+        };
+        shown && super::current_state_id(log, key).as_deref() == Some(event_id)
     }
 
     /// The last position the caller may read, for the reads that answer
@@ -49,11 +86,18 @@ impl ReadScope {
     #[must_use]
     pub fn bound(&self) -> Option<i64> {
         match self {
-            Self::Whole => None,
+            // A current member reads the present state.
+            Self::Whole | Self::Member(_) => None,
             Self::UpTo(bound) => Some(*bound),
-            Self::Within(stints) => stints.last().map(|(_, last)| *last),
+            Self::Within(stints) => stints
+                .last()
+                .and_then(|(_, last)| (*last != i64::MAX).then_some(*last)),
         }
     }
+}
+
+fn is_create(key: &StateKey) -> bool {
+    key.event_type().as_str() == "m.room.create" && key.state_key().is_empty()
 }
 
 /// A room, and how much of it one caller may see.
@@ -130,6 +174,9 @@ impl Rooms {
         if self.is_forgotten(user_id, room_id)? {
             return Err(refused());
         }
+        if self.is_joined(user_id, room_id)? {
+            return self.member_read_scope(user_id, room_id);
+        }
         if self.may_read(user_id, room_id).is_ok() {
             return Ok(ReadScope::Whole);
         }
@@ -164,6 +211,45 @@ impl Rooms {
             }
             _ => Err(refused()),
         }
+    }
+
+    /// What a current member of `room_id` may read.
+    ///
+    /// The whole room, unless its history visibility is `joined` or
+    /// `invited`: then their stints, the open one included, as a former
+    /// member reads them, and the room's current state
+    /// ([`ReadScope::Member`]).
+    ///
+    /// The visibility now in force governs the whole room, the same
+    /// simplification the departure rule makes. Synapse judges each event
+    /// by the visibility in force when it was sent, so a room that went
+    /// from `shared` to `joined` shows a newcomer less here than there,
+    /// and one that went from `joined` to `shared` shows them more.
+    pub(super) fn member_read_scope(
+        &self,
+        user_id: &str,
+        room_id: &str,
+    ) -> Result<ReadScope, RoomError> {
+        let visibility = match self.state_event(room_id, "m.room.history_visibility", "") {
+            Ok(content) => content["history_visibility"]
+                .as_str()
+                .unwrap_or("shared")
+                .to_owned(),
+            Err(RoomError::UnknownState(_)) => "shared".to_owned(),
+            Err(error) => return Err(error),
+        };
+        if !matches!(visibility.as_str(), "joined" | "invited") {
+            return Ok(ReadScope::Whole);
+        }
+        let stints = self.membership_intervals(room_id, user_id, visibility == "invited")?;
+        // A joined member has an open stint; an index that disagrees is
+        // a store fault, and the room is not read past it.
+        if stints.is_empty() {
+            return Err(RoomError::Forbidden(format!(
+                "{user_id} has no membership history in {room_id}"
+            )));
+        }
+        Ok(ReadScope::Member(stints))
     }
 
     /// A handle on `room_id` for a scope already computed.
@@ -410,7 +496,7 @@ impl RoomReader<'_> {
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
         self.prune_page(
             self.rooms
-                .messages_visible(&self.room_id, from, limit, &|li| self.scope.admits(li))?,
+                .messages_visible(&self.room_id, from, limit, &self.scope)?,
         )
     }
 
@@ -427,7 +513,7 @@ impl RoomReader<'_> {
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
         self.prune_page(
             self.rooms
-                .page_visible(&self.room_id, page, limit, &|li| self.scope.admits(li))?,
+                .page_visible(&self.room_id, page, limit, &self.scope)?,
         )
     }
 
@@ -444,9 +530,7 @@ impl RoomReader<'_> {
     ) -> Result<Context, RoomError> {
         let mut context =
             self.rooms
-                .context_visible(&self.room_id, event_id, before, after, &|li| {
-                    self.scope.admits(li)
-                })?;
+                .context_visible(&self.room_id, event_id, before, after, &self.scope)?;
         // The window's events only. Synapse filters `events_before`,
         // `event` and `events_after` and returns `state` as stored, which is
         // what keeps an erased user's room settings readable.
@@ -507,14 +591,82 @@ impl RoomReader<'_> {
         limit: usize,
         plan: &super::SearchPlan<'_>,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
-        self.rooms.search(
-            &self.user_id,
-            &self.room_id,
-            from,
-            limit,
-            &|li| self.scope.admits(li),
-            plan,
-        )
+        self.rooms
+            .search(&self.user_id, &self.room_id, from, limit, &self.scope, plan)
+    }
+
+    /// Whether event `event_id` is inside what this caller may see.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the room is unknown or the log cannot be
+    /// read.
+    pub fn admits_event(&self, event_id: &str) -> Result<bool, RoomError> {
+        if self.scope == ReadScope::Whole {
+            return Ok(true);
+        }
+        let id = EventId::new(event_id);
+        let placed = self.rooms.with_room_read(&self.room_id, |_, log| {
+            Ok(log
+                .get(&id)
+                .map(|entry| self.scope.admits_entry(log, &entry)))
+        })?;
+        if let Some(admitted) = placed {
+            return Ok(admitted);
+        }
+        // A backfilled gap event is judged at its gap, as the stitched
+        // timeline judges it: both sides must be readable.
+        if self
+            .rooms
+            .gap_anchor_of(&self.room_id, event_id)?
+            .is_some_and(|anchor| {
+                self.scope.admits(anchor.saturating_sub(1)) && self.scope.admits(anchor)
+            })
+        {
+            return Ok(true);
+        }
+        // Outside the timeline, or in a gap the caller may not read: only
+        // the state the scope shows wherever it sits.
+        if matches!(self.scope, ReadScope::UpTo(_)) {
+            return Ok(false);
+        }
+        let event = match self.rooms.read_event(&self.room_id, &id) {
+            Ok(event) => event,
+            Err(RoomError::MissingBody(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let (Some(kind), Some(state_key)) = (event["type"].as_str(), event["state_key"].as_str())
+        else {
+            return Ok(false);
+        };
+        let key = StateKey::new(kind, state_key);
+        self.rooms.with_room_read(&self.room_id, |_, log| {
+            Ok(self.scope.admits_state(log, &key, event_id))
+        })
+    }
+
+    /// Of `events`, the ones this caller may see, for the reads that
+    /// gather events by something other than position: relations and
+    /// thread roots. An event with no `event_id` is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admits_event`].
+    pub fn retain_visible(&self, events: Vec<Value>) -> Result<Vec<Value>, RoomError> {
+        if self.scope == ReadScope::Whole {
+            return Ok(events);
+        }
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            let admitted = match event["event_id"].as_str() {
+                Some(id) => self.admits_event(id)?,
+                None => false,
+            };
+            if admitted {
+                out.push(event);
+            }
+        }
+        Ok(out)
     }
 
     /// One event, or `None` when it is outside what this caller may see.
@@ -528,21 +680,8 @@ impl RoomReader<'_> {
     /// Returns [`RoomError`] if the room is unknown or the log cannot be
     /// read.
     pub fn event(&self, event_id: &str) -> Result<Option<Value>, RoomError> {
-        if self.scope != ReadScope::Whole {
-            let admitted = match self.rooms.event_position(&self.room_id, event_id)? {
-                Some(position) => self.scope.admits(position),
-                // A backfilled gap event is judged at its gap, as the
-                // stitched timeline judges it: both sides must be readable.
-                None => self
-                    .rooms
-                    .gap_anchor_of(&self.room_id, event_id)?
-                    .is_some_and(|anchor| {
-                        self.scope.admits(anchor.saturating_sub(1)) && self.scope.admits(anchor)
-                    }),
-            };
-            if !admitted {
-                return Ok(None);
-            }
+        if !self.admits_event(event_id)? {
+            return Ok(None);
         }
         let event = self.rooms.event(&self.room_id, event_id)?;
         self.rooms

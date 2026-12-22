@@ -401,8 +401,12 @@ async fn the_operations_that_do_read_every_member_are_named_and_bounded() {
         ("/sync", "/_matrix/client/v3/sync".to_owned()),
     ] {
         let count = reads_for(&harness, "GET", &uri, &observer, &json!({})).await;
+        // The constant is what a request costs beside its members. One of
+        // its reads is the room's history visibility, which decides how far
+        // back a member's timeline goes: one body for each room met, however
+        // many members it has.
         assert!(
-            count <= members * 2 + 50,
+            count <= members * 2 + 51,
             "{name} performed {count} reads for {members} members. It is \
              allowed to read each member once; this is more than twice that, \
              which means it is doing something per member *and* something else \

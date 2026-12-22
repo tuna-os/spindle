@@ -148,7 +148,7 @@ async function send(page, text) {
     // reached the creation event, which needs the sync window to say where
     // it begins so the client can page back to it (#331).
     await alice.getByText(/created this room\./).waitFor({ timeout: SLOW });
-    await send(alice, 'before bob');
+    await send(alice, 'before the invite');
   });
 
   await step('invite', async () => {
@@ -167,6 +167,7 @@ async function send(page, text) {
     const confirm = alice.locator('.mx_UnknownIdentityUsersWarningDialog');
     await confirm.getByRole('button', { name: 'Invite', exact: true }).click({ timeout: SLOW });
     await alice.getByRole('dialog').waitFor({ state: 'hidden', timeout: SLOW });
+    await send(alice, 'after the invite');
   });
 
   await step('accept-invite', async () => {
@@ -182,10 +183,17 @@ async function send(page, text) {
     await bob.getByRole('button', { name: /^accept$/i }).click({ timeout: SLOW });
     await composer(bob).waitFor({ timeout: SLOW });
     await alice.getByText(`@bob:${SERVER} joined the room`).waitFor({ timeout: SLOW });
-    // History visibility is `shared`, so what alice said before the invite
-    // is bob's to read once he is in -- if the client can page back to it
-    // (#331).
-    await bob.getByText('before bob').waitFor({ timeout: SLOW });
+    // Element makes a private room with `invited` history visibility, so
+    // what alice said after the invite is bob's to read once he is in -- if
+    // the client can page back to it (#331) -- and what she said before it
+    // is not.
+    await bob.getByText('after the invite').first().waitFor({ timeout: SLOW });
+    // The room intro stands at the create event, the oldest event bob is
+    // sent: once it renders there is nothing further back still to load.
+    await bob.getByText(/created this room\./).waitFor({ timeout: SLOW });
+    if (await bob.getByText('before the invite').count()) {
+      throw new Error('bob was shown a message sent before his invite');
+    }
   });
 
   await step('bob-to-alice', async () => {

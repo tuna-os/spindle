@@ -1699,13 +1699,22 @@ fn sliding_timeline(
     let limit = config.timeline_limit.min(50);
     let tail = || {
         if limit == 0 {
-            Ok((Vec::new(), false, None))
-        } else {
-            state
-                .rooms
-                .timeline_tail_for_preview(room_id, limit)
-                .map_err(room_error)
+            return Ok((Vec::new(), false, None));
         }
+        // The tail is what the member may read: under `joined` or
+        // `invited` visibility the newest events can predate their join.
+        // A caller with no way in is sent no tail rather than an error.
+        let scope = match state.rooms.read_scope(&identity.user_id, room_id) {
+            Ok(scope) => scope,
+            Err(crate::rooms::RoomError::Forbidden(_)) => {
+                crate::rooms::ReadScope::Within(Vec::new())
+            }
+            Err(error) => return Err(room_error(error)),
+        };
+        state
+            .rooms
+            .timeline_tail_for_preview(room_id, limit, &scope)
+            .map_err(room_error)
     };
     let mut expanded = false;
     let mut changed_ids = None;

@@ -960,7 +960,7 @@ impl Rooms {
         room_id: &str,
         from: &[String],
         limit: usize,
-    ) -> Result<Vec<Value>, RoomError> {
+    ) -> Result<Vec<IdentifiedEvent>, RoomError> {
         self.with_room(room_id, |rooms, log| {
             let start = from
                 .iter()
@@ -973,8 +973,13 @@ impl Rooms {
                 .filter(|entry| entry.li <= start)
                 .take(limit)
                 // The stored PDU as signed: see `Rooms::pdu` for why no
-                // `event_id` is added.
-                .map(|entry| rooms.read_event(room_id, &entry.event_id))
+                // `event_id` is added. The ID travels beside it for the
+                // visibility filter.
+                .map(|entry| {
+                    rooms
+                        .read_event(room_id, &entry.event_id)
+                        .map(|pdu| (entry.event_id.as_str().to_owned(), pdu))
+                })
                 .collect()
         })
     }
@@ -999,7 +1004,7 @@ impl Rooms {
         limit: usize,
         min_depth: u64,
         state_dag: bool,
-    ) -> Result<Vec<Value>, RoomError> {
+    ) -> Result<Vec<IdentifiedEvent>, RoomError> {
         if state_dag {
             return self.missing_state_events(room_id, earliest, latest);
         }
@@ -1018,7 +1023,7 @@ impl Rooms {
                 // Nothing they name is ours: there is no gap to fill.
                 return Ok(Vec::new());
             };
-            let mut newest_first: Vec<Value> = log
+            let mut newest_first: Vec<IdentifiedEvent> = log
                 .entries()
                 .rev()
                 .filter(|entry| {
@@ -1029,7 +1034,11 @@ impl Rooms {
                 .take(limit)
                 // The stored PDU as signed: see `Rooms::pdu` for why no
                 // `event_id` is added.
-                .map(|entry| rooms.read_event(room_id, &entry.event_id))
+                .map(|entry| {
+                    rooms
+                        .read_event(room_id, &entry.event_id)
+                        .map(|pdu| (entry.event_id.as_str().to_owned(), pdu))
+                })
                 .collect::<Result<_, RoomError>>()?;
             newest_first.reverse();
             Ok(newest_first)
@@ -1050,7 +1059,7 @@ impl Rooms {
         room_id: &str,
         earliest: &[String],
         latest: &[String],
-    ) -> Result<Vec<Value>, RoomError> {
+    ) -> Result<Vec<IdentifiedEvent>, RoomError> {
         // Bounded all the same: a state DAG with more events than this is
         // not a conference room, and the walk is a stored read per event.
         const CAP: usize = 5_000;
@@ -1066,7 +1075,7 @@ impl Rooms {
             frontier.sort();
             frontier.dedup();
             // `latest` are what the peer holds; it wants their ancestry.
-            let mut found: Vec<Value> = Vec::new();
+            let mut found: Vec<IdentifiedEvent> = Vec::new();
             let mut next: Vec<String> = Vec::new();
             for id in &frontier {
                 seen.insert(id.clone());
@@ -1090,7 +1099,10 @@ impl Rooms {
                 }
                 next.sort();
                 for id in &next {
-                    found.push(rooms.read_event(room_id, &EventId::new(id.as_str()))?);
+                    found.push((
+                        id.clone(),
+                        rooms.read_event(room_id, &EventId::new(id.as_str()))?,
+                    ));
                 }
                 frontier = std::mem::take(&mut next);
             }
@@ -1805,6 +1817,22 @@ impl Rooms {
         let content = join_body["content"].clone();
         let sender = join_body["sender"].as_str().unwrap_or_default().to_owned();
         let state_key_owned = join_body["state_key"].as_str().map(str::to_owned);
+        // `invited` history visibility lets the joiner read from their
+        // invite on, and the history between the two is backfilled directly
+        // below the join. The invite is filed there, so that their stint
+        // opens beneath it; the seeded log's own order cannot say where it
+        // was, and a partial state leaves the invite out of the log.
+        if join_body["unsigned"]["prev_content"]["membership"] == super::INVITE_STR {
+            spindle_store::Store::put(
+                self.store.as_ref(),
+                &spindle_core::keys::member_history(
+                    &sender,
+                    room_id,
+                    join_entry.li.get().saturating_sub(1),
+                ),
+                super::INVITE_STR.as_bytes(),
+            )?;
+        }
         let _ = self.persist_entry(
             &mut log,
             room_id,

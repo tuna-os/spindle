@@ -510,6 +510,133 @@ async fn a_join_after_an_invite_brings_the_history_before_the_invite() {
     assert_eq!(history, ["third", "second", "first"], "{history:?}");
 }
 
+/// The same join into a room whose `invited` history visibility keeps its
+/// past from newcomers, which is how Element makes a private room. The
+/// joiner is sent what was said from the invite on and the create event,
+/// which their server holds among the seeded state and not at the start of
+/// its log; what was said before the invite does not leave the room's
+/// server in readable form.
+#[tokio::test]
+async fn an_invited_visibility_room_brings_the_joiner_its_history_from_the_invite() {
+    let remote = Instance::start().await;
+    let local = Instance::start().await;
+    let alice = remote.register("alice").await;
+    let bob = local.register("bob").await;
+
+    let (status, body) = remote
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/createRoom",
+            Some(&alice),
+            Some(&json!({
+                "preset": "private_chat",
+                "initial_state": [{
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": { "history_visibility": "invited" },
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let room = body["room_id"].as_str().unwrap().to_owned();
+    remote.say(&room, &alice, "before the invite").await;
+    let (status, body) = remote
+        .request(
+            reqwest::Method::POST,
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            Some(&alice),
+            Some(&json!({ "user_id": format!("@bob:{}", local.name) })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    remote.say(&room, &alice, "after the invite").await;
+
+    let (status, body) = local.join_via(&room, &bob, &remote.name).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        history_arrives(&local, &room, &bob, "after the invite").await,
+        "the history from the invite on reaches the joiner"
+    );
+    let (status, page) = local
+        .request(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50"),
+            Some(&bob),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert!(!page.to_string().contains("before the invite"), "{page}");
+    assert!(
+        page["chunk"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "m.room.create"),
+        "the create event is there to page back to: {page}"
+    );
+
+    // And both sides go on talking in full.
+    remote.say(&room, &alice, "hello bob").await;
+    assert!(
+        eventually(async || local
+            .messages(&room, &bob)
+            .await
+            .contains(&"hello bob".to_owned()))
+        .await
+    );
+}
+
+/// Under `joined` visibility the joiner reads from their join on, and is
+/// still sent the create event.
+#[tokio::test]
+async fn a_joined_visibility_room_brings_the_joiner_its_create_event_and_no_past() {
+    let remote = Instance::start().await;
+    let local = Instance::start().await;
+    let alice = remote.register("alice").await;
+    let bob = local.register("bob").await;
+    let room = remote.public_room(&alice).await;
+    let (status, body) = remote
+        .request(
+            reqwest::Method::PUT,
+            &format!("/_matrix/client/v3/rooms/{room}/state/m.room.history_visibility"),
+            Some(&alice),
+            Some(&json!({ "history_visibility": "joined" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    remote.say(&room, &alice, "before the join").await;
+    let (status, body) = local.join_via(&room, &bob, &remote.name).await;
+    assert_eq!(status, 200, "{body}");
+    remote.say(&room, &alice, "after the join").await;
+    assert!(
+        eventually(async || local
+            .messages(&room, &bob)
+            .await
+            .contains(&"after the join".to_owned()))
+        .await
+    );
+    let (status, page) = local
+        .request(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=50"),
+            Some(&bob),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert!(!page.to_string().contains("before the join"), "{page}");
+    assert!(
+        page["chunk"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "m.room.create"),
+        "{page}"
+    );
+}
+
 #[tokio::test]
 async fn an_unjoinable_room_leaves_nothing_behind() {
     let remote = Instance::start().await;
