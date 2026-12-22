@@ -653,7 +653,10 @@ async fn search(
         .limit
         .unwrap_or(SEARCH_LIMIT)
         .clamp(1, SEARCH_LIMIT_MAX);
-    let matches = |event: &Value| search_matches(event, &needle, &keys, &criteria.filter);
+    let ignored = state.account_data.ignored_users(&identity.user_id);
+    let matches = |event: &Value| {
+        !ignored.hides(event) && search_matches(event, &needle, &keys, &criteria.filter)
+    };
     // The index covers `content.body` and nothing else.
     let indexed_needle = (keys == ["content.body"]).then_some(needle.as_str());
     let plan = SearchPlan {

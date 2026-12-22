@@ -179,6 +179,10 @@ fn write_account_data(
         .put(user_id, room_id, event_type, content, position)
         .map_err(|error| account_data_error(&error))?;
     state.rooms.wake_sync_waiters();
+    if room_id.is_empty() && event_type == crate::account_data::IGNORED_USER_LIST {
+        // The unread counts were scored under the old list.
+        state.rooms.forget_scores(user_id);
+    }
     Ok(Json(json!({})))
 }
 

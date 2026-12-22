@@ -21,6 +21,44 @@ use spindle_store::{Durability, FjallStore, ReadView, Store, StoreError};
 pub const INVITE_PERMISSION_CONFIG: &str = "m.invite_permission_config";
 pub const INVITE_PERMISSION_CONFIG_UNSTABLE: &str = "org.matrix.msc4380.invite_permission_config";
 
+/// The global account data type that lists the users a user ignores.
+pub const IGNORED_USER_LIST: &str = "m.ignored_user_list";
+
+/// The users somebody ignores, and what that hides from them: every event
+/// those users send but state events, "to ensure parts, such as the room
+/// name, do not appear different to the user".
+#[derive(Debug, Default)]
+pub struct IgnoredUsers(std::collections::HashSet<String>);
+
+impl IgnoredUsers {
+    /// Whether nobody is ignored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `user_id` is ignored.
+    #[must_use]
+    pub fn contains(&self, user_id: &str) -> bool {
+        self.0.contains(user_id)
+    }
+
+    /// Whether `event` is one the ignoring user is not to be sent.
+    #[must_use]
+    pub fn hides(&self, event: &Value) -> bool {
+        !self.0.is_empty()
+            && event.get("state_key").is_none()
+            && event["sender"]
+                .as_str()
+                .is_some_and(|sender| self.contains(sender))
+    }
+
+    /// Take the hidden events out of a page of them.
+    pub fn strip(&self, events: &mut Vec<Value>) {
+        events.retain(|event| !self.hides(event));
+    }
+}
+
 /// Reads and writes one user's account data.
 pub struct AccountData {
     store: Arc<FjallStore>,
@@ -118,6 +156,25 @@ impl AccountData {
             .iter()
             .find_map(|kind| self.get(user_id, "", kind).ok().flatten())
             .is_some_and(|content| content["default_action"] == "block")
+    }
+
+    /// The users `user_id` ignores: the keys of `ignored_users` in their
+    /// global `m.ignored_user_list`. A missing or unreadable list ignores
+    /// nobody, so a damaged entry never hides anybody's messages. Their own
+    /// name on it counts for nothing: a user hidden from themselves could
+    /// not see what they send.
+    #[must_use]
+    pub fn ignored_users(&self, user_id: &str) -> IgnoredUsers {
+        IgnoredUsers(
+            self.get(user_id, "", IGNORED_USER_LIST)
+                .ok()
+                .flatten()
+                .and_then(|content| {
+                    let users = content["ignored_users"].as_object()?;
+                    Some(users.keys().filter(|id| *id != user_id).cloned().collect())
+                })
+                .unwrap_or_default(),
+        )
     }
 
     /// Every entry of one kind, as `/sync` wants them: `{type, content}`.

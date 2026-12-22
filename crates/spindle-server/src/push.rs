@@ -598,6 +598,11 @@ impl Pass<'_> {
             if http_pushers.is_empty() {
                 continue;
             }
+            // An invite is a state event and is hidden from them all the
+            // same, so here the sender alone decides.
+            if self.account_data.ignored_users(&reader).contains(&sender) {
+                continue;
+            }
             let ruleset = self.ruleset_of(&reader);
             let display_name = self.profiles.get(&reader).ok().and_then(|p| p.displayname);
             let context = crate::push_rules::Context {
