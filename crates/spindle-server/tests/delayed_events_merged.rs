@@ -679,3 +679,37 @@ async fn scheduling_a_delayed_event_spends_the_send_budgets() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
     assert_eq!(refused["errcode"], "M_LIMIT_EXCEEDED");
 }
+
+/// v1.20: "When an account is deactivated, the homeserver MUST cancel all
+/// of the account's scheduled delayed events." The ID needs no token, so it
+/// shows from outside what became of the delay.
+#[tokio::test]
+async fn deactivating_an_account_cancels_what_it_scheduled() {
+    let h = Harness::new();
+    let alice = h.register("alice").await;
+    let room = h.create_room(&alice).await;
+    let delay_id = h.scheduled(&room, &alice, "later", 600_000).await;
+    let (status, body) = h
+        .call(
+            "POST",
+            "/_matrix/client/v3/account/deactivate",
+            Some(&alice),
+            Some(json!({ "auth": {
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": "alice" },
+                "password": "hunter2",
+                "session": "deactivate",
+            } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h
+        .call(
+            "POST",
+            &format!("{UNSTABLE}/delayed_events/{delay_id}/restart"),
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "still pending: {body}");
+}
