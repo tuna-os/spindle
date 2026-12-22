@@ -237,13 +237,43 @@ async fn the_right_password_changes_it() {
 /// Changing a password signs the other sessions out by default.
 ///
 /// The common reason to change a password is that it leaked, so leaving the
-/// existing sessions signed in would defeat the point. `logout_devices:
-/// false` is the opt-out.
+/// other sessions signed in would defeat the point. `logout_devices: false`
+/// is the opt-out. The session that made the change proved the old password
+/// and stays: the spec revokes the user's other tokens, and Complement's
+/// `TestChangePassword` holds both halves.
 #[tokio::test]
 async fn changing_a_password_signs_other_sessions_out() {
     let harness = Harness::new();
     let alice = harness.register("alice").await;
-    assert_eq!(harness.whoami(&alice).await, StatusCode::OK);
+    let (status, other) = harness
+        .request(
+            "POST",
+            "/_matrix/client/v3/login",
+            None,
+            &json!({
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": "alice" },
+                "password": "hunter2",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    let other = other["access_token"].as_str().unwrap();
+    for (token, app) in [(alice.as_str(), "mine"), (other, "theirs")] {
+        assert_eq!(harness.whoami(token).await, StatusCode::OK);
+        let (status, body) = harness
+            .post(
+                "/_matrix/client/v3/pushers/set",
+                token,
+                &json!({
+                    "kind": "http", "app_id": app, "pushkey": app, "lang": "en",
+                    "app_display_name": app, "device_display_name": app, "append": true,
+                    "data": { "url": "https://push.example.org/_matrix/push/v1/notify" },
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 
     let (status, _) = harness
         .post(
@@ -258,10 +288,30 @@ async fn changing_a_password_signs_other_sessions_out() {
     assert_eq!(status, StatusCode::OK);
 
     assert_eq!(
-        harness.whoami(&alice).await,
+        harness.whoami(other).await,
         StatusCode::UNAUTHORIZED,
-        "the token that made the change still works"
+        "another session outlived the change"
     );
+    assert_eq!(
+        harness.whoami(&alice).await,
+        StatusCode::OK,
+        "the session that made the change was signed out"
+    );
+    let (_, pushers) = harness
+        .request(
+            "GET",
+            "/_matrix/client/v3/pushers",
+            Some(&alice),
+            &json!({}),
+        )
+        .await;
+    let apps: Vec<_> = pushers["pushers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pusher| pusher["app_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(apps, ["mine"], "only the ended session's pusher goes");
 }
 
 /// Deactivation leaves every room, not just flips a flag.

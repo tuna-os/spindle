@@ -501,6 +501,14 @@ async fn cross_signing_uploads_publish_and_hide_the_right_keys() {
     let _ = bob.device_id;
 }
 
+fn master_key_upload(key: &str) -> Value {
+    json!({ "master_key": {
+        "user_id": "@alice:example.org",
+        "usage": ["master"],
+        "keys": { "ed25519:master": key },
+    } })
+}
+
 /// MSC4312's local-auth counterpart: without delegation, replacing a
 /// stored cross-signing key draws the password UIA stage. A first upload
 /// is free; a replacement with no `auth` is 401 `m.login.password`, and
@@ -510,21 +518,14 @@ async fn replacing_cross_signing_keys_under_local_auth_needs_the_password() {
     let harness = Harness::new();
     let alice = harness.register("alice").await;
     let path = "/_matrix/client/v3/keys/device_signing/upload";
-    let master = |key: &str| {
-        json!({ "master_key": {
-            "user_id": "@alice:example.org",
-            "usage": ["master"],
-            "keys": { "ed25519:master": key },
-        } })
-    };
 
     let (status, body) = harness
-        .send("POST", path, &alice.token, &master("first"))
+        .send("POST", path, &alice.token, &master_key_upload("first"))
         .await;
     assert_eq!(status, StatusCode::OK, "a first upload is free: {body}");
 
     let (status, challenge) = harness
-        .send("POST", path, &alice.token, &master("second"))
+        .send("POST", path, &alice.token, &master_key_upload("second"))
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{challenge}");
     assert_eq!(
@@ -534,7 +535,7 @@ async fn replacing_cross_signing_keys_under_local_auth_needs_the_password() {
     );
     let session = challenge["session"].as_str().unwrap().to_owned();
 
-    let mut body = master("second");
+    let mut body = master_key_upload("second");
     body["auth"] = json!({
         "type": "m.login.password",
         "session": session,
@@ -545,6 +546,34 @@ async fn replacing_cross_signing_keys_under_local_auth_needs_the_password() {
         status,
         StatusCode::OK,
         "the right password completes it: {body}"
+    );
+}
+
+/// Single-stage password UIA also succeeds when `auth` omits `session`,
+/// which is optional in the Matrix spec and omitted by `matrix-rust-sdk`
+/// on identity resets.
+#[tokio::test]
+async fn replacing_cross_signing_keys_accepts_password_auth_without_session() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let path = "/_matrix/client/v3/keys/device_signing/upload";
+
+    let (status, body) = harness
+        .send("POST", path, &alice.token, &master_key_upload("first"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "a first upload is free: {body}");
+
+    let mut body = master_key_upload("second");
+    body["auth"] = json!({
+        "type": "m.login.password",
+        "identifier": { "type": "m.id.user", "user": "alice" },
+        "password": "hunter2",
+    });
+    let (status, body) = harness.send("POST", path, &alice.token, &body).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "password auth without session completes it: {body}"
     );
 }
 

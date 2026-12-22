@@ -1136,9 +1136,14 @@ async fn change_password(
         .set_password(&localpart, new_password)
         .map_err(|error| internal(&error))?;
     if request.logout_devices.unwrap_or(true) {
-        accounts
-            .logout_everywhere(&localpart)
-            .map_err(|error| internal(&error))?;
+        match &identity {
+            // The session that proved the old password stays signed in; the
+            // spec revokes the others. A mailed link proves a mailbox and
+            // not the session, so that path still ends every one.
+            Some(identity) if !by_email => accounts.logout_others(&localpart, &identity.device_id),
+            _ => accounts.logout_everywhere(&localpart),
+        }
+        .map_err(|error| internal(&error))?;
     }
     if by_email {
         // What the reset page does after a mailed link: the browsers that
