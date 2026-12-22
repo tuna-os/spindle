@@ -659,6 +659,8 @@ pub(crate) async fn send_transaction(
         })?)
     };
 
+    recovery::gather_keys(&state, &origin, &pdus).await;
+
     // A turn before any room work, held until the EDUs are applied too:
     // receipts and presence touch rooms as PDUs do.
     let _turn = ingest_turn(&state).await?;

@@ -1871,6 +1871,26 @@ impl Federation {
         Vec::new()
     }
 
+    /// The part of `wanted` (origin to key IDs) whose keys are not held.
+    pub(crate) fn keys_not_held(
+        &self,
+        wanted: BTreeMap<String, Vec<String>>,
+    ) -> BTreeMap<String, Vec<String>> {
+        wanted
+            .into_iter()
+            .filter(|(origin, key_ids)| {
+                origin != &self.server_name
+                    && !self
+                        .key_record(origin)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|record| {
+                            PeerKeys::from_record(origin, &record).knows_any(key_ids)
+                        })
+            })
+            .collect()
+    }
+
     /// Gather the keys of every server in `wanted` (origin to the key IDs
     /// its signatures name) before a batch of events is checked one at a
     /// time. Returns the origins that are settled: their keys are held, or

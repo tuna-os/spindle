@@ -27,12 +27,19 @@ pub struct Devices {
     /// the snapshot it stored, so concurrent gaps cost one refetch, not one
     /// each. Weak, so a user nobody is updating holds no entry.
     turns: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Remote users with a device-list fetch waiting to start, and the
+    /// newest update each has to account for.
+    refetches: std::sync::Mutex<HashMap<String, u64>>,
     /// Users whose delegated provider has approved replacing their
     /// cross-signing keys (MSC4312), and when that approval lapses. Held in
     /// memory on purpose: a restart closes every window, which is the safe
     /// way for an approval to fail.
     reset_approvals: std::sync::Mutex<HashMap<String, std::time::Instant>>,
 }
+
+/// The most device-list fetches that wait at once, over all remote users:
+/// each is a task and an update's content, and peers choose how many.
+const MAX_WAITING_REFETCHES: usize = 4_096;
 
 /// How long an approval to replace cross-signing keys stays open, as
 /// Synapse's `allow_cross_signing_reset` window does.
@@ -45,6 +52,7 @@ impl Devices {
             store,
             chain: std::sync::Mutex::new(()),
             turns: std::sync::Mutex::new(HashMap::new()),
+            refetches: std::sync::Mutex::new(HashMap::new()),
             reset_approvals: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -568,7 +576,18 @@ impl Devices {
     /// Wait for, and take, the turn to apply device-list updates about
     /// remote `user_id`; it is released when the guard drops.
     pub async fn device_list_turn(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let turn = {
+        self.turn_of(user_id).lock_owned().await
+    }
+
+    /// The turn, if nobody holds it. A fetch of the user's list holds it
+    /// for as long as their server takes to answer, so a caller that has
+    /// something of its own to give back must not wait for it.
+    pub fn try_device_list_turn(&self, user_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.turn_of(user_id).try_lock_owned().ok()
+    }
+
+    fn turn_of(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        {
             let mut turns = self
                 .turns
                 .lock()
@@ -581,8 +600,38 @@ impl Devices {
                 turns.insert(user_id.to_owned(), Arc::downgrade(&turn));
                 turn
             }
-        };
-        turn.lock_owned().await
+        }
+    }
+
+    /// Ask for a fetch of `user_id`'s device list that accounts for updates
+    /// up to `floor`. `true` if the caller is to start it; `false` if one is
+    /// already waiting, which will account for this update too, or if so
+    /// many are that this one is let go. The user's position does not move
+    /// then, so their next update asks again.
+    pub fn queue_device_list_refetch(&self, user_id: &str, floor: u64) -> bool {
+        let mut waiting = self
+            .refetches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(asked) = waiting.get_mut(user_id) {
+            *asked = floor.max(*asked);
+            return false;
+        }
+        if waiting.len() >= MAX_WAITING_REFETCHES {
+            return false;
+        }
+        waiting.insert(user_id.to_owned(), floor);
+        true
+    }
+
+    /// The fetch for `user_id` starts now: what it has to account for. An
+    /// update that arrives after this asks for a fetch of its own.
+    pub fn start_device_list_refetch(&self, user_id: &str) -> u64 {
+        self.refetches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(user_id)
+            .unwrap_or(0)
     }
 
     fn read_u64(&self, key: &[u8]) -> Result<Option<u64>, StoreError> {
@@ -904,6 +953,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         (dir, Devices::new(store))
+    }
+
+    #[test]
+    fn waiting_device_list_fetches_are_capped() {
+        let (_dir, devices) = devices();
+        for n in 0..MAX_WAITING_REFETCHES {
+            assert!(devices.queue_device_list_refetch(&format!("@u{n}:far.example"), 1));
+        }
+        assert!(!devices.queue_device_list_refetch("@late:far.example", 1));
+        // One that waits already takes a newer update, full or not, and its
+        // start makes room.
+        assert!(!devices.queue_device_list_refetch("@u0:far.example", 7));
+        assert_eq!(devices.start_device_list_refetch("@u0:far.example"), 7);
+        assert!(devices.queue_device_list_refetch("@late:far.example", 1));
     }
 
     #[test]
