@@ -197,10 +197,24 @@ async fn redact_event(
     .await
 }
 
+/// Which way a page walks: `dir`, or backward, the newest first.
+fn page_direction(dir: Option<&str>) -> Result<crate::rooms::Direction, MatrixError> {
+    match dir {
+        Some("f") => Ok(crate::rooms::Direction::Forward),
+        Some("b") | None => Ok(crate::rooms::Direction::Backward),
+        Some(other) => Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            format!("dir must be 'f' or 'b', not {other:?}"),
+        )),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RelationsQuery {
     from: Option<String>,
     to: Option<String>,
+    dir: Option<String>,
     limit: Option<usize>,
 }
 
@@ -290,10 +304,13 @@ fn relations(
         None => None,
     };
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let direction = page_direction(query.dir.as_deref())?;
 
     let crate::rooms::RelationsPage { chunk, next, first } = state
         .rooms
-        .relations(room_id, event_id, rel_type, event_type, from, to, limit)
+        .relations(
+            room_id, event_id, rel_type, event_type, from, to, direction, limit,
+        )
         .map_err(room_error)?;
     // Relations are gathered by parent, not by position, so the reader's
     // scope is applied to each: under `joined` visibility a reply sent
@@ -792,17 +809,7 @@ async fn room_messages(
         .map_err(room_error)?;
     // The spec requires `dir`; a request without one is still read as
     // backward, which is what every caller that left it out meant.
-    let direction = match query.dir.as_deref() {
-        Some("f") => crate::rooms::Direction::Forward,
-        Some("b") | None => crate::rooms::Direction::Backward,
-        Some(other) => {
-            return Err(MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                format!("dir must be 'f' or 'b', not {other:?}"),
-            ));
-        }
-    };
+    let direction = page_direction(query.dir.as_deref())?;
     let from = match query.from.as_deref() {
         Some(token) => match room_page_token(&state, &room_id, token)? {
             Some(position) => Some(position),
