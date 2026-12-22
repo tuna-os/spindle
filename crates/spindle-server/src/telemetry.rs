@@ -31,7 +31,7 @@ pub fn otlp_provider() -> Result<SdkTracerProvider, String> {
         .map_err(|error| error.to_string())?;
     let resource = Resource::builder()
         .with_service_name("spindle")
-        .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
+        .with_attribute(KeyValue::new("service.version", crate::VERSION))
         .build();
     Ok(SdkTracerProvider::builder()
         .with_batch_exporter(exporter)

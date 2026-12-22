@@ -134,7 +134,10 @@ jobs:
         with:
           toolchain: 1.90.0
       - name: Build
-        run: cargo build --release -p spindle-server --bin spindle --locked --features "$FEATURES"
+        run: |
+          export SPINDLE_VERSION="${TAG#v}"
+          cargo build --release -p spindle-server --bin spindle --locked --features "$FEATURES"
+          [ "$(target/release/spindle --version)" = "spindle ${SPINDLE_VERSION}" ]
       # The importers are in the tarball (#802, #826): without the feature
       # a command prints a rebuild hint and not its usage line.
       - name: Check the importers are in the binary
@@ -217,7 +220,9 @@ jobs:
         id: push
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG}-${ARCH}"
-          docker build --build-arg FEATURES="$FEATURES" -t "$image" .
+          docker build --build-arg FEATURES="$FEATURES" \
+            --build-arg SPINDLE_VERSION="${TAG#v}" -t "$image" .
+          [ "$(docker run --rm "$image" --version)" = "spindle ${TAG#v}" ]
           # The importers are in the image (#802, #826), checked before the push.
           usage=$(docker run --rm "$image" import-mas 2>&1 || true)
           grep -q 'usage: spindle import-mas' <<<"$usage"

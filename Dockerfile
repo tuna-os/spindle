@@ -23,6 +23,9 @@ FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee8
 # The Synapse migration rehearsal image passes FEATURES=synapse-import
 # instead, which also adds `import-synapse-rehearsal`.
 ARG FEATURES="mas-import,synapse-import"
+# The version the server reports. release.yml passes the tag; a build
+# without it says that it is not a release.
+ARG SPINDLE_VERSION=""
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p spindle-server --bin spindle --locked \

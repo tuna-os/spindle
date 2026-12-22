@@ -6,6 +6,19 @@
 //! table that builds the router, so claiming something unbuilt is a
 //! compile-or-test failure rather than a documentation drift.
 
+/// The version this binary reports: to clients and peers, in the metrics
+/// and traces, and as `spindle --version`.
+///
+/// A release build is given its tag in `SPINDLE_VERSION`. The crate version
+/// does not follow the tags, so without it every release would call itself
+/// the same thing, and nobody could tell a patched server from the outside.
+/// Any other build says that it is not a release.
+pub const VERSION: &str = match option_env!("SPINDLE_VERSION") {
+    // `docker build` sets the variable to nothing when it is not given.
+    Some(version) if !version.is_empty() => version,
+    _ => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
 pub mod account;
 pub mod account_data;
 pub mod account_data_routes;

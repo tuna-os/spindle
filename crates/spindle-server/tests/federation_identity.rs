@@ -244,6 +244,7 @@ async fn version_is_public_and_names_the_software() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["server"]["name"], json!("spindle"));
+    assert_eq!(body["server"]["version"], json!(spindle_server::VERSION));
 }
 
 #[tokio::test]

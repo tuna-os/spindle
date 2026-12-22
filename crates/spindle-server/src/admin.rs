@@ -739,7 +739,7 @@ async fn server_version(
 ) -> Result<Json<Value>, MatrixError> {
     let _ = &state;
     Ok(Json(json!({
-        "server_version": format!("spindle {}", env!("CARGO_PKG_VERSION")),
+        "server_version": format!("spindle {}", crate::VERSION),
     })))
 }
 
