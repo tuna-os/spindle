@@ -370,6 +370,80 @@ function unavailableNotice(unavailable) {
   return panel("warn", h("p", {}, h("strong", {}, "Part of this page could not be loaded.")), h("ul", {}, unavailable.map((u) => h("li", {}, `${u.part.replaceAll("_", " ")}: ${u.message}`))));
 }
 
+// ---- changes to one account, device or room -----------------------------
+
+// The deployment through which changes to this homeserver run, made the
+// first time one is asked for.
+async function administrationDeployment(connection) {
+  await refreshView();
+  if (state.viewError) throw state.viewError;
+  const found = (state.view.deployments || []).map((d) => d.deployment)
+    .find((d) => d.driver === "homeserver" && d.connections.length === 1 && d.connections[0] === connection);
+  if (found) return found.id;
+  const target = state.view.connections.find((c) => c.id === connection);
+  const made = await write("/deployments", {
+    name: `${target ? target.name : connection} administration`,
+    driver: "homeserver",
+    connections: [connection],
+  });
+  return made.id;
+}
+
+// A button that says what will happen, and asks once more, before it
+// starts the operation and opens its page.
+function changeButton(connection, change) {
+  if (!hasRole("operator")) return null;
+  const slot = h("span", { class: "change" });
+  const open = h("button", { type: "button", "aria-label": change.name || change.label }, change.label);
+  const close = () => { slot.replaceChildren(open); open.focus(); };
+  open.addEventListener("click", () => {
+    const errors = h("div", { "aria-live": "assertive" });
+    const confirm = h("button", { type: "button" }, `Confirm: ${change.label.toLowerCase()}`);
+    const cancel = h("button", { type: "button", class: "link", onclick: close }, "Keep as is");
+    confirm.addEventListener("click", async () => {
+      confirm.disabled = true;
+      errors.replaceChildren();
+      try {
+        const deployment = await administrationDeployment(connection);
+        const operation = await write("/operations", { deployment, action: change.action, params: change.params });
+        announce(`${change.label} started as operation ${operation.id}.`);
+        await refreshView();
+        location.hash = `#/changes/${encodeURIComponent(operation.id)}`;
+      } catch (error) {
+        confirm.disabled = false;
+        put(errors, panel("bad", h("p", {}, h("strong", {}, "Nothing was changed. "), error.message)));
+        announce(`${change.label} was not started. ${error.message}`);
+      }
+    });
+    slot.replaceChildren(panel("warn", h("p", {}, change.effect), h("div", { class: "actions" }, confirm, cancel), errors));
+    confirm.focus();
+  });
+  slot.append(open);
+  return slot;
+}
+
+function changeSection(connection, changes) {
+  const section = h("section", { "aria-labelledby": "changes-heading" }, h("h2", { id: "changes-heading" }, "Changes"));
+  if (!hasRole("operator")) {
+    put(section, h("p", { class: "muted" }, "The operator role is needed to make a change here."));
+  } else if (changes.length === 0) {
+    put(section, h("p", { class: "muted" }, "No change is offered for this account."));
+  } else {
+    put(section, h("div", { class: "actions" }, changes.map((change) => changeButton(connection, change))));
+  }
+  return section;
+}
+
+function accountChanges(person) {
+  const params = { user_id: person.name };
+  if (person.deactivated) return [];
+  if (person.locked) {
+    return [{ label: "Unlock account", action: "unlock-account", params, effect: `${person.name} will be able to use this homeserver again.` }];
+  }
+  if (person.admin) return [];
+  return [{ label: "Lock account", action: "lock-account", params, effect: `${person.name} will not be able to use this homeserver until the account is unlocked. Nothing is deleted.` }];
+}
+
 async function pagePeople(main, route) {
   put(main, pageHeading("People & access"));
   if (needsConnection(main)) return;
@@ -475,8 +549,14 @@ async function pagePerson(main, connection, userId) {
     put(main, h("h2", {}, "Devices"));
     put(main, result.devices === null ? h("p", { class: "muted" }, "Devices could not be loaded.") : table(
       "Devices",
-      ["Device", "Name", "Last seen", "Last address"],
-      result.devices.map((d) => [h("span", { class: "mono" }, d.device_id), d.display_name || "—", d.last_seen_ts ? when(d.last_seen_ts) : "not recorded", restricted ? "operator role only" : d.last_seen_ip || "not recorded"]),
+      ["Device", "Name", "Last seen", "Last address", ...(hasRole("operator") ? ["Change"] : [])],
+      result.devices.map((d) => [h("span", { class: "mono" }, d.device_id), d.display_name || "—", d.last_seen_ts ? when(d.last_seen_ts) : "not recorded", restricted ? "operator role only" : d.last_seen_ip || "not recorded", ...(hasRole("operator") ? [changeButton(connection, {
+        label: "Sign out",
+        name: `Sign out device ${d.device_id}`,
+        action: "sign-out-device",
+        params: { user_id: p.name, device_id: d.device_id },
+        effect: `${d.display_name || d.device_id} will be signed out. This cannot be undone: the person must sign in again, and messages whose keys only that device holds are lost to them.`,
+      })] : [])]),
       "This account has no devices.",
     ));
     put(main, h("h2", {}, "Rooms"));
@@ -487,7 +567,7 @@ async function pagePerson(main, connection, userId) {
     } else {
       put(main, h("ul", {}, result.joined_rooms.map((room) => h("li", {}, h("a", { class: "mono", href: `#/rooms/${encodeURIComponent(connection)}/${encodeURIComponent(room)}` }, room)))));
     }
-    put(main, panel("info", h("p", {}, "Changes to this account (lock, deactivate, sign out devices) are not offered here yet. They will run as operations with a plan, approval and audit record.")));
+    put(main, changeSection(connection, accountChanges(p)));
     announce(`Loaded ${p.name}.`);
   } catch (error) {
     put(main, failurePanel(error, "This account"));
@@ -618,7 +698,11 @@ async function pageRoom(main, connection, roomId) {
         h("summary", {}, `${result.members.total} joined members${shown.length < result.members.total ? ` (first ${shown.length} shown)` : ""}`),
         h("ul", {}, shown.map((m) => h("li", {}, h("a", { class: "mono", href: `#/people/${encodeURIComponent(connection)}/${encodeURIComponent(m)}` }, m))))));
     }
-    put(main, panel("info", h("p", {}, "Blocking, deleting and quarantining are not offered here yet. They will run as operations with a plan, approval and audit record.")));
+    if (result.block) {
+      put(main, changeSection(connection, [blocked
+        ? { label: "Unblock room", action: "unblock-room", params: { room_id: r.room_id }, effect: "Local users will be able to join this room again." }
+        : { label: "Block room", action: "block-room", params: { room_id: r.room_id }, effect: "Local users will not be able to join this room. People already in it stay." }]));
+    }
     announce(`Loaded room ${r.name || r.room_id}.`);
   } catch (error) {
     put(main, failurePanel(error, "This room"));

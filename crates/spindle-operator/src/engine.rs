@@ -713,6 +713,7 @@ impl Engine {
             .ok_or_else(|| ApiError::not_found("deployment"))?;
         let driver = self.driver(&deployment.driver)?;
         let request = DriverRequest {
+            connections: self.connections_of(&deployment),
             deployment,
             action: "assess".to_owned(),
             params: Value::Null,
@@ -783,6 +784,7 @@ impl Engine {
         // checked again below, atomically with taking it.
         let specs = driver
             .plan(DriverRequest {
+                connections: self.connections_of(&deployment),
                 deployment,
                 action: action.to_owned(),
                 params: params.clone(),
@@ -1041,8 +1043,24 @@ impl Engine {
         ]
     }
 
-    fn request_for(operation: &Operation, deployment: Deployment, step: &Step) -> DriverRequest {
+    fn connections_of(&self, deployment: &Deployment) -> Vec<Connection> {
+        self.read(|state| {
+            deployment
+                .connections
+                .iter()
+                .filter_map(|id| state.connections.get(id).cloned())
+                .collect()
+        })
+    }
+
+    fn request_for(
+        &self,
+        operation: &Operation,
+        deployment: Deployment,
+        step: &Step,
+    ) -> DriverRequest {
         DriverRequest {
+            connections: self.connections_of(&deployment),
             deployment,
             action: operation.action.clone(),
             params: operation.params.clone(),
@@ -1092,7 +1110,7 @@ impl Engine {
             }];
             return self.runner_commit(id, changes, true);
         };
-        let request = Self::request_for(operation, deployment, step);
+        let request = self.request_for(operation, deployment, step);
         if step.spec.mutation && matches!(step.state, StepState::Running | StepState::Failed) {
             return self.observe_interrupted(&*driver, id, step, request).await;
         }
@@ -1253,7 +1271,7 @@ impl Engine {
         if step.state != StepState::Compensating && !self.runner_commit(id, started, false) {
             return false;
         }
-        let request = Self::request_for(operation, deployment, step);
+        let request = self.request_for(operation, deployment, step);
         match driver.compensate(request).await {
             Ok(()) => self.runner_commit(
                 id,

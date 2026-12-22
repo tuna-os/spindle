@@ -7,7 +7,8 @@
 //! the Approver role, because granting or removing an account is a trust
 //! decision; both go through the session's CSRF check; and both are
 //! journalled, only after the homeserver accepted the call. Every other
-//! view here stays GET-only.
+//! view here stays GET-only. Locking an account, signing out a device and
+//! blocking a room are operations, run by [`crate::administration`].
 //!
 //! The browser never holds a Matrix admin credential. It asks the operator,
 //! and the operator calls the homeserver's Synapse-compatible admin API
@@ -38,7 +39,7 @@ use crate::api::idempotent;
 use crate::auth::{AppState, Authenticated};
 use crate::error::ApiError;
 use crate::journal::{Change, RegistrationDecision};
-use crate::model::Role;
+use crate::model::{Connection, Role};
 use crate::secret;
 
 const PREFIX: &str = "/_spindle/operator/v1";
@@ -87,16 +88,24 @@ async fn send(
     method: reqwest::Method,
     path: &str,
 ) -> Result<Value, ApiError> {
-    let (base, credential) = app
+    let connection = app
         .engine
-        .read(|state| {
-            state
-                .connections
-                .get(connection)
-                .map(|c| (c.base_url.clone(), c.credential.clone()))
-        })
+        .read(|state| state.connections.get(connection).cloned())
         .ok_or_else(|| ApiError::not_found("connection"))?;
-    let credential = credential.ok_or_else(|| {
+    call(app.engine.http(), &connection, method, path, None).await
+}
+
+/// One request to a connection's homeserver, with its admin credential:
+/// for the views here, and for the driver that changes accounts and rooms
+/// ([`crate::administration`]).
+pub(crate) async fn call(
+    http: &reqwest::Client,
+    connection: &Connection,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, ApiError> {
+    let credential = connection.credential.as_ref().ok_or_else(|| {
         ApiError::conflict(
             "no_credential",
             "this connection has no admin credential; give it one to browse people and rooms",
@@ -114,23 +123,22 @@ async fn send(
             "the connection's credential could not be read; the operator log has the detail",
         )
     })?;
-    let url = format!("{}{path}", base.trim_end_matches('/'));
-    let response = app
-        .engine
-        .http()
-        .request(method, &url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|error| {
-            unreachable(if error.is_timeout() {
-                "the homeserver did not answer in time"
-            } else if error.is_connect() {
-                "the homeserver refused the connection or could not be reached"
-            } else {
-                "the request to the homeserver failed"
-            })
-        })?;
+    let url = format!("{}{path}", connection.base_url.trim_end_matches('/'));
+    let mut request = http.request(method, &url).bearer_auth(token);
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body.to_string());
+    }
+    let response = request.send().await.map_err(|error| {
+        unreachable(if error.is_timeout() {
+            "the homeserver did not answer in time"
+        } else if error.is_connect() {
+            "the homeserver refused the connection or could not be reached"
+        } else {
+            "the request to the homeserver failed"
+        })
+    })?;
     let status = response.status();
     let body: Value = response
         .bytes()

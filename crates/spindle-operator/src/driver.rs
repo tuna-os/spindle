@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::model::{Deployment, Finding, Step, StepSpec};
+use crate::model::{Connection, Deployment, Finding, Step, StepSpec};
 use crate::secret::{self, SecretRef};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -48,6 +48,11 @@ pub struct DriverRequest {
     pub step: Option<Step>,
     /// Checkpoints of the steps before this one, in order.
     pub checkpoints: Vec<Value>,
+    /// The deployment's connections, for an in-process driver. Not in the
+    /// document an external program reads: its contract is the fields
+    /// above, and it has its own credentials.
+    #[serde(skip)]
+    pub connections: Vec<Connection>,
 }
 
 /// One piece of evidence a step produced.
@@ -370,6 +375,7 @@ mod tests {
             operation: None,
             step: None,
             checkpoints: Vec::new(),
+            connections: Vec::new(),
         }
     }
 

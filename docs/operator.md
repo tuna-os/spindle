@@ -55,8 +55,9 @@ results and action failures. In light and dark mode, their contrast meets the
 WCAG AA level, and they work on a narrow screen. They have no animation.
 Status always has a text label, not only a color.
 
-The console changes operator operations, not homeserver resources directly.
-Account locks, device sign-out, room blocks and room deletion remain unavailable. A homeserver administration driver must plan these actions, record their approval and preserve their evidence.
+A person with the operator role can lock or unlock an account, sign out a device, and block or unblock a room.
+Each change runs as an operation of the built-in `homeserver` driver, described below. Thus it has a plan, evidence and an audit record.
+Account deactivation, room deletion and media quarantine are not available yet.
 
 ### People and rooms
 
@@ -170,6 +171,30 @@ write_boundary_crossed`. To recover, start a new operation that goes forward.
 A driver knows one kind of deployment. The engine knows how to run steps in a
 safe order. Each driver has five calls: `plan`, `assess`, `execute`,
 `observe` and `compensate`. The last one must be safe to repeat.
+
+### The built-in `homeserver` driver
+
+This driver changes one account, device or room through the homeserver's
+Synapse admin API. A deployment of it names exactly one connection, and that
+connection must have a credential. The console makes the deployment when a
+person first asks for a change.
+
+| Action | Parameters | Undo |
+|---|---|---|
+| `lock-account`, `unlock-account` | `user_id` | the opposite action |
+| `sign-out-device` | `user_id`, `device_id` | none: the session is gone |
+| `block-room`, `unblock-room` | `room_id` | the opposite action |
+
+Each action is one `low` step, so the default policy does not ask for an
+approval. The driver looks at the target when it plans. It refuses an action
+that would change nothing, a lock of a server administrator, and a sign-out of
+the operator's own credential. After a change, it reads the state back. If the
+homeserver does not show the change, the operation fails.
+
+The name `homeserver` is reserved. A `[drivers.homeserver]` section stops the
+operator at startup.
+
+### Driver programs
 
 A driver program in another language connects through
 `[drivers.<name>]` in the configuration. For each call, the operator starts
