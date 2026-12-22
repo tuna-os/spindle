@@ -60,9 +60,8 @@ MILESTONES = [
      "tracks are complete (#14–#16). Synapse interoperability runs nightly "
      "in both directions, and `federation_fork.rs` checks stale, disjoint, "
      "contested and partition-and-heal forks through real federation. The "
-     "remaining frontier is the intermittent restricted-room join in #342; "
-     "its suspected stale-copy mechanism was disproved and its faithful "
-     "local sequence is now a permanent regression test."),
+     "intermittent restricted-room join in #342 is fixed (#641), and its "
+     "faithful local sequence is a permanent regression test."),
     ("M4", "Ecosystem integration", "**Done**",
      "Delegated MAS/OIDC authentication and the built-in OIDC provider are "
      "complete (#17). The application-service surface is complete (#18), "
@@ -92,7 +91,8 @@ MILESTONES = [
      "carried the reilly.asia cutover (#563). The release artifacts carry "
      "the feature (#826). `backups.rs` is M2's "
      "E2EE key backup and not this. #42's parity gate vs Synapse and "
-     "Tuwunel remains part of the definition of done."),
+     "Tuwunel is built and closed; the weekly benchmark sitting runs it, so "
+     "a regression turns that run red."),
     ("M6", "Optional differentiators", "In progress",
      "#22 hub mode is built behind the off-by-default `hub-mode` cargo "
      "feature and `[federation.hub] enabled`: `hub_mode.rs` and the "
