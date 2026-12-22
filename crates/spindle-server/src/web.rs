@@ -41,6 +41,9 @@ pub(crate) const CSRF_COOKIE: &str = "spindle_csrf";
 /// changes a credential asks for the password again regardless.
 pub(crate) const BROWSER_SESSION_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// The mark: thread wound on a spindle. Inline, because the pages load
+/// nothing.
+const MARK: &str = include_str!("web-mark.svg");
 const STYLE: &str = include_str!("web.css");
 
 /// A whole page: the shell every built-in page shares.
@@ -52,7 +55,8 @@ pub(crate) fn page(state: &AppState, title: &str, body: &str) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
          <title>{title} — {server}</title><style>{STYLE}</style></head>\
-         <body><main><header class=\"brand\">{server}</header>{body}</main></body></html>",
+         <body><div class=\"band\">{MARK}<header class=\"brand\">{server}</header></div>\
+         <main>{body}</main></body></html>",
     )
 }
 

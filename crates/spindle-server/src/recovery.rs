@@ -245,8 +245,8 @@ pub(crate) fn recovery_view(
     Ok(format!(
         "{status}<p>Generating a new set replaces every code you have now.</p>\
          <form method=\"post\" action=\"/account/recovery/generate\">{csrf}\
-         <input name=\"password\" type=\"password\" placeholder=\"Your password\" \
-         autocomplete=\"current-password\" required>\
+         <label>Your password <input name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Generate {CODES_PER_SET} new codes</button></form>",
         csrf = hidden("csrf", &session.csrf),
     ))
@@ -319,12 +319,12 @@ fn recover_form(
         "<h1>Use a recovery code</h1>{error}<p>Enter your username, one of your recovery \
          codes and a new password. The code is used up, and every device is signed out.</p>\
          <form method=\"post\" action=\"/account/recover\">{csrf}\
-         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
-         <input name=\"code\" placeholder=\"XXXX-XXXX-XXXX-XXXX\" autocomplete=\"off\" required>\
-         <input name=\"new_password\" type=\"password\" placeholder=\"New password\" \
-         autocomplete=\"new-password\" minlength=\"{min}\" required>\
-         <input name=\"confirm_password\" type=\"password\" placeholder=\"New password, again\" \
-         autocomplete=\"new-password\" minlength=\"{min}\" required>\
+         <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
+         <label>Recovery code <input name=\"code\" placeholder=\"XXXX-XXXX-XXXX-XXXX\" autocomplete=\"off\" required></label>\
+         <label>New password <input name=\"new_password\" type=\"password\" \
+         autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
+         <label>Repeat the new password <input name=\"confirm_password\" type=\"password\" \
+         autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
          <button type=\"submit\">Set new password</button></form>\
          <p>No codes? Ask the server's administrator for a reset link.</p>",
         csrf = hidden("csrf", &csrf),

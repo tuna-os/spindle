@@ -582,8 +582,11 @@ async fn callback(
 fn signed_in(return_to: &str, session_id: &str, ttl: Duration) -> Response {
     let target = return_to.replace('&', "&amp;");
     let body = format!(
-        "<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url={target}\">\
-         <title>Signed in</title><a href=\"{target}\">Continue</a>"
+        "<!doctype html><html lang=en><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <meta http-equiv=refresh content=\"0;url={target}\">\
+         <title>Signed in</title><link rel=stylesheet href=\"/console/app.css\">\
+         <main><p>You are signed in. <a href=\"{target}\">Open the console</a></p></main>"
     );
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();

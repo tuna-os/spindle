@@ -1,21 +1,43 @@
 /* Spindle baked-in admin console styles.
  *
- * Flat solid fills on a white page with opaque bordered panels. Type is
- * the platform stack, body text is near-black, and the single accent is
- * a deep teal reserved for actions and the status badge outline.
+ * The colours of the sign-in pages (`src/web.css`) and of the operator
+ * console: flat fills, one green for actions, gold for the thread alone.
  */
 
 :root {
+  color-scheme: light dark;
+  --band: #0d3b37;
+  --band-ink: #f2f7f5;
+  --thread: #e3b55b;
+  --shaft: #6fa39c;
   --page: #ffffff;
-  --ink: #1b1f24;
-  --ink-secondary: #334155;
-  --line: #d0d7de;
+  --ink: #14171c;
+  --ink-secondary: #4b5563;
+  --line: #d8dee4;
+  --line-input: #848f9e;
   --accent: #0f766e;
   --accent-ink: #ffffff;
   --badge-bg: #e6f4f2;
   --danger: #b42318;
-  --danger-bg: #fdeceb;
-  --row-bg: #f6f8fa;
+  --danger-bg: #fef2f2;
+  --row-bg: #f1f5f4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --band: #0a2b28;
+    --page: #111716;
+    --ink: #eef1f5;
+    --ink-secondary: #a3b0ad;
+    --line: #2b3835;
+    --line-input: #6b7c78;
+    --accent: #2dd4bf;
+    --accent-ink: #062420;
+    --badge-bg: #0d2922;
+    --danger: #f87171;
+    --danger-bg: #2b1316;
+    --row-bg: #1d2725;
+  }
 }
 
 * {
@@ -32,20 +54,48 @@ body {
   line-height: 1.55;
 }
 
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .console-header {
-  border-bottom: 2px solid var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
   padding: 1rem 1.5rem;
+  background: var(--band);
+  color: var(--band-ink);
+}
+
+.mark {
+  flex: none;
+  width: 2.75rem;
+  height: 2.75rem;
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 1.75;
+}
+
+.shaft {
+  stroke: var(--shaft);
+}
+
+.thread {
+  stroke: var(--thread);
 }
 
 .console-header h1 {
   margin: 0;
   font-size: 1.35rem;
-  letter-spacing: 0.01em;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
 }
 
 .console-header p {
-  margin: 0.25rem 0 0;
-  color: var(--ink-secondary);
+  margin: 0.2rem 0 0;
+  max-width: 60ch;
+  color: var(--band-ink);
   font-size: 0.9rem;
 }
 
@@ -66,23 +116,19 @@ body {
   list-style: none;
   margin: 0;
   padding: 0;
-  border: 1px solid var(--line);
-}
-
-.console-nav li + li {
-  border-top: 1px solid var(--line);
 }
 
 .console-nav a {
   display: block;
   padding: 0.6rem 0.9rem;
+  border-radius: 6px;
   color: var(--ink);
+  font-weight: 500;
   text-decoration: none;
 }
 
-.console-nav a[aria-current="page"] {
-  border-left: 4px solid var(--accent);
-  font-weight: 600;
+.console-nav a:hover {
+  background: var(--row-bg);
 }
 
 .console-main {
@@ -108,8 +154,14 @@ body {
   margin-bottom: 0.5rem;
 }
 
+.console-main > section > p,
+.steps {
+  max-width: 65ch;
+}
+
 .token-form {
   border: 1px solid var(--line);
+  border-radius: 6px;
   padding: 1rem;
   background: var(--page);
 }
@@ -122,9 +174,13 @@ body {
 
 .token-form input {
   width: 100%;
-  padding: 0.5rem;
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
   font: inherit;
-  border: 1px solid var(--line);
+  color: var(--ink);
+  background: var(--page);
+  border: 1px solid var(--line-input);
+  border-radius: 6px;
 }
 
 .token-form .row {
@@ -139,13 +195,16 @@ button {
   border: 1px solid var(--accent);
   background: var(--accent);
   color: var(--accent-ink);
+  min-height: 44px;
   padding: 0.45rem 1rem;
+  border-radius: 6px;
+  font-weight: 600;
 }
 
 button.secondary {
   background: var(--page);
   color: var(--ink);
-  border-color: var(--line);
+  border-color: var(--line-input);
 }
 
 button:disabled {
@@ -164,8 +223,9 @@ button:disabled {
 
 .model-badge {
   display: inline-block;
-  padding: 0.15rem 0.7rem;
-  border: 2px solid var(--accent);
+  padding: 0.1rem 0.6rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
   background: var(--badge-bg);
   color: var(--ink);
   font-weight: 700;
@@ -177,6 +237,7 @@ button:disabled {
   align-items: center;
   gap: 0.7rem;
   border: 1px solid var(--line);
+  border-radius: 6px;
   padding: 0.9rem 1rem;
   margin-bottom: 1rem;
 }
@@ -194,7 +255,6 @@ button:disabled {
 .status-table {
   width: 100%;
   border-collapse: collapse;
-  border: 1px solid var(--line);
   margin-bottom: 1rem;
 }
 
@@ -213,7 +273,6 @@ button:disabled {
 
 .status-table th {
   width: 11rem;
-  background: var(--row-bg);
   font-weight: 600;
 }
 
@@ -234,6 +293,7 @@ button:disabled {
 .notice {
   border: 1px solid var(--line);
   border-left: 4px solid var(--accent);
+  border-radius: 6px;
   padding: 0.7rem 0.9rem;
   margin-bottom: 1rem;
 }

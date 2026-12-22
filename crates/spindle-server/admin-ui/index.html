@@ -2,22 +2,25 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spindle admin console</title>
   <link rel="stylesheet" href="/_spindle/admin/ui/styles.css">
 </head>
 <body>
   <header class="console-header">
-    <h1>Spindle admin console</h1>
-    <p>Baked-in operator console. Every action below calls the admin API
-    with your access token; nothing here bypasses it.</p>
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path class="shaft" d="M16 1.5v29"/><path class="thread" d="M11.5 8q4.5 3.4 9.0 .8M8 12q8 3.4 16 .8M6 16q10 3.4 20 .8M7.5 20q8.5 3.4 17.0 .8M11 24q5 3.4 10 .8"/></svg>
+    <div>
+      <h1>Spindle admin console</h1>
+      <p>Every action here calls this server's admin API with your access token.</p>
+    </div>
   </header>
 
   <div class="console-layout">
     <nav class="console-nav" aria-label="Console sections">
       <ul>
         <li><a href="#onboarding">Onboarding</a></li>
-        <li><a href="#sfu" aria-current="page">Voice &amp; video (SFU)</a></li>
+        <li><a href="#sfu">Voice &amp; video (SFU)</a></li>
       </ul>
     </nav>
 
@@ -47,11 +50,10 @@
 
       <section id="sfu" aria-labelledby="sfu-heading">
         <h2 id="sfu-heading">Voice &amp; video (SFU)</h2>
-        <p class="hint">Reads and flips the runtime switch at
-          <code>GET / PUT /_spindle/admin/v1/rtc/sfu</code> with body
-          <code>{"enabled": true|false}</code>. Turning the switch off
-          stops the supervised sidecar and silences every minter path;
-          turning it on starts it again on the next tick.</p>
+        <p class="hint">Turning calls off stops the LiveKit server that Spindle
+          runs and refuses new call tokens. Turning them on starts it
+          again. The same switch in the API is
+          <code>GET / PUT /_spindle/admin/v1/rtc/sfu</code>.</p>
 
         <div class="model-line">
           <span>Deployment model:</span>

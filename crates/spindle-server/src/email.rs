@@ -563,9 +563,9 @@ pub(crate) fn emails_view(
     Ok(format!(
         "{list}<h2>Add an address</h2>\
          <form method=\"post\" action=\"/account/emails/add\">{csrf}\
-         <input name=\"email\" type=\"email\" placeholder=\"you@example.org\" required>\
-         <input name=\"password\" type=\"password\" placeholder=\"Your password\" \
-         autocomplete=\"current-password\" required>\
+         <label>Email address <input name=\"email\" type=\"email\" placeholder=\"you@example.org\" required></label>\
+         <label>Your password <input name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Send a confirmation link</button></form>",
         csrf = hidden("csrf", &session.csrf),
     ))
@@ -812,7 +812,7 @@ fn forgot_form(
         "<h1>Forgot your password?</h1>{error}<p>Enter the email address confirmed on your \
          account and we will send you a link to choose a new password.</p>\
          <form method=\"post\" action=\"/account/password/forgot\">{csrf}\
-         <input name=\"email\" type=\"email\" placeholder=\"you@example.org\" required>\
+         <label>Email address <input name=\"email\" type=\"email\" placeholder=\"you@example.org\" required></label>\
          <button type=\"submit\">Send me a link</button></form>",
         csrf = hidden("csrf", &csrf),
     );
@@ -944,10 +944,10 @@ fn reset_form(
     let body = format!(
         "<h1>Choose a new password</h1>{error}<p>For <strong>{user}</strong>. Every device \
          will be signed out.</p><form method=\"post\" action=\"/account/password/reset\">{token}\
-         <input name=\"new_password\" type=\"password\" placeholder=\"New password\" \
-         autocomplete=\"new-password\" minlength=\"{min}\" required>\
-         <input name=\"confirm_password\" type=\"password\" placeholder=\"New password, again\" \
-         autocomplete=\"new-password\" minlength=\"{min}\" required>\
+         <label>New password <input name=\"new_password\" type=\"password\" \
+         autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
+         <label>Repeat the new password <input name=\"confirm_password\" type=\"password\" \
+         autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
          <button type=\"submit\">Set password</button></form>",
         user = escape(user_id),
         token = hidden("token", token),

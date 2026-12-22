@@ -1155,9 +1155,9 @@ fn login_page(
         "<form method=\"post\" action=\"/oauth2/authorize\">\
          <h1>Sign in to {server}</h1>\
          <p>{client} (<code>{host}</code>) is asking to sign in as you.</p>{notice}{fields}{csrf}\
-         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
-         <input name=\"password\" type=\"password\" placeholder=\"Password\" \
-         autocomplete=\"current-password\" required>\
+         <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
+         <label>Password <input name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Sign in</button></form>{upstream}{forgot}\
          <p><a href=\"/oauth2/register?{signup}\">Create an account</a></p>",
         server = escape(&state.config.server.name),
@@ -1523,8 +1523,8 @@ fn signup_page_html(
         format!("<p class=\"error\">{}</p>", escape(message))
     });
     let token = if state.config.registration.requires_token() {
-        "<input name=\"registration_token\" placeholder=\"Registration token\" \
-         autocomplete=\"off\" required>"
+        "<label>Registration token <input name=\"registration_token\" \
+         autocomplete=\"off\" required></label>"
             .to_owned()
     } else {
         String::new()
@@ -1552,11 +1552,11 @@ fn signup_page_html(
          <h1>Create an account on {server}</h1>\
          <p>{client} (<code>{host}</code>) will sign in as the new account.</p>{notice}\
          {fields}{csrf}\
-         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
-         <input name=\"password\" type=\"password\" placeholder=\"Password\" \
-         autocomplete=\"new-password\" required>\
-         <input name=\"confirm\" type=\"password\" placeholder=\"Password again\" \
-         autocomplete=\"new-password\" required>{token}{terms}{captcha}\
+         <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
+         <label>Password <input name=\"password\" type=\"password\" \
+         autocomplete=\"new-password\" required></label>\
+         <label>Repeat the password <input name=\"confirm\" type=\"password\" \
+         autocomplete=\"new-password\" required></label>{token}{terms}{captcha}\
          <button type=\"submit\">Create account</button></form>\
          <p><a href=\"/oauth2/authorize?{signin}\">I already have an account</a></p>",
         server = escape(&state.config.server.name),
@@ -2112,9 +2112,9 @@ fn device_login_page(
         "<form method=\"post\" action=\"/oauth2/device\">\
          <h1>Sign in to {server}</h1>\
          <p>A device is asking to sign in to your account. Sign in, then check its code before you approve anything.</p>{notice}\
-         <input name=\"user_code\" value=\"{code}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\">\
-         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
-         <input name=\"password\" type=\"password\" placeholder=\"Password\" autocomplete=\"current-password\" required>{csrf}\
+         <label>Code from the device <input name=\"user_code\" value=\"{code}\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\"></label>\
+         <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
+         <label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>{csrf}\
          <button type=\"submit\">Sign in</button></form>{upstream}{forgot}",
         server = escape(&state.config.server.name),
         code = escape(user_code.unwrap_or_default()),
@@ -2137,7 +2137,7 @@ fn device_entry_page(
         "<h1>Sign a device in</h1>\
          <p>You are signed in as <strong>{user}</strong>. Enter the code shown on the device you want to sign in.</p>{notice}\
          <form method=\"post\" action=\"/oauth2/device\">\
-         <input name=\"user_code\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" required>{csrf}\
+         <label>Code from the device <input name=\"user_code\" placeholder=\"XXXX-XXXX\" autocomplete=\"off\" required></label>{csrf}\
          <button type=\"submit\">Continue</button></form>",
         user = escape(&user_id),
         csrf = hidden("csrf", &session.csrf),
