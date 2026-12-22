@@ -17,12 +17,14 @@
 //! settles it. The look is also what keeps a lock safe: the call that
 //! locks an account creates the account when there is none.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::config::Credential;
 use crate::driver::{BoxFuture, Driver, DriverRequest, Evidence, Observation, StepOutput};
 use crate::error::ApiError;
 use crate::homeserver::call;
@@ -36,6 +38,7 @@ const MAX_ID_BYTES: usize = 255;
 
 pub struct Administration {
     http: reqwest::Client,
+    credentials: BTreeMap<String, Credential>,
 }
 
 #[derive(Deserialize)]
@@ -148,12 +151,15 @@ fn connection(request: &DriverRequest) -> Result<&Connection, String> {
 impl Administration {
     /// # Errors
     /// When the HTTP client cannot be built.
-    pub fn new(timeout: Duration) -> Result<Self, reqwest::Error> {
+    pub fn new(
+        timeout: Duration,
+        credentials: BTreeMap<String, Credential>,
+    ) -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Administration { http })
+        Ok(Administration { http, credentials })
     }
 
     async fn ask(
@@ -163,7 +169,15 @@ impl Administration {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        call(&self.http, connection, method, path, body).await
+        call(
+            &self.http,
+            &self.credentials,
+            connection,
+            method,
+            path,
+            body,
+        )
+        .await
     }
 
     /// Whether the action's effect is in place now. For a lock and a block

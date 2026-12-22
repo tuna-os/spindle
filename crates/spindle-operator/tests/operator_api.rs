@@ -285,9 +285,13 @@ struct Operator {
     engine: Arc<Engine>,
     server: tokio::task::JoinHandle<()>,
     http: reqwest::Client,
+    /// Where the declared credentials may go. Held from the start, since
+    /// the configuration names it before a test starts its homeserver.
+    homeserver: Mutex<Option<std::net::TcpListener>>,
+    homeserver_url: String,
 }
 
-fn config_for(dir: &TempDir, issuer: &str, public_url: &str) -> Config {
+fn config_for(dir: &TempDir, issuer: &str, public_url: &str, homeserver: &str) -> Config {
     let secret = dir.path().join("oidc-secret");
     std::fs::write(&secret, format!("{CLIENT_SECRET}\n")).unwrap();
     let admin = dir.path().join("admin-token");
@@ -317,11 +321,11 @@ operator = ["group:ops"]
 approver = ["group:approvers"]
 
 [credentials]
-main_admin = "file:{admin}"
-admin_token = "env:ADMIN_TOKEN"
-missing = "file:/nonexistent/spindle-token"
-hs_admin = "file:{hs_admin}"
-hs_wrong = "file:{hs_wrong}"
+main_admin = {{ ref = "file:{admin}", base_url = "https://hs.example" }}
+admin_token = {{ ref = "env:ADMIN_TOKEN", base_url = "{homeserver}" }}
+missing = {{ ref = "file:/nonexistent/spindle-token", base_url = "{homeserver}" }}
+hs_admin = {{ ref = "file:{hs_admin}", base_url = "{homeserver}" }}
+hs_wrong = {{ ref = "file:{hs_wrong}", base_url = "{homeserver}" }}
 "#,
         data = dir.path().join("data").display(),
         secret = secret.display(),
@@ -346,7 +350,9 @@ impl Operator {
     async fn start_on(dir: Arc<TempDir>, issuer: String, driver: ModelDriver) -> Operator {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let config = config_for(&dir, &issuer, &base);
+        let homeserver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let homeserver_url = format!("http://{}", homeserver.local_addr().unwrap());
+        let config = config_for(&dir, &issuer, &base, &homeserver_url);
         let drivers: BTreeMap<String, Arc<dyn Driver>> = BTreeMap::from([(
             "model".to_owned(),
             Arc::new(driver.clone()) as Arc<dyn Driver>,
@@ -369,6 +375,8 @@ impl Operator {
             driver,
             engine,
             server,
+            homeserver: Mutex::new(Some(homeserver)),
+            homeserver_url,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -693,12 +701,12 @@ async fn sessions_are_oidc_backed_and_roles_are_enforced_server_side() {
 async fn the_console_answers_while_both_homeservers_are_down() {
     let operator = Operator::start().await;
     let alice = operator.login("alice").await.unwrap();
-    // Two ports with nothing listening: Synapse and Spindle, both stopped.
+    // Two connections to a port with nothing listening: Synapse and
+    // Spindle, both stopped.
     let mut ids = Vec::new();
+    drop(operator.homeserver.lock().unwrap().take());
+    let url = operator.homeserver_url.clone();
     for name in ["synapse", "spindle"] {
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
         let (status, connection) = operator
             .post(
                 &alice,
@@ -1515,10 +1523,13 @@ fn percent_decode(raw: &str) -> String {
 }
 
 impl Homeserver {
-    async fn start() -> (Homeserver, String) {
+    /// Serve at the address the operator's credentials are declared for.
+    fn start(operator: &Operator) -> (Homeserver, String) {
         let server = Homeserver::default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let listener = operator.homeserver.lock().unwrap().take().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let url = operator.homeserver_url.clone();
         let app = Router::new()
             .fallback(homeserver_admin)
             .with_state(server.clone());
@@ -1567,7 +1578,7 @@ impl Operator {
 #[tokio::test]
 async fn pending_registrations_are_listed_read_only() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let victor = operator.login("victor").await.unwrap();
     let alice = operator.login("alice").await.unwrap();
     let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
@@ -1602,7 +1613,7 @@ fn decided_events(audit: &Value) -> Vec<Value> {
 #[tokio::test]
 async fn an_approver_decides_pending_registrations_and_it_is_audited() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let bob = operator.login("bob").await.unwrap();
     let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
@@ -1654,7 +1665,7 @@ async fn an_approver_decides_pending_registrations_and_it_is_audited() {
 #[tokio::test]
 async fn deciding_a_registration_needs_the_approver_role_and_csrf() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let victor = operator.login("victor").await.unwrap();
     let bob = operator.login("bob").await.unwrap();
@@ -1684,7 +1695,7 @@ async fn deciding_a_registration_needs_the_approver_role_and_csrf() {
 #[tokio::test]
 async fn a_failing_homeserver_is_named_and_nothing_is_journalled() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let bob = operator.login("bob").await.unwrap();
     let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
@@ -1709,7 +1720,7 @@ async fn a_failing_homeserver_is_named_and_nothing_is_journalled() {
 #[tokio::test]
 async fn people_and_rooms_come_from_the_homeserver_without_its_credential() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let victor = operator.login("victor").await.unwrap();
     let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
@@ -1815,7 +1826,7 @@ async fn people_and_rooms_come_from_the_homeserver_without_its_credential() {
 #[tokio::test]
 async fn homeserver_failures_are_named_not_blank() {
     let operator = Operator::start().await;
-    let (_, url) = Homeserver::start().await;
+    let (_, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
 
     let without = operator.connection(&alice, &url, None).await;
@@ -1835,16 +1846,6 @@ async fn homeserver_failures_are_named_not_blank() {
     assert_eq!(error["error"]["code"], "homeserver_refused");
     assert!(!error.to_string().contains("syt_not_the_right_token"));
 
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let down = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
-    let stopped = operator.connection(&alice, &down, Some(ADMIN_TOKEN)).await;
-    let (status, error) = operator
-        .get(&alice, &format!("/connections/{stopped}/reports"))
-        .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
-    assert_eq!(error["error"]["code"], "homeserver_unreachable");
-
     let (status, error) = operator
         .post(
             &alice,
@@ -1863,6 +1864,19 @@ async fn homeserver_failures_are_named_not_blank() {
 
     let (status, _) = operator.get(&alice, "/connections/nope/people").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The same credential for an address where nothing answers.
+    let operator = Operator::start().await;
+    drop(operator.homeserver.lock().unwrap().take());
+    let alice = operator.login("alice").await.unwrap();
+    let stopped = operator
+        .connection(&alice, &operator.homeserver_url, Some(ADMIN_TOKEN))
+        .await;
+    let (status, error) = operator
+        .get(&alice, &format!("/connections/{stopped}/reports"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
+    assert_eq!(error["error"]["code"], "homeserver_unreachable");
 }
 
 /// The console is three static files on the operator's own origin, with a
@@ -2042,6 +2056,14 @@ async fn a_connection_can_only_name_a_declared_credential() {
             "in-the-clear",
             json!({"name": "x", "base_url": "http://hs.example", "credential": "main_admin"}),
         ),
+        (
+            "to-another-server",
+            json!({"name": "x", "base_url": "https://evil.example", "credential": "main_admin"}),
+        ),
+        (
+            "disguised",
+            json!({"name": "x", "base_url": "https://hs.example@evil.example", "credential": "main_admin"}),
+        ),
     ] {
         let (status, error) = operator.post(&alice, "/connections", key, &body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{key}: {error}");
@@ -2176,7 +2198,7 @@ impl Operator {
 #[tokio::test]
 async fn account_device_and_room_changes_run_as_operations() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let deployment = operator.administration(&alice, &url).await;
     let dora = json!({"user_id": "@dora:hs.example"});
@@ -2210,7 +2232,7 @@ async fn account_device_and_room_changes_run_as_operations() {
 #[tokio::test]
 async fn a_change_that_cannot_work_is_refused_when_planned() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let deployment = operator.administration(&alice, &url).await;
     for (action, params, why) in [
@@ -2290,7 +2312,7 @@ async fn a_change_that_cannot_work_is_refused_when_planned() {
 #[tokio::test]
 async fn a_change_is_done_only_when_the_homeserver_shows_it() {
     let operator = Operator::start().await;
-    let (homeserver, url) = Homeserver::start().await;
+    let (homeserver, url) = Homeserver::start(&operator);
     let alice = operator.login("alice").await.unwrap();
     let deployment = operator.administration(&alice, &url).await;
     homeserver.changes.lock().unwrap().deaf = true;
@@ -2312,4 +2334,37 @@ async fn a_change_is_done_only_when_the_homeserver_shows_it() {
     assert_eq!(status, StatusCode::OK, "{body}");
     operator.wait_for(&alice, id, "succeeded").await;
     assert!(homeserver.changes.lock().unwrap().locked);
+}
+
+/// A connection made before credentials were bound to a homeserver is
+/// still in the journal. Its token stays at home all the same.
+#[tokio::test]
+async fn a_journalled_connection_cannot_send_a_credential_elsewhere() {
+    let operator = Operator::start().await;
+    let (_, url) = Homeserver::start(&operator);
+    let alice = operator.login("alice").await.unwrap();
+    let id = operator.connection(&alice, &url, Some(ADMIN_TOKEN)).await;
+
+    // Another server, which records what it is sent.
+    let elsewhere = Homeserver::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let away = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .fallback(homeserver_admin)
+        .with_state(elsewhere.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let journal = operator.dir.path().join("data/journal.jsonl");
+    let rewritten = operator.journal().replace(&url, &away);
+    let operator = {
+        operator.engine.shutdown();
+        std::fs::write(&journal, rewritten).unwrap();
+        operator.crash_and_restart().await
+    };
+    let alice = operator.login("alice").await.unwrap();
+    let (status, error) = operator
+        .get(&alice, &format!("/connections/{id}/people"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"]["code"], "credential_not_declared");
+    assert!(elsewhere.seen().is_empty(), "{:?}", elsewhere.seen());
 }
