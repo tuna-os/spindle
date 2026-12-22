@@ -7,22 +7,14 @@
 
 use std::path::Path;
 
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, header};
-use axum::middleware::Next;
-use axum::response::Response;
 use ruma::serde::Base64;
 use ruma::serde::base64::Standard;
 
-use crate::AppState;
 use crate::config::BrandingConfig;
 
 /// Every page carries these files inline, so they are kept small.
 const MAX_LOGO_BYTES: usize = 256 * 1024;
 const MAX_STYLESHEET_BYTES: usize = 512 * 1024;
-
-/// The policy every built-in page starts with; see [`crate::web`].
-const PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline';";
 
 /// A loaded `[branding]` section.
 pub struct Branding {
@@ -100,32 +92,4 @@ fn image_type(path: &Path) -> Result<&'static str, String> {
             path.display()
         )),
     }
-}
-
-/// On a branded server, let the built-in pages use inline (`data:`)
-/// images and fonts, which is what the logo and a stylesheet's own assets
-/// are. Nothing may still be fetched from a URL.
-pub(crate) async fn allow_inline_assets(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let mut response = next.run(request).await;
-    if state.branding.is_none() {
-        return response;
-    }
-    let widened = response
-        .headers()
-        .get(header::CONTENT_SECURITY_POLICY)
-        .and_then(|value| value.to_str().ok())
-        .filter(|policy| policy.starts_with(PAGE_POLICY))
-        .and_then(|policy| {
-            HeaderValue::from_str(&format!("{policy}; img-src data:; font-src data:")).ok()
-        });
-    if let Some(policy) = widened {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, policy);
-    }
-    response
 }
