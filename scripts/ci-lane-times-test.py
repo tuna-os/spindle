@@ -4,8 +4,13 @@
 Usage: python3 scripts/ci-lane-times-test.py
 """
 
+import contextlib
 import importlib.util
+import io
+import os
 import pathlib
+import re
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("lane", HERE / "ci-lane-times.py")
@@ -229,5 +234,180 @@ b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t", event="pull_request", before
 assert len(a) == 1 and len(b) == 1, (a, b)
 b, a = lane.fetch("o/r", "ci.yml", JOB, "new", "t", event="pull_request")
 assert len(a) == 1 and len(b) == 2, (a, b)
+
+# The shared image build is lane work: it counts in wall time and in
+# runner-minutes, and a run whose build failed is excluded.
+COMPLIANCE = lane.LANES["compliance.yml"]
+
+
+def shared(build="success"):
+    return [job("Complement image build", 0, 6, build), job("Complement image contracts", 7, 12),
+            job("Complement shard 1", 7, 20), job("Complement shard 2", 7, 22),
+            job("complement-suite", 23, 24), job("debug-rigs", 0, 90)]
+
+
+got = lane.run_numbers(run(90), shared(), "complement-suite", COMPLIANCE)
+assert got == (24.0, 40.0), got  # 6 + 5 + 13 + 15 + 1; without the build 17 and 34
+assert lane.run_numbers(run(90), shared("failure"), "complement-suite", COMPLIANCE) is None
+
+# Drift guard: every job that the required job waits for is in LANES. A job
+# added to a lane and not listed there would be left out of both numbers, and
+# the report could say PASS for a lane that did not pass. `changes` and `plan`
+# only decide what runs.
+WORKFLOWS = HERE.parent / ".github" / "workflows"
+PLANNERS = {"changes", "plan"}
+
+
+def parse_jobs(text):
+    """{job id: (display name, needed ids)}, from the workflow text (no YAML library)."""
+    body = re.split(r"^jobs:[ \t]*(?:#.*)?$", text, maxsplit=1, flags=re.MULTILINE)[1]
+    parts = re.split(r"^  ([\w-]+):[ \t]*(?:#.*)?$", body, flags=re.MULTILINE)[1:]
+    jobs = {}
+    for jid, block in zip(parts[::2], parts[1::2]):
+        name = re.search(r"^    name:[ \t]*(.+?)[ \t]*(?: #.*)?$", block, re.MULTILINE)
+        # The value on the key's line, then any deeper-indented lines, a
+        # block list at the key's own indent, or a flow list's closing bracket.
+        needs = re.search(r"^    needs:(.*(?:\n(?:     .*|    [-\]].*|[ \t]*(?:#.*)?)(?=\n|$))*)", block, re.MULTILINE)
+        ids = re.findall(r"[\w-]*\w", re.sub(r"#.*", "", needs[1])) if needs else []
+        jobs[jid] = (name[1].strip("'\"") if name else jid, ids)
+    return jobs
+
+
+def unlisted(text, root, prefixes):
+    """Names of the jobs `root` waits for, itself included, that no prefix covers."""
+    jobs = parse_jobs(text)
+    seen, todo = set(), [root]
+    while todo:
+        jid = todo.pop()
+        if jid not in seen:
+            seen.add(jid)
+            todo += jobs[jid][1]  # a KeyError here means the parser misread a needs
+    names = sorted(jobs[j][0] for j in seen - PLANNERS)
+    return [n for n in names if not n.startswith(tuple(prefixes))]
+
+
+# Each way to write needs, a quoted name, and a job with no name.
+SAMPLE = """\
+on: push
+jobs:
+  plan:
+    runs-on: x
+  a:
+    name: "Leg A"  # why
+    needs: plan
+  b:
+    needs:
+      - a  # not c
+    steps: []
+  c:
+    needs: [
+      b,
+      plan
+    ]
+  d:
+    needs:
+    - c
+
+    name: Gate
+  other:
+    needs: d
+"""
+assert parse_jobs(SAMPLE) == {
+    "plan": ("plan", []), "a": ("Leg A", ["plan"]), "b": ("b", ["a"]),
+    "c": ("c", ["b", "plan"]), "d": ("Gate", ["c"]), "other": ("other", ["d"])}, parse_jobs(SAMPLE)
+assert unlisted(SAMPLE, "d", ["Gate", "Leg"]) == ["b", "c"]
+
+for wf, root in (("ci.yml", "rust"), ("compliance.yml", "complement-suite")):
+    missing = unlisted((WORKFLOWS / wf).read_text(), root, lane.LANES[wf])
+    assert not missing, f"{wf}: add to LANES in ci-lane-times.py: {missing}"
+# The build is reached only through the shards and the contracts, so this
+# also proves that the guard follows needs past the first level.
+assert unlisted((WORKFLOWS / "compliance.yml").read_text(), "complement-suite",
+                [p for p in COMPLIANCE if p != "Complement image build"]) == ["Complement image build"]
+
+
+# Step costs: minutes per (folded job, step), shards summed and not maxed.
+def sjob(name, start, end, *steps):
+    j = job(name, start, end)
+    j["steps"] = [dict(job(*s[:3]), conclusion=s[3] if len(s) > 3 else "success") for s in steps]
+    return j
+
+
+SHARDED = [
+    sjob("Rust tests", 0, 10, ("Build", 0, 8), ("Upload", 8, 10)),
+    sjob("Rust tests shard 1", 10, 15, ("Run", 10, 14), ("Report", 14, 14, "skipped")),
+    sjob("Rust tests shard 2", 10, 17, ("Run", 10, 16), ("Report", 16, 17)),
+    sjob("nix-build", 0, 99, ("Build", 0, 99)),
+]
+costs = lane.run_costs(SHARDED, JOB, LANE)
+assert costs["steps"] == {
+    ("Rust tests", "Build"): 8.0, ("Rust tests", "Upload"): 2.0,
+    ("Rust tests shard*", "Run"): 10.0, ("Rust tests shard*", "Report"): 1.0}, costs
+assert costs["jobs"] == {"Rust tests": 10.0, "Rust tests shard*": 12.0}, costs
+
+# No steps, or a step with no timestamps, is no data. It must not become a
+# partial sum over the other shards. A skipped step costs nothing.
+holes = [
+    sjob("Rust lint", 0, 9, ("Clippy", 0, 9), ("Audit", 9, 9, "skipped")),
+    job("Rust tests", 0, 10),
+    sjob("Rust tests shard 1", 10, 15, ("Run", 10, 14)),
+    sjob("Rust tests shard 2", 10, 17, ("Run", 10, 16)),
+]
+holes[0]["steps"][1].update(started_at=None, completed_at=None)
+holes[3]["steps"][0]["completed_at"] = None
+costs = lane.run_costs(holes, JOB, LANE)
+assert costs["steps"] == {("Rust lint", "Clippy"): 9.0, ("Rust lint", "Audit"): 0.0}, costs
+holes[3]["steps"] = None
+assert ("Rust tests shard*", "Run") not in lane.run_costs(holes, JOB, LANE)["steps"]
+
+# A step name comes from the measured branch: it stays on one line.
+odd = lane.run_costs([sjob("Rust lint", 0, 2, ("Run a\n::error::x", 0, 2))], JOB, LANE)
+assert list(odd["steps"]) == [("Rust lint", "Run a ::error::x")], odd
+
+
+def costed(steps, jobs=None):
+    return (30.0, 30.0, {"costs": {"steps": steps, "jobs": jobs or {}}})
+
+
+LINT, GATE = "Rust lint", JOB
+c_before = [costed({(GATE, "Clippy"): m, (LINT, "Fmt"): 1.0}) for m in (5.0, 6.0, 70.0)]
+c_after = [costed({(LINT, "Clippy"): m, (LINT, "Fmt"): 2.0, (LINT, "a | b"): 0.5}, {LINT: m + 2})
+           for m in (7.0, 8.0, 90.0)]
+tbl = lane.step_table("ci.yml", c_before, c_after)
+rows = [r for r in tbl.splitlines() if r.startswith("| Rust")]
+# Medians, costliest first. A step that the split moved to another job shows
+# the job it had before. A pipe in a step name does not break the table.
+assert rows == ["| Rust lint | Clippy | 8.0 | 6.0 (Rust quality gate) |",
+                "| Rust lint | Fmt | 2.0 | 1.0 |",
+                "| Rust lint | a \\| b | 0.5 | n/a |"], tbl
+sl = lane.step_line("ci.yml", c_after)
+assert sl == ("::notice::lane ci.yml steps after: Rust lint / Clippy 8.0m; Rust lint / Fmt 2.0m; "
+              "Rust lint / a | b 0.5m (runner-min per job: Rust lint 10.0m)"), sl
+lots = [costed({(LINT, f"s{i:02d}"): float(i) for i in range(20)})] * 3
+assert lane.step_table("ci.yml", [], lots).count("| Rust lint |") == 15
+assert lane.step_line("ci.yml", lots).count("Rust lint /") == 12
+assert "Rust lint / s19 19.0m" in lane.step_line("ci.yml", lots)
+# Runs with no step data do not fail the report.
+assert lane.step_line("ci.yml", before) == "::notice::lane ci.yml steps after: n/a"
+lane.step_table("ci.yml", before, before)
+
+# main(): steps line, breakdown line, then the verdict as the last line, and
+# the step table in the job summary.
+lane._get = lambda path, token: (
+    {"workflow_runs": [{"id": 1, "head_sha": "s"}]} if "/workflows/" in path
+    else {"status": "ahead"} if "/compare/" in path
+    else {"jobs": [sjob(JOB, 0, 10, ("Test", 0, 9))]})
+with tempfile.TemporaryDirectory() as tmp:
+    summary = pathlib.Path(tmp) / "summary.md"
+    os.environ.update(GITHUB_TOKEN="t", GITHUB_STEP_SUMMARY=str(summary))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = lane.main(["--repo", "o/r", "--workflow", "ci.yml", "--job", JOB, "--cutoff", "c"])
+    tail = out.getvalue().splitlines()[-3:]
+    assert code == 1
+    assert tail[0].startswith("::notice::lane ci.yml steps after: Rust quality gate / Test 9.0m"), tail
+    assert tail[1].startswith("::notice::lane ci.yml breakdown"), tail
+    assert tail[2].startswith("::error::lane ci.yml INSUFFICIENT_DATA"), tail
+    assert "| Rust quality gate | Test | 9.0 | n/a |" in summary.read_text()
 
 print("ci-lane-times-test: ok")

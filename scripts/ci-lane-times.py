@@ -36,6 +36,8 @@ from datetime import datetime
 API = "https://api.github.com"
 WALL_GAIN = 0.40  # wall time must fall by at least this much
 RUNNER_MIN_COST = 0.25  # runner-minutes may rise by at most this much
+TABLE_STEPS = 15  # costliest steps in the summary table
+LINE_STEPS = 12  # and in the one-line version
 
 
 def _ts(s: str) -> datetime:
@@ -45,11 +47,14 @@ def _ts(s: str) -> datetime:
 # Jobs that make up each lane, by name prefix. The required job is the
 # aggregate check that branch protection reads; after the split the work
 # runs in the other jobs. Before the split only the aggregate existed, and
-# it was the work, so a prefix that matches nothing is fine.
+# it was the work, so a prefix that matches nothing is fine. A job missing
+# here is left out of both numbers and can turn a FAIL into a PASS, so
+# ci-lane-times-test.py checks this list against the workflows' `needs:`.
 LANES = {
     "ci.yml": ["Rust quality gate", "Rust lint", "Rust tests", "Repository checks"],
     "compliance.yml": [
         "complement-suite",
+        "Complement image build",
         "Complement image contracts",
         "Complement shard",
     ],
@@ -136,6 +141,90 @@ def run_breakdown(jobs: list[dict], required_job: str, lane: list[str] | None = 
     busy /= 60
     wall = (max(e for _, e in spans) - min(s for s, _ in spans)).total_seconds() / 60
     return {"jobs": per, "busy": busy, "idle": wall - busy}
+
+
+def run_costs(jobs: list[dict], required_job: str, lane: list[str] | None = None):
+    """Runner-minutes per folded job and per (folded job, step), for one run.
+
+    Call it only for a run that run_numbers accepted. Matrix shards are
+    summed here, where run_breakdown takes the slowest: this is what the lane
+    costs, not when it ends. A job with no step list, or a step that ran with
+    no timestamps, is no data: its key is left out, because a sum over only
+    some of the shards would look like a cheap step. A skipped step costs 0.
+    """
+    lane = lane or [required_job]
+    per_job: dict[str, float] = {}
+    per_step: dict[tuple[str, str], float] = {}
+    no_steps, no_time = set(), set()
+    for j in jobs:
+        if not any(j.get("name", "").startswith(p) for p in lane):
+            continue
+        key = fold_name(j["name"])
+        minutes = (_ts(j["completed_at"]) - _ts(j["started_at"])).total_seconds() / 60
+        per_job[key] = per_job.get(key, 0.0) + minutes
+        if not j.get("steps"):
+            no_steps.add(key)
+            continue
+        for s in j["steps"]:
+            # The measured branch chose the name: keep it on one log line.
+            sk = (key, " ".join(s.get("name", "").split()))
+            if s.get("conclusion") == "skipped":
+                minutes = 0.0
+            elif s.get("started_at") and s.get("completed_at"):
+                minutes = (_ts(s["completed_at"]) - _ts(s["started_at"])).total_seconds() / 60
+            else:
+                no_time.add(sk)
+                continue
+            per_step[sk] = per_step.get(sk, 0.0) + minutes
+    steps = {k: m for k, m in per_step.items() if k[0] not in no_steps and k not in no_time}
+    return {"jobs": per_job, "steps": steps}
+
+
+def side_costs(runs: list[tuple], kind: str) -> list[tuple]:
+    """(key, median minutes) over the runs that have the key, costliest first."""
+    seen: dict = {}
+    for r in runs:
+        costs = r[2].get("costs", {}) if len(r) > 2 else {}
+        for k, m in costs.get(kind, {}).items():
+            seen.setdefault(k, []).append(m)
+    medians = [(k, statistics.median(ms)) for k, ms in seen.items()]
+    return sorted(medians, key=lambda km: (-km[1], km[0]))
+
+
+def step_table(workflow: str, before: list, after: list) -> str:
+    """Third markdown table: the costliest steps of the after side.
+
+    A split moves steps into other jobs, so a step that its job did not have
+    before shows the same-named step of the before side, with its job there.
+    """
+    old = side_costs(before, "steps")
+    exact = dict(old)
+
+    def was(key):
+        if key in exact:
+            return f"{exact[key]:.1f}"
+        moved = [f"{m:.1f} ({job})" for (job, step), m in old if step == key[1]]
+        return ", ".join(moved) or "n/a"
+
+    rows = [
+        f"### Lane `{workflow}` costliest steps",
+        "",
+        "| job | step | after, median runner-min | before, median runner-min |",
+        "|---|---|---|---|",
+    ]
+    for key, m in side_costs(after, "steps")[:TABLE_STEPS]:
+        step = key[1].replace("|", "\\|")
+        rows.append(f"| {key[0]} | {step} | {m:.1f} | {was(key)} |")
+    return "\n".join(rows) + "\n"
+
+
+def step_line(workflow: str, after: list) -> str:
+    """The step costs on one line, so they reach the tail of the log."""
+    steps = side_costs(after, "steps")[:LINE_STEPS]
+    top = "; ".join(f"{job} / {step} {m:.1f}m" for (job, step), m in steps) or "n/a"
+    line = f"::notice::lane {workflow} steps after: {top}"
+    jobs = "; ".join(f"{job} {m:.1f}m" for job, m in side_costs(after, "jobs"))
+    return f"{line} (runner-min per job: {jobs})" if jobs else line
 
 
 def side_detail(runs: list[tuple]):
@@ -349,9 +438,11 @@ def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
             )["jobs"]
             n = run_numbers(run, jobs, job, lane)
             if n:
-                # The breakdown rides as a third element; the verdict reads
-                # only the first two.
-                side.append(n + (run_breakdown(jobs, job, lane),))
+                # The breakdown and the costs ride as a third element; the
+                # verdict reads only the first two.
+                detail = run_breakdown(jobs, job, lane)
+                detail["costs"] = run_costs(jobs, job, lane)
+                side.append(n + (detail,))
         if len(data) < 100:
             break
     return before, after
@@ -379,13 +470,17 @@ def main(argv=None) -> int:
                           args.event, args.branch, args.window,
                           before_cutoff=args.before_cutoff or None)
     table, line, word = report(args.workflow, before, after, args.min_runs)
-    breakdown = detail_table(args.workflow, before, after)
+    breakdown = "\n".join([
+        detail_table(args.workflow, before, after),
+        step_table(args.workflow, before, after),
+    ])
     print(table)
     print(breakdown)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
             f.write(table + "\n" + breakdown + "\n")
+    print(step_line(args.workflow, after))
     print(detail_line(args.workflow, before, after))
     print(line)
     return 0 if word == "PASS" else 1
