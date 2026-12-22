@@ -1423,3 +1423,41 @@ async fn a_member_with_a_partly_filled_history_reads_from_their_join() {
         "the index is whole again"
     );
 }
+
+/// The bundle on an event a former member may read carries the newest edit
+/// and the newest reply, which may be newer than their departure.
+#[tokio::test]
+async fn a_bundle_stops_at_the_departure_too() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let room = harness
+        .create_room(&alice, json!({ "preset": "private_chat" }))
+        .await;
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+    let event = harness.say(&room, &alice, "original").await;
+    harness.leave(&room, &bob).await;
+    for (rel_type, txn) in [("m.replace", "edit"), ("m.thread", "reply")] {
+        let (status, body) = harness
+            .put(
+                &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/{txn}"),
+                &alice,
+                &json!({
+                    "msgtype": "m.text",
+                    "body": "AFTERBOBLEFT",
+                    "m.new_content": { "msgtype": "m.text", "body": "AFTERBOBLEFT" },
+                    "m.relates_to": { "rel_type": rel_type, "event_id": event },
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let uri = format!("/_matrix/client/v3/rooms/{room}/event/{event}");
+    let (status, seen) = harness.get(&uri, &alice).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert!(seen.to_string().contains("AFTERBOBLEFT"), "{seen}");
+    let (status, seen) = harness.get(&uri, &bob).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["content"]["body"], "original");
+    assert!(!seen.to_string().contains("AFTERBOBLEFT"), "{seen}");
+}

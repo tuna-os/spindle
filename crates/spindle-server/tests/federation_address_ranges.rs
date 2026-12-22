@@ -264,3 +264,16 @@ async fn a_redirect_into_an_unlisted_address_is_not_followed() {
         "a listed redirect target is reached"
     );
 }
+
+/// `2130706433` and `127.1` are `127.0.0.1` to a URL parser and hostnames
+/// to a strict one. The connection follows the URL parser.
+#[tokio::test]
+async fn a_loopback_address_in_another_spelling_is_refused() {
+    let target = sentinel_on("127.0.0.1").await;
+    let harness = Harness::with_federation("insecure_http = true");
+    for host in ["2130706433", "127.1", "0x7f000001"] {
+        let (status, _) = harness.knock_from(&format!("{host}:{}", target.port)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}");
+        assert_eq!(target.settled_knocks().await, 0, "{host} was dialled");
+    }
+}

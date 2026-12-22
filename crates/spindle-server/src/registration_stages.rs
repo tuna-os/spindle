@@ -124,13 +124,15 @@ fn is_spent(session: &str) -> bool {
         .contains_key(tag)
 }
 
-/// Mark `session` as having registered an account. Called by the
-/// register handler once the account exists; a registration that fails
-/// does not spend the session, so an honest client can fix its request
-/// and retry with the stages it already proved.
-pub fn spend(session: &str) {
+/// Mark `session` as registering an account; `false` if it already did.
+/// Called by the register handler before the account is made, so that of
+/// two requests racing on one session only one gets through. A
+/// registration that then fails gives it back with [`unspend`], so an
+/// honest client can fix its request and retry with the stages it already
+/// proved.
+pub fn spend(session: &str) -> bool {
     let Some(tag) = session.rsplit('.').next() else {
-        return;
+        return false;
     };
     let now = now_ms();
     let mut spent = spent()
@@ -149,7 +151,17 @@ pub fn spend(session: &str) {
             spent.remove(tag);
         }
     }
-    spent.insert(tag.to_owned(), now);
+    spent.insert(tag.to_owned(), now).is_none()
+}
+
+/// Give back a session whose registration did not happen.
+pub fn unspend(session: &str) {
+    if let Some(tag) = session.rsplit('.').next() {
+        spent()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tag);
+    }
 }
 
 /// The stages in front of registration's last one. `None` lets the request
@@ -246,5 +258,21 @@ mod tests {
             session_done(&format!("{old}.{TERMS}.{}", mac(old, TERMS))),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod spend_tests {
+    use super::{spend, unspend};
+
+    /// Two registrations racing on one solved session: the first takes it,
+    /// and only a registration that failed gives it back.
+    #[test]
+    fn a_session_is_taken_once_until_it_is_given_back() {
+        let session = "1.3.spend-test-tag";
+        assert!(spend(session));
+        assert!(!spend(session));
+        unspend(session);
+        assert!(spend(session));
     }
 }

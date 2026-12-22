@@ -388,10 +388,10 @@ impl Discovery {
     /// `base_url(name)`, with a literal address judged like a resolved one.
     fn vetted_url(&self, name: &str) -> Result<String, FederationError> {
         let url = base_url(name, self.insecure_http)?;
-        if let Ok(server) = ruma::OwnedServerName::try_from(name)
-            && let Ok(literal) = server.host().trim_matches(['[', ']']).parse::<IpAddr>()
-            && !permits(&self.allowed, literal)
-        {
+        let parsed = reqwest::Url::parse(&url).map_err(|error| {
+            FederationError::Refused(format!("not a server name {name:?}: {error}"))
+        })?;
+        if !crate::netguard::permits_host(&self.allowed, &parsed) {
             return Err(FederationError::Refused(format!(
                 "{name} is not an address this server reaches"
             )));
@@ -3170,9 +3170,10 @@ impl Federation {
 
     /// The file a peer's media answer named by `Location` rather than
     /// carried (spec v1.11): a plain `GET`, unsigned, because the URL is
-    /// usually a CDN and not a homeserver. [`Self::client`] still vets
-    /// the address it resolves to and every redirect after it, so a peer
-    /// cannot point this server at its own network.
+    /// usually a CDN and not a homeserver. [`Self::client`] vets the
+    /// address a name resolves to and every redirect after it, and a
+    /// literal address is vetted here, so a peer cannot point this server
+    /// at its own network.
     async fn media_at_location(
         &self,
         destination: &str,
@@ -3188,6 +3189,11 @@ impl Federation {
             return Err(FederationError::Refused(format!(
                 "{destination} named media at a {} URL",
                 parsed.scheme()
+            )));
+        }
+        if !crate::netguard::permits_host(&self.allowed, &parsed) {
+            return Err(FederationError::Refused(format!(
+                "{destination} named media at an address this server does not reach"
             )));
         }
         let response = self
@@ -4138,6 +4144,11 @@ fn disposition_filename(header: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// Bytes read after a boundary marker for the line break that ends it.
+const MAX_BOUNDARY_PADDING: usize = 64;
+/// Parts read from a media answer. The format has two.
+const MAX_MEDIA_PARTS: usize = 8;
+
 /// Take the file part out of an MSC3916 `multipart/mixed` media response.
 ///
 /// The format is fixed by the MSC: a JSON metadata part first, the file
@@ -4152,6 +4163,12 @@ fn parse_multipart_media(content_type: &str, body: &[u8]) -> Result<MediaPart, F
         .ok_or_else(|| {
             FederationError::Refused(format!("media response is not multipart: {content_type}"))
         })?;
+    // RFC 2046 gives a boundary 1 to 70 characters.
+    if boundary.is_empty() || boundary.len() > 70 {
+        return Err(FederationError::Refused(
+            "multipart media has an unusable boundary".to_owned(),
+        ));
+    }
     let marker = format!("--{boundary}");
     let marker = marker.as_bytes();
     // Split the body at each boundary marker.
@@ -4163,11 +4180,20 @@ fn parse_multipart_media(content_type: &str, body: &[u8]) -> Result<MediaPart, F
         if body[start..].starts_with(b"--") {
             break;
         }
+        // Only padding may stand between a marker and its line break. Looking
+        // further would read the rest of the body for every marker in it,
+        // which a peer can make quadratic in a body of the media cap's size.
+        let line = &body[start..body.len().min(start + MAX_BOUNDARY_PADDING)];
         let from = start
-            + body[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(0, |i| i + 1);
+            + line.iter().position(|&b| b == b'\n').ok_or_else(|| {
+                FederationError::Refused("multipart boundary has no line break".to_owned())
+            })?
+            + 1;
+        if parts.len() == MAX_MEDIA_PARTS {
+            return Err(FederationError::Refused(
+                "multipart media has too many parts".to_owned(),
+            ));
+        }
         let end = find(&body[from..], marker).map_or(body.len(), |i| from + i);
         parts.push(&body[from..end]);
         cursor = end;
@@ -4366,6 +4392,41 @@ impl PendingReceipts {
             .filter(|content| !content.is_empty())
             .map(|content| serde_json::json!({ "edu_type": "m.receipt", "content": content }))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod multipart_tests {
+    use super::{MediaPart, parse_multipart_media};
+
+    #[test]
+    fn the_file_part_is_read_and_padding_is_allowed() {
+        let body = b"--x \t\r\nContent-Type: application/json\r\n\r\n{}\r\n\
+                     --x\r\nContent-Type: image/png\r\n\r\nPNG\r\n--x--";
+        let part = parse_multipart_media("multipart/mixed; boundary=x", body).unwrap();
+        let MediaPart::Inline(content_type, _, bytes) = part else {
+            panic!("the file is inline");
+        };
+        assert_eq!(
+            (content_type.as_str(), &bytes[..]),
+            ("image/png", &b"PNG"[..])
+        );
+    }
+
+    /// Each of these made the parser read the rest of the body once for
+    /// every marker in it, or build a part for each.
+    #[test]
+    fn a_body_of_boundaries_is_refused_at_the_first_wrong_one() {
+        let no_break = b"--xa".repeat(1 << 20);
+        let many = b"--x\n".repeat(1 << 20);
+        for (body, why) in [(&no_break, "line break"), (&many, "too many parts")] {
+            let error = parse_multipart_media("multipart/mixed; boundary=x", body).unwrap_err();
+            assert!(error.to_string().contains(why), "{error}");
+        }
+        let long = format!("multipart/mixed; boundary={}", "b".repeat(71));
+        for header in ["multipart/mixed; boundary=", long.as_str()] {
+            assert!(parse_multipart_media(header, &many).is_err(), "{header}");
+        }
     }
 }
 

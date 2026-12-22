@@ -37,6 +37,12 @@ pub enum StoreError {
     /// [`ReadView::key_table`] of the store it will be saved to, or rebase
     /// it with [`StateSnapshot::with_table`] at the handoff.
     ForeignStateTable,
+    /// The key is empty or longer than the engine can hold, so the write was
+    /// refused before it reached the journal.
+    ///
+    /// A verdict on one key and not on the store: nothing latched, and the
+    /// next write is unaffected.
+    KeyLength { len: usize },
     /// The disk holding the store is under the free-space floor the
     /// disk-pressure guard was set with (#891), so the write was
     /// refused before it reached the journal.
@@ -126,6 +132,10 @@ impl std::fmt::Display for StoreError {
             Self::ForeignStateTable => write!(
                 formatter,
                 "log was built against another store's intern table; save it to its own store"
+            ),
+            Self::KeyLength { len } => write!(
+                formatter,
+                "a key of {len} bytes cannot be stored: the engine holds 1 to 65535"
             ),
             Self::DiskPressure {
                 free_bytes,

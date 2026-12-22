@@ -647,6 +647,14 @@ async fn save_profile(
         Ok(session) => session,
         Err(refusal) => return Ok(refusal),
     };
+    // A suspended account keeps its pages and loses its writes, and a
+    // profile change is a write into every room it is in.
+    if let Some(refusal) = Accounts::new(state.store.as_ref(), &state.config.server.name)
+        .write_refusal(&session.localpart)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+    {
+        return Err(refusal);
+    }
     let displayname = form.displayname.trim();
     let avatar_url = form.avatar_url.trim();
     if let Some(problem) = profile_problem(displayname, avatar_url) {

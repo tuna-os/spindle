@@ -89,7 +89,12 @@ pub fn restore(
         let mut by_user = Map::new();
         by_user.insert(row.signer_user_id.clone(), Value::Object(by_key));
         let signed = serde_json::json!({ "signatures": by_user });
-        if devices.add_signatures(&row.target_user_id, &row.target_device_id, &signed)? {
+        if devices.add_signatures(
+            &row.signer_user_id,
+            &row.target_user_id,
+            &row.target_device_id,
+            &signed,
+        )? {
             signatures += 1;
         } else {
             skipped_signatures += 1;

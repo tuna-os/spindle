@@ -548,7 +548,7 @@ async fn upload_signatures(
         for (target, signed) in targets {
             let added = state
                 .devices
-                .add_signatures(user_id, target, signed)
+                .add_signatures(&identity.user_id, user_id, target, signed)
                 .map_err(|error| MatrixError::internal(&error.to_string()))?;
             if added {
                 signed_users.insert(user_id.clone());

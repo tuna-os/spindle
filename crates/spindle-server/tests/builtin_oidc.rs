@@ -1545,3 +1545,26 @@ async fn a_signed_up_account_waits_for_approval() {
     );
     assert!(!server.can_sign_in(&client_id, &challenge, "frank").await);
 }
+
+/// A browser names the origin of a form it sends. One that arrives from a
+/// page without this server's token is another site signing its visitor in.
+#[tokio::test]
+async fn a_browser_cannot_be_signed_in_by_another_site() {
+    let server = Instance::start(true).await;
+    server.register_user("alice").await;
+    let response = server
+        .client
+        .post(format!("http://{}/oauth2/device", server.name))
+        .header("origin", "https://elsewhere.example")
+        .form(&[("username", "alice"), ("password", "hunter2hunter2")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    assert!(
+        response
+            .headers()
+            .get("set-cookie")
+            .is_none_or(|cookie| { !cookie.to_str().unwrap_or_default().contains("session") })
+    );
+}

@@ -30,6 +30,20 @@ pub(crate) fn permits(allowed: &[Cidr], address: IpAddr) -> bool {
     is_global(address) || allowed.iter().any(|cidr| cidr.contains(address))
 }
 
+/// Whether a request to `url` may be made as far as its host tells: `false`
+/// for an IP literal outside the allow-list.
+///
+/// A literal never touches DNS, so the resolver hook never sees it, and a
+/// redirect policy sees only redirects: a first hop is judged here or not at
+/// all. It takes the parsed URL because the parser is what decides where the
+/// connection goes: `2130706433` and `127.1` are names to a strict address
+/// parser and `127.0.0.1` to a URL.
+pub(crate) fn permits_host(allowed: &[Cidr], url: &reqwest::Url) -> bool {
+    url.host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+        .is_none_or(|literal| permits(allowed, literal))
+}
+
 /// `address`, with an IPv4 address carried inside an IPv6 one unwrapped.
 fn canonical(address: IpAddr) -> IpAddr {
     match address {

@@ -717,6 +717,7 @@ pub(crate) fn internal(error: &AccountError) -> MatrixError {
         // A pending account (MSC3866) is told so by every path that mints
         // a session, so a client can tell "wait" from "wrong".
         AccountError::AwaitingApproval => MatrixError::awaiting_approval(),
+        AccountError::Deactivated => MatrixError::forbidden("this account is deactivated"),
         _ => MatrixError::internal(&error.to_string()),
     }
 }

@@ -5287,12 +5287,15 @@ impl Rooms {
         let prefix = spindle_core::keys::relation_prefix(room_id, target);
         let rows = spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?;
         // Bundling runs per served event and most events have no children:
-        // an empty scan must not pay the erasure marker read.
-        let erased = if rows.is_empty() {
-            None
-        } else {
-            self.erased_users()?
-        };
+        // an empty scan must not pay the reads below.
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let erased = self.erased_users()?;
+        // The event being served was in the viewer's reach; an edit, a
+        // reaction or a reply made after they left is not, and a bundle
+        // carries the newest of each.
+        let scope = self.read_scope(viewer, room_id)?;
 
         let mut latest_edit: Option<Value> = None;
         let mut annotations: Vec<(String, String, u64)> = Vec::new();
@@ -5300,7 +5303,10 @@ impl Rooms {
         let mut thread_latest: Option<Value> = None;
         let mut viewer_in_thread = false;
 
-        for (_, value) in rows {
+        for (key, value) in rows {
+            if !spindle_core::keys::li_from_key(&key).is_some_and(|li| scope.admits(li)) {
+                continue;
+            }
             let Some((rel_type, event_id)) = decode_relation(&value) else {
                 continue;
             };

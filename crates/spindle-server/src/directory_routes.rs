@@ -119,6 +119,27 @@ struct CreateAliasRequest {
     room_id: String,
 }
 
+/// Refuse an alias inside an appservice's exclusive namespace to everyone
+/// but the users that appservice speaks for. The stored alias answers before
+/// the service is asked, so a squatted one takes a bridge's joiners.
+pub(crate) fn alias_is_free_to(
+    state: &AppState,
+    alias: &str,
+    user_id: &str,
+) -> Result<(), MatrixError> {
+    if state
+        .appservices
+        .alias_reserved_from(alias, user_id, &state.config.server.name)
+    {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_EXCLUSIVE",
+            "that alias is reserved by an application service",
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT /_matrix/client/v3/directory/room/{room_alias}`
 ///
 /// The room must exist. Letting an alias point at nothing would put a name in
@@ -133,6 +154,7 @@ async fn create_alias(
     axum::extract::Path(room_alias): axum::extract::Path<String>,
     Json(request): Json<CreateAliasRequest>,
 ) -> Result<Json<Value>, MatrixError> {
+    alias_is_free_to(&state, &room_alias, &identity.user_id)?;
     state.rooms.exists(&request.room_id).map_err(room_error)?;
     may_advertise(
         &state,

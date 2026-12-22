@@ -268,7 +268,7 @@ async fn login(
     // A correct login is not the traffic being defended against, and counting
     // it would lock out the legitimate users of a busy shared address first.
     state.limiter.forget(&account_key);
-    state.limiter.forget(&source_key);
+    state.limiter.refund(&source_key);
 
     let session = accounts
         .create_session(
@@ -490,16 +490,13 @@ pub(crate) fn refuse_reserved_localpart(state: &AppState, name: &str) -> Result<
     Ok(())
 }
 
-/// Spend the registration stage session a request carries, if any: one
-/// solved CAPTCHA is one registration, not an hour of them.
-fn spend_stage_session(request: &RegisterRequest) {
-    if let Some(session) = request
-        .auth
-        .as_ref()
-        .and_then(|auth| auth["session"].as_str())
-    {
-        crate::registration_stages::spend(session);
+/// The stage session a registration must spend, if this server has stages:
+/// one solved CAPTCHA is one registration, not an hour of them.
+fn stage_session<'a>(state: &AppState, request: &'a RegisterRequest) -> Option<&'a str> {
+    if crate::registration_stages::required(state).is_empty() {
+        return None;
     }
+    request.auth.as_ref()?["session"].as_str()
 }
 
 /// `POST /_matrix/client/v3/register`
@@ -601,7 +598,23 @@ async fn register(
         .as_deref()
         .ok_or_else(|| MatrixError::bad_json("no password"))?;
 
-    match create_account(&state, username, password, registration_token.as_deref())? {
+    let stage_session = stage_session(&state, &request);
+    if stage_session.is_some_and(|session| !crate::registration_stages::spend(session)) {
+        return Ok(registration_challenge(
+            &state,
+            Some((
+                "M_UNAUTHORIZED",
+                "that session has already registered an account",
+            )),
+        ));
+    }
+    let created = create_account(&state, username, password, registration_token.as_deref());
+    if !matches!(created, Ok(Created::Done))
+        && let Some(session) = stage_session
+    {
+        crate::registration_stages::unspend(session);
+    }
+    match created? {
         Created::Done => {}
         Created::TokenRefused => {
             return Ok(registration_challenge(
@@ -611,7 +624,6 @@ async fn register(
         }
     }
 
-    spend_stage_session(&request);
     let user_id = accounts.user_id(username);
     if let Some(address) = address {
         crate::email::bind(&state, username, &address)?;
