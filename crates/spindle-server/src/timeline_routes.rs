@@ -304,6 +304,7 @@ fn relations(
         .rooms
         .prune_erased_events(user_id, room_id, chunk)
         .map_err(room_error)?;
+    state.account_data.ignored_users(user_id).strip(&mut chunk);
     state
         .rooms
         .mark_sticky_events(room_id, &mut chunk)
@@ -478,11 +479,16 @@ async fn room_context(
     let before = limit / 2;
     let after = limit - before;
 
-    let context = state
+    let mut context = state
         .rooms
         .reader(&identity.user_id, &room_id)
         .and_then(|reader| reader.context(&event_id, before, after))
         .map_err(room_error)?;
+    // The event itself was asked for by name, so it is answered whoever
+    // sent it. Its neighbours were not.
+    let ignored = state.account_data.ignored_users(&identity.user_id);
+    ignored.strip(&mut context.events_before);
+    ignored.strip(&mut context.events_after);
 
     Ok(Json(json!({
         "event": as_seen_by(&state, &room_id, &identity, context.event),
@@ -846,8 +852,10 @@ async fn room_messages(
         )
         .map_err(room_error)?;
 
+    let ignored = state.account_data.ignored_users(&identity.user_id);
     let chunk: Vec<Value> = events
         .iter()
+        .filter(|event| !ignored.hides(&event.json))
         .map(|event| {
             let mut json = event.json.clone();
             if let Some(object) = json.as_object_mut() {

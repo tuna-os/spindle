@@ -122,6 +122,7 @@ fn badge(
     let mut scored = pending.scored;
     if !pending.events.is_empty() {
         let ruleset = ruleset_of(state, &identity.user_id)?;
+        let ignored = state.account_data.ignored_users(&identity.user_id);
         let profile = state
             .profiles
             .get(&identity.user_id)
@@ -129,7 +130,11 @@ fn badge(
         let room = RoomRuleContext::of(state, room_id)?;
         let context = room.for_reader(&identity.user_id, profile.displayname.as_deref(), room_id);
         for (li, event) in &pending.events {
-            let actions = crate::push_rules::evaluate(&ruleset, event, &context);
+            // A badge for a message the reader is never shown could not be
+            // cleared by reading it.
+            let actions = (!ignored.hides(event))
+                .then(|| crate::push_rules::evaluate(&ruleset, event, &context))
+                .flatten();
             let relation = &event["content"]["m.relates_to"];
             let thread = (relation["rel_type"] == "m.thread")
                 .then(|| relation["event_id"].as_str().map(str::to_owned))
@@ -1414,6 +1419,7 @@ fn sliding_room_order(
     if !invited.is_empty() && state.account_data.invites_blocked(&identity.user_id) {
         invited.clear();
     }
+    drop_ignored_invites(state, &identity.user_id, &mut invited);
     let mut ordered: Vec<(String, i64)> = Vec::with_capacity(joined.len() + invited.len());
     for room_id in joined {
         let activity = state.rooms.last_activity(&room_id).map_err(room_error)?;
@@ -1748,6 +1754,12 @@ fn sliding_timeline(
         .rooms
         .prune_erased_events(&identity.user_id, room_id, events)
         .map_err(room_error)?;
+    if !events.is_empty() {
+        state
+            .account_data
+            .ignored_users(&identity.user_id)
+            .strip(&mut events);
+    }
     state
         .rooms
         .mark_sticky_events(room_id, &mut events)
@@ -1929,6 +1941,12 @@ fn sliding_departed_entry(
         .rooms
         .prune_erased_events(&identity.user_id, room_id, events)
         .map_err(room_error)?;
+    if !events.is_empty() {
+        state
+            .account_data
+            .ignored_users(&identity.user_id)
+            .strip(&mut events);
+    }
     state
         .rooms
         .mark_sticky_events(room_id, &mut events)
@@ -2361,12 +2379,33 @@ async fn sync_presence_start(
 fn sync_answer(
     state: &AppState,
     identity: &crate::accounts::Identity,
-    result: crate::rooms::SyncResult,
+    mut result: crate::rooms::SyncResult,
     filter: Option<&crate::filters::Filter>,
     state_label: &'static str,
     resume: crate::tokens::Resume,
 ) -> Result<(axum::response::Response, bool), MatrixError> {
     let since = resume.position();
+    // Read only when somebody said something the list could hide.
+    let spoken = result.rooms.iter().chain(&result.left).any(|room| {
+        room.events.iter().any(|event| {
+            event.get("state_key").is_none() && event["sender"] != identity.user_id.as_str()
+        })
+    });
+    let ignored = if spoken {
+        state.account_data.ignored_users(&identity.user_id)
+    } else {
+        crate::account_data::IgnoredUsers::default()
+    };
+    if !ignored.is_empty() {
+        for room in result.rooms.iter_mut().chain(&mut result.left) {
+            ignored.strip(&mut room.events);
+        }
+        // Nothing but ignored messages is no news of a room. A `limited`
+        // window stays: it tells the client of what lies before it.
+        result.rooms.retain(|room| {
+            room.fresh || room.limited || !room.events.is_empty() || !room.state.is_empty()
+        });
+    }
     let join = sync_join(
         state,
         identity,
@@ -2608,10 +2647,37 @@ fn add_membership_state(state: &AppState, room_id: &str, user_id: &str, entry: &
     }
 }
 
+/// Take out the invites that somebody `user_id` ignores sent. They stay
+/// stored, so an un-ignored sender's invite shows again. Reads nothing when
+/// there is no invite.
+fn drop_ignored_invites<C>(state: &AppState, user_id: &str, invited: &mut C)
+where
+    C: Default + IntoIterator<Item = String> + FromIterator<String>,
+{
+    let mut rooms = std::mem::take(invited).into_iter().peekable();
+    if rooms.peek().is_none() {
+        return;
+    }
+    let ignored = state.account_data.ignored_users(user_id);
+    let sent_by_ignored = |room_id: &str| {
+        state
+            .rooms
+            .stripped_state(room_id, user_id)
+            .unwrap_or_default()
+            .iter()
+            .find(|event| event["type"] == "m.room.member" && event["state_key"] == user_id)
+            .and_then(|invite| invite["sender"].as_str())
+            .is_some_and(|sender| ignored.contains(sender))
+    };
+    *invited = rooms
+        .filter(|room_id| ignored.is_empty() || !sent_by_ignored(room_id))
+        .collect();
+}
+
 fn sync_invite(
     state: &AppState,
     identity: &crate::accounts::Identity,
-    invited: Vec<String>,
+    mut invited: Vec<String>,
     filter: Option<&crate::filters::Filter>,
 ) -> serde_json::Map<String, Value> {
     let mut invite = serde_json::Map::new();
@@ -2622,6 +2688,7 @@ fn sync_invite(
     if !invited.is_empty() && state.account_data.invites_blocked(&identity.user_id) {
         return invite;
     }
+    drop_ignored_invites(state, &identity.user_id, &mut invited);
     for room_id in invited {
         if filter.is_some_and(|f| !f.allows_room(&room_id)) {
             continue;
@@ -2743,12 +2810,24 @@ fn sticky_section(
         .iter()
         .filter_map(|event| event["event_id"].as_str())
         .collect();
-    let events = state
+    let sticky = state
         .rooms
         .sticky_events(room_id, since)
-        .map_err(room_error)?
+        .map_err(room_error)?;
+    if sticky.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ignored = state.account_data.ignored_users(user_id);
+    let events = sticky
         .into_iter()
         .filter(|(id, _, _)| !in_timeline.contains(id.as_str()))
+        // Every ignored sender's, state or not: the spec makes no exception
+        // here, and the room's state carries the state event regardless.
+        .filter(|(_, event, _)| {
+            !event["sender"]
+                .as_str()
+                .is_some_and(|sender| ignored.contains(sender))
+        })
         .map(|(_, mut event, ttl)| {
             crate::rooms::sticky::mark(&mut event, ttl);
             event

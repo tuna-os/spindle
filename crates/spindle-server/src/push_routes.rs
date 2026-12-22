@@ -441,6 +441,7 @@ async fn notifications(
     // as it stands now; the token handed back carries that position.
     let snapshot = snapshot.unwrap_or_else(|| state.rooms.stream_position());
     let ruleset = ruleset_of(&state, &identity.user_id)?;
+    let ignored = state.account_data.ignored_users(&identity.user_id);
     let profile = state
         .profiles
         .get(&identity.user_id)
@@ -458,6 +459,7 @@ async fn notifications(
         let context = room.for_reader(&identity.user_id, display_name, &room_id);
         let notifies = |event: &Value| {
             event["sender"] != identity.user_id.as_str()
+                && !ignored.hides(event)
                 && crate::push_rules::evaluate(&ruleset, event, &context).is_some_and(|actions| {
                     !highlights_only || crate::push_rules::is_highlight(&actions)
                 })

@@ -5285,6 +5285,15 @@ impl Rooms {
             self.erased_users()?
         };
 
+        let ignored = if rows.iter().any(|(_, value)| {
+            decode_relation(value).is_some_and(|(rel_type, _)| rel_type == "m.thread")
+        }) {
+            crate::account_data::AccountData::new(std::sync::Arc::clone(&self.store))
+                .ignored_users(viewer)
+        } else {
+            crate::account_data::IgnoredUsers::default()
+        };
+
         let mut latest_edit: Option<Value> = None;
         let mut annotations: Vec<(String, String, u64)> = Vec::new();
         let mut thread_count: u64 = 0;
@@ -5329,6 +5338,8 @@ impl Rooms {
                         None => annotations.push((event_type, key, 1)),
                     }
                 }
+                // The spec leaves ignored users out of a thread's summary.
+                "m.thread" if ignored.hides(&event) => {}
                 "m.thread" => {
                     thread_count += 1;
                     if event["sender"].as_str() == Some(viewer) {
