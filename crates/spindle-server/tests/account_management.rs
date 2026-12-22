@@ -2097,6 +2097,11 @@ async fn built_in_pages_carry_the_shell_and_security_headers() {
             .contains(&format!("<header class=\"brand\">{}</header>", server.name))
     );
     assert!(!login.body.contains("<script"));
+    // Named by a label: a placeholder is gone once typing starts, and is
+    // not a name to every screen reader.
+    for label in ["<label>Username ", "<label>Password "] {
+        assert!(login.body.contains(label), "{label}: {}", login.body);
+    }
 
     let query = query_string(&authorize_query(
         &client_id,

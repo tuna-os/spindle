@@ -398,7 +398,7 @@ function changeButton(connection, change) {
   const close = () => { slot.replaceChildren(open); open.focus(); };
   open.addEventListener("click", () => {
     const errors = h("div", { "aria-live": "assertive" });
-    const confirm = h("button", { type: "button" }, `Confirm: ${change.label.toLowerCase()}`);
+    const confirm = h("button", { type: "button", class: "primary" }, `Confirm: ${change.label.toLowerCase()}`);
     const cancel = h("button", { type: "button", class: "link", onclick: close }, "Keep as is");
     confirm.addEventListener("click", async () => {
       confirm.disabled = true;
@@ -1146,11 +1146,12 @@ function renderWho() {
 }
 
 function signIn(main, reason) {
+  document.body.classList.add("signed-out");
   main.replaceChildren(
     pageHeading("Sign in"),
-    reason ? panel("warn", h("p", {}, reason)) : null,
+    ...(reason ? [panel("warn", h("p", {}, reason))] : []),
     h("p", {}, "The console uses your organisation's sign-in. You need the viewer, operator or approver role."),
-    h("p", {}, h("a", { href: `${API}/session/login?return_to=${encodeURIComponent("/console/")}` }, "Sign in")),
+    h("p", {}, h("a", { class: "button", href: `${API}/session/login?return_to=${encodeURIComponent("/console/")}` }, "Sign in")),
   );
   document.getElementById("global-state").replaceChildren(h("p", {}, "Sign in to see the deployment state."));
   main.querySelector("h1").focus();
