@@ -290,7 +290,10 @@ keeps a slower intermediate split out of both sides. Setting `workflow` to
 `both` measures `ci.yml` (before `4337f1a7`, after `01ed6087`, push) and
 `compliance.yml` (before `e7877d66`, after `2fe50391`, pull_request) in one
 dispatch, as two jobs. So the Complement after side holds only runs that
-share one image build.
+share one image build. With `both`, the input `after_cutoff` starts the
+after side of the two lanes at that commit in place of `01ed6087` and
+`2fe50391`. Use it to count only runs that include a later change. The
+before sides stay the same.
 
 `LANES` in the script lists the jobs of each lane. When you add a job that
 the required job waits for, add its name there. If you do not,
@@ -306,7 +309,7 @@ Only the lane's own jobs are timed (wall time is the first lane job's
 start to the last one's end), only one event type is used so both sides run the same work, and
 only the newest 10 runs per side count (`--window`, to bound API calls and
 skip old runs of a smaller suite). Use `push` (to `main`) for `ci.yml`. Use
-`pull_request` for `compliance.yml`: it shards four ways and filters the
+`pull_request` for `compliance.yml`: it shards three ways and filters the
 suite only on pull requests, while a push to `main` runs one unsharded
 shard. For pull requests the side is the run's creation time against the
 cutoff commit's date, not the compare API. A run whose split legs were skipped (a

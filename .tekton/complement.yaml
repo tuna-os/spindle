@@ -1,5 +1,5 @@
 # Pipelines-as-Code: compliance.yml's Complement jobs ("Matrix
-# compliance": `Complement image contracts`, `Complement shard 1..4` and
+# compliance": `Complement image contracts`, `Complement shard 1..3` and
 # their verdict `complement-suite`), run on the tuna-os k3s cluster
 # (namespace pac-tuna-os) beside the GitHub job, as a non-required pilot that runs
 # only on demand: comment `/pilot-complement` (or `/pilot-all`) on a pull request. It reports as
@@ -10,7 +10,7 @@
 # PRIVILEGED container: the one privileged part of spindle's pipelines.
 # The image is built once (`image`, its daemon's data root on a slot of the
 # cache volume, so the dependency layer stays warm), saved to the cache
-# volume, and loaded by the contracts and the four shards (daemons on
+# volume, and loaded by the contracts and the three shards (daemons on
 # emptyDir). `suite` runs last whatever the others did, merges the shard
 # ledgers and runs the allowlist ratchet (scripts/complement-check.py), as
 # `complement-suite` does: a protected test no shard ran is "absent" and
@@ -427,14 +427,14 @@ spec:
                   exit 1
                 fi
 
-      # A balanced quarter of the allowlist's top-level tests each
+      # A balanced third of the allowlist's top-level tests each
       # (scripts/complement-check.py --shard), as on a pull request.
       - name: shard
         runAfter: [image]
         when: *code
         matrix:
           params:
-            - {name: shard, value: ["1", "2", "3", "4"]}
+            - {name: shard, value: ["1", "2", "3"]}
         workspaces: [{name: cache, workspace: cache}]
         params: *dparams
         taskSpec:
@@ -462,7 +462,7 @@ spec:
                 # (#1194) has a complement-check.py without --shard: its
                 # first shard runs the whole subset, the others nothing.
                 if grep -q -- '--shard' scripts/complement-check.py; then
-                  run=$(python3 scripts/complement-check.py --print-run-filter --shard "$SHARD/4" x)
+                  run=$(python3 scripts/complement-check.py --print-run-filter --shard "$SHARD/3" x)
                 elif [ "$SHARD" = 1 ]; then
                   run=$(python3 scripts/complement-check.py --print-run-filter x)
                 else

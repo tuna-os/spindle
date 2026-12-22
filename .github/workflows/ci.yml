@@ -80,11 +80,16 @@ jobs:
       # left on device" / ld bus errors on run after run, and the
       # server under test refused to start under its own 2 GiB
       # disk-pressure floor. None of these toolchains is used here.
+      # The deletion takes over a minute, so it runs in the background, with
+      # its output in a file: an open pipe would hold the step until it ends.
+      # The build takes minutes to fill the disk, so nothing waits for it.
       - name: Free runner disk
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
+          (
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+              /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+            touch "$RUNNER_TEMP/disk-freed"
+          ) >"$RUNNER_TEMP/free-disk.log" 2>&1 &
       # `rust-toolchain.toml` pins the version and rustup honours it over
       # whatever this step installs, so naming a different one here does
       # nothing -- this job read `toolchain: 1.85.0` for months while
@@ -135,11 +140,16 @@ jobs:
       # left on device" / ld bus errors on run after run, and the
       # server under test refused to start under its own 2 GiB
       # disk-pressure floor. None of these toolchains is used here.
+      # The deletion takes over a minute, so it runs in the background, with
+      # its output in a file: an open pipe would hold the step until it ends.
+      # The build takes minutes to fill the disk, so nothing waits for it.
       - name: Free runner disk
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
+          (
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+              /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+            touch "$RUNNER_TEMP/disk-freed"
+          ) >"$RUNNER_TEMP/free-disk.log" 2>&1 &
       # `rust-toolchain.toml` pins the version and rustup honours it over
       # whatever this step installs, so naming a different one here does
       # nothing -- this job read `toolchain: 1.85.0` for months while
@@ -183,6 +193,8 @@ jobs:
           name: nextest-archive
           path: nextest.tar.zst
           retention-days: 1
+          # Already zstd: compressing about 4 GB again only costs time.
+          compression-level: 0
           if-no-files-found: error
       # The shards download their own copy; this one only costs disk for
       # the steps below.
@@ -246,11 +258,16 @@ jobs:
       # Extracting the archive (~17 GiB) beside the downloaded .tar.zst (~4 GiB)
       # exceeds the runner's default free space and hits the server's 2 GiB
       # disk-pressure floor unless the unused toolchains are removed first.
+      # The deletion takes over a minute, so it runs in the background, with
+      # its output in a file: an open pipe would hold the step until it ends.
+      # `Run the tests of this shard` waits for the marker it leaves.
       - name: Free runner disk
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
+          (
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+              /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+            touch "$RUNNER_TEMP/disk-freed"
+          ) >"$RUNNER_TEMP/free-disk.log" 2>&1 &
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.90.0
@@ -274,7 +291,14 @@ jobs:
       - name: Run the tests of this shard
         env:
           SHARD: ${{ matrix.shard }}
-        run: cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --partition "hash:${SHARD}/3"
+        # nextest extracts the archive first, and that needs the space the
+        # background deletion frees. The wait is bounded: a deletion that
+        # never ends must fail here, not use up the job's timeout.
+        run: |
+          # shellcheck disable=SC2016 # the inner bash expands it
+          timeout 300 bash -c 'until [ -e "$RUNNER_TEMP/disk-freed" ]; do sleep 1; done'
+          df -h /
+          cargo nextest run --archive-file nextest.tar.zst --workspace-remap . --partition "hash:${SHARD}/3"
 
   repo-checks:
     name: Repository checks
@@ -286,16 +310,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      # The workspace test binaries no longer fit beside the runner
-      # image's preinstalled toolchains: linking died with "No space
-      # left on device" / ld bus errors on run after run, and the
-      # server under test refused to start under its own 2 GiB
-      # disk-pressure floor. None of these toolchains is used here.
-      - name: Free runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
       # `rust-toolchain.toml` pins the version and rustup honours it over
       # whatever this step installs, so naming a different one here does
       # nothing -- this job read `toolchain: 1.85.0` for months while

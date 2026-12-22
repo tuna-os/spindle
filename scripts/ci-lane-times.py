@@ -366,7 +366,7 @@ def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
 
     One event only: a pull request runs a filtered subset and a push to main
     runs the full set, so mixing them would compare different work.
-    compliance.yml shards four ways only on pull_request (a push to main runs
+    compliance.yml shards three ways only on pull_request (a push to main runs
     one unsharded shard), so measure that lane with event=pull_request.
 
     push: filter by branch and sort with the compare API (main is linear).

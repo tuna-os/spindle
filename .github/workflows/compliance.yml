@@ -258,7 +258,7 @@ jobs:
   # everyone to ignore this gate.
   #
   # One image build feeds the contracts and all suite shards. Building in
-  # each runner repeats the same work five times; the saved image crosses job
+  # each runner repeats the same work four times; the saved image crosses job
   # boundaries while each part still runs whether or not another part passed.
   complement-build:
     name: Complement image build
@@ -297,6 +297,8 @@ jobs:
           name: complement-image
           path: complement-image.tar.gz
           retention-days: 1
+          # Already gzip: compressing it again only costs time.
+          compression-level: 0
           if-no-files-found: error
 
   # The image's own startup contract and the state-resolution interop rooms
@@ -526,9 +528,9 @@ jobs:
             fi
           done
 
-  # The protected subset, split across four runners on pull requests
+  # The protected subset, split across three runners on pull requests
   # (#1194): the suite is most of this workflow's wall time and its tests
-  # are independent, so each shard runs a balanced quarter of the
+  # are independent, so each shard runs a balanced third of the
   # allowlist's top-level tests (scripts/complement-check.py --shard). The
   # image is loaded from the shared build artifact. Pushes and the nightly
   # run the whole suite, which is not enumerable from the allowlist, so there
@@ -539,15 +541,15 @@ jobs:
     needs: [plan, complement-build]
     if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # A PR shard runs about a quarter of the suite; the single unfiltered
+    # A PR shard runs about a third of the suite; the single unfiltered
     # shard on other events needs the full limit.
     timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 120 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3,4]' || '[1]') }}
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3]' || '[1]') }}
     env:
-      SHARDS: ${{ github.event_name == 'pull_request' && 4 || 1 }}
+      SHARDS: ${{ github.event_name == 'pull_request' && 3 || 1 }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
