@@ -1165,20 +1165,36 @@ impl<'a, S: Store> Accounts<'a, S> {
     ///
     /// Returns a storage or decoding error.
     pub fn logout_everywhere(&self, localpart: &str) -> Result<(), AccountError> {
+        self.end_sessions(localpart, None)
+    }
+
+    /// Delete every token of one user except those of the device `kept`:
+    /// what a password change does from inside a session. The spec revokes
+    /// the user's *other* tokens, and the session that just proved the old
+    /// password is the one that has nothing left to prove.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage or decoding error.
+    pub fn logout_others(&self, localpart: &str, kept: &str) -> Result<(), AccountError> {
+        self.end_sessions(localpart, Some(kept))
+    }
+
+    fn end_sessions(&self, localpart: &str, kept: Option<&str>) -> Result<(), AccountError> {
         for keyspace in [Keyspace::AccessToken, Keyspace::RefreshToken] {
             let prefix = [spindle_core::keys::KEY_SCHEMA_VERSION, keyspace as u8];
             for (key, raw) in self.store.scan_prefix(&prefix)? {
                 let record: TokenRecord = decode(&raw)?;
-                if record.localpart == localpart {
+                if record.localpart == localpart && kept != Some(record.device_id.as_str()) {
                     self.store.delete(&key)?;
                 }
             }
         }
         // A pusher is a standing delivery of the user's events to a URL a
-        // session chose. With every session gone, no session that still
-        // exists vouches for any of them, and one registered with a stolen
-        // token would otherwise outlive the theft's cleanup.
-        self.remove_pushers(localpart, None)?;
+        // session chose. With its session gone, no session that still
+        // exists vouches for it, and one registered with a stolen token
+        // would otherwise outlive the theft's cleanup.
+        self.remove_pushers(localpart, |device_id| kept.is_none() || device_id != kept)?;
         self.durable()?;
         Ok(())
     }
@@ -1225,20 +1241,22 @@ impl<'a, S: Store> Accounts<'a, S> {
         }
         // The device's pushers go with it, for the reason in
         // `logout_everywhere`: every logout and device removal ends here.
-        self.remove_pushers(localpart, Some(device_id))?;
+        self.remove_pushers(localpart, |of| of == Some(device_id))?;
         self.durable()?;
         Ok(())
     }
 
-    /// Delete the user's pushers: the ones `device_id` registered, or all.
-    fn remove_pushers(&self, localpart: &str, device_id: Option<&str>) -> Result<(), AccountError> {
+    /// Delete the user's pushers whose registering device `ends` accepts.
+    /// It is given `None` for a pusher that names no device.
+    fn remove_pushers(
+        &self,
+        localpart: &str,
+        ends: impl Fn(Option<&str>) -> bool,
+    ) -> Result<(), AccountError> {
         let prefix = keys::pusher_prefix(&self.user_id(localpart));
         for (key, raw) in self.store.scan_prefix(&prefix)? {
-            let of_device = device_id.is_none_or(|device_id| {
-                serde_json::from_slice::<serde_json::Value>(&raw)
-                    .is_ok_and(|pusher| pusher["device_id"] == device_id)
-            });
-            if of_device {
+            let pusher = serde_json::from_slice::<serde_json::Value>(&raw).unwrap_or_default();
+            if ends(pusher["device_id"].as_str()) {
                 self.store.delete(&key)?;
             }
         }
@@ -1994,6 +2012,9 @@ mod durability_tests {
             accounts
                 .delete_device("alice", &refreshed.device.device_id)
                 .unwrap();
+        });
+        barrier_during(&store, "logout_others", || {
+            accounts.logout_others("alice", "KEPT").unwrap();
         });
         barrier_during(&store, "logout_everywhere", || {
             accounts.logout_everywhere("alice").unwrap();
