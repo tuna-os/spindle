@@ -383,6 +383,8 @@ struct DelayedEventBody {
     /// as Synapse does until the MSCs settle on one.
     #[serde(rename = "org.matrix.msc4354.sticky_duration_ms")]
     sticky: Option<u64>,
+    /// The same as spec v1.20 names it.
+    sticky_duration_ms: Option<u64>,
 }
 
 /// `PUT /_matrix/client/v3/rooms/{room_id}/delayed_event/{event_type}/{txn_id}`,
@@ -436,12 +438,20 @@ fn schedule_delayed_event(
             ));
         }
     };
-    let sticky = match (query.sticky, body.sticky) {
+    let stable_sticky = crate::routes::positive_sticky(body.sticky_duration_ms)?;
+    if stable_sticky.is_some() && state_key.is_some() {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "state_key and sticky_duration_ms cannot be given together",
+        ));
+    }
+    let sticky = match (query.sticky, stable_sticky.or(body.sticky)) {
         (Some(query), Some(body)) if query != body => {
             return Err(MatrixError::new(
                 StatusCode::BAD_REQUEST,
                 "M_INVALID_PARAM",
-                "conflicting values given for org.matrix.msc4354.sticky_duration_ms",
+                "conflicting values given for sticky_duration_ms",
             ));
         }
         (query, body) => query.or(body),

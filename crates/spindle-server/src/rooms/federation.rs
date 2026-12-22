@@ -1739,9 +1739,7 @@ impl Rooms {
             // MSC4354: a seeded sticky event is owed to this server's
             // syncing clients like any other, at a position every token
             // issued before the join precedes.
-            let sticky_write = event
-                .get(super::STICKY_KEY)
-                .map(|_| self.reserve_stream_id());
+            let sticky_write = super::sticky::duration_of(event).map(|_| self.reserve_stream_id());
             if let Some(stream_write) = &sticky_write {
                 extra.extend(super::sticky_index_row(
                     room_id,

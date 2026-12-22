@@ -1735,9 +1735,13 @@ fn sliding_timeline(
             }
         }
     };
-    let events = state
+    let mut events = state
         .rooms
         .prune_erased_events(&identity.user_id, room_id, events)
+        .map_err(room_error)?;
+    state
+        .rooms
+        .mark_sticky_events(room_id, &mut events)
         .map_err(room_error)?;
     // MSC4186 `num_live`: the window's newest events that are new since the
     // connection's previous response. A client rings for a mention by it,
@@ -1912,9 +1916,13 @@ fn sliding_departed_entry(
             )
             .map_err(room_error)?
     };
-    let events = state
+    let mut events = state
         .rooms
         .prune_erased_events(&identity.user_id, room_id, events)
+        .map_err(room_error)?;
+    state
+        .rooms
+        .mark_sticky_events(room_id, &mut events)
         .map_err(room_error)?;
     let as_left = state
         .rooms
@@ -2709,11 +2717,11 @@ fn timeline_block(events: Vec<Value>, limited: bool, prev_batch: Option<i64>) ->
     Value::Object(block)
 }
 
-/// MSC4354: the room's unexpired sticky events this client has not been
-/// sent -- all of them on an initial sync or on joining, those since the
-/// token otherwise -- minus what the timeline already carries, each
+/// The room's unexpired sticky events this client has not been sent --
+/// every one when `since` is `None`, which is an initial sync or the one
+/// that joins the room, and those since the token otherwise -- minus what the timeline already carries, each
 /// stamped with the time it has left. Not subject to the room filter, as
-/// the MSC says. Empty when there is nothing to hand over, so the section
+/// the spec says. Empty when there is nothing to hand over, so the section
 /// is left out.
 fn sticky_section(
     state: &AppState,
@@ -2722,23 +2730,18 @@ fn sticky_section(
     timeline: &[Value],
     since: Option<u64>,
 ) -> Result<Vec<Value>, MatrixError> {
-    let joined_now = timeline.iter().any(|event| {
-        event["type"] == "m.room.member"
-            && event["state_key"] == json!(user_id)
-            && event["content"]["membership"] == json!("join")
-    });
     let in_timeline: std::collections::HashSet<&str> = timeline
         .iter()
         .filter_map(|event| event["event_id"].as_str())
         .collect();
     let events = state
         .rooms
-        .sticky_events(room_id, if joined_now { None } else { since })
+        .sticky_events(room_id, since)
         .map_err(room_error)?
         .into_iter()
         .filter(|(id, _, _)| !in_timeline.contains(id.as_str()))
         .map(|(_, mut event, ttl)| {
-            event["unsigned"]["msc4354_sticky_duration_ttl_ms"] = json!(ttl);
+            crate::rooms::sticky::mark(&mut event, ttl);
             event
         })
         .collect();
@@ -2801,6 +2804,14 @@ fn sync_join(
         let room_filter = filter.map(|filter| &filter.room);
         let events = sync_timeline(state, identity, room_filter, room.events);
         let receipts = receipts_for(&room.room_id, &events)?;
+        let sticky_since = if room.fresh { None } else { since };
+        let sticky = sticky_section(
+            state,
+            &identity.user_id,
+            &room.room_id,
+            &events,
+            sticky_since,
+        )?;
         let mut room_state = crate::filters::Filter::apply(
             room_filter.and_then(|room| room.state.as_ref()),
             room.state,
@@ -2818,8 +2829,10 @@ fn sync_join(
             .and_then(|state| state.lazy_load_members)
             == Some(true)
         {
+            // Sticky events count as timeline events here, by the spec.
             let needed: std::collections::HashSet<&str> = events
                 .iter()
+                .chain(&sticky)
                 .filter_map(|event| event["sender"].as_str())
                 .chain(std::iter::once(identity.user_id.as_str()))
                 .collect();
@@ -2834,14 +2847,15 @@ fn sync_join(
             room_filter.and_then(|room| room.account_data.as_ref()),
             room_data,
         );
-        let sticky = sticky_section(state, &identity.user_id, &room.room_id, &events, since)?;
         let mut entry: BTreeMap<&str, Box<RawValue>> = BTreeMap::new();
         entry.insert(
             "timeline",
             raw(&timeline_block(events, room.limited, room.prev_batch))?,
         );
         if !sticky.is_empty() {
-            entry.insert("msc4354_sticky", raw(&json!({ "events": sticky }))?);
+            let section = raw(&json!({ "events": sticky }))?;
+            entry.insert(crate::rooms::UNSTABLE_STICKY_KEY, section.clone());
+            entry.insert(crate::rooms::STICKY_KEY, section);
         }
         // `state` is the state before the window and `state_after` (MSC4222)
         // the state after it; `Rooms::sync` read whichever the flag asked
