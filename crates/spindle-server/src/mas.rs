@@ -375,6 +375,25 @@ async fn delete_user(
     Ok(Json(json!({})))
 }
 
+/// Cancel everything a deactivated account had scheduled. A delay is a
+/// write the account prepared, and the spec has it go with the account. Each
+/// is cancelled with its outcome recorded, as a cancel of the owner's own
+/// would be.
+pub(crate) fn cancel_delays(state: &AppState, user_id: &str) {
+    for event in &state.delayed.list(user_id).unwrap_or_default() {
+        if state
+            .delayed
+            .act(&event.delay_id, user_id, crate::delayed::Action::Cancel)
+            .is_ok()
+        {
+            let record = crate::delayed::FinalisedDelay::cancelled(event);
+            let _ = state
+                .delayed
+                .finalise(user_id, state.rooms.stream_position(), &record);
+        }
+    }
+}
+
 /// Deactivate one account: every device (with its sessions and E2E
 /// material) goes, the row stays with the flag set, `erase` clears the
 /// profile. Shared between the MAS provisioning surface and the admin
@@ -397,25 +416,7 @@ pub(crate) fn deactivate_user(
         .set_deactivated(localpart, true)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let user_id = accounts.user_id(localpart);
-    // The account's pending delays go with its devices: a delay is a
-    // write the account prepared, and this path does not leave the
-    // account's rooms, whose rules would refuse the events when they
-    // came due. Each is cancelled with its outcome recorded, as a
-    // cancel of the owner's own would be.
-    if let Ok(pending) = state.delayed.list(&user_id) {
-        for event in &pending {
-            if state
-                .delayed
-                .act(&event.delay_id, &user_id, crate::delayed::Action::Cancel)
-                .is_ok()
-            {
-                let record = crate::delayed::FinalisedDelay::cancelled(event);
-                let _ = state
-                    .delayed
-                    .finalise(&user_id, state.rooms.stream_position(), &record);
-            }
-        }
-    }
+    cancel_delays(state, &user_id);
     // Device-less verdicts (an admin-scoped token) are not covered by the
     // per-device evictions above. Re-introspection after this refuses the
     // account as deactivated, whatever the provider still says.

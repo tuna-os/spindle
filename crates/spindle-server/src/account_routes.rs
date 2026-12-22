@@ -1224,6 +1224,7 @@ async fn deactivate_account(
     accounts
         .logout_everywhere(&localpart)
         .map_err(|error| internal(&error))?;
+    crate::mas::cancel_delays(&state, &identity.user_id);
     // The addresses go with the account, as the account page's
     // deactivation releases them: an address `/3pid/add` bound here must
     // not stay held by an account nobody can use.
