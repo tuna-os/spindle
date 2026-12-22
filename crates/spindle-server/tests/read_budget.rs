@@ -214,6 +214,44 @@ impl Harness {
     fn reads(&self) -> u64 {
         self.store.reads()
     }
+
+    /// Point reads and scanned rows together: a range read over the log
+    /// counts its rows in `scanned`, not in `reads`, so a gate on reads
+    /// alone does not see a request that walks the stored log (#1160).
+    fn work(&self) -> (u64, u64) {
+        (self.store.reads(), self.store.scanned())
+    }
+
+    /// A room `alice` made and then filled with `events` messages. Returns
+    /// the room and the first message's id, the handle the benchmark's
+    /// `context_deep` asks about. The transaction ids carry the length,
+    /// because a device's ids are its own across rooms: a second room
+    /// filled with the first one's ids would be answered with the first
+    /// one's events.
+    async fn room_of_length(&self, alice: &str, events: usize) -> (String, String) {
+        let room = self
+            .request(
+                "POST",
+                "/_matrix/client/v3/createRoom",
+                Some(alice),
+                &json!({}),
+            )
+            .await["room_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut first = None;
+        for index in 0..events {
+            let path = format!(
+                "/_matrix/client/v3/rooms/{}/send/m.room.message/fill{events}x{index}",
+                urlencode(&room)
+            );
+            let body = json!({ "msgtype": "m.text", "body": format!("filler {index}") });
+            let sent = self.request("PUT", &path, Some(alice), &body).await;
+            first.get_or_insert_with(|| sent["event_id"].as_str().unwrap().to_owned());
+        }
+        (room, first.unwrap())
+    }
 }
 
 /// Reads one request performs, with the caches already warm.
@@ -229,6 +267,27 @@ async fn reads_for(harness: &Harness, method: &str, uri: &str, token: &str, body
     let before = harness.reads();
     harness.request(method, uri, Some(token), body).await;
     harness.reads() - before
+}
+
+/// The point reads and scanned rows of the third of three requests, each
+/// built by `request` from its ordinal. The same warm-cache rule as
+/// [`reads_for`]; the ordinal is for a request that must differ each time,
+/// as a send's transaction id must.
+async fn work_for(
+    harness: &Harness,
+    method: &str,
+    token: &str,
+    request: impl Fn(usize) -> (String, Value),
+) -> (u64, u64) {
+    for ordinal in 0..2 {
+        let (uri, body) = request(ordinal);
+        harness.request(method, &uri, Some(token), &body).await;
+    }
+    let (uri, body) = request(2);
+    let (reads, scanned) = harness.work();
+    harness.request(method, &uri, Some(token), &body).await;
+    let (reads_after, scanned_after) = harness.work();
+    (reads_after - reads, scanned_after - scanned)
 }
 
 /// Assert an operation's read count does not grow with the member list.
@@ -409,6 +468,94 @@ async fn the_operations_that_do_read_every_member_are_named_and_bounded() {
              per member."
         );
     }
+}
+
+/// Room lengths the log gate compares. Both are far under the default
+/// `[storage] log_tail_window` (8192), so the whole log is resident in
+/// both, as it is in every room of the benchmark.
+const SHORT: usize = 40;
+const LONG: usize = 320;
+
+#[tokio::test]
+#[ignore = "release-mode CI performance gate"]
+async fn the_benchmark_cells_do_not_read_a_resident_log_from_the_store() {
+    // #1160. The tail window (#816, #1031) put a store reader behind every
+    // room's log, and the log asked it even when it had trimmed nothing: a
+    // forward walk read the room's whole stored log and threw every row
+    // away, and a backward walk probed the store once per entry. The
+    // benchmark's 3200-event cells went 4-13x slower while this gate,
+    // which counted point reads only and varied the member list only,
+    // stayed green. These are the benchmark's own requests, at two room
+    // lengths, counting the rows a range read scans as well.
+    let harness = Harness::new();
+    let alice = harness.register("alicelog").await;
+    let mut costs = Vec::new();
+    for events in [SHORT, LONG] {
+        let (room, oldest) = harness.room_of_length(&alice, events).await;
+        let room = urlencode(&room);
+        let none = || json!({});
+        let cells = [
+            (
+                "send",
+                work_for(&harness, "PUT", &alice, |ordinal| {
+                    (
+                        format!(
+                            "/_matrix/client/v3/rooms/{room}/send/m.room.message/probe{events}x{ordinal}"
+                        ),
+                        json!({ "msgtype": "m.text", "body": "probe" }),
+                    )
+                })
+                .await,
+            ),
+            (
+                "messages_page",
+                work_for(&harness, "GET", &alice, |_| {
+                    (
+                        format!("/_matrix/client/v3/rooms/{room}/messages?limit=20&dir=b"),
+                        none(),
+                    )
+                })
+                .await,
+            ),
+            (
+                "state",
+                work_for(&harness, "GET", &alice, |_| {
+                    (format!("/_matrix/client/v3/rooms/{room}/state"), none())
+                })
+                .await,
+            ),
+            (
+                "context_deep",
+                work_for(&harness, "GET", &alice, |_| {
+                    (
+                        format!("/_matrix/client/v3/rooms/{room}/context/{oldest}?limit=10"),
+                        none(),
+                    )
+                })
+                .await,
+            ),
+        ];
+        costs.push(cells);
+    }
+    let mut grown = Vec::new();
+    for ((name, (short_reads, short_scanned)), (_, (long_reads, long_scanned))) in
+        costs[0].iter().zip(&costs[1])
+    {
+        let line = format!(
+            "{name}: {short_reads} reads and {short_scanned} scanned rows at {SHORT} \
+             events, {long_reads} and {long_scanned} at {LONG}"
+        );
+        eprintln!("{line}");
+        if *long_reads > short_reads + FLAT_SLACK || *long_scanned > short_scanned + FLAT_SLACK {
+            grown.push(line);
+        }
+    }
+    assert!(
+        grown.is_empty(),
+        "{grown:#?}\nEvery entry of both rooms is resident, so this work must not grow \
+         with the log. Growth here is the #1160 regression: a walk asking the store \
+         for entries the log already holds."
+    );
 }
 
 fn urlencode(value: &str) -> String {
