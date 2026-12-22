@@ -279,17 +279,28 @@ commit (by whether the cutoff is an ancestor of the run's commit), keeps
 runs whose required job succeeded, and compares median wall time and median
 runner-minutes. Dispatch it once per lane:
 
-| lane | workflow | job | cutoff |
-|---|---|---|---|
-| Rust quality gate | `ci.yml` | `Rust quality gate` | `4337f1a70d9b6280f6430d97429bc89c5ccc383a` |
-| Complement | `compliance.yml` | `complement-suite` | `e7877d661331e9f0f86bebe4e328c109c40876a8` (set `event` to `pull_request`) |
+| lane | workflow | job | cutoff | before cutoff |
+|---|---|---|---|---|
+| Rust quality gate | `ci.yml` | `Rust quality gate` | `4337f1a70d9b6280f6430d97429bc89c5ccc383a` | none |
+| Complement | `compliance.yml` | `complement-suite` | `2fe5039146bcea4ebedca0910531f46ab6fd305e` (set `event` to `pull_request`) | `e7877d661331e9f0f86bebe4e328c109c40876a8` |
 
 `--before-cutoff <sha>` (input `before_cutoff`) ends the before side at an
 earlier commit than `--cutoff`; runs between the two are left out, which
 keeps a slower intermediate split out of both sides. Setting `workflow` to
 `both` measures `ci.yml` (before `4337f1a7`, after `01ed6087`, push) and
-`compliance.yml` (cutoff `e7877d66`, pull_request) in one dispatch, as two
-jobs.
+`compliance.yml` (before `e7877d66`, after `2fe50391`, pull_request) in one
+dispatch, as two jobs. So the Complement after side holds only runs that
+share one image build.
+
+`LANES` in the script lists the jobs of each lane. When you add a job that
+the required job waits for, add its name there. If you do not,
+`scripts/ci-lane-times-test.py` fails, and each measurement runs that test
+first.
+
+The report also shows the costliest steps of the after side in
+runner-minutes, with the before side beside them. Matrix shards are summed.
+If a split moved a step to a different job, the before column names the job
+that had it.
 
 Only the lane's own jobs are timed (wall time is the first lane job's
 start to the last one's end), only one event type is used so both sides run the same work, and
