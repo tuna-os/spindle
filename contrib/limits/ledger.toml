@@ -183,6 +183,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "GET /_matrix/client/v3/pushers" = { none = "account-read" }
 "POST /_matrix/client/v3/pushers/set" = { none = "account-write" }
 "GET /_matrix/client/v3/pushrules/" = { none = "account-read" }
+"GET /_matrix/client/v3/pushrules/global/" = { none = "account-read" }
 "DELETE /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}" = { none = "account-write" }
 "GET /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}" = { none = "account-read" }
 "PUT /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}" = { none = "account-write" }
@@ -217,6 +218,7 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "POST /_matrix/client/v3/rooms/{room_id}/invite" = { spends = ["Budget::Invite", "Budget::Invited"] }
 "GET /_matrix/client/v3/rooms/{room_id}/is_joined" = { none = "account-read" }
 "POST /_matrix/client/v3/rooms/{room_id}/join" = { spends = ["Budget::JoinLocal", "Budget::JoinRemote"] }
+"GET /_matrix/client/v3/rooms/{room_id}/initialSync" = { none = "account-read" }
 "GET /_matrix/client/v3/rooms/{room_id}/joined_members" = { none = "account-read" }
 "POST /_matrix/client/v3/rooms/{room_id}/kick" = { none = "account-write" }
 "POST /_matrix/client/v3/rooms/{room_id}/leave" = { none = "account-write" }

@@ -10,7 +10,7 @@ and the diff is the work the release brought.
 
 ## Client-Server API
 
-157 of 172 operations served.
+159 of 172 operations served.
 
 ### Not served, in the spec since before v1.1
 
@@ -26,9 +26,7 @@ and the diff is the work the release brought.
 - `GET /_matrix/client/v3/events ` — `peeking_events.yaml`
 - `GET /_matrix/client/v3/events/{eventId}` *(deprecated)* — `old_sync.yaml`
 - `GET /_matrix/client/v3/initialSync` *(deprecated)* — `old_sync.yaml`
-- `GET /_matrix/client/v3/pushrules/global/` — `pushrules.yaml`
 - `POST /_matrix/client/v3/register/msisdn/requestToken` — `registration.yaml`
-- `GET /_matrix/client/v3/rooms/{roomId}/initialSync` — `room_initial_sync.yaml`
 - `GET /_matrix/media/v3/preview_url` *(deprecated)* — `content-repo.yaml`
 
 ### Not served, added in v1.18

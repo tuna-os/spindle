@@ -102,6 +102,13 @@ impl Harness {
     async fn rules(&self, token: &str) -> Value {
         let (status, body) = self.get("/_matrix/client/v3/pushrules/", token).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        // The scoped route is the same ruleset without the wrapper, so
+        // every test here reads both.
+        let (status, global) = self
+            .get("/_matrix/client/v3/pushrules/global/", token)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{global}");
+        assert_eq!(global, body["global"]);
         body["global"].clone()
     }
 

@@ -209,6 +209,10 @@ fn every_read_route(room: &str, event: &str) -> Vec<(&'static str, String)> {
             format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=10"),
         ),
         (
+            "initial sync",
+            format!("/_matrix/client/v3/rooms/{room}/initialSync"),
+        ),
+        (
             "event",
             format!("/_matrix/client/v3/rooms/{room}/event/{event}"),
         ),
@@ -1460,4 +1464,97 @@ async fn a_bundle_stops_at_the_departure_too() {
     assert_eq!(status, StatusCode::OK, "{seen}");
     assert_eq!(seen["content"]["body"], "original");
     assert!(!seen.to_string().contains("AFTERBOBLEFT"), "{seen}");
+}
+
+/// `/rooms/{roomId}/initialSync`: the newest messages in the room's order,
+/// with tokens `/messages` takes, the state, and the caller's own part.
+#[tokio::test]
+async fn initial_sync_answers_with_the_room_as_the_caller_may_see_it() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let mallory = harness.register("mallory").await;
+    let room = harness
+        .create_room(
+            &alice,
+            json!({ "name": "before", "preset": "private_chat", "visibility": "public" }),
+        )
+        .await;
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+    for text in ["one", "two", "three"] {
+        harness.say(&room, &alice, text).await;
+    }
+    let (status, body) = harness
+        .put(
+            &format!("/_matrix/client/v3/user/@bob:example.org/rooms/{room}/account_data/m.tag"),
+            &bob,
+            &json!({ "tags": { "work": {} } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let said = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event["content"]["body"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let uri = format!("/_matrix/client/v3/rooms/{room}/initialSync?limit=2");
+    let (status, body) = harness.get(&uri, &bob).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["room_id"], room);
+    assert_eq!(body["membership"], "join");
+    assert_eq!(body["visibility"], "public");
+    assert_eq!(body["account_data"][0]["type"], "m.tag");
+    assert_eq!(said(&body["messages"]["chunk"]), ["two", "three"]);
+
+    let start = body["messages"]["start"].as_str().unwrap();
+    let (_, earlier) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=1&from={start}"),
+            &bob,
+        )
+        .await;
+    assert_eq!(said(&earlier["chunk"]), ["one"]);
+    let end = body["messages"]["end"].as_str().unwrap().to_owned();
+
+    // After leaving, bob keeps the room as it stood and learns nothing new.
+    harness.leave(&room, &bob).await;
+    harness.say(&room, &alice, "without bob").await;
+    let (status, _) = harness
+        .put(
+            &format!("/_matrix/client/v3/rooms/{room}/state/m.room.name/"),
+            &alice,
+            &json!({ "name": "after" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, left) = harness.get(&uri, &bob).await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    assert_eq!(left["membership"], "leave");
+    let rendered = left.to_string();
+    assert!(!rendered.contains("without bob"), "{rendered}");
+    assert!(!rendered.contains("\"after\""), "{rendered}");
+
+    let (_, later) = harness
+        .get(
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=f&from={end}"),
+            &alice,
+        )
+        .await;
+    assert_eq!(said(&later["chunk"]), ["without bob"]);
+
+    // A stranger who may read the room has no membership to be told.
+    let (status, _) = harness
+        .put(
+            &format!("/_matrix/client/v3/rooms/{room}/state/m.room.history_visibility/"),
+            &alice,
+            &json!({ "history_visibility": "world_readable" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, peeked) = harness.get(&uri, &mallory).await;
+    assert_eq!(status, StatusCode::OK, "{peeked}");
+    assert!(peeked.get("membership").is_none(), "{peeked}");
 }
