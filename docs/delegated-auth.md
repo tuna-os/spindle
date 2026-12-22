@@ -255,7 +255,7 @@ appear as `account` in the `/.well-known/matrix/client` authentication block.
 | Password | `password` | Change it: current password required; by default also signs out every device and every other browser. |
 | Devices | `org.matrix.sessions_list` / `org.matrix.devices_list` | List devices; `org.matrix.session_view` / `org.matrix.device_view` and `org.matrix.session_end` / `org.matrix.device_delete` with `device_id=` show one, with a sign-out button. Signing out removes the device, its tokens and E2EE material and announces the device-list change, as `DELETE /devices/{id}` does. |
 | Deactivate | `org.matrix.account_deactivate` | Password plus an explicit confirmation; optionally erases the profile. Leaves every room, then the same deactivation the admin API performs. |
-| Cross-signing reset | `org.matrix.cross_signing_reset` | Nothing to approve: with the built-in provider the session is a local one, so replacing cross-signing keys asks for the account password in the app (MSC4312). The page tells the user so rather than inventing a step. |
+| Cross-signing reset | `org.matrix.cross_signing_reset` | Approve the replacement of the cross-signing keys (MSC4312). The approval is good for one upload in the next ten minutes. The app can ask for the account password instead. |
 | Email | `emails` | With `[email]`: confirmed addresses, add (password required, confirmed by a mailed link) and remove. |
 
 The pages sit behind a **browser session**. A sign-in on the
