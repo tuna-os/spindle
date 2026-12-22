@@ -104,19 +104,31 @@ pub(crate) fn signed_in_page(
 ) -> String {
     let user_id =
         Accounts::new(state.store.as_ref(), &state.config.server.name).user_id(&session.localpart);
-    let mut nav = String::from(
-        "<nav><a href=\"/account/?action=org.matrix.profile\">Profile</a>\
-         <a href=\"/account/?action=password\">Password</a>\
-         <a href=\"/account/?action=recovery\">Recovery codes</a>",
-    );
-    if crate::email::configured(state) {
-        nav.push_str("<a href=\"/account/?action=emails\">Email</a>");
+    let mut nav = String::from("<nav>");
+    for (action, label) in [
+        ("org.matrix.profile", "Profile"),
+        ("password", "Password"),
+        ("recovery", "Recovery codes"),
+        ("emails", "Email"),
+        ("org.matrix.sessions_list", "Devices"),
+        ("org.matrix.account_deactivate", "Deactivate"),
+    ] {
+        if action == "emails" && !crate::email::configured(state) {
+            continue;
+        }
+        let current = if title.starts_with(label) {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            nav,
+            "<a href=\"/account/?action={action}\"{current}>{label}</a>"
+        );
     }
     let _ = write!(
         nav,
-        "<a href=\"/account/?action=org.matrix.sessions_list\">Devices</a>\
-         <a href=\"/account/?action=org.matrix.account_deactivate\">Deactivate</a>\
-         <form class=\"inline\" method=\"post\" action=\"/account/logout\">{csrf}\
+        "<form class=\"inline\" method=\"post\" action=\"/account/logout\">{csrf}\
          <button type=\"submit\">Sign out</button></form></nav>",
         csrf = hidden("csrf", &session.csrf),
     );
@@ -130,7 +142,7 @@ pub(crate) fn signed_in_page(
         state,
         title,
         &format!(
-            "{nav}<p>Signed in as <strong>{user}</strong></p><h1>{title}</h1>{notice}{error}{body}",
+            "{nav}<p class=\"whoami\">Signed in as <strong>{user}</strong></p><h1>{title}</h1>{notice}{error}{body}",
             user = escape(&user_id),
             title = escape(title),
         ),
@@ -286,12 +298,12 @@ fn profile_view(state: &AppState, session: &BrowserSession) -> Result<String, Ma
 fn password_view(session: &BrowserSession) -> String {
     format!(
         "<form method=\"post\" action=\"/account/password\">{csrf}\
-         <input name=\"current_password\" type=\"password\" placeholder=\"Current password\" \
-         autocomplete=\"current-password\" required>\
-         <input name=\"new_password\" type=\"password\" placeholder=\"New password\" \
-         autocomplete=\"new-password\" minlength=\"{min}\" required>\
-         <input name=\"confirm_password\" type=\"password\" placeholder=\"New password, again\" \
-         autocomplete=\"new-password\" minlength=\"{min}\" required>\
+         <label>Current password <input name=\"current_password\" type=\"password\" \
+         autocomplete=\"current-password\" required></label>\
+         <label>New password <input name=\"new_password\" type=\"password\" \
+         autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
+         <label>Repeat the new password <input name=\"confirm_password\" type=\"password\" \
+         autocomplete=\"new-password\" minlength=\"{min}\" required></label>\
          <label class=\"check\"><input type=\"checkbox\" name=\"sign_out_others\" value=\"yes\" \
          checked> Also sign out all my devices (other browsers are always signed out)</label>\
          <button type=\"submit\">Change password</button></form>",
@@ -367,8 +379,8 @@ fn deactivate_view(session: &BrowserSession) -> String {
         "<p>Deactivating your account signs out every device, removes you from every room \
          and cannot be undone. Your username stays reserved: nobody else can take it.</p>\
          <form method=\"post\" action=\"/account/deactivate\">{csrf}\
-         <input name=\"password\" type=\"password\" placeholder=\"Your password\" \
-         autocomplete=\"current-password\" required>\
+         <label>Your password <input name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\" required></label>\
          <label class=\"check\"><input type=\"checkbox\" name=\"erase\" value=\"yes\"> Also \
          erase my profile (display name and avatar)</label>\
          <label class=\"check\"><input type=\"checkbox\" name=\"confirm\" value=\"yes\" \
@@ -459,9 +471,9 @@ fn render_login(
     let body = format!(
         "<h1>Sign in to {server}</h1>{error}\
          <form method=\"post\" action=\"/account/login\">{csrf}{next}\
-         <input name=\"username\" placeholder=\"Username\" autocomplete=\"username\" required>\
-         <input name=\"password\" type=\"password\" placeholder=\"Password\" \
-         autocomplete=\"current-password\" required>\
+         <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
+         <label>Password <input name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Sign in</button></form>{upstream}{forgot}",
         server = escape(&state.config.server.name),
         csrf = hidden("csrf", &csrf),

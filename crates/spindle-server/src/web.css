@@ -1,8 +1,12 @@
 :root {
   color-scheme: light dark;
-  --bg: #f6f8fa;
+  --bg: #ffffff;
+  --band: #0d3b37;
+  --band-ink: #f2f7f5;
+  --thread: #e3b55b;
+  --shaft: #6fa39c;
   --surface: #ffffff;
-  --surface-alt: #f1f5f9;
+  --surface-alt: #f1f5f4;
   --surface-hover: #e2e8f0;
   --bg-input: #ffffff;
   --text: #14171c;
@@ -29,22 +33,21 @@
   --ok-accent: #0f766e;
   --ok-fg: #0b5345;
   --ok-badge-fg: #ffffff;
-  --radius: 12px;
-  --radius-sm: 8px;
-  --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.06);
+  --radius-sm: 6px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f1216;
-    --surface: #181c22;
-    --surface-alt: #222730;
-    --surface-hover: #2c333f;
-    --bg-input: #111419;
+    --bg: #111716;
+    --band: #0a2b28;
+    --surface: #161e1c;
+    --surface-alt: #1d2725;
+    --surface-hover: #293532;
+    --bg-input: #161e1c;
     --text: #eef1f5;
     --muted: #9aa4b2;
-    --border: #2e3440;
-    --border-input: #646f80;
+    --border: #2b3835;
+    --border-input: #6b7c78;
     --accent: #2dd4bf;
     --accent-hover: #5eead4;
     --accent-active: #14b8a6;
@@ -65,7 +68,6 @@
     --ok-accent: #2dd4bf;
     --ok-fg: #a7f3d0;
     --ok-badge-fg: #062420;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.4);
   }
 }
 
@@ -78,45 +80,128 @@
 body {
   margin: 0;
   min-height: 100dvh;
-  display: flex;
-  flex-direction: column;
-  padding: 1.5rem 1rem;
+  display: grid;
+  grid-template-columns: minmax(18rem, 5fr) 7fr;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  font-size: 16px;
+  font-size: 1rem;
   line-height: 1.55;
   background: var(--bg);
   color: var(--text);
 }
 
-main {
-  width: 100%;
-  max-width: 28rem;
-  margin: auto;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 2rem 1.75rem;
-  overflow-wrap: anywhere;
+/* The server's own side of the page. The loose end of the thread runs off
+   its edge, towards the form. */
+.band {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2rem;
+  padding: 3rem 0 3rem 3rem;
+  background: var(--band);
+  color: var(--band-ink);
+  overflow: hidden;
 }
 
-main:has(nav),
-main:has(table) {
-  max-width: 38rem;
+.mark {
+  display: block;
+  width: 100%;
+  max-width: 30rem;
+  margin-left: auto;
+  fill: none;
+  stroke-linecap: round;
+}
+
+/* The same mark with fewer turns, for the bar. */
+.mark-small {
+  display: none;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  fill: none;
+  stroke-linecap: round;
+}
+
+.shaft {
+  stroke: var(--shaft);
+  stroke-width: 4;
+}
+
+.thread {
+  stroke: var(--thread);
+  stroke-width: 2.5;
+}
+
+.mark-small path {
+  stroke-width: 2;
 }
 
 .brand {
-  font-size: 0.875rem;
-  font-weight: 600;
+  padding-right: 3rem;
+  font-size: 1.75rem;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+main {
+  width: 100%;
+  max-width: 30rem;
+  margin: auto;
+  padding: 3rem 2rem;
+  overflow-wrap: anywhere;
+}
+
+/* A signed-in page is for work: the band becomes a bar and the page gets
+   the room. */
+body:has(main > nav) {
+  grid-template-columns: 1fr;
+  grid-template-rows: auto 1fr;
+}
+
+body:has(main > nav) .band {
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 2rem;
+}
+
+body:has(main > nav) .mark {
+  display: none;
+}
+
+body:has(main > nav) .mark-small {
+  display: block;
+}
+
+body:has(main > nav) .brand {
+  padding: 0;
+  font-size: 1.125rem;
+}
+
+body:has(main > nav) main {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 1.25rem 2rem 3rem;
+}
+
+body:has(main > nav) main > form,
+body:has(main > nav) main > p {
+  max-width: 32rem;
+}
+
+.whoami {
   color: var(--muted);
-  margin: 0 0 0.75rem;
+  font-size: 0.9375rem;
 }
 
 h1 {
-  font-size: 1.375rem;
-  font-weight: 700;
-  line-height: 1.25;
-  letter-spacing: -0.015em;
+  font-size: 1.625rem;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
   margin: 0 0 0.625rem;
 }
 
@@ -182,6 +267,12 @@ nav a {
 nav a:hover {
   background: var(--surface-alt);
   border-color: var(--border);
+}
+
+nav a[aria-current="page"] {
+  background: var(--surface-alt);
+  border-color: var(--border-input);
+  font-weight: 600;
 }
 
 nav form.inline {
@@ -475,13 +566,44 @@ code {
   word-break: break-all;
 }
 
-@media (max-width: 480px) {
+@media (max-width: 52rem) {
   body {
-    padding: 1rem 0.75rem;
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+
+  .band {
+    flex-direction: row;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.75rem 1.25rem;
+  }
+
+  .mark {
+    display: none;
+  }
+
+  .mark-small {
+    display: block;
+  }
+
+  .brand {
+    padding: 0;
+    font-size: 1.125rem;
   }
 
   main {
-    padding: 1.5rem 1.25rem;
+    margin: 0 auto;
+    padding: 2rem 1.25rem;
+  }
+
+  body:has(main > nav) .band {
+    padding-inline: 1.25rem;
+  }
+
+  body:has(main > nav) main {
+    padding: 1rem 1.25rem 2rem;
   }
 
   nav form.inline {
