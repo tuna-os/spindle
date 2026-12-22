@@ -1199,6 +1199,55 @@ pub(crate) fn store_link(
     Store::put(store, &keys::upstream_link(provider, subject), &row)
 }
 
+/// The upstream identities linked to one account, as `(provider, subject)`
+/// pairs, among `providers`. A link names its provider first, so this reads
+/// each provider's links and keeps the account's: an admin read, not a
+/// sign-in path.
+///
+/// # Errors
+///
+/// A storage error.
+pub(crate) fn links_of<'a>(
+    store: &(impl ReadView + ?Sized),
+    providers: impl IntoIterator<Item = &'a str>,
+    localpart: &str,
+) -> Result<Vec<(String, String)>, spindle_store::StoreError> {
+    let mut found = Vec::new();
+    for provider in providers {
+        // The key is the provider's prefix with the subject appended as is.
+        let prefix = keys::upstream_link(provider, "");
+        for (key, raw) in ReadView::scan_prefix(store, &prefix)? {
+            let Ok(link) = serde_json::from_slice::<Link>(&raw) else {
+                continue;
+            };
+            if link.localpart != localpart {
+                continue;
+            }
+            let Some(subject) = key.get(prefix.len()..) else {
+                continue;
+            };
+            found.push((
+                provider.to_owned(),
+                String::from_utf8_lossy(subject).into_owned(),
+            ));
+        }
+    }
+    Ok(found)
+}
+
+/// Forget one upstream identity's link; the account stays.
+///
+/// # Errors
+///
+/// A storage error.
+pub(crate) fn drop_link(
+    store: &(impl Store + ?Sized),
+    provider: &str,
+    subject: &str,
+) -> Result<(), spindle_store::StoreError> {
+    Store::delete(store, &keys::upstream_link(provider, subject))
+}
+
 /// What an ID token must say.
 struct Expected<'a> {
     issuer: &'a str,

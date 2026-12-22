@@ -26,17 +26,18 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**349 routes implemented; 0 known gaps in scope.**
+**351 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
 
-### Admin & moderation — 118 implemented, 0 planned
+### Admin & moderation — 120 implemented, 0 planned
 
 - `GET /_spindle/admin/ui`
 - `GET /_spindle/admin/ui/app.js`
 - `GET /_spindle/admin/ui/styles.css`
 - `GET /_spindle/admin/v1/audit`
+- `GET /_spindle/admin/v1/auth_providers/{provider}/users/{external_id}`
 - `POST /_spindle/admin/v1/backup`
 - `GET /_spindle/admin/v1/backup/stream`
 - `GET /_spindle/admin/v1/event_reports`
@@ -89,6 +90,7 @@ neither implemented nor counted.
 - `POST /_spindle/admin/v1/users/{user_id}/reset_password`
 - `GET /_spindle/admin/v1/whois/{user_id}`
 - `GET /_synapse/admin/v1/audit`
+- `GET /_synapse/admin/v1/auth_providers/{provider}/users/{external_id}`
 - `POST /_synapse/admin/v1/backup`
 - `POST /_synapse/admin/v1/deactivate/{user_id}`
 - `GET /_synapse/admin/v1/event_reports`
