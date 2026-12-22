@@ -5338,21 +5338,7 @@ impl Rooms {
             }
             match rel_type.as_str() {
                 "m.replace" => latest_edit = Some(event),
-                "m.annotation" => {
-                    let key = event["content"]["m.relates_to"]["key"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let event_type = event["type"].as_str().unwrap_or_default().to_owned();
-                    match annotations
-                        .iter_mut()
-                        .find(|(existing_type, existing_key, _)| {
-                            existing_type == &event_type && existing_key == &key
-                        }) {
-                        Some((_, _, count)) => *count += 1,
-                        None => annotations.push((event_type, key, 1)),
-                    }
-                }
+                "m.annotation" => count_annotation(&mut annotations, &event),
                 // The spec leaves ignored users out of a thread's summary.
                 "m.thread" if ignored.hides(&event) => {}
                 "m.thread" => {
@@ -8737,6 +8723,21 @@ impl ClientTransaction<'_> {
 /// An event ID with its stored body — federation answers want both, and
 /// the ID is known before the body is read.
 pub type IdentifiedEvent = (String, Value);
+
+/// Add one reaction to the `(type, key, count)` tally of a bundle.
+fn count_annotation(annotations: &mut Vec<(String, String, u64)>, event: &Value) {
+    let key = event["content"]["m.relates_to"]["key"]
+        .as_str()
+        .unwrap_or_default();
+    let event_type = event["type"].as_str().unwrap_or_default();
+    match annotations
+        .iter_mut()
+        .find(|(existing_type, existing_key, _)| existing_type == event_type && existing_key == key)
+    {
+        Some((_, _, count)) => *count += 1,
+        None => annotations.push((event_type.to_owned(), key.to_owned(), 1)),
+    }
+}
 
 /// Read back the `(rel_type, event_id)` a relation row stores.
 fn decode_relation(value: &[u8]) -> Option<(String, String)> {
