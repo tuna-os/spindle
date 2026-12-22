@@ -10,7 +10,7 @@ and the diff is the work the release brought.
 
 ## Client-Server API
 
-151 of 172 operations served.
+157 of 172 operations served.
 
 ### Not served, in the spec since before v1.1
 
@@ -29,12 +29,6 @@ and the diff is the work the release brought.
 - `GET /_matrix/client/v3/pushrules/global/` — `pushrules.yaml`
 - `POST /_matrix/client/v3/register/msisdn/requestToken` — `registration.yaml`
 - `GET /_matrix/client/v3/rooms/{roomId}/initialSync` — `room_initial_sync.yaml`
-- `GET /_matrix/client/v3/thirdparty/location` — `third_party_lookup.yaml`
-- `GET /_matrix/client/v3/thirdparty/location/{protocol}` — `third_party_lookup.yaml`
-- `GET /_matrix/client/v3/thirdparty/protocol/{protocol}` — `third_party_lookup.yaml`
-- `GET /_matrix/client/v3/thirdparty/protocols` — `third_party_lookup.yaml`
-- `GET /_matrix/client/v3/thirdparty/user` — `third_party_lookup.yaml`
-- `GET /_matrix/client/v3/thirdparty/user/{protocol}` — `third_party_lookup.yaml`
 - `GET /_matrix/media/v3/preview_url` *(deprecated)* — `content-repo.yaml`
 
 ### Not served, added in v1.18

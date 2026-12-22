@@ -160,6 +160,12 @@ pub const MOUNTED: &[&str] = &[
     "/_matrix/client/v3/search",
     "/_matrix/client/v3/sendToDevice/{event_type}/{txn_id}",
     "/_matrix/client/v3/sync",
+    "/_matrix/client/v3/thirdparty/location",
+    "/_matrix/client/v3/thirdparty/location/{protocol}",
+    "/_matrix/client/v3/thirdparty/protocol/{protocol}",
+    "/_matrix/client/v3/thirdparty/protocols",
+    "/_matrix/client/v3/thirdparty/user",
+    "/_matrix/client/v3/thirdparty/user/{protocol}",
     "/_matrix/client/v3/user/{user_id}/account_data/{event_type}",
     "/_matrix/client/v3/user/{user_id}/filter",
     "/_matrix/client/v3/user/{user_id}/filter/{filter_id}",
@@ -385,6 +391,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::presence_routes::routes())
         .merge(crate::directory_routes::routes())
         .merge(crate::timeline_routes::routes())
+        .merge(crate::thirdparty_routes::routes())
         .merge(crate::voip_routes::routes())
         .merge(crate::delayed_routes::routes())
         .merge(crate::media_routes::routes(state.media.max_upload_bytes()))

@@ -82,6 +82,10 @@ pub struct Registration {
     pub sender_localpart: String,
     #[serde(default)]
     pub namespaces: Namespaces,
+    /// The third-party networks the service answers `/thirdparty` lookups
+    /// for. Bridges write `protocols: null` as well as leaving it out.
+    #[serde(default)]
+    pub protocols: Option<Vec<String>>,
     /// `false` exempts the service from rate limits; the default is the
     /// spec's: limited like anyone else.
     #[serde(default = "default_rate_limited")]
@@ -468,6 +472,56 @@ impl Appservices {
             }
         }
         false
+    }
+}
+
+/// The most a service's `/thirdparty` answer may hold. The answer goes to
+/// a client, so a broken bridge must not decide how much memory it takes.
+const THIRD_PARTY_ANSWER_BYTES: usize = 1024 * 1024;
+
+impl Registration {
+    /// Whether the service declares the third-party network `protocol`.
+    #[must_use]
+    pub fn speaks(&self, protocol: &str) -> bool {
+        self.protocols
+            .iter()
+            .flatten()
+            .any(|declared| declared == protocol)
+    }
+
+    /// `GET {url}/_matrix/app/v1/thirdparty/{path}`: `None` when the
+    /// service has no answer, which includes a service that cannot be
+    /// reached. One dead bridge must not fail a lookup that others answer.
+    ///
+    /// `path` is encoded by the caller, and `query` is already encoded.
+    pub async fn third_party(&self, path: &str, query: &str) -> Option<Value> {
+        let url = self.url.as_ref()?;
+        let mut target = format!(
+            "{}/_matrix/app/v1/thirdparty/{path}",
+            url.trim_end_matches('/')
+        );
+        if !query.is_empty() {
+            target.push('?');
+            target.push_str(query);
+        }
+        let response = reqwest::Client::new()
+            .get(target)
+            .header("authorization", format!("Bearer {}", self.hs_token))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = crate::federation::read_bounded(
+            response,
+            THIRD_PARTY_ANSWER_BYTES,
+            "the application service's answer",
+        )
+        .await
+        .ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 }
 

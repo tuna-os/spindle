@@ -153,7 +153,11 @@ AREA_RULES = [
         "/oauth2/",
         "/_spindle/oidc/",
     )),
-    ("Appservices", ("/_matrix/app/", "/_matrix/client/v1/appservice/")),
+    ("Appservices", (
+        "/_matrix/app/",
+        "/_matrix/client/v1/appservice/",
+        "/_matrix/client/v3/thirdparty/",
+    )),
     # M7's own surface. These fell into the catch-all (the `/voip/` and
     # `/rtc/` routes) or into "Account data" by the `/user/` prefix (the
     # OpenID mint), so the milestone's area read "0 implemented" while its
