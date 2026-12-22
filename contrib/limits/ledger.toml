@@ -243,6 +243,12 @@ text = "It needs no account. It serves only media that this server holds; the fe
 "POST /_matrix/client/v3/search" = { none = "account-read" }
 "PUT /_matrix/client/v3/sendToDevice/{event_type}/{txn_id}" = { none = "account-write" }
 "GET /_matrix/client/v3/sync" = { none = "account-read" }
+"GET /_matrix/client/v3/thirdparty/location" = { none = "account-read" }
+"GET /_matrix/client/v3/thirdparty/location/{protocol}" = { none = "account-read" }
+"GET /_matrix/client/v3/thirdparty/protocol/{protocol}" = { none = "account-read" }
+"GET /_matrix/client/v3/thirdparty/protocols" = { none = "account-read" }
+"GET /_matrix/client/v3/thirdparty/user" = { none = "account-read" }
+"GET /_matrix/client/v3/thirdparty/user/{protocol}" = { none = "account-read" }
 "GET /_matrix/client/v3/user/{user_id}/account_data/{event_type}" = { none = "account-read" }
 "PUT /_matrix/client/v3/user/{user_id}/account_data/{event_type}" = { none = "account-write" }
 "POST /_matrix/client/v3/user/{user_id}/filter" = { none = "account-write" }

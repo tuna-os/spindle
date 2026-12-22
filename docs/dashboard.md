@@ -26,7 +26,7 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**351 routes implemented; 0 known gaps in scope.**
+**357 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
@@ -179,10 +179,16 @@ neither implemented nor counted.
 - `POST /oauth2/revoke`
 - `POST /oauth2/token`
 
-### Appservices — 2 implemented, 0 planned
+### Appservices — 8 implemented, 0 planned
 
 - `POST /_matrix/client/v1/appservice/fed_proxy`
 - `POST /_matrix/client/v1/appservice/{appservice_id}/ping`
+- `GET /_matrix/client/v3/thirdparty/location`
+- `GET /_matrix/client/v3/thirdparty/location/{protocol}`
+- `GET /_matrix/client/v3/thirdparty/protocol/{protocol}`
+- `GET /_matrix/client/v3/thirdparty/protocols`
+- `GET /_matrix/client/v3/thirdparty/user`
+- `GET /_matrix/client/v3/thirdparty/user/{protocol}`
 
 ### VoIP & MatrixRTC — 12 implemented, 0 planned
 
