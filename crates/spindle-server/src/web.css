@@ -137,12 +137,11 @@ body {
 
 /* An operator's logo, in the mark's place. */
 img.mark {
+  align-self: center;
   width: 10rem;
   max-width: calc(100% - 3rem);
   height: auto;
-  margin: 0 auto;
-  padding-right: 3rem;
-  box-sizing: content-box;
+  margin: 0 3rem 0 0;
   object-fit: contain;
 }
 
