@@ -1297,6 +1297,66 @@ struct Homeserver {
     seen: Arc<Mutex<Vec<(String, String)>>>,
     /// Method and decoded path of every request, for the write routes.
     calls: Arc<Mutex<Vec<(String, String)>>>,
+    changes: Arc<Mutex<Administered>>,
+}
+
+/// What the administration driver may change, for the accounts and rooms
+/// its tests use (`@dora`, `@root`, `!lobby`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one independent fact about the homeserver"
+)]
+#[derive(Default)]
+struct Administered {
+    locked: bool,
+    blocked: bool,
+    phone_gone: bool,
+    /// Accept a write and do nothing, as a server that does not know the
+    /// field does.
+    deaf: bool,
+}
+
+/// The routes the driver uses. Like a real homeserver, a PUT on an account
+/// that is not there creates it.
+fn administered(server: &Homeserver, method: &str, path: &str, body: &str) -> Option<Value> {
+    let mut held = server.changes.lock().unwrap();
+    let sent: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let deaf = held.deaf;
+    match (method, path) {
+        ("GET", "/_matrix/client/v3/account/whoami") => {
+            Some(json!({"user_id": "@root:hs.example", "device_id": "OPERATOR"}))
+        }
+        ("GET", "/_synapse/admin/v2/users/@root:hs.example") => {
+            Some(json!({"name": "@root:hs.example", "admin": true, "locked": false}))
+        }
+        (_, "/_synapse/admin/v2/users/@dora:hs.example") => {
+            if method == "PUT" && !deaf {
+                held.locked = sent["locked"].as_bool().unwrap();
+            }
+            Some(
+                json!({"name": "@dora:hs.example", "admin": false, "deactivated": false,
+                        "locked": held.locked}),
+            )
+        }
+        ("GET", "/_synapse/admin/v2/users/@root:hs.example/devices") => {
+            Some(json!({"devices": [{"device_id": "OPERATOR"}]}))
+        }
+        ("GET", "/_synapse/admin/v2/users/@dora:hs.example/devices") => {
+            let phone = json!({"device_id": "MY PHONE/1"});
+            Some(json!({"devices": if held.phone_gone { vec![] } else { vec![phone] }}))
+        }
+        ("DELETE", "/_synapse/admin/v2/users/@dora:hs.example/devices/MY PHONE/1") => {
+            held.phone_gone = true;
+            Some(json!({}))
+        }
+        (_, "/_synapse/admin/v1/rooms/!lobby:hs.example/block") => {
+            if method == "PUT" && !deaf {
+                held.blocked = sent["block"].as_bool().unwrap();
+            }
+            Some(json!({"block": held.blocked}))
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_lines)] // one table of canned answers
@@ -1305,6 +1365,7 @@ async fn homeserver_admin(
     method: axum::http::Method,
     headers: HeaderMap,
     uri: axum::http::Uri,
+    sent: String,
 ) -> Response {
     let authorization = headers
         .get("authorization")
@@ -1350,6 +1411,9 @@ async fn homeserver_admin(
             Json(json!({"errcode": "M_UNKNOWN_TOKEN", "error": "no"})),
         )
             .into_response();
+    }
+    if let Some(answer) = administered(&server, method.as_str(), &path, &sent) {
+        return Json(answer).into_response();
     }
     let alice = "@alice:hs.example";
     let room = "!ops:hs.example";
@@ -2069,4 +2133,183 @@ async fn behind_a_trusted_proxy_the_login_cap_counts_the_browser() {
         start("198.51.100.2").await.is_redirection(),
         "another browser behind the same proxy still signs in"
     );
+}
+
+// ---- changes to accounts, devices and rooms -------------------------------
+
+impl Operator {
+    /// A deployment of the built-in driver over `url`.
+    async fn administration(&self, session: &Session, url: &str) -> String {
+        let connection = self.connection(session, url, Some(ADMIN_TOKEN)).await;
+        let (status, deployment) = self
+            .post(
+                session,
+                "/deployments",
+                &format!("dep-{}", rand_suffix()),
+                &json!({"name": "hs administration", "driver": "homeserver", "connections": [connection]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{deployment}");
+        deployment["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn change(
+        &self,
+        session: &Session,
+        deployment: &str,
+        action: &str,
+        params: &Value,
+    ) -> (StatusCode, Value) {
+        self.post(
+            session,
+            "/operations",
+            &format!("change-{}", rand_suffix()),
+            &json!({"deployment": deployment, "action": action, "params": params}),
+        )
+        .await
+    }
+}
+
+/// A lock, a sign-out and a block each run as an operation: the change
+/// reaches the homeserver, and the journal holds who asked but not the
+/// credential.
+#[tokio::test]
+async fn account_device_and_room_changes_run_as_operations() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    let deployment = operator.administration(&alice, &url).await;
+    let dora = json!({"user_id": "@dora:hs.example"});
+    let phone = json!({"user_id": "@dora:hs.example", "device_id": "MY PHONE/1"});
+    let lobby = json!({"room_id": "!lobby:hs.example"});
+    for (action, params, compensable) in [
+        ("lock-account", &dora, true),
+        ("unlock-account", &dora, true),
+        ("sign-out-device", &phone, false),
+        ("block-room", &lobby, true),
+        ("unblock-room", &lobby, true),
+        ("block-room", &lobby, true),
+    ] {
+        let (status, op) = operator.change(&alice, &deployment, action, params).await;
+        assert_eq!(status, StatusCode::CREATED, "{action}: {op}");
+        let id = op["id"].as_str().unwrap();
+        let done = operator.wait_for(&alice, id, "succeeded").await;
+        assert_eq!(done["requested_by"], alice.subject);
+        assert_eq!(done["steps"][0]["compensable"], compensable, "{action}");
+        assert_eq!(done["steps"][0]["artifacts"].as_array().unwrap().len(), 1);
+    }
+    {
+        let held = homeserver.changes.lock().unwrap();
+        assert!(!held.locked && held.phone_gone && held.blocked);
+    }
+    assert!(!operator.journal().contains(ADMIN_TOKEN));
+}
+
+/// What cannot be done is refused before an operation exists, so nothing
+/// is written and the deployment's lease stays free.
+#[tokio::test]
+async fn a_change_that_cannot_work_is_refused_when_planned() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    let deployment = operator.administration(&alice, &url).await;
+    for (action, params, why) in [
+        // The homeserver would create this account rather than refuse.
+        (
+            "lock-account",
+            json!({"user_id": "@ghost:hs.example"}),
+            "no account",
+        ),
+        (
+            "lock-account",
+            json!({"user_id": "@root:hs.example"}),
+            "administrator",
+        ),
+        ("lock-account", json!({"user_id": "dora"}), "starts with"),
+        (
+            "lock-account",
+            json!({"user_id": "@dora:hs.example", "admin": true}),
+            "unknown field",
+        ),
+        (
+            "unlock-account",
+            json!({"user_id": "@dora:hs.example"}),
+            "not locked",
+        ),
+        (
+            "unblock-room",
+            json!({"room_id": "!lobby:hs.example"}),
+            "not blocked",
+        ),
+        (
+            "sign-out-device",
+            json!({"user_id": "@dora:hs.example", "device_id": "NOPE"}),
+            "no device",
+        ),
+        (
+            "sign-out-device",
+            json!({"user_id": "@dora:hs.example", "device_id": ".."}),
+            "not a device ID",
+        ),
+        (
+            "sign-out-device",
+            json!({"user_id": "@root:hs.example", "device_id": "OPERATOR"}),
+            "own credential",
+        ),
+        ("erase-everything", json!({}), "no action"),
+    ] {
+        let (status, body) = operator.change(&alice, &deployment, action, &params).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{action} {params}: {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{action} {params}: {message}");
+    }
+    assert!(
+        homeserver.calls().iter().all(|(method, _)| method == "GET"),
+        "{:?}",
+        homeserver.calls()
+    );
+
+    let victor = operator.login("victor").await.unwrap();
+    let dora = json!({"user_id": "@dora:hs.example"});
+    let (status, _) = operator
+        .change(&victor, &deployment, "lock-account", &dora)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, op) = operator
+        .change(&alice, &deployment, "lock-account", &dora)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "the lease is free: {op}");
+}
+
+/// A homeserver that accepts the call and does nothing gives a failed
+/// operation, not a completed one; resuming tries again.
+#[tokio::test]
+async fn a_change_is_done_only_when_the_homeserver_shows_it() {
+    let operator = Operator::start().await;
+    let (homeserver, url) = Homeserver::start().await;
+    let alice = operator.login("alice").await.unwrap();
+    let deployment = operator.administration(&alice, &url).await;
+    homeserver.changes.lock().unwrap().deaf = true;
+    let dora = json!({"user_id": "@dora:hs.example"});
+    let (_, op) = operator
+        .change(&alice, &deployment, "lock-account", &dora)
+        .await;
+    let id = op["id"].as_str().unwrap();
+    let failed = operator.wait_for(&alice, id, "failed").await;
+    assert!(
+        failed["steps"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("did not make it"),
+        "{failed}"
+    );
+    homeserver.changes.lock().unwrap().deaf = false;
+    let (status, body) = operator.act(&alice, &op, "resume", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    operator.wait_for(&alice, id, "succeeded").await;
+    assert!(homeserver.changes.lock().unwrap().locked);
 }

@@ -10,6 +10,8 @@
 //!   approvals, cancellation and compensation — over the append-only
 //!   [`journal`].
 //! - [`driver`]: the interface deployment-specific code implements.
+//! - [`administration`]: the built-in driver that locks accounts, signs
+//!   out devices and blocks rooms.
 //! - [`auth`]: OIDC-backed browser sessions, CSRF, and roles.
 //! - [`api`]: `/_spindle/operator/v1`, shared by the console and the CLI.
 //! - [`homeserver`]: read-only people, rooms and reports, fetched with a
@@ -18,6 +20,7 @@
 //! - [`secret`]: secrets by reference, and the redaction on every exit.
 //! - [`source`]: the address a request is from, for the login cap.
 
+pub mod administration;
 pub mod api;
 pub mod auth;
 pub mod config;
@@ -91,7 +94,14 @@ pub fn build(
         let driver = ExecDriver::new(driver.clone()).map_err(std::io::Error::other)?;
         drivers.insert(name.clone(), Arc::new(driver));
     }
-    for (name, driver) in extra {
+    let probe_timeout = Duration::from_secs(config.operator.probe_timeout_secs);
+    let administration =
+        administration::Administration::new(probe_timeout).map_err(std::io::Error::other)?;
+    let built_in = (
+        administration::DRIVER.to_owned(),
+        Arc::new(administration) as Arc<dyn Driver>,
+    );
+    for (name, driver) in extra.into_iter().chain([built_in]) {
         if drivers.insert(name.clone(), driver).is_some() {
             return Err(std::io::Error::other(format!(
                 "driver `{name}` is defined twice"
@@ -102,7 +112,7 @@ pub fn build(
         config.operator.data_dir.clone(),
         drivers,
         Duration::from_secs(config.operator.artifact_ttl_secs),
-        Duration::from_secs(config.operator.probe_timeout_secs),
+        probe_timeout,
     )?;
     let sweeper = Arc::downgrade(&engine);
     tokio::spawn(async move {
