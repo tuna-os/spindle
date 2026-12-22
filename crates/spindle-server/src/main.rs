@@ -419,10 +419,13 @@ async fn serve_federation(
     // aws-lc, whose C build both bloats the image build and links a newer
     // glibc than the runtime image carries. Everything else in the tree
     // (reqwest, ruma) already speaks ring.
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.48 deprecates ring because it has no post-quantum key exchange; \
+                  the replacement is the aws-lc provider avoided above"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    if provider.install_default().is_err() {
         tracing::debug!("a rustls crypto provider was already installed");
     }
     let tls = match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await {
