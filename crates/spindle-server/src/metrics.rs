@@ -1202,7 +1202,7 @@ fn render_build_info(out: &mut String) {
     let _ = writeln!(
         out,
         "spindle_build_info{{version=\"{}\"}} 1",
-        env!("CARGO_PKG_VERSION")
+        crate::VERSION
     );
 }
 

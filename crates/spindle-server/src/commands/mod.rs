@@ -2,7 +2,8 @@
 //!
 //! `dispatch` is the one routing table. Every command here runs offline,
 //! against the store with the server stopped (fjall holds a directory lock),
-//! except `sfu`, which also reads the store. A command that is not named
+//! except `sfu`, which also reads the store, and `--version`, which needs
+//! nothing. A command that is not named
 //! here is not a command, and `main` starts the server.
 
 mod admin;
@@ -19,6 +20,10 @@ use std::process::ExitCode;
 pub(crate) async fn dispatch() -> Option<ExitCode> {
     let command = std::env::args().nth(1)?;
     match command.as_str() {
+        "--version" | "-V" => {
+            println!("spindle {}", spindle_server::VERSION);
+            Some(ExitCode::SUCCESS)
+        }
         "import-synapse" => Some(import::synapse_command()),
         "import-synapse-rehearsal" => Some(import::rehearsal_command()),
         "import-mas" => import::mas_import_command(),

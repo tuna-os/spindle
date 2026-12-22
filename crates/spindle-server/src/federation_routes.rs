@@ -132,7 +132,7 @@ fn federation_read_routes() -> Router<AppState> {
 /// other end before trust is established.
 async fn federation_version() -> Json<Value> {
     Json(json!({
-        "server": { "name": "spindle", "version": env!("CARGO_PKG_VERSION") }
+        "server": { "name": "spindle", "version": crate::VERSION }
     }))
 }
 

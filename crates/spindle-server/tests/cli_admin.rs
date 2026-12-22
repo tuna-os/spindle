@@ -532,3 +532,19 @@ fn issue_reset_link_needs_the_builtin_provider() {
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("builtin_oidc"));
 }
+
+/// `--version` names the build and starts nothing. A build that was given
+/// no release version says so, and does not pass for a release.
+#[test]
+fn version_is_printed_without_a_config() {
+    let output = run(&[os("--version")]);
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        printed.trim_end(),
+        format!("spindle {}", spindle_server::VERSION)
+    );
+    if option_env!("SPINDLE_VERSION").is_none_or(str::is_empty) {
+        assert!(printed.trim_end().ends_with("-dev"), "{printed}");
+    }
+}
