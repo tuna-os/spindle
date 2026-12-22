@@ -13,8 +13,10 @@
 # every run from 01ed6087 (the sharded tests) on, and the runs in between
 # are left out; compliance.yml: pull_request runs, before is every run older
 # than e7877d66 (the shard split), after is every run from 2fe50391 (the
-# shared image build) on, and the runs in between are left out. Of the other
-# inputs, only min_runs is read then.
+# shared image build) on, and the runs in between are left out. Set
+# after_cutoff to a commit to start the after side of both lanes there
+# instead, so that only runs that include a later change count; the before
+# sides stay the same. Of the other inputs, only min_runs is read then.
 name: ci-lane-times
 
 on:
@@ -30,10 +32,13 @@ on:
         description: Commit that landed the split
         default: 4337f1a70d9b6280f6430d97429bc89c5ccc383a
       event:
-        description: push (ci.yml) or pull_request (compliance.yml shards 4 ways only there)
+        description: push (ci.yml) or pull_request (compliance.yml shards 3 ways only there)
         default: push
       before_cutoff:
         description: End of the before side, if earlier than cutoff (skips runs between)
+        default: ""
+      after_cutoff:
+        description: With workflow "both", start of the after side of both lanes (default is each lane's fixed cutoff)
         default: ""
       min_runs:
         description: Runs needed on each side
@@ -87,12 +92,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           MIN_RUNS: ${{ inputs.min_runs }}
+          AFTER_CUTOFF: ${{ inputs.after_cutoff }}
         run: |
           python3 scripts/ci-lane-times-test.py
           python3 scripts/ci-lane-times.py --repo "$REPO" --workflow ci.yml \
             --job "Rust quality gate" \
             --before-cutoff 4337f1a70d9b6280f6430d97429bc89c5ccc383a \
-            --cutoff 01ed608767120f2831c538fd697a07e8c1f31c56 \
+            --cutoff "${AFTER_CUTOFF:-01ed608767120f2831c538fd697a07e8c1f31c56}" \
             --min-runs "$MIN_RUNS" --event push
 
   measure-compliance:
@@ -109,10 +115,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           MIN_RUNS: ${{ inputs.min_runs }}
+          AFTER_CUTOFF: ${{ inputs.after_cutoff }}
         run: |
           python3 scripts/ci-lane-times-test.py
           python3 scripts/ci-lane-times.py --repo "$REPO" --workflow compliance.yml \
             --job "complement-suite" \
             --before-cutoff e7877d661331e9f0f86bebe4e328c109c40876a8 \
-            --cutoff 2fe5039146bcea4ebedca0910531f46ab6fd305e \
+            --cutoff "${AFTER_CUTOFF:-2fe5039146bcea4ebedca0910531f46ab6fd305e}" \
             --min-runs "$MIN_RUNS" --event pull_request

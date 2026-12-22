@@ -19,6 +19,9 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 
 CHECKOUT = ["actions/checkout", "Free runner disk", "dtolnay/rust-toolchain", "Swatinem/rust-cache"]
 
+# `Free runner disk` deletes in the background and touches this when done.
+DISK_MARKER = "$RUNNER_TEMP/disk-freed"
+
 EXPECTED = {
     "rust-lint": CHECKOUT + [
         "Check formatting",
@@ -43,7 +46,8 @@ EXPECTED = {
     "rust-test-shard": ["actions/checkout", "Free runner disk", "dtolnay/rust-toolchain",
                         "Install cargo-nextest", "actions/download-artifact",
                         "Run the tests of this shard"],
-    "repo-checks": CHECKOUT + [
+    # No `Free runner disk`: this leg never builds the workspace.
+    "repo-checks": ["actions/checkout", "dtolnay/rust-toolchain", "Swatinem/rust-cache",
         "Check the benchmark publishing tooling",
         "Check the dashboard matches the router",
         "Check the MSC ledger against /versions, the router and the tests",
@@ -216,6 +220,27 @@ def check_complement_image(text):
     return problems
 
 
+def check_disk_wait(text):
+    """Require the shard to wait for the background deletion before nextest.
+
+    Without the wait the archive is extracted while the disk is still full,
+    which fails only when the deletion is slow: a flake, not a red step.
+    """
+    steps = dict(workflow_steps(workflow_jobs(text).get("rust-test-shard", "")))
+
+    def script(name):
+        lines = steps.get(name, "").splitlines()
+        return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+    problems = []
+    if f'touch "{DISK_MARKER}"' not in script("Free runner disk"):
+        problems.append(f"rust-test-shard: Free runner disk must touch {DISK_MARKER}")
+    before, _, _ = script("Run the tests of this shard").partition("cargo nextest run")
+    if f'until [ -e "{DISK_MARKER}" ]' not in before:
+        problems.append(f"rust-test-shard: the run step must wait for {DISK_MARKER} before nextest")
+    return problems
+
+
 def legs(text):
     """Map job id -> step labels (name, else the action used), in order."""
     out, job = {}, None
@@ -267,7 +292,7 @@ def check(text):
                 if s in seen and seen[s] != leg:
                     problems.append(f"step in two legs: {s} ({seen[s]}, {leg})")
                 seen[s] = leg
-    return problems
+    return problems + check_disk_wait(text)
 
 
 def main():

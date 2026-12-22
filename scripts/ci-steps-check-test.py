@@ -112,6 +112,27 @@ class Steps(unittest.TestCase):
         out = mod.check(head + "  rust-test-shard:\n" + shard.replace("      - name: Free runner disk\n", "      - name: Renamed\n", 1))
         self.assertTrue(any("rust-test-shard: step dropped: Free runner disk" in p for p in out), out)
 
+    def test_shard_must_wait_for_the_disk_before_nextest(self):
+        # The step as it was when the deletion ran in the foreground, and the
+        # ways to get the wait wrong now that it does not.
+        run = "cargo nextest run --archive-file nextest.tar.zst"
+        wait = "until [ -e \"$RUNNER_TEMP/disk-freed\" ]; do sleep 1; done"
+        steps = {
+            "no wait": f"        run: {run}\n",
+            "wait after nextest": f"        run: |\n          {run}\n          {wait}\n",
+            "wait in a comment": f"        run: |\n          # {wait}\n          {run}\n",
+        }
+        head, rest = TEXT.split("      - name: Run the tests of this shard\n", 1)
+        tail = rest[rest.index("  repo-checks:\n"):]
+        for case, body in steps.items():
+            with self.subTest(case=case):
+                out = mod.check(head + "      - name: Run the tests of this shard\n" + body + "\n" + tail)
+                self.assertTrue(any("must wait for" in p for p in out), out)
+
+    def test_shard_disk_step_must_leave_the_marker(self):
+        out = mod.check(replace_in_job(TEXT, "rust-test-shard", 'touch "$RUNNER_TEMP/disk-freed"', "true"))
+        self.assertTrue(any("must touch" in p for p in out), out)
+
     def test_step_in_two_legs_fails(self):
         extra = "      - name: Lint\n        run: true\n"
         out = mod.check(TEXT.replace("      - name: Check spelling\n", extra + "      - name: Check spelling\n"))
