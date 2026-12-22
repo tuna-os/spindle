@@ -933,9 +933,25 @@ fn verified_threepids(
     Ok(addresses)
 }
 
+/// Bind the addresses [`verified_threepids`] passed.
+fn bind_threepids(
+    state: &AppState,
+    localpart: &str,
+    addresses: &[String],
+) -> Result<(), MatrixError> {
+    for address in addresses {
+        // Re-binding an address the account already holds would only move
+        // its `added_at`, so leave it as it is.
+        if crate::email::owner_of(state, address)?.as_deref() != Some(localpart) {
+            crate::email::bind(state, localpart, address)?;
+        }
+    }
+    Ok(())
+}
+
 /// One upstream identity: the `id` of an `[[auth.upstream_oidc]]` provider
 /// and the `sub` it gives the person.
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
 struct ExternalId {
     auth_provider: String,
     external_id: String,
@@ -1135,15 +1151,7 @@ async fn put_user(
             )
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
-    if let Some(addresses) = &threepids {
-        for address in addresses {
-            // Re-binding an address the account already holds would only
-            // move its `added_at`, so leave it as it is.
-            if crate::email::owner_of(&state, address)?.as_deref() != Some(localpart.as_str()) {
-                crate::email::bind(&state, &localpart, address)?;
-            }
-        }
-    }
+    bind_threepids(&state, &localpart, threepids.as_deref().unwrap_or_default())?;
     if let Some(wanted) = &request.external_ids {
         set_external_ids(&state, &localpart, wanted)?;
     }
@@ -1167,10 +1175,7 @@ async fn put_user(
                     .map(|address| json!({ "medium": "email", "address": address }))
                     .collect::<Vec<_>>()
             }),
-            "external_ids": request.external_ids.as_ref().map(|ids| ids
-                .iter()
-                .map(|id| json!({ "auth_provider": id.auth_provider, "external_id": id.external_id }))
-                .collect::<Vec<_>>()),
+            "external_ids": request.external_ids,
         }),
     )?;
     let (_, account) = target_account(&state, &user_id)?;
