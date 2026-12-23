@@ -3385,3 +3385,78 @@ async fn admin_put_binds_threepids_as_verified_email_addresses() {
         "{audit}"
     );
 }
+
+/// Synapse replaces the list, so an address left out of it is removed.
+#[tokio::test]
+async fn admin_put_replaces_the_threepids_it_is_given() {
+    let server = Instance::start().await;
+    let admin_token = server.register("root").await;
+    server.promote("root");
+    server.register("alice").await;
+    server.register("bob").await;
+    let alice = server.user("alice");
+    let bob = server.user("bob");
+    let put = async |user: &str, body: Value| {
+        server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_synapse/admin/v2/users/{user}"),
+                Some(&admin_token),
+                Some(&body),
+            )
+            .await
+    };
+    let email = |address: &str| json!({ "medium": "email", "address": address });
+    let addresses = |body: &Value| -> Vec<String> {
+        body["threepids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|threepid| threepid["address"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (status, first) = put(
+        &alice,
+        json!({ "threepids": [email("kept@example.org"), email("old@example.org")] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(addresses(&first), ["kept@example.org", "old@example.org"]);
+
+    // A call without the field leaves the addresses alone.
+    let (status, body) = put(&alice, json!({ "displayname": "Alice" })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["threepids"], first["threepids"], "{body}");
+
+    // A refused list removes nothing.
+    let (status, body) = put(
+        &alice,
+        json!({ "threepids": [email("new@example.org"), email("not-an-email")] }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (_, body) = put(&alice, json!({})).await;
+    assert_eq!(body["threepids"], first["threepids"], "{body}");
+
+    let (status, body) = put(
+        &alice,
+        json!({ "threepids": [email("kept@example.org"), email("new@example.org")] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(addresses(&body), ["kept@example.org", "new@example.org"]);
+    assert_eq!(
+        body["threepids"][0], first["threepids"][0],
+        "an address that stays keeps its dates: {body}"
+    );
+
+    // The removed address is free for another account.
+    let (status, body) = put(&bob, json!({ "threepids": [email("old@example.org")] })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(addresses(&body), ["old@example.org"]);
+
+    let (status, body) = put(&alice, json!({ "threepids": [] })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["threepids"], json!([]), "{body}");
+}
