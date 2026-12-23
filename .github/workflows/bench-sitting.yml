@@ -138,9 +138,23 @@ jobs:
           python3 scripts/parity-gate.py docs/benchmarks/data "$GROUP" --markdown tmp/parity.md
           echo "status=$?" >> "$GITHUB_OUTPUT"
           cat tmp/parity.md >> "$GITHUB_STEP_SUMMARY" || true
+      # The repository keeps "Allow GitHub Actions to create and approve pull
+      # requests" off, because GitHub couples it with approval rights, so
+      # `gh pr create` needs the hive App's token (#1163). The token can open
+      # pull requests and nothing else; the branch is still pushed with the
+      # job's own token. Without the two secrets this step fails, the job
+      # goes on, and the next step falls back to its warning.
+      - name: A hive App token, to open the pull request with
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          app-id: ${{ secrets.HIVE_APP_ID }}
+          private-key: ${{ secrets.HIVE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
       - name: Open the pull request that files the sitting
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
           set -euo pipefail
           git config user.name "bench-sitting"
@@ -160,16 +174,14 @@ jobs:
             echo
             cat tmp/parity.md 2>/dev/null || echo "The parity gate did not produce a report; see the run log."
           } > tmp/pr-body.md
-          # Opening the pull request needs "Allow GitHub Actions to create
-          # and approve pull requests" under Settings > Actions > General,
-          # which is off by default and was off for the first sitting that
-          # got this far (#414). The sitting has run and its results are
+          # GitHub refuses this with the job's own token (#414), so without
+          # the App token it fails. The sitting has run and its results are
           # pushed by now, so a refusal here is a notice, not a failed run:
           # somebody opens the pull request from the branch by hand.
           if ! gh pr create --title "Benchmark sitting $GROUP (shared runner)" \
             --body-file tmp/pr-body.md \
             --base main --head "$branch"; then
-            echo "::warning title=Sitting pushed, pull request not opened::The results are on branch $branch. Open the pull request by hand at https://github.com/$GITHUB_REPOSITORY/compare/main...$branch, or allow GitHub Actions to create pull requests under Settings > Actions > General so the next sitting files its own."
+            echo "::warning title=Sitting pushed, pull request not opened::The results are on branch $branch. Open the pull request by hand at https://github.com/$GITHUB_REPOSITORY/compare/main...$branch, or set the HIVE_APP_ID and HIVE_APP_PRIVATE_KEY secrets so the next sitting files its own."
           fi
       - name: The parity gate's verdict
         if: steps.parity.outputs.status != '0'

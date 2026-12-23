@@ -1,0 +1,21 @@
+{
+  "group": "ci-20261221",
+  "rounds": 3,
+  "started": "2026-12-21T10:58:52Z",
+  "finished": "2026-12-21T11:18:42Z",
+  "host": {
+    "cpu": "Intel(R) Xeon(R) 6975P-C",
+    "cores": 4,
+    "kernel": "7.0.0-1018-aws",
+    "runner": "github-actions/ubuntu-24.04 (shared runner)"
+  },
+  "spindle_commit": "daf2e960e9b6",
+  "versions": [
+    "spindle 0.1.0 daf2e96 @ daf2e960e9b6",
+    "synapse 1.161.0 (b=main,daf2e96) on postgres",
+    "continuwuity 26.9.0 (a237672)",
+    "tuwunel 1.9.2",
+    "dendrite 0.15.2+e546df2"
+  ],
+  "absent": []
+}
