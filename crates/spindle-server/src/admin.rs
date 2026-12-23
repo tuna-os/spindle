@@ -290,6 +290,13 @@ async fn shared_secret_register(
         .map_err(|_| MatrixError::forbidden("the registration MAC is not valid"))?;
 
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let user_id = accounts.user_id(&request.username);
+    // Before the account exists: a refusal after it would keep the name.
+    state
+        .profiles
+        .check(&user_id, request.displayname.clone().map(Some), None)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
     accounts
         .register(&request.username, &request.password)
         .map_err(|error| match error {
@@ -302,12 +309,12 @@ async fn shared_secret_register(
             .set_admin(&request.username, true)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
-    let user_id = accounts.user_id(&request.username);
     if let Some(displayname) = request.displayname {
         state
             .profiles
             .set(&user_id, Some(Some(displayname)), None)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .map_err(crate::profile_routes::field_refusal)?;
     }
     let session = accounts
         .create_session(&request.username, None, None, false)
@@ -1084,6 +1091,37 @@ async fn user_by_external_id(
     Ok(Json(json!({ "user_id": accounts.user_id(&localpart) })))
 }
 
+/// Refuse a display name or avatar that the profile cannot hold.
+fn check_names(state: &AppState, user_id: &str, request: &PutUser) -> Result<(), MatrixError> {
+    state
+        .profiles
+        .check(
+            user_id,
+            request.displayname.clone().map(Some),
+            request.avatar_url.clone().map(Some),
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
+    Ok(())
+}
+
+/// Store the display name and avatar the request carries, if any.
+fn set_names(state: &AppState, user_id: &str, request: &PutUser) -> Result<(), MatrixError> {
+    if request.displayname.is_none() && request.avatar_url.is_none() {
+        return Ok(());
+    }
+    state
+        .profiles
+        .set(
+            user_id,
+            request.displayname.clone().map(Some),
+            request.avatar_url.clone().map(Some),
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
+    Ok(())
+}
+
 /// `PUT /users/{userId}` — create or modify.
 async fn put_user(
     State(state): State<AppState>,
@@ -1109,6 +1147,9 @@ async fn put_user(
         .as_deref()
         .map(|threepids| verified_threepids(&state, &localpart, threepids))
         .transpose()?;
+    // The profile too: its size is known before anything is written.
+    let profile_id = accounts.user_id(&localpart);
+    check_names(&state, &profile_id, &request)?;
     let existed = accounts
         .account(&localpart)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
@@ -1146,16 +1187,7 @@ async fn put_user(
             .set_locked(&localpart, locked)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
-    if request.displayname.is_some() || request.avatar_url.is_some() {
-        state
-            .profiles
-            .set(
-                &accounts.user_id(&localpart),
-                request.displayname.clone().map(Some),
-                request.avatar_url.clone().map(Some),
-            )
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
-    }
+    set_names(&state, &profile_id, &request)?;
     if let Some(addresses) = &threepids {
         set_threepids(&state, &localpart, addresses)?;
     }

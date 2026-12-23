@@ -1248,10 +1248,16 @@ fn resolve_account(
         .filter(|name| !name.is_empty())
     {
         let name: String = name.chars().take(256).collect();
-        state
+        // The account is made and linked by now, so a name that does not fit
+        // must not fail the sign-in.
+        if state
             .profiles
             .set(&user_id, Some(Some(name)), None)
-            .map_err(|error| storage(&error))?;
+            .map_err(|error| storage(&error))?
+            .is_err()
+        {
+            tracing::warn!(%user_id, "upstream display name is over the profile size cap; not set");
+        }
     }
     // The upstream vouched for the address; an address another account
     // already holds stays where it is.

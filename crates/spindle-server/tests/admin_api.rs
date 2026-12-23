@@ -3460,3 +3460,34 @@ async fn admin_put_replaces_the_threepids_it_is_given() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["threepids"], json!([]), "{body}");
 }
+
+/// A profile over the cap refuses the call before its first change: no new
+/// account, and no other field of the request applied to an old one.
+#[tokio::test]
+async fn an_admin_put_over_the_profile_cap_changes_nothing() {
+    let server = Instance::start().await;
+    let admin = server.register("root").await;
+    server.promote("root");
+    server.register("alice").await;
+    let big = "x".repeat(70 * 1024);
+
+    for (localpart, field) in [("alice", "displayname"), ("fresh", "avatar_url")] {
+        let path = format!("/_synapse/admin/v2/users/{}", server.user(localpart));
+        let (status, body) = server
+            .request(
+                reqwest::Method::PUT,
+                &path,
+                Some(&admin),
+                Some(&json!({ "admin": true, field: big })),
+            )
+            .await;
+        assert_eq!(
+            (status, body["errcode"].as_str()),
+            (400, Some("M_PROFILE_TOO_LARGE")),
+            "{field}"
+        );
+    }
+    let accounts = Accounts::new(server.store.as_ref(), &server.name);
+    assert!(!accounts.account("alice").unwrap().unwrap().admin);
+    assert!(accounts.account("fresh").unwrap().is_none());
+}
