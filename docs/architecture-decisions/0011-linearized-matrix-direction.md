@@ -181,9 +181,11 @@ applies also to code behind a feature that is off by default:
 
 ## Child issues
 
-Each section below is the text of one issue: the heading is the title. They
-are **not filed yet**. When they are filed, put the issue number in this
-table. Issue #1271 stays open until each row has a number.
+Each section below is the text of one issue: the heading without its number
+is the title. The links are absolute, so that the text can be copied into an
+issue as it is. They resolve when this record is on `main`. The issues are
+**not filed yet**. When they are filed, put a link to each issue in this
+table. Issue #1271 stays open until each row has one.
 
 | | Title | Issue | Depends on | Who |
 |---|---|---|---|---|
@@ -201,7 +203,7 @@ without details, and its fixes are planned in private advisories.
 **Problem.** Hub mode adds requests to each event and can save forks. No
 test measures either, so nothing shows that the trade is good.
 
-**Scope.** The workload, arms and counts of [the benchmark](#the-benchmark).
+**Scope.** The workload, arms and counts of [the benchmark](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#the-benchmark).
 No change to the protocol.
 
 - [ ] The rig can hold ordinary `/send` traffic and let hub requests through.
@@ -210,7 +212,7 @@ No change to the protocol.
 - [ ] The arm with hub mode off makes forks.
 - [ ] `docs/benchmarks.md` has the counts for two, four and eight servers,
       with the extra requests and bytes.
-- [ ] If the pass condition fails, the result is published and this record
+- [ ] If the pass condition fails, the result is published and ADR 0011
       is updated.
 
 ### 2. Stop following a hub when there is a proof against it
@@ -233,7 +235,7 @@ see it. Publishing the proof to the room is out of scope: it is dropped.
 ### 3. Move the hub event to our own namespace
 
 **Problem.** The overlay uses `m.room.hub` in ordinary room versions, which
-do not define it. See [Identifiers and migration](#identifiers-and-migration).
+do not define it. See [Identifiers and migration](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#identifiers-and-migration).
 
 **Scope.** The event type and the version check in the capability document.
 No migration, because no release build has the feature.
@@ -251,27 +253,27 @@ No migration, because no release build has the feature.
 **Problem.** Nobody has recorded a security review of the hub-mode code, and
 release builds must not have the feature without one.
 
-**Scope.** The topics in [Security review](#security-review). The public
+**Scope.** The topics in [Security review](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#security-review). The public
 issue has no finding in it.
 
 - [ ] The maintainer has a private answer for each topic.
 - [ ] Each finding has a private advisory, or a private reason to accept it.
 - [ ] Each fix is on `main` with a test that failed before it.
-- [ ] After the disclosure window, this record has the result, the reviewed
+- [ ] After the disclosure window, ADR 0011 has the result, the reviewed
       commit and links to the advisories.
 
 ### 5. Decide on release builds with hub mode
 
 **Problem.** Release binaries and images do not have `hub-mode`, and
-[the bar](#the-bar) says when that can change.
+[the bar](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#the-bar) says when that can change.
 
 **Scope.** The first step of the bar only. The setting stays off by default.
 
 - [ ] The wire checks of `hub_mode_disabled.rs` also run against a build that
       has the feature, with the setting off.
 - [ ] Each line of the first step of the bar has a link to its evidence.
-- [ ] `FEATURES` in `release.yml` and the Dockerfile change together, or this
-      record says why they do not.
+- [ ] `FEATURES` in `release.yml` and the Dockerfile change together, or ADR
+      0011 says why they do not.
 
 ## Options that this decision rejects
 
