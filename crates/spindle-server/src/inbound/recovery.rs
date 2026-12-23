@@ -938,6 +938,137 @@ fn unheld_room_version(state: &AppState, room_id: &str, pdu: &Value) -> Option<R
     Some(stated.unwrap_or_else(|| super::room_version_of(state, pdu)))
 }
 
+/// The servers other than `origin` whose keys this PDU needs and this
+/// server does not hold, with the key IDs it names.
+fn keys_needed(
+    state: &AppState,
+    origin: &str,
+    version: &RoomVersionId,
+    pdu: &Value,
+) -> BTreeMap<String, Vec<String>> {
+    let Ok(CanonicalJsonValue::Object(canonical)) = CanonicalJsonValue::try_from(pdu.clone())
+    else {
+        return BTreeMap::new();
+    };
+    let mut wanted =
+        super::resync::signers(version, std::iter::once((&canonical, pdu))).unwrap_or_default();
+    wanted.remove(origin);
+    if wanted.is_empty() {
+        return wanted;
+    }
+    state.federation.keys_not_held(wanted)
+}
+
+/// Whether looking for `needed` keys is the room's business rather than
+/// `origin`'s own: it is in the room, or each server it names is. Anyone
+/// who knows a room ID can otherwise have this server call on whatever
+/// hosts they like, so what an outsider asks for is charged to it.
+fn may_look_further(
+    state: &AppState,
+    origin: &str,
+    room_id: &str,
+    needed: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    let in_room = |server: &str| state.rooms.server_in_room(room_id, server).unwrap_or(false);
+    needed.is_empty() || in_room(origin) || needed.keys().all(|server| in_room(server))
+}
+
+/// What one server's keys are wanted for: the first event that needs them.
+struct Lookup {
+    key_ids: Vec<String>,
+    at: Option<u64>,
+    enforce: bool,
+}
+
+/// How many servers one transaction asks for keys at a time.
+const LOOKUPS: usize = 16;
+
+/// Look each server's keys up as the check of its event would, and keep
+/// what is found. One that is not found is not asked again for a while, so
+/// the check itself does not wait for it.
+async fn look_up(federation: &crate::federation::Federation, wanted: BTreeMap<String, Lookup>) {
+    use futures_util::StreamExt as _;
+    futures_util::stream::iter(wanted)
+        .for_each_concurrent(LOOKUPS, |(server, lookup)| async move {
+            let _ = federation
+                .event_keys(&server, None, &lookup.key_ids, lookup.at, lookup.enforce)
+                .await;
+        })
+        .await;
+}
+
+/// Look for the keys a transaction's relayed PDUs need, all at once and
+/// before the transaction takes a slot. One PDU at a time inside it, fifty
+/// senders whose servers do not answer are fifty timeouts in a row.
+///
+/// For a server in the room the fetches are not charged to the request's
+/// address (`with_key_fetch_source`): an event whose key was refused for
+/// budget is lost, and a busy server relays for many others.
+pub(super) async fn gather_keys(state: &AppState, origin: &str, pdus: &[Value]) {
+    let relayed: Vec<Value> = pdus
+        .iter()
+        .filter(|pdu| {
+            pdu["sender"]
+                .as_str()
+                .and_then(|sender| sender.split_once(':'))
+                .is_some_and(|(_, domain)| domain != origin)
+        })
+        .cloned()
+        .collect();
+    if relayed.is_empty() {
+        return;
+    }
+    let gather = {
+        let (state, origin) = (state.clone(), origin.to_owned());
+        move || {
+            let (mut free, mut charged) = (BTreeMap::new(), BTreeMap::new());
+            for pdu in &relayed {
+                let Some(room_id) = pdu["room_id"].as_str() else {
+                    continue;
+                };
+                let Ok(version) = state.rooms.room_version(room_id) else {
+                    continue;
+                };
+                let needed = keys_needed(&state, &origin, &version, pdu);
+                if server_acl_admits(&state, room_id, &origin).is_err() {
+                    continue;
+                }
+                let wanted = if may_look_further(&state, &origin, room_id, &needed) {
+                    &mut free
+                } else {
+                    &mut charged
+                };
+                let enforce = spindle_core::rules_of(&version)
+                    .is_some_and(|rules| rules.enforce_key_validity);
+                for (server, key_ids) in needed {
+                    let lookup = Lookup {
+                        key_ids,
+                        at: pdu["origin_server_ts"].as_u64(),
+                        enforce,
+                    };
+                    wanted.entry(server).or_insert(lookup);
+                }
+            }
+            Ok((free, charged))
+        }
+    };
+    let (free, charged) = crate::blocking::offload(
+        Arc::clone(&state.metrics),
+        crate::metrics::BlockingTask::FederationSend,
+        gather,
+    )
+    .await
+    .unwrap_or_default();
+    if !free.is_empty() {
+        // A task of its own has no address to charge.
+        let federation = Arc::clone(&state.federation);
+        let _ = tokio::spawn(async move { look_up(&federation, free).await }).await;
+    }
+    if !charged.is_empty() {
+        look_up(&state.federation, charged).await;
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "the receipt checks for one PDU, read top to bottom"
@@ -984,6 +1115,22 @@ async fn judge(
     }
     // The room is known before any key is fetched. Thus a relayed PDU
     // cannot cause key fetches for a room this server does not hold.
+    // What an outsider's PDU needs was looked for before the slot
+    // (`gather_keys`), and what was not found is not looked for in it.
+    if state.rooms.room_version(room_id).is_ok()
+        && !may_look_further(
+            state,
+            origin,
+            room_id,
+            &keys_needed(state, origin, &version, pdu),
+        )
+    {
+        return Judged::Settled(
+            pdu_id_or_malformed(&version, pdu),
+            PduOutcome::Refused,
+            Err("signature: the keys of the sender's server are not available".to_owned()),
+        );
+    }
     let mut keys = HashMap::new();
     if let Some(provided) = origin_keys {
         keys.insert(origin.to_owned(), provided.clone());
