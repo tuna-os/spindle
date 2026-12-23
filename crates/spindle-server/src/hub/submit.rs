@@ -16,7 +16,7 @@ use ruma::CanonicalJsonValue;
 use serde_json::{Value, json};
 
 use super::attest::{self, encode};
-use super::epoch::{Designation, claim_failover, designation};
+use super::epoch::{Designation, claim_failover, designation, epoch_chain};
 use super::metrics::Counter;
 use super::{
     EPOCH_KEY, FAILOVER_KEY, NOT_HUB_ERRCODE, PREV_FINAL_KEY, PREV_HUB_KEY, STALE_ERRCODE,
@@ -370,7 +370,8 @@ fn heard_from(state: &AppState, room_id: &str) {
 /// Send one local event through the room's hub, when there is one to use.
 ///
 /// `Ok(None)` means nothing was built: hub mode is off, the room has no
-/// usable hub, this server is the hub (its own appends are already the
+/// usable hub (this server may hold a proof against it), this server is the
+/// hub (its own appends are already the
 /// order), or the hub does not answer the probe. The caller then sends the
 /// ordinary way. `Ok(Some(event_id))` means the event is committed here and
 /// on its way to the room -- placed by the hub, or, when the hub could not
@@ -608,7 +609,10 @@ pub(crate) async fn try_handoff(
     if !config.enabled || !content.is_object() || content.get(EPOCH_KEY).is_some() {
         return Ok(None);
     }
-    let Some(current) = designation(state, room_id).await else {
+    // The epochs alone, proof or no proof against the hub: a handoff is how
+    // a user here replaces a hub this server caught lying, and without the
+    // epoch keys added below the event could never open a valid next epoch.
+    let Ok(current) = epoch_chain(state, room_id).await else {
         return Ok(None);
     };
     let ours = current.server == state.config.server.name;
