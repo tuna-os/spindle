@@ -943,6 +943,116 @@ async fn a_taken_name_is_not_handed_over_and_linking_by_email_is_opt_in() {
     assert!(server.available("someone-else").await);
 }
 
+/// Everything the log layer writes.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// #1270: an operator needs the `sub` to link the account whose name a
+/// sign-in asked for, and that is the only refusal whose log line has it.
+#[tokio::test]
+async fn only_a_taken_name_logs_the_subject_and_the_page_never_shows_it() {
+    // Global, so that no other test's thread can cache the callsite as
+    // disabled. The other tests here then write to this log too, so each
+    // assertion looks for names and subjects that only this test uses.
+    let captured = Captured::default();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish(),
+    )
+    .expect("no other test installs a global subscriber");
+    let server =
+        Instance::start_with(false, "[server_notices]\nlocalpart = \"log-notices\"\n").await;
+    register_with_password(&server, "log-taken").await;
+    let refusal = |reason: &str| {
+        let log = captured.text();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("upstream sign-in refused") && line.contains(reason))
+            .collect();
+        assert_eq!(lines.len(), 1, "one refusal for {reason}: {log}");
+        lines[0].to_owned()
+    };
+
+    // Long, to show that it is not cut.
+    let subject = format!("log-sub-taken|{}", "0123456789abcdef".repeat(15));
+    let (_, page) = sign_in(
+        &server,
+        &mut Browser::default(),
+        "/upstream/authorize/mock",
+        plain(person(&subject, "log-taken")),
+    )
+    .await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    assert!(!page.body.contains("log-sub-taken"), "{}", page.body);
+    let line = refusal("log-taken");
+    assert!(line.contains(r#"provider=Some("mock")"#), "{line}");
+    assert!(line.contains(&format!("subject={subject:?}")), "{line}");
+    assert!(!line.contains("log-taken Example"), "{line}");
+
+    // A newline in the subject does not start a line of its own.
+    let (_, page) = sign_in(
+        &server,
+        &mut Browser::default(),
+        "/upstream/authorize/trusting",
+        plain(person("log-sub-split\nforged", "log-taken")),
+    )
+    .await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    let line = refusal("log-sub-split");
+    assert!(
+        line.contains(r#"subject="log-sub-split\nforged""#),
+        "{line}"
+    );
+
+    // Linking is the remedy for neither of these: a name reserved for the
+    // server, and one that cannot be a Matrix username.
+    for (subject, username, status) in [
+        ("log-sub-reserved", "log-notices", 409),
+        ("log-sub-invalid", "log invalid", 403),
+    ] {
+        let (_, page) = sign_in(
+            &server,
+            &mut Browser::default(),
+            "/upstream/authorize/mock",
+            plain(person(subject, username)),
+        )
+        .await;
+        assert_eq!(page.status, status, "{username}: {}", page.body);
+        assert!(!page.body.contains(subject), "{}", page.body);
+        let line = refusal(username);
+        assert!(!line.contains("subject"), "{line}");
+        let log = captured.text();
+        assert!(!log.contains(subject), "{username}: {log}");
+    }
+}
+
 /// Authelia's default: the ID token says who, userinfo says the rest. And
 /// the client secret in the form body rather than Basic.
 #[tokio::test]
