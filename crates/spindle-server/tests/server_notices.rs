@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use spindle_server::accounts::Accounts;
+use spindle_server::profiles::{MAX_PROFILE_BYTES, Profiles};
 use spindle_store::FjallStore;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -220,6 +221,36 @@ async fn a_notice_opens_a_tagged_room_and_later_ones_reuse_it() {
         .await;
     assert_eq!(status, StatusCode::OK, "{sync}");
     assert!(sync["rooms"]["invite"][room_id].is_object(), "{sync}");
+}
+
+/// The configured name is left out when the account's profile has no room for
+/// it, and the notice still goes out.
+#[tokio::test]
+async fn a_notice_is_sent_when_the_configured_name_does_not_fit_the_profile() {
+    let server = Harness::new(true);
+    let admin = server.admin().await;
+    let alice = server.register("alice").await;
+    let sender = "@notices:example.org";
+    let filler = json!("x".repeat(MAX_PROFILE_BYTES - 30));
+    let profiles = Profiles::new(Arc::clone(&server.store));
+    profiles
+        .set_field(sender, "org.example.big", Some(filler.clone()))
+        .unwrap()
+        .expect("the filler alone fits");
+
+    let (status, body) = server
+        .notice(&admin, "@alice:example.org", "the disk is nearly full")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["event_id"].is_string(), "{body}");
+    let (_, sync) = server
+        .send("GET", "/_matrix/client/v3/sync", Some(&alice), None)
+        .await;
+    assert_eq!(sync["rooms"]["invite"].as_object().unwrap().len(), 1);
+
+    let profile = profiles.get(sender).unwrap();
+    assert_eq!(profile.displayname, None);
+    assert!(profile.extra["org.example.big"] == filler);
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, Rs
 use serde_json::{Value, json};
 use sha2::Digest;
 use spindle_server::email::MemoryMailer;
+use spindle_server::profiles::{MAX_PROFILE_BYTES, Profiles};
 use spindle_store::FjallStore;
 use tempfile::TempDir;
 
@@ -651,6 +652,37 @@ async fn first_sign_in_makes_the_account_and_the_next_finds_it_by_its_link() {
     let home = browser.get(&server, &server.url("/account/")).await;
     assert!(home.body.contains(&server.user("ursula")), "{}", home.body);
     assert!(server.available("renamed").await);
+}
+
+/// The provider's name is left out when the profile has no room for it, and
+/// the sign-in still goes through.
+#[tokio::test]
+async fn a_first_sign_in_succeeds_when_the_name_does_not_fit_the_profile() {
+    let server = Instance::start().await;
+    let user = server.user("ursula");
+    let filler = json!("x".repeat(MAX_PROFILE_BYTES - 30));
+    let profiles = Profiles::new(Arc::clone(&server.store));
+    profiles
+        .set_field(&user, "org.example.big", Some(filler.clone()))
+        .unwrap()
+        .expect("the filler alone fits");
+
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("subject-1", "ursula")),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert!(browser.signed_in());
+    let home = browser.get(&server, &server.url("/account/")).await;
+    assert!(home.body.contains(&user), "{}", home.body);
+
+    let profile = profiles.get(&user).unwrap();
+    assert_eq!(profile.displayname, None);
+    assert!(profile.extra["org.example.big"] == filler);
 }
 
 #[tokio::test]

@@ -14,7 +14,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use spindle_store::FjallStore;
+use spindle_core::keys;
+use spindle_server::profiles::{MAX_PROFILE_BYTES, Profiles};
+use spindle_store::{FjallStore, Store};
 use tempfile::TempDir;
 
 const AS_TOKEN: &str = "as_secret_token_for_tests";
@@ -24,6 +26,7 @@ struct Instance {
     _dir: TempDir,
     _reg_dir: TempDir,
     name: String,
+    store: Arc<FjallStore>,
     client: reqwest::Client,
 }
 
@@ -69,7 +72,7 @@ impl Instance {
             reg_path.display()
         ))
         .unwrap();
-        let app = spindle_server::app(config, store).expect("the app builds");
+        let app = spindle_server::app(config, Arc::clone(&store)).expect("the app builds");
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -77,6 +80,7 @@ impl Instance {
             _dir: dir,
             _reg_dir: reg_dir,
             name,
+            store,
             client: reqwest::Client::new(),
         }
     }
@@ -447,4 +451,43 @@ async fn a_provisioned_profile_over_the_size_cap_is_refused() {
     );
     let (_, body) = server.mas_get("query_user", "alice").await;
     assert_eq!(body["display_name"], "Alice", "{body}");
+}
+
+/// A row stored over the cap before the cap was checked can still be
+/// cleared, by the provider's unset and by an erasing deletion.
+#[tokio::test]
+async fn a_profile_already_over_the_size_cap_can_be_unset_and_erased() {
+    let server = Instance::start(true).await;
+    let (status, body) = server
+        .mas_post("provision_user", json!({ "localpart": "alice" }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let user = format!("@alice:{}", server.name);
+    let big = "x".repeat(MAX_PROFILE_BYTES);
+    // Still over the cap once the display name is gone.
+    let row = json!({ "displayname": big, "avatar_url": big });
+    Store::put(
+        server.store.as_ref(),
+        &keys::profile(&user),
+        &serde_json::to_vec(&row).unwrap(),
+    )
+    .unwrap();
+    let profiles = Profiles::new(Arc::clone(&server.store));
+
+    let (status, body) = server
+        .mas_post("unset_displayname", json!({ "localpart": "alice" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let profile = profiles.get(&user).unwrap();
+    assert_eq!(profile.displayname, None);
+    assert!(profile.avatar_url == Some(big));
+
+    let (status, body) = server
+        .mas_post(
+            "delete_user",
+            json!({ "localpart": "alice", "erase": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(profiles.get(&user).unwrap().avatar_url, None);
 }

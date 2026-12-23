@@ -123,7 +123,8 @@ pub struct Domain {
     pub source: u64,
     /// Rows written to Spindle.
     pub imported: u64,
-    /// Rows not written, counted by reason.
+    /// Rows not written, counted by reason. A profile that is written in part
+    /// counts as imported, and each part refused is counted here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped: BTreeMap<String, u64>,
 }
@@ -1001,6 +1002,49 @@ pub fn run(
     Ok(run.report)
 }
 
+/// Write one source profile and count it. One oversized row must not stop the
+/// import, so a refused part is skipped and the report names it.
+fn import_profile(
+    profiles: &crate::profiles::Profiles,
+    domain: &mut Domain,
+    user_id: &str,
+    displayname: Option<String>,
+    avatar_url: Option<String>,
+    fields: serde_json::Map<String, Value>,
+) -> Result<(), Error> {
+    let named = displayname.is_some() || avatar_url.is_some();
+    let mut stored = false;
+    let mut refused = false;
+    if profiles
+        .set(user_id, Some(displayname), Some(avatar_url))
+        .map_err(write_error)?
+        .is_ok()
+    {
+        stored |= named;
+    } else {
+        refused = true;
+        domain.skip("display name and avatar refused by the profile cap");
+    }
+    for (key, value) in fields {
+        if profiles
+            .set_field(user_id, &key, Some(value))
+            .map_err(write_error)?
+            .is_ok()
+        {
+            stored = true;
+        } else {
+            refused = true;
+            domain.skip("extra field refused by the profile cap");
+        }
+    }
+    // An empty source profile is imported as it is. A row that lost all it
+    // had to the cap is not.
+    if stored || !refused {
+        domain.imported += 1;
+    }
+    Ok(())
+}
+
 impl Run<'_, '_> {
     fn domain(&mut self, name: &str) -> &mut Domain {
         self.report.domains.entry(name.to_owned()).or_default()
@@ -1416,34 +1460,19 @@ impl Run<'_, '_> {
             if self.options.dry_run {
                 continue;
             }
-            // One oversized row must not stop the import; the report names it.
-            if self
-                .target
-                .profiles
-                .set(&user_id, Some(displayname), Some(avatar_url))
-                .map_err(write_error)?
-                .is_err()
-            {
-                self.domain("profiles")
-                    .skip("display name and avatar refused by the profile cap");
-            }
-            if let Some(fields) = fields
-                && let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&fields)
-            {
-                for (key, value) in fields {
-                    if self
-                        .target
-                        .profiles
-                        .set_field(&user_id, &key, Some(value))
-                        .map_err(write_error)?
-                        .is_err()
-                    {
-                        self.domain("profiles")
-                            .skip("extra field refused by the profile cap");
-                    }
-                }
-            }
-            self.domain("profiles").imported += 1;
+            let fields = match fields.as_deref().map(serde_json::from_str) {
+                Some(Ok(Value::Object(fields))) => fields,
+                _ => serde_json::Map::new(),
+            };
+            let target = self.target;
+            import_profile(
+                &target.profiles,
+                self.domain("profiles"),
+                &user_id,
+                displayname,
+                avatar_url,
+                fields,
+            )?;
         }
         Ok(())
     }
@@ -4242,6 +4271,62 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// A profile row counts as imported when some of it was stored, or when
+    /// it had nothing to store. The refused parts are counted by reason.
+    #[test]
+    fn a_profile_row_the_cap_refuses_in_full_is_not_counted_as_imported() {
+        const NAMES: &str = "display name and avatar refused by the profile cap";
+        const FIELD: &str = "extra field refused by the profile cap";
+        let big = || "x".repeat(crate::profiles::MAX_PROFILE_BYTES);
+        let small = || "small".to_owned();
+        // Display name, extra field, rows imported, reasons skipped.
+        let cases = [
+            (Some(big()), None, 0, vec![NAMES]),
+            (Some(big()), Some(big()), 0, vec![NAMES, FIELD]),
+            (None, Some(big()), 0, vec![FIELD]),
+            (Some(big()), Some(small()), 1, vec![NAMES]),
+            (Some(small()), Some(big()), 1, vec![FIELD]),
+            (Some(small()), Some(small()), 1, vec![]),
+            (None, None, 1, vec![]),
+        ];
+        for (case, (name, field, imported, reasons)) in cases.into_iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+            let profiles = crate::profiles::Profiles::new(store);
+            let mut domain = Domain::default();
+            let fields = field
+                .iter()
+                .map(|value| ("org.example.field".to_owned(), value.clone().into()))
+                .collect();
+            import_profile(
+                &profiles,
+                &mut domain,
+                "@alice:fixture.example",
+                name.clone(),
+                None,
+                fields,
+            )
+            .unwrap();
+            assert_eq!(domain.imported, imported, "case {case}");
+            let expected: BTreeMap<String, u64> = reasons
+                .iter()
+                .map(|reason| ((*reason).to_owned(), 1))
+                .collect();
+            assert_eq!(domain.skipped, expected, "case {case}");
+            let stored = profiles.get("@alice:fixture.example").unwrap();
+            assert_eq!(
+                stored.displayname,
+                name.filter(|_| !reasons.contains(&NAMES)),
+                "case {case}"
+            );
+            assert_eq!(
+                stored.extra.contains_key("org.example.field"),
+                field.is_some() && !reasons.contains(&FIELD),
+                "case {case}"
+            );
+        }
     }
 
     #[test]
