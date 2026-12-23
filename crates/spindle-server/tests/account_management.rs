@@ -2224,3 +2224,50 @@ async fn a_suspended_account_cannot_change_its_profile_here() {
         .await;
     assert_eq!(page.status, 403, "{}", page.body);
 }
+
+/// The form's own limits are small, but what an app stored beside the two
+/// fields counts against the same cap.
+#[tokio::test]
+async fn a_profile_form_that_would_pass_the_size_cap_is_refused() {
+    let server = Instance::builtin().await;
+    let token = server.register("alice").await;
+    let user = server.user("alice");
+    let filler = "x".repeat(64 * 1024 - 100);
+    let (status, body) = server
+        .api(
+            reqwest::Method::PUT,
+            &format!("/_matrix/client/v3/profile/{user}/org.example.big"),
+            Some(&token),
+            Some(json!({ "org.example.big": filler })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let mut browser = Browser::default();
+    browser.sign_in(&server, "alice", PASSWORD).await;
+    let csrf = browser
+        .get(&server, "/account/?action=org.matrix.profile")
+        .await
+        .field("csrf");
+    let page = browser
+        .post(
+            &server,
+            "/account/profile",
+            &[
+                ("csrf", &csrf),
+                ("displayname", &"A".repeat(200)),
+                ("avatar_url", ""),
+            ],
+        )
+        .await;
+    assert_eq!(page.status, 400);
+    assert!(page.body.contains("Your profile is full"), "{}", page.body);
+    let (_, profile) = server
+        .api(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/profile/{user}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(profile, json!({ "org.example.big": filler }));
+}

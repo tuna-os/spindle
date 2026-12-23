@@ -213,3 +213,21 @@ async fn one_source_cannot_use_up_the_nonces_of_everybody() {
     // Another source is not affected.
     assert_eq!(get("198.51.100.2:4000").await, StatusCode::OK);
 }
+
+/// The refusal comes before the account, so the name is still free.
+#[tokio::test]
+async fn a_display_name_over_the_profile_cap_creates_no_account() {
+    let harness = Harness::new(true);
+    let nonce = harness.nonce().await;
+    let mut request = registration(&nonce, true);
+    request["displayname"] = json!("x".repeat(70 * 1024));
+    let (status, body) = harness.request("POST", PATH, None, Some(&request)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errcode"], "M_PROFILE_TOO_LARGE");
+
+    let nonce = harness.nonce().await;
+    let (status, body) = harness
+        .request("POST", PATH, None, Some(&registration(&nonce, true)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

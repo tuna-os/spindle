@@ -717,21 +717,30 @@ async fn save_profile(
     }
     let displayname = form.displayname.trim();
     let avatar_url = form.avatar_url.trim();
-    if let Some(problem) = profile_problem(displayname, avatar_url) {
+    let refused = |problem: &str| -> Result<Response, MatrixError> {
         let body = profile_view(&state, &session)?;
-        return Ok(web::html(
+        Ok(web::html(
             StatusCode::BAD_REQUEST,
             FormTargets::SelfOnly,
             signed_in_page(&state, &session, "Profile", None, Some(problem), &body),
-        ));
+        ))
+    };
+    if let Some(problem) = profile_problem(displayname, avatar_url) {
+        return refused(problem);
     }
     let user_id =
         Accounts::new(state.store.as_ref(), &state.config.server.name).user_id(&session.localpart);
     let field = |value: &str| Some((!value.is_empty()).then(|| value.to_owned()));
-    state
+    // Both fields are short here, but the fields an app stored beside them
+    // can have the profile almost full.
+    if state
         .profiles
         .set(&user_id, field(displayname), field(avatar_url))
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .is_err()
+    {
+        return refused("Your profile is full. Remove a field that an app added, then try again.");
+    }
     crate::profile_routes::propagate_profile(&state, &user_id).await?;
     state.metrics.record_account_action(AccountAction::Profile);
     Ok(web::see_other(

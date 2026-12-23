@@ -226,7 +226,7 @@ fn may_edit_profile(state: &AppState, actor: &str, user_id: &str) -> Result<(), 
     })
 }
 
-fn field_refusal(refusal: FieldRefusal) -> MatrixError {
+pub(crate) fn field_refusal(refusal: FieldRefusal) -> MatrixError {
     match refusal {
         FieldRefusal::KeyTooLarge => MatrixError::new(
             StatusCode::BAD_REQUEST,
@@ -286,7 +286,8 @@ fn set_own_displayname(
     }
     profiles
         .set(user_id, Some(displayname), None)
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(field_refusal)?;
     Ok(())
 }
 
@@ -302,7 +303,8 @@ fn set_own_avatar(
     }
     profiles
         .set(user_id, None, Some(avatar_url))
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(field_refusal)?;
     Ok(())
 }
 
@@ -693,6 +695,30 @@ mod tests {
                 local_profile(profiles, ALICE).unwrap(),
                 json!({ "displayname": "Alice" })
             );
+        });
+    }
+
+    #[test]
+    fn a_literal_clear_works_on_a_profile_already_over_the_cap() {
+        // Rows from before the cap reached the literal routes can be over
+        // it in both fields, so one clear does not bring them under.
+        with_store(|store| {
+            let profiles = Profiles::new(Arc::clone(store));
+            let big = "x".repeat(MAX_PROFILE_BYTES);
+            let row = json!({ "displayname": big, "avatar_url": big });
+            Store::put(
+                store.as_ref(),
+                &spindle_core::keys::profile(ALICE),
+                &serde_json::to_vec(&row).unwrap(),
+            )
+            .unwrap();
+            set_own_displayname(&profiles, ALICE, ALICE, None).unwrap();
+            assert_eq!(
+                local_profile(&profiles, ALICE).unwrap(),
+                json!({ "avatar_url": big })
+            );
+            set_own_avatar(&profiles, ALICE, ALICE, None).unwrap();
+            assert_eq!(local_profile(&profiles, ALICE).unwrap(), json!({}));
         });
     }
 

@@ -1416,10 +1416,17 @@ impl Run<'_, '_> {
             if self.options.dry_run {
                 continue;
             }
-            self.target
+            // One oversized row must not stop the import; the report names it.
+            if self
+                .target
                 .profiles
                 .set(&user_id, Some(displayname), Some(avatar_url))
-                .map_err(write_error)?;
+                .map_err(write_error)?
+                .is_err()
+            {
+                self.domain("profiles")
+                    .skip("display name and avatar refused by the profile cap");
+            }
             if let Some(fields) = fields
                 && let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&fields)
             {

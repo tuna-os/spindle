@@ -404,3 +404,47 @@ async fn displayname_and_cross_signing_asks_are_answered() {
         .await;
     assert_eq!(status, 200, "acknowledged, not refused: {body}");
 }
+
+/// The provider's writes are held to the profile cap too, and a refused
+/// provision does not leave an account behind.
+#[tokio::test]
+async fn a_provisioned_profile_over_the_size_cap_is_refused() {
+    let server = Instance::start(true).await;
+    let big = "x".repeat(70 * 1024);
+
+    for field in ["set_displayname", "set_avatar_url"] {
+        let (status, body) = server
+            .mas_post(
+                "provision_user",
+                json!({ "localpart": "alice", field: big }),
+            )
+            .await;
+        assert_eq!(
+            (status, body["errcode"].as_str()),
+            (400, Some("M_PROFILE_TOO_LARGE")),
+            "{field}"
+        );
+        let (status, _) = server.mas_get("query_user", "alice").await;
+        assert_eq!(status, 404, "{field}: nothing was created");
+    }
+
+    let (status, body) = server
+        .mas_post(
+            "provision_user",
+            json!({ "localpart": "alice", "set_displayname": "Alice" }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = server
+        .mas_post(
+            "set_displayname",
+            json!({ "localpart": "alice", "displayname": big }),
+        )
+        .await;
+    assert_eq!(
+        (status, body["errcode"].as_str()),
+        (400, Some("M_PROFILE_TOO_LARGE"))
+    );
+    let (_, body) = server.mas_get("query_user", "alice").await;
+    assert_eq!(body["display_name"], "Alice", "{body}");
+}
