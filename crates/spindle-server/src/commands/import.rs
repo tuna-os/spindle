@@ -71,8 +71,7 @@ pub(super) fn mas_import_command() -> Option<ExitCode> {
     }
 }
 
-#[cfg(feature = "mas-import")]
-const IMPORT_MAS_USAGE: &str = "usage: spindle import-mas <config> --mas-database <postgres> \
+pub(super) const IMPORT_MAS_USAGE: &str = "usage: spindle import-mas <config> --mas-database <postgres> \
     [--mas-config <MAS config.yaml>] [--dry-run]";
 
 /// `spindle import-mas`: carry MAS's users, passwords, addresses, upstream
@@ -160,8 +159,7 @@ fn import_mas(arguments: &[String]) -> ExitCode {
     }
 }
 
-#[cfg(feature = "synapse-import")]
-const IMPORT_USAGE: &str = "usage: spindle import-synapse <config> <postgres-config> \
+pub(super) const IMPORT_USAGE: &str = "usage: spindle import-synapse <config> <postgres-config> \
     [--media <synapse media_store_path>] [--checkpoint <file>] [--dry-run] [--no-validate] \
     [--rooms <id>,...] [--users <id>,...] [--exclude-rooms <file>] [--allow-nonempty] \
     [--catch-up] [--validate-only]";
@@ -674,6 +672,9 @@ pub(super) fn synapse_command() -> ExitCode {
     }
 }
 
+pub(super) const REHEARSAL_USAGE: &str = "usage: spindle import-synapse-rehearsal \
+    <config> <postgres-config> <room-id>[,<room-id>...] <user-id>[,<user-id>...]";
+
 /// `spindle import-synapse-rehearsal <config> <postgres-config> <room-ids>
 /// <user-ids>`.
 pub(super) fn rehearsal_command() -> ExitCode {
@@ -685,11 +686,7 @@ pub(super) fn rehearsal_command() -> ExitCode {
             std::env::args().nth(4),
             std::env::args().nth(5),
         ) else {
-            eprintln!(
-                "usage: spindle import-synapse-rehearsal \
-                 <config> <postgres-config> <room-id>[,<room-id>...] \
-                 <user-id>[,<user-id>...]"
-            );
+            eprintln!("{REHEARSAL_USAGE}");
             return ExitCode::FAILURE;
         };
         if let Ok(code) = std::thread::spawn(move || {

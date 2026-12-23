@@ -49,7 +49,7 @@ pub(super) fn command() -> Option<ExitCode> {
         // opening the store takes the directory lock.
         "verify" => {
             let Some(config_path) = std::env::args().nth(2) else {
-                eprintln!("usage: spindle verify <config>");
+                eprintln!("{VERIFY_USAGE}");
                 return Some(ExitCode::FAILURE);
             };
             Some(verify(&config_path))
@@ -59,7 +59,7 @@ pub(super) fn command() -> Option<ExitCode> {
         // `verify`: opening the store takes the directory lock.
         "stats" => {
             let Some(config_path) = std::env::args().nth(2) else {
-                eprintln!("usage: spindle stats <config>");
+                eprintln!("{STATS_USAGE}");
                 return Some(ExitCode::FAILURE);
             };
             Some(stats(&config_path))
@@ -75,7 +75,7 @@ pub(super) fn command() -> Option<ExitCode> {
         // index from the log (#830). Offline like `verify`.
         "reindex-search" => {
             let Some(config_path) = std::env::args().nth(2) else {
-                eprintln!("usage: spindle reindex-search <config>");
+                eprintln!("{REINDEX_USAGE}");
                 return Some(ExitCode::FAILURE);
             };
             Some(reindex_search(&config_path))
@@ -84,7 +84,11 @@ pub(super) fn command() -> Option<ExitCode> {
     }
 }
 
-const PRUNE_USAGE: &str = "usage: spindle prune-snapshots <config> [--keep N] [--dry-run]";
+pub(super) const VERIFY_USAGE: &str = "usage: spindle verify <config>";
+pub(super) const STATS_USAGE: &str = "usage: spindle stats <config>";
+pub(super) const REINDEX_USAGE: &str = "usage: spindle reindex-search <config>";
+pub(super) const PRUNE_USAGE: &str =
+    "usage: spindle prune-snapshots <config> [--keep N] [--dry-run]";
 
 /// Remove all but the newest N pre-upgrade copies of the store.
 fn prune_snapshots(args: &[String]) -> ExitCode {
@@ -247,19 +251,16 @@ fn verify(config_path: &str) -> ExitCode {
 
 // `concat!` of whole lines, not a `\` continuation: a continuation drops the
 // next line's leading spaces, which flattened the option list.
-const GC_USAGE: &str = concat!(
+pub(super) const GC_USAGE: &str = concat!(
     "usage: spindle gc <config> [--dry-run] [--max-marks N]\n",
-    "  Deletes state-trie nodes that no stored record reaches. The server must be stopped.\n",
     "  --dry-run      report what would be deleted and delete nothing\n",
     "  --max-marks N  hold at most N reachable-node addresses in memory (default 4194304,\n",
     "                 about 200 MB); the rest go to a scratch database next to the store,\n",
     "                 removed when the run ends. The result does not depend on N.",
 );
 
-const MAINTAIN_USAGE: &str = concat!(
+pub(super) const MAINTAIN_USAGE: &str = concat!(
     "usage: spindle maintain <config> [--dry-run] [--max-marks N]\n",
-    "  Deletes state-trie nodes that no stored record reaches, then compacts the store\n",
-    "  so the freed bytes return in the same run. The server must be stopped.\n",
     "  --dry-run      report what would be deleted and delete and compact nothing\n",
     "  --max-marks N  hold at most N reachable-node addresses in memory (default 4194304,\n",
     "                 about 200 MB); the rest go to a scratch database next to the store,\n",
@@ -282,10 +283,6 @@ fn gc_command(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--help" | "-h" => {
-                println!("{GC_USAGE}");
-                return ExitCode::SUCCESS;
-            }
             other if !other.starts_with('-') && config_path.is_none() => {
                 config_path = Some(other.to_owned());
             }
@@ -376,10 +373,6 @@ fn maintain_command(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--help" | "-h" => {
-                println!("{MAINTAIN_USAGE}");
-                return ExitCode::SUCCESS;
-            }
             other if !other.starts_with('-') && config_path.is_none() => {
                 config_path = Some(other.to_owned());
             }

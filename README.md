@@ -126,7 +126,9 @@ In the container, set `bind = "0.0.0.0:8008"` and `[storage] path =
 "/var/lib/spindle"`. [docs/releasing.md](docs/releasing.md) tells how to
 verify the provenance of an image or a tarball.
 
-**Other commands:** `promote-admin` (mints the first admin offline),
+**Other commands:** `spindle help` lists them all, and `spindle <command>
+--help` gives the usage of one. They include
+`promote-admin` (mints the first admin offline),
 `set-password-hash` (imports Argon2 or bcrypt hashes),
 `issue-reset-link` (a password-reset link that needs no mail),
 `link-identity` (links an account to an upstream OIDC identity),

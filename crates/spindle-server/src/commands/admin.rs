@@ -8,6 +8,18 @@ use spindle_store::FjallStore;
 
 use super::shared::open_store_with_config;
 
+pub(super) const PROMOTE_ADMIN_USAGE: &str = "usage: spindle promote-admin <config> <localpart>";
+pub(super) const PASSWORD_HASH_USAGE: &str =
+    "usage: spindle set-password-hash <config> [<localpart>] < hashes";
+pub(super) const RESET_LINK_USAGE: &str =
+    "usage: spindle issue-reset-link <config> <localpart> [--ttl 24h]";
+pub(super) const LINK_IDENTITY_USAGE: &str =
+    "usage: spindle link-identity <config> <localpart> <provider> <subject>";
+pub(super) const UNLINK_IDENTITY_USAGE: &str =
+    "usage: spindle unlink-identity <config> <localpart> <provider> <subject>";
+pub(super) const LIST_IDENTITIES_USAGE: &str =
+    "usage: spindle list-identities <config> <localpart>";
+
 /// Set the admin flag on an existing account, offline.
 ///
 /// Refuses an unknown localpart rather than creating it: an admin
@@ -64,7 +76,7 @@ pub(super) fn credential_command() -> Option<ExitCode> {
     match arguments.first().map(String::as_str) {
         Some("set-password-hash") => {
             let Some(config_path) = arguments.get(1) else {
-                eprintln!("usage: spindle set-password-hash <config> [<localpart>] < hashes");
+                eprintln!("{PASSWORD_HASH_USAGE}");
                 return Some(ExitCode::FAILURE);
             };
             Some(set_password_hash(
@@ -83,14 +95,13 @@ pub(super) fn credential_command() -> Option<ExitCode> {
 /// handed to its user by whatever channel the operator trusts. A newer
 /// link (or a mailed one) supersedes it.
 fn issue_reset_link(arguments: &[String]) -> ExitCode {
-    const USAGE: &str = "usage: spindle issue-reset-link <config> <localpart> [--ttl 24h]";
     let mut positional = Vec::new();
     let mut ttl_ms = spindle_server::email::DEFAULT_RESET_LINK_TTL_MS;
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
         if argument == "--ttl" {
             let Some(text) = rest.next() else {
-                eprintln!("{USAGE}");
+                eprintln!("{RESET_LINK_USAGE}");
                 return ExitCode::FAILURE;
             };
             match spindle_server::email::parse_ttl(text) {
@@ -105,7 +116,7 @@ fn issue_reset_link(arguments: &[String]) -> ExitCode {
         }
     }
     let [config_path, localpart] = positional.as_slice() else {
-        eprintln!("{USAGE}");
+        eprintln!("{RESET_LINK_USAGE}");
         return ExitCode::FAILURE;
     };
     let config = match Config::load(config_path) {
@@ -164,12 +175,16 @@ pub(super) fn identity_command() -> Option<ExitCode> {
     let config_path = match (*command, rest) {
         ("link-identity" | "unlink-identity", [config, _, _, _])
         | ("list-identities", [config, _]) => config,
-        ("link-identity" | "unlink-identity", _) => {
-            eprintln!("usage: spindle {command} <config> <localpart> <provider> <subject>");
+        ("link-identity", _) => {
+            eprintln!("{LINK_IDENTITY_USAGE}");
+            return Some(ExitCode::FAILURE);
+        }
+        ("unlink-identity", _) => {
+            eprintln!("{UNLINK_IDENTITY_USAGE}");
             return Some(ExitCode::FAILURE);
         }
         ("list-identities", _) => {
-            eprintln!("usage: spindle list-identities <config> <localpart>");
+            eprintln!("{LIST_IDENTITIES_USAGE}");
             return Some(ExitCode::FAILURE);
         }
         _ => return None,
@@ -287,7 +302,7 @@ fn set_password_hash(config_path: &str, localpart: Option<&str>) -> ExitCode {
 pub(super) fn promote_admin_command() -> ExitCode {
     let (Some(config_path), Some(localpart)) = (std::env::args().nth(2), std::env::args().nth(3))
     else {
-        eprintln!("usage: spindle promote-admin <config> <localpart>");
+        eprintln!("{PROMOTE_ADMIN_USAGE}");
         return ExitCode::FAILURE;
     };
     promote_admin(&config_path, &localpart)
