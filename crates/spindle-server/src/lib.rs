@@ -84,6 +84,7 @@ pub mod push_routes;
 pub mod push_rules;
 pub mod pushers;
 pub mod ratelimit;
+pub mod reauth;
 pub mod receipts;
 pub mod recovery;
 pub mod registration_stages;
@@ -159,6 +160,9 @@ pub struct AppState {
     /// Present exactly when upstream identity providers are configured
     /// (#610): sign-in delegated to them, accounts linked here.
     pub upstream: Option<Arc<upstream::Upstream>>,
+    /// The changes waiting for a new sign-in at an upstream provider, when
+    /// passwords are off (#1272).
+    pub reauth: Arc<reauth::Sessions>,
     /// The loaded `[branding]` section; `None` leaves the built-in pages
     /// as they are.
     pub branding: Option<Arc<branding::Branding>>,
@@ -597,9 +601,7 @@ fn app_state_with(
         .auth
         .builtin_oidc
         .then(|| Arc::new(oidc::BuiltinOidc::new()));
-    let upstream = upstream::Upstream::new(&config.auth.upstream_oidc)
-        .map_err(AppError::Upstream)?
-        .map(Arc::new);
+    let upstream = upstream_for(&config)?;
     let push =
         Arc::new(push::Gateway::new(&config.push.allow_internal).map_err(AppError::PushConfig)?);
     let captcha = captcha_for(&config)?;
@@ -632,6 +634,7 @@ fn app_state_with(
         delegated,
         oidc: oidc_provider,
         upstream,
+        reauth: Arc::default(),
         federation,
         delayed,
         push,
@@ -649,6 +652,13 @@ fn app_state_with(
     };
     probe_resident_rooms(&state);
     Ok(state)
+}
+
+/// The `[[auth.upstream_oidc]]` providers; `None` without any.
+fn upstream_for(config: &Config) -> Result<Option<Arc<upstream::Upstream>>, AppError> {
+    Ok(upstream::Upstream::new(&config.auth.upstream_oidc)
+        .map_err(AppError::Upstream)?
+        .map(Arc::new))
 }
 
 /// The `[branding]` files, read once; `None` leaves the pages as shipped.

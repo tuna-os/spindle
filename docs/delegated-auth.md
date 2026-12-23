@@ -620,17 +620,41 @@ With the option set to `false`:
 - Access tokens, refresh tokens and browser sessions from before the
   change continue to work. To end them, sign the devices out.
 
-These actions ask for the password again, and there is no replacement
-yet. They are refused until re-authentication through the provider is
-available:
+These client API calls ask for the password when passwords are on. With
+the option set to `false`, they ask for a new sign-in at the provider:
 
-- removal of a device through the client API (the account page can end a
-  device session, and needs no password for it);
-- deactivation of an account, from a client or from the account page (an
-  administrator can do it);
-- a new email address, from a client or from the account page;
+- `DELETE /devices/{deviceId}` and `POST /delete_devices`;
+- `POST /account/deactivate`;
+- `POST /account/3pid/add`.
+
+The answer is 401 with the stage `m.login.sso` and a session. The client
+opens `/_matrix/client/v3/auth/m.login.sso/fallback/web?session=...` in a
+browser. The page names the change, and a button goes to the provider.
+After the sign-in, the client sends the request again with the session.
+
+- A session is for one account, one device, one operation and one target.
+  It works once and stops after ten minutes. The server keeps sessions in
+  memory, so a restart closes them. An account can have ten open sessions.
+- The sign-in must be by an identity that is linked to the same account.
+  It does not make an account, a link or a browser session.
+- **The provider must support `max_age` and put `auth_time` in the ID
+  token.** Spindle sends `prompt=login` and `max_age=0`, and refuses an ID
+  token that has no `auth_time` or an old one. No option turns this check
+  off. OpenID Connect requires `auth_time` when the request has `max_age`,
+  but not all providers obey. Test this before you set the option.
+- An account with no link gets 403 `M_FORBIDDEN`, as for a password.
+
+These actions stay refused:
+
 - `POST /login/get_token`, which signs in a second device from the first.
+  The new device signs in at the provider instead.
+- A password change. No password can sign in, so there is nothing to
+  change.
+- Deactivation and a new email address on the account pages. A browser
+  session alone is not sufficient for them, and those forms ask for a
+  password. Use a client. An administrator can also deactivate an account.
 
+The account page can end a device session, and needs no password for it.
 A reset of the cross-signing keys works: the user approves it on the
 account page.
 

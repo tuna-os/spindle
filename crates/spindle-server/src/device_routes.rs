@@ -4,7 +4,8 @@ use crate::AppState;
 use crate::accounts::{Accounts, Device};
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
-use crate::routes::{appservice_of, internal, localpart_of, optional_body, password_uia};
+use crate::reauth::{self, Operation};
+use crate::routes::{appservice_of, internal, localpart_of, optional_body};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -167,7 +168,8 @@ async fn put_device(
 
 /// `DELETE /_matrix/client/v3/devices/{deviceId}`
 ///
-/// A person re-proves their password (single-stage UIA); a service with
+/// A person re-proves their password (single-stage UIA), or signs in again
+/// at the upstream provider where passwords are off; a service with
 /// MSC4190 device management deletes outright — its `as_token` outranks a
 /// password that, for a ghost, nobody holds. Deletion takes the sessions
 /// and the E2E material with it, and marks the device list changed so
@@ -192,9 +194,8 @@ async fn delete_device(
     let auth = body
         .as_ref()
         .and_then(|Json(body)| body.get("auth").cloned());
-    if let Some(challenge) =
-        password_uia(&state, &localpart, &headers, auth.as_ref(), "delete_device")?
-    {
+    let operation = Operation::DeleteDevice(device_id.clone());
+    if let Some(challenge) = reauth::uia(&state, &identity, &headers, auth.as_ref(), operation)? {
         return Ok((StatusCode::UNAUTHORIZED, challenge));
     }
     // Through the shared removal, so a delegated user's device stays ended
@@ -233,7 +234,7 @@ struct DeleteDevicesRequest {
 /// `POST /_matrix/client/v3/delete_devices`
 ///
 /// The bulk form of `DELETE /devices/{deviceId}`, and it shares that
-/// endpoint's password stage. A device that does not exist is not an error:
+/// endpoint's UIA stage. A device that does not exist is not an error:
 /// the request asks for it to be gone, and it is.
 async fn delete_devices(
     State(state): State<AppState>,
@@ -243,13 +244,9 @@ async fn delete_devices(
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
     let request: DeleteDevicesRequest = optional_body(&body)?;
     let localpart = localpart_of(&identity.user_id);
-    if let Some(challenge) = password_uia(
-        &state,
-        &localpart,
-        &headers,
-        request.auth.as_ref(),
-        "delete_devices",
-    )? {
+    let operation = Operation::DeleteDevices(request.devices.iter().cloned().collect());
+    let auth = request.auth.as_ref();
+    if let Some(challenge) = reauth::uia(&state, &identity, &headers, auth, operation)? {
         return Ok((StatusCode::UNAUTHORIZED, challenge));
     }
 
