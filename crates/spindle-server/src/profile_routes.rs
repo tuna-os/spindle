@@ -212,8 +212,12 @@ fn check_edit(
     if actor == user_id || is_admin().map_err(|error| internal(&error))? {
         Ok(())
     } else {
-        Err(MatrixError::forbidden("a profile belongs to its user"))
+        Err(not_the_owner())
     }
+}
+
+fn not_the_owner() -> MatrixError {
+    MatrixError::forbidden("a profile belongs to its user")
 }
 
 fn may_edit_profile(state: &AppState, actor: &str, user_id: &str) -> Result<(), MatrixError> {
@@ -266,6 +270,39 @@ fn write_field(
         .set_field(user_id, key, value)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
         .map_err(field_refusal)?;
+    Ok(())
+}
+
+/// The literal `displayname` write. Only the owner may make it: unlike
+/// [`check_edit`], it has no exception for a server admin.
+fn set_own_displayname(
+    profiles: &Profiles,
+    actor: &str,
+    user_id: &str,
+    displayname: Option<String>,
+) -> Result<(), MatrixError> {
+    if actor != user_id {
+        return Err(not_the_owner());
+    }
+    profiles
+        .set(user_id, Some(displayname), None)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    Ok(())
+}
+
+/// The literal `avatar_url` write, owner-only like [`set_own_displayname`].
+fn set_own_avatar(
+    profiles: &Profiles,
+    actor: &str,
+    user_id: &str,
+    avatar_url: Option<String>,
+) -> Result<(), MatrixError> {
+    if actor != user_id {
+        return Err(not_the_owner());
+    }
+    profiles
+        .set(user_id, None, Some(avatar_url))
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
     Ok(())
 }
 
@@ -396,13 +433,12 @@ async fn put_profile_displayname(
     axum::extract::Path(user_id): axum::extract::Path<String>,
     Json(request): Json<DisplaynameRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    if identity.user_id != user_id {
-        return Err(MatrixError::forbidden("a profile belongs to its user"));
-    }
-    state
-        .profiles
-        .set(&user_id, Some(request.displayname), None)
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    set_own_displayname(
+        &state.profiles,
+        &identity.user_id,
+        &user_id,
+        request.displayname,
+    )?;
     propagate_profile(&state, &user_id).await?;
     Ok(Json(json!({})))
 }
@@ -414,13 +450,12 @@ async fn put_profile_avatar(
     axum::extract::Path(user_id): axum::extract::Path<String>,
     Json(request): Json<AvatarRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    if identity.user_id != user_id {
-        return Err(MatrixError::forbidden("a profile belongs to its user"));
-    }
-    state
-        .profiles
-        .set(&user_id, None, Some(request.avatar_url))
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    set_own_avatar(
+        &state.profiles,
+        &identity.user_id,
+        &user_id,
+        request.avatar_url,
+    )?;
     propagate_profile(&state, &user_id).await?;
     Ok(Json(json!({})))
 }
@@ -624,6 +659,63 @@ mod tests {
             );
             write_field(profiles, ALICE, "avatar_url", None).unwrap();
             assert_eq!(profiles.get(ALICE).unwrap().avatar_url, None);
+        });
+    }
+
+    #[test]
+    fn an_owner_sets_and_clears_the_display_name() {
+        with_profiles(|profiles| {
+            write_field(profiles, ALICE, "avatar_url", Some(json!("mxc://a/b"))).unwrap();
+            set_own_displayname(profiles, ALICE, ALICE, Some("Alice".to_owned())).unwrap();
+            assert_eq!(
+                local_profile(profiles, ALICE).unwrap(),
+                json!({ "displayname": "Alice", "avatar_url": "mxc://a/b" })
+            );
+            set_own_displayname(profiles, ALICE, ALICE, None).unwrap();
+            assert_eq!(
+                local_profile(profiles, ALICE).unwrap(),
+                json!({ "avatar_url": "mxc://a/b" })
+            );
+        });
+    }
+
+    #[test]
+    fn an_owner_sets_and_clears_the_avatar() {
+        with_profiles(|profiles| {
+            write_field(profiles, ALICE, "displayname", Some(json!("Alice"))).unwrap();
+            set_own_avatar(profiles, ALICE, ALICE, Some("mxc://a/b".to_owned())).unwrap();
+            assert_eq!(
+                local_profile(profiles, ALICE).unwrap(),
+                json!({ "displayname": "Alice", "avatar_url": "mxc://a/b" })
+            );
+            set_own_avatar(profiles, ALICE, ALICE, None).unwrap();
+            assert_eq!(
+                local_profile(profiles, ALICE).unwrap(),
+                json!({ "displayname": "Alice" })
+            );
+        });
+    }
+
+    #[test]
+    fn a_literal_write_to_another_users_profile_stores_nothing() {
+        with_profiles(|profiles| {
+            let stored = json!({ "displayname": "Alice", "avatar_url": "mxc://a/b" });
+            replace_profile(profiles, ALICE, fields(stored.clone())).unwrap();
+            for value in [Some("mxc://b/b".to_owned()), None] {
+                for result in [
+                    set_own_displayname(profiles, BOB, ALICE, value.clone()),
+                    set_own_avatar(profiles, BOB, ALICE, value),
+                ] {
+                    assert_refused(
+                        result,
+                        StatusCode::FORBIDDEN,
+                        "M_FORBIDDEN",
+                        "a profile belongs to its user",
+                    );
+                }
+            }
+            assert_eq!(local_profile(profiles, ALICE).unwrap(), stored);
+            assert_eq!(local_profile(profiles, BOB).unwrap(), json!({}));
         });
     }
 
