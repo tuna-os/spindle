@@ -151,7 +151,7 @@ pub(crate) fn spawn_attestations(state: &AppState, room_id: &str) {
 /// One pass of the hub's attestation stream for a room: everything
 /// sequenced since the last pass, in this epoch, to every hub-mode server.
 ///
-/// An epoch's stream starts at its own `m.room.hub` event: what came
+/// An epoch's stream starts at its own `org.spindle.msc3995.hub` event: what came
 /// before was ordered by the outgoing hub, and this one does not vouch for
 /// that order. Positions are claimed under a lock before signing, so two
 /// passes racing never sign the same range twice, though they may queue
@@ -192,7 +192,7 @@ pub(crate) async fn send_attestations(state: &AppState, room_id: &str) {
             else {
                 return;
             };
-            // The epoch ends where the next `m.room.hub` was appended: read
+            // The epoch ends where the next `org.spindle.msc3995.hub` was appended: read
             // after the entries, so one appended before them is seen here
             // and one appended after them is not among them.
             if let Ok(Some(now)) = state.rooms.hub_event(room_id)

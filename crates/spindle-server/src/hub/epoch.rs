@@ -1,7 +1,7 @@
 //! Epochs: who hubs a room now, by what right, and failover (#22, SPEC
 //! sections 12.1, 12.6 and 13.2).
 //!
-//! A room's hub is read off its `m.room.hub` events, oldest first. The
+//! A room's hub is read off its `org.spindle.msc3995.hub` events, oldest first. The
 //! first (epoch 0) must come from the room creator's server. Each later
 //! one opens the next epoch, names the one before (`org.spindle.
 //! prev_hub_event`) and states the outgoing hub's last attested entry
@@ -20,7 +20,7 @@
 //! keeps the claim and that attestation as a proof. A refused epoch leaves
 //! the room ordinary on that server: never a hub it cannot trust.
 //!
-//! Power is the room's ordinary business: an `m.room.hub` is a state event,
+//! Power is the room's ordinary business: an `org.spindle.msc3995.hub` is a state event,
 //! and only a user the power levels allow can send one.
 
 use std::time::Duration;
@@ -42,11 +42,11 @@ const MAX_EPOCHS: usize = 1024;
 /// Who hubs a room, and by what chain of hub events.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Designation {
-    /// The hub: the server of the current `m.room.hub` sender.
+    /// The hub: the server of the current `org.spindle.msc3995.hub` sender.
     pub server: String,
-    /// The epoch the current `m.room.hub` opened.
+    /// The epoch the current `org.spindle.msc3995.hub` opened.
     pub epoch: u64,
-    /// The current `m.room.hub` event.
+    /// The current `org.spindle.msc3995.hub` event.
     pub event_id: String,
     /// Who may claim the next epoch if this hub fails, in order.
     pub backups: Vec<String>,
@@ -82,7 +82,7 @@ fn backups_of(event: &Value) -> Vec<String> {
 /// The room's hub, if hub mode is in force in it and every epoch to the
 /// current one is valid on this server's evidence.
 ///
-/// A room with no `m.room.hub` is ordinary: unlike in the MSC's own room
+/// A room with no `org.spindle.msc3995.hub` is ordinary: unlike in the MSC's own room
 /// version, the creator is not the hub by default.
 pub async fn designation(state: &AppState, room_id: &str) -> Option<Designation> {
     designation_explained(state, room_id).await.ok()
@@ -99,7 +99,7 @@ pub async fn designation_explained(state: &AppState, room_id: &str) -> Result<De
         .rooms
         .hub_event(room_id)
         .map_err(|error| error.to_string())?
-        .ok_or("the room has no m.room.hub")?;
+        .ok_or("the room has no org.spindle.msc3995.hub")?;
     // Back to the first epoch, from the store: no keys needed for this.
     let mut chain = vec![current];
     while let Some(last) = chain.last() {
@@ -112,12 +112,13 @@ pub async fn designation_explained(state: &AppState, room_id: &str) -> Result<De
         }
         let previous_id = last["content"][PREV_HUB_KEY]
             .as_str()
-            .ok_or(format!("epoch {epoch} names no previous m.room.hub"))?
+            .ok_or(format!(
+                "epoch {epoch} names no previous org.spindle.msc3995.hub"
+            ))?
             .to_owned();
-        let mut previous = state
-            .rooms
-            .pdu(room_id, &previous_id)
-            .map_err(|error| format!("epoch {epoch}'s previous m.room.hub: {error}"))?;
+        let mut previous = state.rooms.pdu(room_id, &previous_id).map_err(|error| {
+            format!("epoch {epoch}'s previous org.spindle.msc3995.hub: {error}")
+        })?;
         if previous["type"].as_str() != Some(HUB_EVENT_TYPE)
             || previous["state_key"].as_str() != Some("")
             || epoch_of(&previous) + 1 != epoch

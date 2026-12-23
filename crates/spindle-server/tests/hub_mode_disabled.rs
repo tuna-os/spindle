@@ -7,7 +7,7 @@
 //! - serve any hub endpoint;
 //! - accept `[federation.hub] enabled = true` and then quietly ignore it;
 //! - put anything namespaced for hub mode into what it sends a peer, or act
-//!   on an `m.room.hub` event: in a room that has one, two such servers
+//!   on an `org.spindle.msc3995.hub` event: in a room that has one, two such servers
 //!   exchange ordinary events and nothing else, and an attestation EDU sent
 //!   to one is dropped as the unknown EDU it is.
 
@@ -70,7 +70,7 @@ async fn no_hub_endpoint_answers_and_nothing_hub_shaped_crosses_the_wire() {
     assert!(!keys.to_string().contains("msc3995"), "{keys}");
     assert!(!keys.to_string().contains("linearized"), "{keys}");
 
-    // A room with an `m.room.hub` in it is an ordinary room here: the
+    // A room with an `org.spindle.msc3995.hub` in it is an ordinary room here: the
     // event is just state, and both servers author their own events.
     let (alice, _) = first.register("alice").await;
     let room = first.create_room(&alice).await;

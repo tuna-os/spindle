@@ -1994,7 +1994,7 @@ async fn set_room_state(
     {
         return Ok(Json(json!({ "event_id": event_id })));
     }
-    // A new `m.room.hub` in a room that has a hub is a handoff (#22).
+    // A new `org.spindle.msc3995.hub` in a room that has a hub is a handoff (#22).
     #[cfg(feature = "hub-mode")]
     if query.sticky.is_none()
         && event_type == crate::rooms::HUB_EVENT_TYPE

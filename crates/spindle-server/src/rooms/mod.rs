@@ -181,7 +181,7 @@ mod synapse_positions;
 mod unread;
 
 pub use admin::AdminTimelineEntry;
-pub use class::RoomClass;
+pub use class::{HUB_EVENT_TYPE, RoomClass};
 pub use departure::{DepartedWindow, Departure};
 pub use federation::{JOIN_GAP_CAUSE, JOIN_HISTORY_EVENTS, PartialJoinState};
 pub use read::{ReadScope, RoomReader};
@@ -194,7 +194,7 @@ use unread::{ScoreTally, UnreadIndex};
 
 pub use gaps::{GapChunk, GapChunkOutcome, GapProgress};
 #[cfg(feature = "hub-mode")]
-pub use hub::{ChainEntry, HUB_EVENT_TYPE, Sequenced};
+pub use hub::{ChainEntry, Sequenced};
 pub use partial::PartialState;
 
 /// What a search tests each event with, and what the word index may use to

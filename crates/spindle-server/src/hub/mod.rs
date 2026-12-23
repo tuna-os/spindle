@@ -6,7 +6,7 @@
 //!
 //! **What a hub room is.** An ordinary room -- any room version, every peer
 //! an ordinary homeserver to every other -- in which the room creator's
-//! server has sent an `m.room.hub` state event naming itself (MSC3995: the
+//! server has sent an `org.spindle.msc3995.hub` state event naming itself (MSC3995: the
 //! hub is the server of that event's sender). Hub mode is an overlay on
 //! that room among the servers that speak it, never a property of the room
 //! that a server which does not speak it has to know about.
@@ -27,7 +27,7 @@
 //! as a portable proof; a participant with no history anchors on a fresh
 //! checkpoint instead of replaying the room.
 //!
-//! **Epochs** (`epoch`). Every `m.room.hub` after the first names the one
+//! **Epochs** (`epoch`). Every `org.spindle.msc3995.hub` after the first names the one
 //! before it and states the outgoing hub's last attested entry. A planned
 //! handoff carries the outgoing hub's co-signature. A failover, when the
 //! hub is unreachable, may be claimed only by the first backup the outgoing
@@ -70,6 +70,12 @@ pub const UNSTABLE_PREFIX: &str = "/_matrix/federation/unstable/org.spindle.msc3
 /// The key the capability answer is under.
 pub const CAPABILITY_KEY: &str = "org.spindle.msc3995";
 
+/// The attestation format this server writes and reads.
+const ATTESTATION_VERSION: u64 = 1;
+
+/// The checkpoint format this server writes and reads.
+const CHECKPOINT_VERSION: u64 = 1;
+
 /// The EDU a hub sends its attestations and checkpoints in.
 pub const ATTESTATION_EDU: &str = "org.spindle.msc3995.attestations";
 
@@ -82,16 +88,16 @@ pub const NOT_HUB_ERRCODE: &str = "ORG.SPINDLE.MSC3995_NOT_HUB";
 /// The outgoing hub's answer to a handoff naming the wrong final entry.
 pub const WRONG_FINAL_ERRCODE: &str = "ORG.SPINDLE.MSC3995_WRONG_FINAL";
 
-/// `m.room.hub` content: the epoch this event opens.
+/// `org.spindle.msc3995.hub` content: the epoch this event opens.
 pub const EPOCH_KEY: &str = "org.spindle.epoch";
-/// `m.room.hub` content: the `m.room.hub` event of the epoch before.
+/// `org.spindle.msc3995.hub` content: the `org.spindle.msc3995.hub` event of the epoch before.
 pub const PREV_HUB_KEY: &str = "org.spindle.prev_hub_event";
-/// `m.room.hub` content: the outgoing epoch's last attested entry,
+/// `org.spindle.msc3995.hub` content: the outgoing epoch's last attested entry,
 /// `{li, event_id, chain}`, or `null` when it attested nothing.
 pub const PREV_FINAL_KEY: &str = "org.spindle.prev_epoch_final";
-/// `m.room.hub` content: `true` on a failover claim.
+/// `org.spindle.msc3995.hub` content: `true` on a failover claim.
 pub const FAILOVER_KEY: &str = "org.spindle.failover";
-/// `m.room.hub` content: who may claim the next epoch if this hub fails,
+/// `org.spindle.msc3995.hub` content: who may claim the next epoch if this hub fails,
 /// in order; only the first may.
 pub const BACKUPS_KEY: &str = "org.spindle.backups";
 
@@ -105,7 +111,7 @@ pub struct Hub {
     attested: Mutex<HashMap<(String, u64), i64>>,
     /// Room -> when its hub stopped answering, since its last answer.
     unreachable: Mutex<HashMap<String, Instant>>,
-    /// `m.room.hub` event -> whether the outgoing hub's co-signature on it
+    /// `org.spindle.msc3995.hub` event -> whether the outgoing hub's co-signature on it
     /// verified. A signature does not change, so neither does the answer.
     cosigned: Mutex<HashMap<String, bool>>,
     /// `(room, epoch)` -> the highest attestation held, once read.
@@ -176,9 +182,9 @@ async fn capabilities() -> Json<Value> {
             "hub": true,
             "participant": true,
             "ordering": "compare-and-append",
-            "attestations": 1,
+            "attestations": ATTESTATION_VERSION,
             "epochs": ["handoff", "failover"],
-            "checkpoints": 1,
+            "checkpoints": CHECKPOINT_VERSION,
         }
     }))
 }
@@ -189,6 +195,16 @@ pub(crate) fn after_local_send(state: &AppState, room_id: &str) {
     if state.config.federation.hub.enabled {
         attest::spawn_attestations(state, room_id);
     }
+}
+
+/// Whether a peer's capability document describes the hub mode this server
+/// speaks. A peer that signs another format, or states none, could not
+/// check this server's attestations or have its own checked, so it counts
+/// as one that does not speak hub mode.
+fn speaks_our_hub_mode(document: &Value) -> bool {
+    document["hub"] == json!(true)
+        && document["attestations"] == json!(ATTESTATION_VERSION)
+        && document["checkpoints"] == json!(CHECKPOINT_VERSION)
 }
 
 /// Whether `server` speaks hub mode, from the cache or by asking it.
@@ -218,7 +234,7 @@ async fn is_capable(state: &AppState, server: &str) -> bool {
     .await;
     let (capable, ttl) = match probe {
         Ok(Ok(answer)) => (
-            answer[CAPABILITY_KEY]["hub"] == json!(true),
+            speaks_our_hub_mode(&answer[CAPABILITY_KEY]),
             Duration::from_millis(config.capability_ttl_ms),
         ),
         Ok(Err(FederationError::Answered { .. })) => {
@@ -228,4 +244,62 @@ async fn is_capable(state: &AppState, server: &str) -> bool {
     };
     lock(&state.hub.capable).insert(server.to_owned(), (capable, Instant::now(), ttl));
     capable
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// Whether this server takes a peer that answers the probe with
+    /// `document` for one that speaks hub mode, asked over loopback.
+    async fn believes(document: Value) -> bool {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap().to_string();
+        let answer = json!({ CAPABILITY_KEY: document });
+        let app = Router::new().route(
+            &format!("{UNSTABLE_PREFIX}/capabilities"),
+            get(async move || Json(answer)),
+        );
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = crate::Config::parse(
+            "[server]\nname = \"example.org\"\n[federation]\ninsecure_http = true\n\
+             allow_internal = [\"127.0.0.0/8\"]\n[federation.hub]\nenabled = true\n",
+        )
+        .unwrap();
+        let (_, state) = crate::app_with_state(
+            config,
+            Arc::new(spindle_store::FjallStore::open(dir.path()).unwrap()),
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .unwrap();
+        let capable = is_capable(&state, &peer).await;
+        serving.abort();
+        capable
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_an_unknown_format_version_does_not_speak_hub_mode() {
+        let Json(ours) = capabilities().await;
+        let ours = ours[CAPABILITY_KEY].clone();
+        assert!(believes(ours.clone()).await, "a peer like this server");
+
+        for key in ["attestations", "checkpoints"] {
+            for version in [json!(2), json!(0), json!("1"), Value::Null] {
+                let mut other = ours.clone();
+                other[key] = version.clone();
+                assert!(!believes(other).await, "{key} = {version}");
+            }
+            let mut missing = ours.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!believes(missing).await, "no {key}");
+        }
+
+        let mut off = ours;
+        off["hub"] = json!(false);
+        assert!(!believes(off).await, "right versions, hub mode off");
+    }
 }
