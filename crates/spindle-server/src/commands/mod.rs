@@ -32,6 +32,8 @@ pub(crate) async fn dispatch() -> Option<ExitCode> {
         "backup" => Some(backup::backup_command()),
         "restore" => Some(backup::restore_command().await),
         "verify-media" => Some(backup::verify_media_command().await),
-        _ => admin::credential_command().or_else(maintenance::command),
+        _ => admin::credential_command()
+            .or_else(admin::identity_command)
+            .or_else(maintenance::command),
     }
 }

@@ -9440,6 +9440,19 @@ fn read_stream_checkpoint(
     )
 }
 
+/// The first stream id nothing on disk holds, for an offline command that
+/// writes one row with the server stopped. The server then resumes above it
+/// only if [`highest_stream_id`] reads the keyspace the row goes to.
+///
+/// # Errors
+///
+/// A read that fails, as [`highest_stream_id`].
+pub(crate) fn next_offline_stream_id(
+    store: &dyn spindle_store::ReadView,
+) -> Result<u64, spindle_store::StoreError> {
+    Ok(highest_stream_id(store, highest_stream_row(store)?)? + 1)
+}
+
 /// The highest stream id already on disk, or 0 for a fresh store.
 ///
 /// `from_stream` is [`highest_stream_row`], passed in because the caller has
@@ -9520,7 +9533,19 @@ fn highest_stream_id(
         &[KEY_SCHEMA_VERSION, Keyspace::AppserviceCursor as u8],
         |_, value| value_u64(value),
     )?;
+    // Audit records are keyed by a position and have no stream row. A counter
+    // resumed below the newest would overwrite it, and an offline command
+    // (`link-identity`) leaves records no other drawer accounts for. The key
+    // ends in the sequence, so the last key is the highest: one seek.
+    let from_audit = spindle_store::ReadView::last_before(
+        store,
+        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8],
+        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8 + 1],
+    )?
+    .and_then(|(key, _)| trailing_u64(&key))
+    .unwrap_or(0);
     Ok(from_stream
+        .max(from_audit)
         .max(read_stream_checkpoint(store)?)
         .max(from_appservices)
         .max(from_push_cursor)
@@ -9759,6 +9784,12 @@ mod stream_index_tests {
         key.extend_from_slice(b"@u:example.org");
         store.put(&key, &900_u64.to_be_bytes()).unwrap();
         assert_eq!(highest_stream_id(&store, 0).unwrap(), 900);
+
+        // An audit record, key ends in it.
+        store
+            .put(&spindle_core::keys::audit_entry(950), b"{}")
+            .unwrap();
+        assert_eq!(highest_stream_id(&store, 0).unwrap(), 950);
 
         // The stream's own high-water mark outranks them when it is higher.
         assert_eq!(highest_stream_id(&store, 1_000).unwrap(), 1_000);

@@ -1,9 +1,12 @@
-//! Offline account commands: `promote-admin`, `set-password-hash`, `issue-reset-link`.
+//! Offline account commands: `promote-admin`, `set-password-hash`,
+//! `issue-reset-link`, `link-identity`, `unlink-identity`, `list-identities`.
 
 use std::process::ExitCode;
 
-use spindle_server::Config;
+use spindle_server::{Config, upstream};
 use spindle_store::FjallStore;
+
+use super::shared::open_store_with_config;
 
 /// Set the admin flag on an existing account, offline.
 ///
@@ -146,6 +149,59 @@ fn issue_reset_link(arguments: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `spindle link-identity <config> <localpart> <provider> <subject>`,
+/// `spindle unlink-identity` with the same arguments, and `spindle
+/// list-identities <config> <localpart>`: tie an account that predates an
+/// `[[auth.upstream_oidc]]` provider to its identity there, offline (#1270).
+/// The running server's equivalent is the admin API's `external_ids`.
+/// `None` when the command is none of them.
+pub(super) fn identity_command() -> Option<ExitCode> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let (command, rest) = arguments.split_first()?;
+    let config_path = match (*command, rest) {
+        ("link-identity" | "unlink-identity", [config, _, _, _])
+        | ("list-identities", [config, _]) => config,
+        ("link-identity" | "unlink-identity", _) => {
+            eprintln!("usage: spindle {command} <config> <localpart> <provider> <subject>");
+            return Some(ExitCode::FAILURE);
+        }
+        ("list-identities", _) => {
+            eprintln!("usage: spindle list-identities <config> <localpart>");
+            return Some(ExitCode::FAILURE);
+        }
+        _ => return None,
+    };
+    let Some((store, config)) = open_store_with_config(config_path) else {
+        return Some(ExitCode::FAILURE);
+    };
+    let done = match (*command, rest) {
+        ("link-identity", [_, account, provider, subject]) => {
+            upstream::link_offline(&store, &config, account, provider, subject).map(|new| {
+                let already = if new { "" } else { "already " };
+                println!("{account} is {already}linked to {provider} {subject}");
+            })
+        }
+        ("unlink-identity", [_, account, provider, subject]) => {
+            upstream::unlink_offline(&store, &config, account, provider, subject)
+                .map(|()| println!("{account} is no longer linked to {provider} {subject}"))
+        }
+        (_, [_, account, ..]) => upstream::links_offline(&store, &config, account).map(|links| {
+            for (provider, subject) in links {
+                println!("{provider}\t{subject}");
+            }
+        }),
+        _ => return None,
+    };
+    Some(match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("spindle: {why}");
+            ExitCode::FAILURE
+        }
+    })
 }
 
 /// Store pre-computed password hashes, offline (#611).

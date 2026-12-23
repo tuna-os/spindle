@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 use spindle_core::keys;
-use spindle_store::{ReadView, Store};
+use spindle_store::{BatchOp, Durability, ReadView, Store};
 
 use crate::AppState;
 use crate::accounts::{AccountError, Accounts};
@@ -1191,12 +1191,192 @@ pub(crate) fn store_link(
     subject: &str,
     localpart: &str,
 ) -> Result<(), spindle_store::StoreError> {
+    let (key, row) = link_row(provider, subject, localpart)?;
+    Store::put(store, &key, &row)
+}
+
+fn link_row(
+    provider: &str,
+    subject: &str,
+    localpart: &str,
+) -> Result<spindle_store::Record, spindle_store::StoreError> {
     let row = serde_json::to_vec(&Link {
         localpart: localpart.to_owned(),
         linked_ms: web::now_ms(),
     })
     .map_err(|error| spindle_store::StoreError::Backend(error.to_string()))?;
-    Store::put(store, &keys::upstream_link(provider, subject), &row)
+    Ok((keys::upstream_link(provider, subject), row))
+}
+
+/// Why an administrator may not tie an identity to an account.
+#[derive(Debug)]
+pub(crate) enum LinkRefusal {
+    UnknownProvider(String),
+    EmptySubject,
+    /// The identity is another account's.
+    Taken,
+    Storage(spindle_store::StoreError),
+}
+
+impl std::fmt::Display for LinkRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownProvider(id) => write!(f, "no upstream provider {id:?} is configured"),
+            Self::EmptySubject => f.write_str("the subject is empty"),
+            Self::Taken => f.write_str("that identity is linked to another account"),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+
+/// Whether `localpart` may hold the identity `(provider, subject)`: the one
+/// judgement for the admin API and the command line, because a wrong link
+/// signs one person in to another's account.
+pub(crate) fn check_link(
+    store: &(impl ReadView + ?Sized),
+    providers: &[UpstreamOidcConfig],
+    provider: &str,
+    subject: &str,
+    localpart: &str,
+) -> Result<(), LinkRefusal> {
+    if !providers.iter().any(|known| known.id == provider) {
+        return Err(LinkRefusal::UnknownProvider(provider.to_owned()));
+    }
+    if subject.is_empty() {
+        return Err(LinkRefusal::EmptySubject);
+    }
+    let owner = linked_account(store, provider, subject).map_err(LinkRefusal::Storage)?;
+    if owner.is_some_and(|owner| owner != localpart) {
+        return Err(LinkRefusal::Taken);
+    }
+    Ok(())
+}
+
+/// The localpart of the existing account an operator named as `alice` or
+/// `@alice:this.server`. The name is taken exactly: folding its case or
+/// dropping another server's name could pick somebody else's account.
+fn named_account(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+) -> Result<String, String> {
+    let localpart = if account.starts_with('@') {
+        crate::user_ids::local_localpart(account, &config.server.name)
+            .ok_or_else(|| format!("{account} is not a user of this server"))?
+    } else {
+        account
+    };
+    Accounts::new(store, &config.server.name)
+        .account(localpart)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("no account named {localpart}"))?;
+    Ok(localpart.to_owned())
+}
+
+/// Link an upstream identity to an existing account with the server stopped
+/// (#1270). `false` when the account already has the link, which then keeps
+/// its time and is not audited again.
+///
+/// # Errors
+///
+/// Why the link is refused, or a storage error.
+pub fn link_offline(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+    provider: &str,
+    subject: &str,
+) -> Result<bool, String> {
+    let localpart = named_account(store, config, account)?;
+    let providers = &config.auth.upstream_oidc;
+    check_link(store, providers, provider, subject, &localpart).map_err(|why| why.to_string())?;
+    if linked_account(store, provider, subject)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let (key, row) = link_row(provider, subject, &localpart).map_err(|error| error.to_string())?;
+    commit_audited(
+        store,
+        config,
+        BatchOp::Put(key, row),
+        "link_identity",
+        &localpart,
+        (provider, subject),
+    )?;
+    Ok(true)
+}
+
+/// Remove an upstream identity's link to `account` with the server stopped
+/// (#1270). The account stays, and so do its sessions.
+///
+/// # Errors
+///
+/// Why it is refused (the account does not have the link), or a storage
+/// error.
+pub fn unlink_offline(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+    provider: &str,
+    subject: &str,
+) -> Result<(), String> {
+    let localpart = named_account(store, config, account)?;
+    let providers = &config.auth.upstream_oidc;
+    check_link(store, providers, provider, subject, &localpart).map_err(|why| why.to_string())?;
+    if linked_account(store, provider, subject)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Err(format!("that identity is not linked to {localpart}"));
+    }
+    commit_audited(
+        store,
+        config,
+        BatchOp::Delete(keys::upstream_link(provider, subject)),
+        "unlink_identity",
+        &localpart,
+        (provider, subject),
+    )
+}
+
+/// The `(provider, subject)` pairs linked to `account`, for the providers
+/// configured now.
+///
+/// # Errors
+///
+/// When the account does not exist, or a storage error.
+pub fn links_offline(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let localpart = named_account(store, config, account)?;
+    let providers = config.auth.upstream_oidc.iter().map(|p| p.id.as_str());
+    links_of(store, providers, &localpart).map_err(|error| error.to_string())
+}
+
+/// Write a link change and its audit record in one batch, so neither can
+/// exist without the other. The actor is `cli`, which no user ID can be.
+fn commit_audited(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    change: BatchOp,
+    action: &str,
+    localpart: &str,
+    (provider, subject): (&str, &str),
+) -> Result<(), String> {
+    let seq = crate::rooms::next_offline_stream_id(store).map_err(|error| error.to_string())?;
+    let audit = crate::admin::audit_row(
+        seq,
+        "cli",
+        action,
+        &Accounts::new(store, &config.server.name).user_id(localpart),
+        &json!({ "auth_provider": provider, "external_id": subject }),
+    );
+    Store::commit_ops(store, &[change, audit.into()], Durability::Strict)
+        .map_err(|error| error.to_string())
 }
 
 /// The upstream identities linked to one account, as `(provider, subject)`
