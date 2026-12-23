@@ -472,14 +472,35 @@ pub(crate) fn buttons(state: &AppState, next: &str) -> String {
     html
 }
 
-/// Where a page sign-in may end: an authorization request of the built-in
-/// provider, or an account page. Anything else is the account home, as
-/// [`web::safe_next`] has it.
+/// The provider's id when exactly one is configured: a sign-in page with
+/// nothing else on it can go straight there.
+pub(crate) fn only_provider(state: &AppState) -> Option<String> {
+    match state.upstream.as_ref()?.providers.as_slice() {
+        [only] => Some(only.config.id.clone()),
+        _ => None,
+    }
+}
+
+/// What following the button for `id` on a sign-in page does.
+pub(crate) async fn begin_page(
+    state: &AppState,
+    id: &str,
+    next: &str,
+) -> Result<Response, MatrixError> {
+    let next = safe_next(Some(next));
+    begin(state, id, Target::Page { next }, false).await
+}
+
+/// Where a page sign-in may end: an authorization request or the device
+/// page of the built-in provider, or an account page. Anything else is the
+/// account home, as [`web::safe_next`] has it.
 fn safe_next(next: Option<&str>) -> String {
     if let Some(next) = next
         // Bounded so the flow it rides in still fits in a cookie.
         && next.len() <= 2048
-        && next.starts_with("/oauth2/authorize?")
+        && (next.starts_with("/oauth2/authorize?")
+            || next == "/oauth2/device"
+            || next.starts_with("/oauth2/device?"))
         && !next.contains("//")
         && !next.contains('\\')
         && !next.chars().any(char::is_control)
@@ -515,8 +536,7 @@ async fn authorize(
     Query(query): Query<NextQuery>,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
-    let next = safe_next(query.next.as_deref());
-    begin(&state, &id, Target::Page { next }, false).await
+    begin_page(&state, &id, query.next.as_deref().unwrap_or_default()).await
 }
 
 #[derive(Deserialize)]
@@ -1593,6 +1613,11 @@ mod tests {
             safe_next(Some("/account/?action=emails")),
             "/account/?action=emails"
         );
+        assert_eq!(
+            safe_next(Some("/oauth2/device?user_code=ABCD-EFGH")),
+            "/oauth2/device?user_code=ABCD-EFGH"
+        );
+        assert_eq!(safe_next(Some("/oauth2/device_x")), "/account/");
         assert_eq!(safe_next(Some("https://evil.example/")), "/account/");
         assert_eq!(safe_next(Some("/oauth2/authorize?x=//evil")), "/account/");
     }

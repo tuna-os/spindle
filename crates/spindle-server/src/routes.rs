@@ -1893,6 +1893,13 @@ impl RoomRuleContext {
 /// acting for the user by a stronger credential than their password, and a
 /// server delegating auth (MSC3861) has no password to check -- the identity
 /// provider owns that stage.
+///
+/// With `password_login = false` there is no stage to offer: the change is
+/// refused, never waved through.
+///
+/// # Errors
+///
+/// A wrong password, a spent budget, or passwords turned off.
 pub(crate) fn password_uia(
     state: &AppState,
     localpart: &str,
@@ -1905,6 +1912,7 @@ pub(crate) fn password_uia(
     if manages || state.delegated.is_some() {
         return Ok(None);
     }
+    state.require_password_login()?;
     // `session` is optional in the Matrix UIA auth dict for a single-stage
     // flow (and clients such as matrix-rust-sdk omit it when answering a
     // password challenge directly).

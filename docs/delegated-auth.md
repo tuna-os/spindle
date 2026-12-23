@@ -529,6 +529,59 @@ with `insecure_http = true` for a test rig.
 The metric `spindle_auth_logins_total{method="upstream"}` counts each
 callback by result.
 
+#### Upstream sign-in only (#1272)
+
+`password_login = false` in `[auth]` makes the upstream providers the only
+way to sign in. Spindle continues to issue the Matrix tokens. The default
+is `true`. The server does not start with `false` unless
+`builtin_oidc = true` and there is one `[[auth.upstream_oidc]]` or more.
+
+Link the existing accounts **before** you change the option. A first
+sign-in does not take over an account that has the same name, so a person
+without a link cannot get to their account. There are two ways:
+
+- `link_existing_by_email = true` on the provider links an account by its
+  confirmed address. Read the condition above first.
+- The admin API sets `external_ids` on an account
+  (`PUT /_synapse/admin/v2/users/{user_id}`).
+
+A way for users to link their own account is planned (#1270).
+
+With the option set to `false`:
+
+- `GET /login` does not show `m.login.password`. Password login and
+  registration get 403 `M_FORBIDDEN`. Application services register as
+  before.
+- The sign-in pages show only the provider buttons. If there is one
+  provider, `/oauth2/authorize` goes directly to it. `/account/login` does
+  not, because sign-out ends there.
+- Sign-up, recovery codes and reset links are refused. This includes the
+  links that `spindle issue-reset-link` and the admin API make.
+- Access tokens, refresh tokens and browser sessions from before the
+  change continue to work. To end them, sign the devices out.
+
+These actions ask for the password again, and there is no replacement
+yet. They are refused until re-authentication through the provider is
+available:
+
+- removal of a device through the client API (the account page can end a
+  device session, and needs no password for it);
+- deactivation of an account, from a client or from the account page (an
+  administrator can do it);
+- a new email address, from a client or from the account page;
+- `POST /login/get_token`, which signs in a second device from the first.
+
+A reset of the cross-signing keys works: the user approves it on the
+account page.
+
+**If the provider is down**, nobody can start a new session. On the host,
+set `password_login = true` and restart the server. The option does not
+change the stored password hashes, so the old passwords work again. An
+account that a first sign-in made has no password that anyone knows. Thus,
+keep an administrator account with a known password, or set one on the host
+with `spindle set-password-hash <config> <localpart>` while the server is
+stopped.
+
 The proof it works — Element Web completing the whole OIDC-native flow
 against a lone Spindle process, with nothing else running — is
 [evidence/builtin-oidc.md](evidence/builtin-oidc.md).
