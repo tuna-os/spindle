@@ -443,9 +443,11 @@ pub(crate) fn end_browser_session(
     Ok(set_cookie(state, SESSION_COOKIE, "", 0))
 }
 
-/// End every browser session of `localpart`, except the one this request
-/// carries when `keep_current` — what a password change or reset does
-/// to the other browsers that were signed in.
+/// End every browser session of `localpart`, except the one that the
+/// headers in `keep` carry, and every sign-in it has approved that no client
+/// has collected yet. Whoever ends an account's sessions means these too: a
+/// browser session can approve a new client, and an approved sign-in turns
+/// into a session when its client next asks.
 pub(crate) fn end_browser_sessions_of(
     state: &AppState,
     localpart: &str,
@@ -467,6 +469,9 @@ pub(crate) fn end_browser_sessions_of(
         if theirs {
             Store::delete(store, &key).map_err(|e| storage(&e))?;
         }
+    }
+    if let Some(oidc) = &state.oidc {
+        oidc.forget_approvals_of(localpart);
     }
     Ok(())
 }
