@@ -65,7 +65,7 @@ topological sort, no auth chain walk.
 | G4 | Zero state-resolution work, zero auth-chain traversal, and zero topological sorting on the ingest and read paths for rooms with no DAG peers. |
 | G5 | Per-room throughput and latency that scales with cores by sharding rooms across single-writer executors, with no cross-room coordination on the hot path. |
 | G6 | Ordering authority (the hub) is trusted for *sequence*, never for *content*: every event remains origin-signed and hash-chained, and hub equivocation is detectable and provable. |
-| G7 | Interoperate with the IETF MIMI direction: MSC3995 linearization as a first-class federation mode, with a path to MLS (MSC4244 / MSC4256) once those stabilize. |
+| G7 | Offer MSC3995-style linearization as an opt-in federation mode between Spindle peers (§12.7), with a path to MLS (MSC4244 / MSC4256) once those stabilize. The IETF MIMI protocol is not a target. |
 
 ### Non-goals
 

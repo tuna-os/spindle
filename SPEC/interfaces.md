@@ -340,7 +340,7 @@ landed (#22): the MSC's head is still `ad2b46f`, last updated 2023-08-19.
   TODO there.
 - **The MIMI working group did not adopt it.** Its adopted protocol is
   [`draft-ietf-mimi-protocol`](https://datatracker.ietf.org/doc/draft-ietf-mimi-protocol/)
-  (HTTPS and MLS; `-06`, April 2026), which is not a Matrix room protocol.
+  (HTTPS and MLS; `-07`, November 2026), which is not a Matrix room protocol.
 - **No interoperable peer exists.** Both texts name unstable identifiers for
   testing against "other Linearized Matrix implementations"; none is
   maintained today.
@@ -348,7 +348,8 @@ landed (#22): the MSC's head is still `ad2b46f`, last updated 2023-08-19.
 So "the actual proposal" is two stalled drafts that disagree in places. This
 section follows them where they agree, follows the I-D where only it has an
 answer, says which it follows and why where they conflict, and marks
-everything else as a Spindle extension (§12.5). Hub mode is still the plan.
+everything else as a Spindle extension (§12.5). Hub mode is still the plan,
+as an overlay between Spindle peers (§12.7).
 What changed is the expectation that another implementation will speak it,
 which is why every Spindle-specific field below is kept out of the ordinary
 Matrix namespace.
@@ -417,8 +418,8 @@ an LPDU is only valid in a room of that version, and so the room version
 already gates the unstable behaviour without a second endpoint. A build
 without `hub-mode` rejects such a room before it reads an LPDU.
 
-This section and §12.4 describe the LM room version, which is designed and
-not built. What is built is hub mode in an ordinary room version (§12.6),
+This section and §12.4 describe the LM room version, which is designed, not
+built, and deferred (§12.7). What is built is hub mode in an ordinary room version (§12.6),
 where a participant submits a finished PDU instead of an LPDU.
 
 The LPDU is a PDU with `hub_server` set to the current hub and without
@@ -479,8 +480,7 @@ variant:
 A room created at this version cannot fork while every event goes through
 the hub. Legacy servers cannot join it, which is the trade — hence rooms
 default to an ordinary version (§11.6) and use this one only where every
-peer is known to support it (federated MIMI/DMA interop deployments, or
-single-operator multi-server fleets). The I-D's `I.1` and its test string
+peer is known to support it (single-operator multi-server fleets). The I-D's `I.1` and its test string
 are not supported: the I-D is expired and no peer speaks either.
 
 ### 12.5 Spindle extensions
@@ -659,7 +659,31 @@ all three servers to converge after the old hub returns. Every run must pass.
 
 Still designed only: the LM room version and LPDUs (§12.4), relayed (star)
 delivery, publishing proofs to the room, and backups after the first
-(only the first listed backup can claim, in this version).
+(only the first listed backup can claim, in this version). §12.7 says what
+becomes of each.
+
+### 12.7 Direction
+
+[ADR 0011](../docs/architecture-decisions/0011-linearized-matrix-direction.md)
+is the decision record (#1271). In short:
+
+- **Target.** The Spindle-to-Spindle overlay of §12.6. The LM room version
+  (§12.4) is deferred until a second maintained implementation exists or the
+  MSC settles hub transfer. MIMI is not a target of hub mode.
+- **Designed-only items.** The room version, LPDUs, relayed delivery and
+  backups after the first are deferred. Publishing proofs to the room is
+  dropped. In its place, a server will stop following a hub that it holds a
+  proof against, and will show the proof to its operator.
+- **Gain.** Fewer forks and state resolutions is the only possible gain in
+  cost. The overlay does not make a join faster, and it adds requests to the
+  fan-out. A benchmark that counts both must exist before release builds
+  have the feature.
+- **Identifiers.** `m.room.hub` moves to `org.spindle.msc3995.hub` before a
+  release build has the feature, because an ordinary room version does not
+  define the `m.` name.
+- **Known gaps.** The code does not yet give all that §13 says about
+  failover, truncation and equivocation. The ADR lists the gaps, the security
+  review and the child issues that close them.
 
 ---
 

@@ -4,6 +4,10 @@ Part of the [Spindle specification](../SPEC.md). Section numbers are global, so 
 
 ## 13. Trust model
 
+The hub-mode code does not yet meet every rule in §13.1 to §13.3.
+[ADR 0011](../docs/architecture-decisions/0011-linearized-matrix-direction.md#security-review)
+lists the known gaps.
+
 ### 13.1 What the hub can and cannot do
 
 | Capability | Hub | Rationale |
@@ -78,7 +82,8 @@ Built (§12.6): a participant stores such a pair as
 `{"kind": "org.spindle.msc3995.equivocation", "reason":
 "conflicting_entries" | "broken_chain", "room_id", "hub", "li",
 "attestations": [a, b]}`. Anybody with the hub's public key can verify it.
-Publishing the proof to the room, and acting on it, is designed only.
+The proof is not published to the room (§12.7). Acting on it is planned and
+not built.
 
 Spindle additionally signs periodic checkpoints carrying `chain[li]` and the
 `StateRoot` after it (built, §12.6; sent in the attestation EDU, not as

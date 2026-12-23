@@ -120,8 +120,12 @@ Recorded so that absence reads as a decision rather than an oversight:
   ([#23](https://github.com/tuna-os/spindle/issues/23), [docs/mls.md](docs/mls.md))
 - **Hub mode (MSC3995) in release builds** — the code is on `main` behind the
   off-by-default `hub-mode` cargo feature and has tests between Spindle
-  peers. It stays out of the release builds until the ordinary-federation
-  path is proven ([#22](https://github.com/tuna-os/spindle/issues/22))
+  peers ([#22](https://github.com/tuna-os/spindle/issues/22)). It stays an
+  overlay between Spindle peers, and it stays out of the release builds until
+  a benchmark shows its gain, its known gaps are closed and a security review
+  is recorded. The MSC3995 room version is deferred, and MIMI is not a target
+  ([#1271](https://github.com/tuna-os/spindle/issues/1271),
+  [ADR 0011](docs/architecture-decisions/0011-linearized-matrix-direction.md))
 - **TURN, push gateway, identity server** — deliberately unbundled services, per
   [#4](https://github.com/tuna-os/spindle/issues/4)'s *what not to build early*
 
