@@ -825,3 +825,17 @@ fn storage_disk_guard_levels_default_and_validate() {
         }
     ));
 }
+
+/// The server and `spindle issue-admin-token` read one file from different
+/// working directories, so a relative socket would be two sockets (#1269).
+#[test]
+fn a_relative_admin_token_socket_is_refused() {
+    let with = |path: &str| {
+        spindle_server::Config::parse(&format!(
+            "[server]\nname = \"example.org\"\n[auth]\nadmin_token_socket = \"{path}\"\n"
+        ))
+    };
+    let error = with("admin.sock").unwrap_err().to_string();
+    assert!(error.contains("auth.admin_token_socket"), "{error}");
+    assert!(with("/run/spindle/admin.sock").is_ok());
+}

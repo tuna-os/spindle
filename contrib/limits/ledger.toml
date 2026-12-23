@@ -717,6 +717,7 @@ text = "A request with no account adds to it."
 "federation/edu_outbox.rs EduOutbox.queues" = { none = "peer" }
 "federation/outbox.rs State.queues" = { none = "follows" }
 "federation/outbox.rs State.shedding" = { none = "follows" }
+"host_admin.rs Tokens.by_digest" = { caps = ["MAX_LIVE"], test = "live_tokens_are_capped_and_expired_ones_make_room", shared_by = "all", at_cap = "refuse", accepted = "Only root and the user of the server can add a token, over the admin token socket. A full map refuses the new token and keeps the live ones (test), and each one ends in an hour at most." }
 "hub/mod.rs Hub.anchored" = { none = "one-per" }
 "hub/mod.rs Hub.attested" = { none = "one-per" }
 "hub/mod.rs Hub.capable" = { none = "peer" }

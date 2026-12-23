@@ -381,6 +381,9 @@ impl FromRequestParts<AppState> for AdminActor {
     ) -> Result<Self, Self::Rejection> {
         let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
         let token = crate::auth::bearer(parts).ok_or_else(MatrixError::missing_token)?;
+        if crate::host_admin::Tokens::is_host_token(&token) {
+            return host_admin_actor(parts, state, &token);
+        }
         if let Some(delegated) = &state.delegated
             && accounts
                 .identify(&token)
@@ -419,6 +422,46 @@ impl FromRequestParts<AppState> for AdminActor {
         }
         Ok(Self(identity))
     }
+}
+
+/// The admin a token issued on the host (#1269) acts as.
+///
+/// Every request with one is audited, reads included: whoever holds it is
+/// not known to be the admin it names, so the record of what it reached is
+/// what an operator has to go by. No record, no request.
+fn host_admin_actor(
+    parts: &Parts,
+    state: &AppState,
+    token: &str,
+) -> Result<AdminActor, MatrixError> {
+    let grant = state
+        .host_admin
+        .find(token, now_ms())
+        .ok_or_else(MatrixError::unknown_token)?;
+    let user_id = format!("@{}:{}", grant.localpart, state.config.server.name);
+    // Asked again on each use, so a demotion or a hold ends the token too.
+    if !is_server_admin(state, &user_id)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+    {
+        return Err(MatrixError::forbidden("not a server admin"));
+    }
+    // The route's template, not the path: a path can carry a registration
+    // token, and the handler's own record names its target.
+    let route = parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .map_or("unmatched", axum::extract::MatchedPath::as_str);
+    audit(
+        state,
+        &user_id,
+        "use_admin_token",
+        route,
+        &json!({ "token_id": grant.token_id, "method": parts.method.as_str() }),
+    )?;
+    Ok(AdminActor(crate::accounts::Identity {
+        user_id,
+        device_id: grant.token_id,
+    }))
 }
 
 /// `POST /backup` (#813)
@@ -623,7 +666,7 @@ pub(crate) fn file_report(
     Ok(seq)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

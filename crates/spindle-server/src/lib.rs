@@ -58,6 +58,7 @@ pub mod errors;
 pub mod federation;
 pub mod federation_routes;
 pub mod filters;
+pub mod host_admin;
 #[cfg(feature = "hub-mode")]
 pub mod hub;
 pub mod import;
@@ -175,6 +176,9 @@ pub struct AppState {
     /// Single-use challenges for Synapse-compatible shared-secret account
     /// creation. Process-local because a restart invalidates them.
     pub registration_nonces: Arc<shared_secret_registration::RegistrationNonces>,
+    /// Admin tokens issued on the host (#1269). Process-local, so a restart
+    /// ends them all.
+    pub host_admin: Arc<host_admin::Tokens>,
     pub rendezvous: Arc<rendezvous::Rendezvous>,
     /// One dependency recovery per room at a time, and the peers resting
     /// after a 429, and the turns inbound transactions take at room work
@@ -312,6 +316,9 @@ pub fn app_with_state(
 /// Separate so that a test building an app gets exactly the rooms it
 /// touched resident and no background loads racing its assertions.
 ///
+/// The state comes back beside the router for the admin token socket,
+/// which is served outside it.
+///
 /// # Errors
 ///
 /// As [`app`].
@@ -319,12 +326,12 @@ pub fn app_warming(
     config: Config,
     store: Arc<FjallStore>,
     metrics: Arc<metrics::Metrics>,
-) -> Result<Router, AppError> {
+) -> Result<(Router, AppState), AppError> {
     let concurrency = config.storage.warm_concurrency;
     let state = app_state(config, store, metrics)?;
     spawn_delivery_loops(&state);
     spawn_room_warmup(&state.rooms, &state.metrics, concurrency);
-    Ok(routes::router(state))
+    Ok((routes::router(state.clone()), state))
 }
 
 /// Load every room a local user is joined to in the background, newest
@@ -524,6 +531,10 @@ fn captcha_for(config: &Config) -> Result<Option<Arc<captcha::Verifier>>, AppErr
         .map_err(AppError::Captcha)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one construction of the shared state, a field per subsystem"
+)]
 fn app_state_with(
     config: Config,
     store: Arc<FjallStore>,
@@ -618,6 +629,7 @@ fn app_state_with(
         push,
         captcha,
         registration_nonces: Arc::new(shared_secret_registration::RegistrationNonces::new()),
+        host_admin: Arc::new(host_admin::Tokens::new()),
         rendezvous: Arc::new(rendezvous::Rendezvous::new()),
         recovery: Arc::new(inbound::RecoveryGate::new(dependency_failure_ttl)),
         backfill: Arc::new(inbound::GapBackfill::new()),

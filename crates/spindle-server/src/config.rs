@@ -1064,6 +1064,12 @@ pub struct AuthConfig {
     /// Never beside `[auth.delegated]`, whose provider owns sign-in.
     #[serde(default)]
     pub upstream_oidc: Vec<UpstreamOidcConfig>,
+    /// Where `spindle issue-admin-token` reaches the running server
+    /// (#1269): a Unix socket, answered only for root and the server's own
+    /// user. Off unless set. An absolute path, because the command and the
+    /// server read the same file from different working directories.
+    #[serde(default)]
+    pub admin_token_socket: Option<PathBuf>,
 }
 
 /// One upstream identity provider.
@@ -2317,6 +2323,14 @@ impl Config {
         config.federation.hub.validate()?;
         if let Some(delegated) = &config.auth.delegated {
             delegated.validate()?;
+        }
+        if let Some(path) = &config.auth.admin_token_socket
+            && (cfg!(not(unix)) || !path.is_absolute())
+        {
+            return Err(ConfigError::Invalid {
+                field: "auth.admin_token_socket",
+                message: "must be an absolute path, on a system with Unix sockets".to_owned(),
+            });
         }
         Ok(config)
     }

@@ -2,11 +2,14 @@
 //!
 //! `dispatch` is the one routing table. Every command here runs offline,
 //! against the store with the server stopped (fjall holds a directory lock),
-//! except `sfu`, which also reads the store, and `--version`, which needs
-//! nothing. A command that is not named
+//! except `sfu`, which also reads the store, `issue-admin-token` and
+//! `revoke-admin-token`, which ask the running server, and `--version`,
+//! which needs nothing. A command that is not named
 //! here is not a command, and `main` starts the server.
 
 mod admin;
+#[cfg(unix)]
+mod admin_token;
 mod backup;
 mod import;
 mod maintenance;
@@ -28,6 +31,10 @@ pub(crate) async fn dispatch() -> Option<ExitCode> {
         "import-synapse-rehearsal" => Some(import::rehearsal_command()),
         "import-mas" => import::mas_import_command(),
         "promote-admin" => Some(admin::promote_admin_command()),
+        #[cfg(unix)]
+        "issue-admin-token" => Some(admin_token::issue_command()),
+        #[cfg(unix)]
+        "revoke-admin-token" => Some(admin_token::revoke_command()),
         "sfu" => Some(sfu::sfu_command().await),
         "backup" => Some(backup::backup_command()),
         "restore" => Some(backup::restore_command().await),

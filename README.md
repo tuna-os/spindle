@@ -129,6 +129,7 @@ verify the provenance of an image or a tarball.
 **Other commands:** `promote-admin` (mints the first admin offline),
 `set-password-hash` (imports Argon2 or bcrypt hashes),
 `issue-reset-link` (a password-reset link that needs no mail),
+`issue-admin-token` (a short-lived admin API token from the running server),
 `backup` / `restore` / `verify-media`, `migrate`, `gc` (frees unused state).
 `import-mas` moves MAS accounts to the built-in provider. The release
 builds have it; from source, build with `--features mas-import`.
