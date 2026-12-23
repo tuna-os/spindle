@@ -22,6 +22,10 @@ pub fn routes() -> Router<AppState> {
         // reads or writes a different slice of one ruleset.
         .route("/_matrix/client/v3/pushrules/", get(get_push_rules))
         .route(
+            "/_matrix/client/v3/pushrules/global/",
+            get(get_global_push_rules),
+        )
+        .route(
             "/_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}",
             get(get_push_rule)
                 .put(set_push_rule)
@@ -223,6 +227,16 @@ async fn get_push_rules(
 ) -> Result<Json<Value>, MatrixError> {
     let ruleset = ruleset_of(&state, &identity.user_id)?;
     Ok(Json(json!({ "global": *ruleset })))
+}
+
+/// `GET /_matrix/client/v3/pushrules/global/`: the ruleset on its own,
+/// without the `global` key the route above wraps it in.
+async fn get_global_push_rules(
+    State(state): State<AppState>,
+    Authenticated(identity): Authenticated,
+) -> Result<Json<Value>, MatrixError> {
+    let ruleset = ruleset_of(&state, &identity.user_id)?;
+    Ok(Json(json!(*ruleset)))
 }
 
 /// `GET /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}`

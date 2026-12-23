@@ -26,6 +26,10 @@ pub fn routes() -> Router<AppState> {
             get(room_messages),
         )
         .route(
+            "/_matrix/client/v3/rooms/{room_id}/initialSync",
+            get(room_initial_sync),
+        )
+        .route(
             "/_matrix/client/v3/rooms/{room_id}/receipt/{receipt_type}/{event_id}",
             post(set_receipt),
         )
@@ -744,6 +748,97 @@ async fn send_event(
     Ok(response)
 }
 
+/// A page's events as its reader is shown them: less what an ignored user
+/// sent, with the event ID and the reader's own transaction ID.
+fn shown_events(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    room_id: &str,
+    events: &[crate::rooms::TimelineEvent],
+) -> Vec<Value> {
+    let ignored = state.account_data.ignored_users(&identity.user_id);
+    events
+        .iter()
+        .filter(|event| !ignored.hides(&event.json))
+        .map(|event| {
+            let mut json = event.json.clone();
+            if let Some(object) = json.as_object_mut() {
+                object.insert("event_id".to_owned(), json!(event.event_id));
+            }
+            as_seen_by(state, room_id, identity, json)
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct InitialSyncQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /_matrix/client/v3/rooms/{room_id}/initialSync`
+///
+/// A room at a glance, for a client that looks into one it has not joined.
+/// Everything is read through the one [`crate::rooms::RoomReader`], so a
+/// former member gets the state and the messages from when they left, and a
+/// stranger gets a room only when it is world-readable.
+async fn room_initial_sync(
+    State(state): State<AppState>,
+    Authenticated(identity): Authenticated,
+    axum::extract::Path(room_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<InitialSyncQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let reader = state
+        .rooms
+        .reader(&identity.user_id, &room_id)
+        .map_err(room_error)?;
+    let (mut events, earlier) = reader
+        .page(
+            crate::rooms::Page {
+                from: None,
+                to: None,
+                direction: crate::rooms::Direction::Backward,
+            },
+            query.limit.unwrap_or(10).clamp(1, 100),
+        )
+        .map_err(room_error)?;
+    let end = events.first().map_or(0, |event| event.li.saturating_add(1));
+    // The page is newest first. This answer reads in the room's order.
+    events.reverse();
+    let mut messages = json!({
+        "chunk": shown_events(&state, &identity, &room_id, &events),
+        "end": crate::tokens::Pagination(end).to_string(),
+    });
+    if let Some(earlier) = earlier {
+        messages["start"] = json!(crate::tokens::Pagination(earlier).to_string());
+    }
+
+    let current = reader.state().map_err(room_error)?;
+    let membership = current
+        .iter()
+        .find(|event| event["type"] == "m.room.member" && event["state_key"] == identity.user_id)
+        .map(|event| event["content"]["membership"].clone());
+    let published = state
+        .directory
+        .is_published(&room_id)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    let account_data = state
+        .account_data
+        .all(&identity.user_id, &room_id)
+        .map_err(|error| crate::routes::account_data_error(&error))?;
+    let mut body = json!({
+        "room_id": room_id,
+        "messages": messages,
+        "state": current,
+        "visibility": if published { "public" } else { "private" },
+        "account_data": account_data,
+    });
+    // Absent for a stranger who peeks: they have none.
+    if let Some(membership) = membership {
+        body["membership"] = membership;
+    }
+    Ok(Json(body))
+}
+
 #[derive(Debug, Deserialize)]
 struct MessagesQuery {
     from: Option<String>,
@@ -859,18 +954,7 @@ async fn room_messages(
         )
         .map_err(room_error)?;
 
-    let ignored = state.account_data.ignored_users(&identity.user_id);
-    let chunk: Vec<Value> = events
-        .iter()
-        .filter(|event| !ignored.hides(&event.json))
-        .map(|event| {
-            let mut json = event.json.clone();
-            if let Some(object) = json.as_object_mut() {
-                object.insert("event_id".to_owned(), json!(event.event_id));
-            }
-            as_seen_by(&state, &room_id, &identity, json)
-        })
-        .collect();
+    let chunk = shown_events(&state, &identity, &room_id, &events);
 
     let mut body = serde_json::Map::new();
     body.insert("chunk".to_owned(), Value::Array(chunk));
