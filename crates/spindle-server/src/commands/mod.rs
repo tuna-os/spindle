@@ -2,15 +2,17 @@
 //!
 //! `dispatch` is the one routing table. Every command here runs offline,
 //! against the store with the server stopped (fjall holds a directory lock),
-//! except `sfu`, which also reads the store, `issue-admin-token` and
-//! `revoke-admin-token`, which ask the running server, and `--version`,
-//! which needs nothing. A command that is not named
-//! here is not a command, and `main` starts the server.
+//! except `prune-snapshots`, which never opens it, `issue-admin-token` and
+//! `revoke-admin-token`, which ask the running server, and `help` and
+//! `--version`, which need nothing. `help` holds the list of commands: an
+//! argument that is not in it is a config path, for which `main` starts the
+//! server, or a mistake, which is refused.
 
 mod admin;
 #[cfg(unix)]
 mod admin_token;
 mod backup;
+mod help;
 mod import;
 mod maintenance;
 mod sfu;
@@ -22,10 +24,25 @@ use std::process::ExitCode;
 /// the caller serves.
 pub(crate) async fn dispatch() -> Option<ExitCode> {
     let command = std::env::args().nth(1)?;
+    if let Some(listed) = help::find(&command) {
+        // Wherever it stands, and before the command sees it: several take
+        // any word as a file name, and `backup` would write to `--help`.
+        if std::env::args()
+            .skip(2)
+            .any(|argument| help::is_help_flag(&argument))
+        {
+            help::print_command(listed);
+            return Some(ExitCode::SUCCESS);
+        }
+    }
     match command.as_str() {
         "--version" | "-V" => {
             println!("spindle {}", spindle_server::VERSION);
             Some(ExitCode::SUCCESS)
+        }
+        "help" | "--help" | "-h" => Some(help::help_command(std::env::args().nth(2).as_deref())),
+        name if help::find(name).is_none() => {
+            (!help::is_config_path(name)).then(|| help::refuse(name))
         }
         "import-synapse" => Some(import::synapse_command()),
         "import-synapse-rehearsal" => Some(import::rehearsal_command()),

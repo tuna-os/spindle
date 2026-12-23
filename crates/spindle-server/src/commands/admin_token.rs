@@ -8,19 +8,22 @@ use spindle_server::Config;
 use spindle_server::host_admin::DEFAULT_TTL_MS;
 use spindle_server::host_admin::socket::{Request, Response, ask};
 
+pub(super) const ISSUE_USAGE: &str =
+    "usage: spindle issue-admin-token <config> <localpart> [--ttl 15m]";
+pub(super) const REVOKE_USAGE: &str = "usage: spindle revoke-admin-token <config> <token-id>";
+
 /// `spindle issue-admin-token <config> <localpart> [--ttl 15m]`
 ///
 /// The token goes to stdout and nothing else does, so a script can capture
 /// it; its ID and lifetime go to stderr.
 pub(super) fn issue_command() -> ExitCode {
-    const USAGE: &str = "usage: spindle issue-admin-token <config> <localpart> [--ttl 15m]";
     let mut positional = Vec::new();
     let mut ttl_ms = DEFAULT_TTL_MS;
     let mut rest = std::env::args().skip(2);
     while let Some(argument) = rest.next() {
         if argument == "--ttl" {
             let Some(text) = rest.next() else {
-                eprintln!("{USAGE}");
+                eprintln!("{ISSUE_USAGE}");
                 return ExitCode::FAILURE;
             };
             match spindle_server::email::parse_lifetime(&text) {
@@ -35,7 +38,7 @@ pub(super) fn issue_command() -> ExitCode {
         }
     }
     let [config_path, name] = positional.as_slice() else {
-        eprintln!("{USAGE}");
+        eprintln!("{ISSUE_USAGE}");
         return ExitCode::FAILURE;
     };
     // Sent as typed: the server knows which full user IDs are its own.
@@ -68,7 +71,7 @@ pub(super) fn issue_command() -> ExitCode {
 pub(super) fn revoke_command() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(2).collect();
     let [config_path, token_id] = arguments.as_slice() else {
-        eprintln!("usage: spindle revoke-admin-token <config> <token-id>");
+        eprintln!("{REVOKE_USAGE}");
         return ExitCode::FAILURE;
     };
     let revoke = Request::Revoke {
