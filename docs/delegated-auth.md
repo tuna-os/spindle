@@ -241,6 +241,36 @@ machinery, no signing keys to rotate, and nothing new to back up.
 Password login and registration stay on: the provider is a second door
 into the same accounts, not a second set of accounts.
 
+### Login hints (MSC4198)
+
+A client can put `login_hint` in the authorization request to say who is
+about to sign in. Spindle reads two forms:
+
+| Hint | On the sign-in page | To the upstream provider |
+|---|---|---|
+| `mxid:@alice:example.org`, a user of this server | Fills in the username `alice`. | Not sent. |
+| `mxid:` and a user of a different server | Nothing. | Not sent. |
+| `alice@example.org`, an account address | Nothing. | Sent as `login_hint`. |
+
+- An address goes to the provider when Spindle goes directly to the only
+  provider, and when the person uses a "Sign in with …" button.
+- A Matrix ID does not go to the provider. The provider did not give out
+  that name, and the localpart can be the name of a different person there.
+- Spindle ignores a hint that is not one of these forms or that is longer
+  than 255 bytes (without `mxid:`). The sign-in continues as if there was
+  no hint.
+- A Matrix ID must obey the current user ID grammar of the Matrix
+  specification. Thus, a localpart with an uppercase letter is not valid.
+- An address must be `name@domain` in ASCII, without quotes, and the domain
+  must be a hostname.
+- A hint does not select, link or authenticate an account. A browser that
+  is signed in is offered its own account. Spindle does not look up the
+  account in the hint, so the page is the same if the account does not
+  exist.
+
+Spindle does not read the hint in a device authorization request or in a
+link to the account pages.
+
 ### Account management (#607)
 
 An OIDC-native client has no account settings of its own, so the provider

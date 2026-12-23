@@ -2193,6 +2193,135 @@ async fn with_password_login_off_one_provider_is_gone_to_directly() {
     assert_eq!(page.location, "/oauth2/device?user_code=ABCD-EFGH");
 }
 
+/// Every `login_hint` in the query of `url`, decoded.
+fn login_hints(url: &str) -> Vec<String> {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == "login_hint")
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
+/// MSC4198: an address goes to the provider; a Matrix ID, which means
+/// nothing there, and a hint that is neither do not.
+#[tokio::test]
+async fn a_login_hint_address_goes_to_the_only_provider() {
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock"], "").await;
+    let request = authorization_request(&server).await;
+    let authorize = |hint: &str| {
+        let mut fields = request.clone();
+        fields.push(("login_hint", hint.to_owned()));
+        format!("/oauth2/authorize?{}", query_of(&fields))
+    };
+
+    let hint = "al+ice&prompt=none@example.org";
+    let page = Browser::default()
+        .get(&server, &server.url(&authorize(hint)))
+        .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert_eq!(login_hints(&page.location), [hint], "{}", page.location);
+    assert!(
+        page.location
+            .contains("login_hint=al%2Bice%26prompt%3Dnone%40example.org"),
+        "{}",
+        page.location
+    );
+
+    for hint in ["Alice.O'Brien@mail-1.example.org", "alice@localhost"] {
+        let page = Browser::default()
+            .get(&server, &server.url(&authorize(hint)))
+            .await;
+        assert_eq!(login_hints(&page.location), [hint], "{}", page.location);
+    }
+
+    for hint in [
+        format!("mxid:{}", server.user("alice")),
+        "mxid:@alice:elsewhere.example".to_owned(),
+        "mxid:@<script>:example.org".to_owned(),
+        "not an address".to_owned(),
+        "alice@example.org/path?a=b&c".to_owned(),
+        format!("{}@example.org", "a".repeat(300)),
+    ] {
+        let page = Browser::default()
+            .get(&server, &server.url(&authorize(&hint)))
+            .await;
+        assert_eq!(page.status, 303, "{hint}: {}", page.body);
+        assert!(
+            !page.location.contains("login_hint"),
+            "{hint}: {}",
+            page.location
+        );
+    }
+
+    // The provider says who signed in. The hint does not, and it is gone
+    // from the request the browser comes back to.
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        &authorize("alice@example.org"),
+        plain(person("v-1", "victor")),
+    )
+    .await;
+    assert!(
+        page.location.starts_with("/oauth2/authorize?") && login_hints(&page.location).is_empty(),
+        "{}",
+        page.location
+    );
+    // Nor does one name another account than the browser session's.
+    let consent = browser
+        .get(
+            &server,
+            &server.url(&authorize(&format!("mxid:{}", server.user("alice")))),
+        )
+        .await;
+    assert!(
+        consent
+            .body
+            .contains(&format!("Continue as {}", server.user("victor"))),
+        "{}",
+        consent.body
+    );
+}
+
+/// MSC4198: the same through the button of the sign-in page.
+#[tokio::test]
+async fn a_login_hint_address_goes_through_the_provider_button() {
+    let server = Instance::start().await;
+    let mut request = authorization_request(&server).await;
+    request.push(("login_hint", "al+ice@example.org".to_owned()));
+    let mut browser = Browser::default();
+    let page = browser
+        .get(
+            &server,
+            &server.url(&format!("/oauth2/authorize?{}", query_of(&request))),
+        )
+        .await;
+    let start = page
+        .body
+        .split("href=\"")
+        .find(|rest| rest.starts_with("/upstream/authorize/mock?"))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .replace("&amp;", "&");
+    let upstream = browser.get(&server, &server.url(&start)).await;
+    assert_eq!(upstream.status, 303, "{}", upstream.body);
+    assert_eq!(login_hints(&upstream.location), ["al+ice@example.org"]);
+
+    // The button's address is one a stranger can write too.
+    for hint in ["not+an+address", "mxid%3A%40alice%3Aexample.org"] {
+        let page = browser
+            .get(
+                &server,
+                &server.url(&format!("/upstream/authorize/mock?login_hint={hint}")),
+            )
+            .await;
+        assert_eq!(page.status, 303, "{}", page.body);
+        assert!(!page.location.contains("login_hint"), "{}", page.location);
+    }
+}
+
 #[tokio::test]
 async fn with_password_login_off_the_account_page_stands_in_for_the_password() {
     use reqwest::Method;

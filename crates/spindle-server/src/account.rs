@@ -500,7 +500,7 @@ fn render_login(
         format!("<p class=\"error\">{}</p>", escape(text))
     });
     let forgot = crate::recovery::recovery_links(state);
-    let upstream = crate::upstream::buttons(state, next);
+    let upstream = crate::upstream::buttons(state, next, None);
     let form = if state.password_login_enabled() {
         format!(
             "<form method=\"post\" action=\"/account/login\">{csrf}{next}\

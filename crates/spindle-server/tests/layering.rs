@@ -34,6 +34,7 @@ const LAYERED: &[&str] = &[
     "federation",
     "filters",
     "import",
+    "login_hint",
     "media",
     "metrics",
     "netguard",

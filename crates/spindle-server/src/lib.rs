@@ -64,6 +64,7 @@ pub mod import;
 pub mod inbound;
 pub mod keys_routes;
 pub mod livekit;
+mod login_hint;
 pub mod mas;
 pub mod media;
 pub mod media_routes;
