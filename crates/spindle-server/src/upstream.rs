@@ -25,6 +25,10 @@
 //!    creates an account from the configured localpart claim, refusing a
 //!    taken name rather than handing someone else's account over.
 //!
+//! The same flow also proves a person again, for a change that asks for it
+//! while passwords are off (`reauth.rs`, #1272). Then the provider must state
+//! a fresh `auth_time`, step 3 only reads the link, and no session starts.
+//!
 //! Discovery and the JWKS are fetched on first use and cached, not at
 //! startup: a server that cannot boot because an identity provider was
 //! briefly down is an outage nobody asked for. Nothing here logs a token,
@@ -156,6 +160,10 @@ enum Target {
     Page { next: String },
     /// The client API's SSO: a login token, handed to this client URL.
     Sso { redirect_url: String },
+    /// A person who is signed in already proves it again for one change
+    /// (#1272): this user-interactive session (`reauth.rs`) is completed,
+    /// and nobody is signed in.
+    Reauth { session: String },
 }
 
 /// One flow, as sealed into its binding cookie.
@@ -166,6 +174,7 @@ struct Flow {
     nonce: String,
     verifier: String,
     target: Target,
+    started_ms: u64,
     expires_ms: u64,
 }
 
@@ -455,7 +464,7 @@ pub(crate) fn identity_providers(state: &AppState) -> Option<Value> {
     ))
 }
 
-fn label(config: &UpstreamOidcConfig) -> &str {
+pub(crate) fn label(config: &UpstreamOidcConfig) -> &str {
     config.name.as_deref().unwrap_or(&config.id)
 }
 
@@ -497,6 +506,16 @@ pub(crate) async fn begin_page(
     begin(state, id, Target::Page { next }, false).await
 }
 
+/// Send the browser to `id` to sign in again, for the user-interactive
+/// session `session`.
+pub(crate) async fn begin_reauth(
+    state: &AppState,
+    id: &str,
+    session: String,
+) -> Result<Response, MatrixError> {
+    begin(state, id, Target::Reauth { session }, false).await
+}
+
 /// Where a page sign-in may end: an authorization request or the device
 /// page of the built-in provider, or an account page. Anything else is the
 /// account home, as [`web::safe_next`] has it.
@@ -518,7 +537,7 @@ fn safe_next(next: Option<&str>) -> String {
 
 /// A page of this module: a message, and no link to pages that may not
 /// exist (the client API's SSO works without the built-in provider).
-fn notice(state: &AppState, status: StatusCode, title: &str, text: &str) -> Response {
+pub(crate) fn notice(state: &AppState, status: StatusCode, title: &str, text: &str) -> Response {
     web::html(
         status,
         FormTargets::SelfOnly,
@@ -695,13 +714,16 @@ async fn begin(
     };
     let verifier = web::random_secret();
     let challenge = crate::oidc::base64url_unpadded(&sha2::Sha256::digest(verifier.as_bytes()));
+    let reauth = matches!(target, Target::Reauth { .. });
+    let started_ms = web::now_ms();
     let flow = Flow {
         provider: id.to_owned(),
         state: web::random_secret(),
         nonce: web::random_secret(),
         verifier,
         target,
-        expires_ms: web::now_ms()
+        started_ms,
+        expires_ms: started_ms
             .saturating_add(u64::try_from(FLOW_LIFETIME.as_millis()).unwrap_or(u64::MAX)),
     };
     let Some(cookie) = upstream.seal(&flow) else {
@@ -727,6 +749,14 @@ async fn begin(
             .any(|value| value == "create")
     {
         query.append_pair("prompt", "create");
+    }
+    // The provider's own session must not answer for the person. `max_age`
+    // also obliges it to state `auth_time`, which `confirm_again` checks: a
+    // request parameter alone proves nothing, as the browser can edit it.
+    if reauth {
+        query
+            .append_pair("prompt", "login")
+            .append_pair("max_age", "0");
     }
     let separator = if metadata.authorization_endpoint.contains('?') {
         '&'
@@ -847,6 +877,8 @@ async fn callback(
                 .map_err(|error| crate::routes::internal(&error))?;
             sso_confirmation(&state, &redirect_url, &token, &accounts.user_id(&localpart))
         }
+        // `finish` completed the session. No sign-in comes of it.
+        Target::Reauth { .. } => crate::reauth::confirmed(&state),
     };
     Ok(web::with_cookie(response, &clear))
 }
@@ -944,6 +976,11 @@ async fn finish(
     };
     let mut claims = verified
         .map_err(|error| Failure::upstream(format!("the ID token was refused: {error:?}")))?;
+    if let Target::Reauth { session } = &flow.target {
+        // Before userinfo is merged in: only the signed token counts here.
+        let localpart = confirm_again(state, id, &claims, flow.started_ms / 1000, session)?;
+        return Ok((flow.target, localpart));
+    }
     if provider.config.fetch_userinfo {
         merge_userinfo(
             upstream,
@@ -955,6 +992,78 @@ async fn finish(
     }
     let localpart = resolve_account(state, &provider.config, &claims)?;
     Ok((flow.target, localpart))
+}
+
+/// Whether the provider says that the person signed in after the flow
+/// began at `started`, both ends within the clock leeway.
+fn is_fresh_sign_in(claims: &Map<String, Value>, started: u64, now: u64) -> bool {
+    claims
+        .get("auth_time")
+        .and_then(Value::as_u64)
+        .is_some_and(|at| {
+            at.saturating_add(CLOCK_LEEWAY_SECS) >= started
+                && at <= now.saturating_add(CLOCK_LEEWAY_SECS)
+        })
+}
+
+/// Complete a user-interactive session with a verified ID token: the
+/// sign-in is fresh, and it is by the identity the session's account is
+/// linked to. Never `resolve_account`: this must not make, link or rename
+/// an account.
+fn confirm_again(
+    state: &AppState,
+    provider: &str,
+    claims: &Map<String, Value>,
+    started: u64,
+    session: &str,
+) -> Result<String, Failure> {
+    if !is_fresh_sign_in(claims, started, web::now_ms() / 1000) {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "The identity provider did not confirm a fresh sign-in, so nothing was changed. If \
+             this happens each time, tell an administrator.",
+            "re-authentication: auth_time is missing from the ID token, or not of this sign-in",
+        ));
+    }
+    let storage = |error: &dyn std::fmt::Display| {
+        Failure::internal(&MatrixError::internal(&error.to_string()))
+    };
+    let subject = claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(localpart) =
+        linked_account(state.store.as_ref(), provider, subject).map_err(|error| storage(&error))?
+    else {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "This identity is not linked to an account here. Sign in with the one that your \
+             account uses.",
+            "re-authentication: the identity has no link",
+        ));
+    };
+    let usable = Accounts::new(state.store.as_ref(), &state.config.server.name)
+        .account(&localpart)
+        .map_err(|error| storage(&error))?
+        .is_some_and(|account| {
+            !account.deactivated && !account.locked && !account.pending_approval
+        });
+    if !usable {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "The account this sign-in belongs to is deactivated, locked or awaiting approval.",
+            "re-authentication: the linked account cannot sign in",
+        ));
+    }
+    if !crate::reauth::complete(state, session, &localpart) {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "The request that you confirm is for another account, or it has expired. Go back to \
+             your application and start again.",
+            "re-authentication: the session is another account's, or lapsed",
+        ));
+    }
+    Ok(localpart)
 }
 
 #[derive(Deserialize)]

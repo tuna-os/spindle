@@ -87,6 +87,7 @@ const NOT_YET_LAYERED: &[&str] = &[
     "openid",
     "presence",
     "ratelimit",
+    "reauth",
     "receipts",
     "recovery",
     "registration_stages",

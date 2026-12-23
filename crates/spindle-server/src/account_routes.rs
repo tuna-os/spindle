@@ -7,6 +7,7 @@ use crate::auth::{AccountAuthenticated, Authenticated};
 use crate::errors::MatrixError;
 use crate::metrics::LoginResult;
 use crate::ratelimit::{FAILED_LOGIN_PER_ACCOUNT, FAILED_LOGIN_PER_SOURCE, REGISTER_PER_SOURCE};
+use crate::reauth::{self, Operation};
 use crate::routes::{ClientAddr, internal, localpart_of, optional_body, password_uia};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
@@ -1205,13 +1206,9 @@ async fn deactivate_account(
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
     let request: DeactivateRequest = optional_body(&body)?;
     let localpart = localpart_of(&identity.user_id);
-    if let Some(challenge) = password_uia(
-        &state,
-        &localpart,
-        &headers,
-        request.auth.as_ref(),
-        "deactivate",
-    )? {
+    let auth = request.auth.as_ref();
+    if let Some(challenge) = reauth::uia(&state, &identity, &headers, auth, Operation::Deactivate)?
+    {
         return Ok((StatusCode::UNAUTHORIZED, challenge));
     }
 
