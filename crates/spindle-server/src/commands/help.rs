@@ -254,7 +254,7 @@ fn suggestion(argument: &str) -> Option<&'static str> {
 }
 
 /// The edit distance, with a swap of two neighbours as one edit: it is the
-/// commonest slip, and `--hlep` is too short to be allowed two.
+/// commonest slip, and a name as short as `help` is allowed only one.
 fn distance(left: &str, right: &str) -> usize {
     let left: Vec<char> = left.chars().collect();
     let right: Vec<char> = right.chars().collect();

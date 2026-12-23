@@ -116,6 +116,8 @@ fn every_listed_command_is_dispatched() {
 
 #[test]
 fn an_unknown_command_or_option_is_refused_with_a_suggestion() {
+    // Misspelled on purpose, which CI's spelling check cannot know.
+    // spellchecker:off
     for (typed, meant) in [
         ("bakcup", Some("backup")),
         ("promote-admn", Some("promote-admin")),
@@ -126,6 +128,7 @@ fn an_unknown_command_or_option_is_refused_with_a_suggestion() {
         ("--bogus", None),
         ("bogus", None),
     ] {
+        // spellchecker:on
         let output = run(&[typed]);
         assert!(!output.status.success(), "{typed}: {output:?}");
         let stderr = text(&output.stderr);
@@ -140,7 +143,7 @@ fn an_unknown_command_or_option_is_refused_with_a_suggestion() {
             None => assert!(!stderr.contains("did you mean"), "{typed}: {stderr}"),
         }
     }
-    let output = run(&["help", "bakcup"]);
+    let output = run(&["help", "backupp"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(text(&output.stderr).contains("did you mean `spindle backup`?"));
 }
