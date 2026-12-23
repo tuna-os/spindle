@@ -1,13 +1,14 @@
 //! Device management: listing, renaming and deleting a user's devices.
 
 use crate::AppState;
-use crate::accounts::Accounts;
+use crate::accounts::{Accounts, Device};
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::routes::{appservice_of, internal, localpart_of, optional_body, password_uia};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use spindle_store::Store;
 
 /// Device management: listing, renaming, deletion — and MSC4190's
 /// appservice half, where PUT mints a device with no session behind it.
@@ -26,12 +27,87 @@ pub fn routes() -> Router<AppState> {
 /// absent rather than present-and-wrong; a device never named has no
 /// `display_name` for the same reason, since the spec's field is a string
 /// and a null is neither absent nor one.
-fn device_body(device: &crate::accounts::Device) -> Value {
+fn device_body(device: &Device) -> Value {
     let mut body = json!({ "device_id": device.device_id });
     if let Some(name) = &device.display_name {
         body["display_name"] = json!(name);
     }
     body
+}
+
+/// The body of `GET /devices`. Like the other rules below it takes the
+/// account store, not `AppState`, so a test needs only a store (#498).
+fn device_list<S: Store>(
+    accounts: &Accounts<'_, S>,
+    localpart: &str,
+) -> Result<Value, MatrixError> {
+    let devices = accounts
+        .devices_of(localpart)
+        .map_err(|error| internal(&error))?;
+    Ok(json!({
+        "devices": devices.iter().map(device_body).collect::<Vec<_>>(),
+    }))
+}
+
+/// One of the user's own devices, or the 404 every device route answers.
+fn find_device<S: Store>(
+    accounts: &Accounts<'_, S>,
+    localpart: &str,
+    device_id: &str,
+) -> Result<Device, MatrixError> {
+    accounts
+        .device(localpart, device_id)
+        .map_err(|error| internal(&error))?
+        .ok_or_else(no_such_device)
+}
+
+fn no_such_device() -> MatrixError {
+    MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", "no such device")
+}
+
+/// The name a PUT leaves on a device: absent keeps `unchanged`, and an
+/// explicit null clears it.
+fn display_name_after(
+    named: Option<&Value>,
+    unchanged: Option<String>,
+) -> Result<Option<String>, MatrixError> {
+    match named {
+        None => Ok(unchanged),
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name.clone())),
+        Some(_) => Err(MatrixError::bad_json("display_name must be a string")),
+    }
+}
+
+/// What a PUT did. The handler tells peers of a new device only.
+#[derive(Debug, PartialEq, Eq)]
+enum DevicePut {
+    Renamed,
+    Created,
+}
+
+/// Rename a device, or create it when the caller `may_create` (MSC4190).
+/// For any other caller a device that does not exist is a 404.
+fn rename_or_create<S: Store>(
+    accounts: &Accounts<'_, S>,
+    localpart: &str,
+    device_id: &str,
+    named: Option<&Value>,
+    may_create: bool,
+) -> Result<DevicePut, MatrixError> {
+    let existing = accounts
+        .device(localpart, device_id)
+        .map_err(|error| internal(&error))?;
+    let (put, unchanged) = match existing {
+        Some(device) => (DevicePut::Renamed, device.display_name),
+        None if may_create => (DevicePut::Created, None),
+        None => return Err(no_such_device()),
+    };
+    let display_name = display_name_after(named, unchanged)?;
+    accounts
+        .put_device(localpart, device_id, display_name)
+        .map_err(|error| internal(&error))?;
+    Ok(put)
 }
 
 /// `GET /_matrix/client/v3/devices`
@@ -40,12 +116,7 @@ async fn list_devices(
     Authenticated(identity): Authenticated,
 ) -> Result<Json<Value>, MatrixError> {
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
-    let devices = accounts
-        .devices_of(&localpart_of(&identity.user_id))
-        .map_err(|error| internal(&error))?;
-    Ok(Json(json!({
-        "devices": devices.iter().map(device_body).collect::<Vec<_>>(),
-    })))
+    device_list(&accounts, &localpart_of(&identity.user_id)).map(Json)
 }
 
 /// `GET /_matrix/client/v3/devices/{deviceId}`
@@ -55,11 +126,8 @@ async fn get_device(
     Authenticated(identity): Authenticated,
 ) -> Result<Json<Value>, MatrixError> {
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
-    accounts
-        .device(&localpart_of(&identity.user_id), &device_id)
-        .map_err(|error| internal(&error))?
-        .map(|device| Json(device_body(&device)))
-        .ok_or_else(|| MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", "no such device"))
+    let device = find_device(&accounts, &localpart_of(&identity.user_id), &device_id)?;
+    Ok(Json(device_body(&device)))
 }
 
 /// `PUT /_matrix/client/v3/devices/{deviceId}`
@@ -80,34 +148,13 @@ async fn put_device(
     let localpart = localpart_of(&identity.user_id);
     let named = body
         .as_ref()
-        .and_then(|Json(body)| body.get("display_name").cloned());
-    let display_of = |named: Option<Value>, unchanged: Option<String>| match named {
-        None => Ok(unchanged),
-        Some(Value::Null) => Ok(None),
-        Some(Value::String(name)) => Ok(Some(name)),
-        Some(_) => Err(MatrixError::bad_json("display_name must be a string")),
-    };
-    if let Some(existing) = accounts
-        .device(&localpart, &device_id)
-        .map_err(|error| internal(&error))?
+        .and_then(|Json(body)| body.get("display_name"));
+    let may_create =
+        appservice_of(&state, &headers).is_some_and(|registration| registration.device_management);
+    if rename_or_create(&accounts, &localpart, &device_id, named, may_create)? == DevicePut::Renamed
     {
-        let display_name = display_of(named, existing.display_name)?;
-        accounts
-            .put_device(&localpart, &device_id, display_name)
-            .map_err(|error| internal(&error))?;
         return Ok((StatusCode::OK, Json(json!({}))));
     }
-    if !appservice_of(&state, &headers).is_some_and(|registration| registration.device_management) {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            "no such device",
-        ));
-    }
-    let display_name = display_of(named, None)?;
-    accounts
-        .put_device(&localpart, &device_id, display_name)
-        .map_err(|error| internal(&error))?;
     let stream_write = state.rooms.reserve_stream_id();
     let seq = stream_write.id();
     state
@@ -141,17 +188,7 @@ async fn delete_device(
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     let localpart = localpart_of(&identity.user_id);
-    if accounts
-        .device(&localpart, &device_id)
-        .map_err(|error| internal(&error))?
-        .is_none()
-    {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            "no such device",
-        ));
-    }
+    find_device(&accounts, &localpart, &device_id)?;
     let auth = body
         .as_ref()
         .and_then(|Json(body)| body.get("auth").cloned());
@@ -245,4 +282,86 @@ async fn delete_devices(
         }
     }
     Ok((StatusCode::OK, Json(json!({}))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spindle_store::FjallStore;
+
+    /// Runs `test` over an empty account store: no `AppState`, no router.
+    fn with_accounts(test: impl FnOnce(&Accounts<'_, FjallStore>)) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStore::open(dir.path()).unwrap();
+        test(&Accounts::new(&store, "example.org"));
+    }
+
+    #[test]
+    fn a_device_listing_is_the_users_own_and_omits_an_absent_name() {
+        with_accounts(|accounts| {
+            accounts
+                .put_device("alice", "A", Some("laptop".to_owned()))
+                .unwrap();
+            accounts.put_device("alice", "B", None).unwrap();
+            accounts.put_device("bob", "C", None).unwrap();
+            assert_eq!(
+                device_list(accounts, "alice").unwrap(),
+                json!({ "devices": [
+                    { "device_id": "A", "display_name": "laptop" },
+                    { "device_id": "B" },
+                ] })
+            );
+        });
+    }
+
+    #[test]
+    fn another_users_device_is_not_found() {
+        with_accounts(|accounts| {
+            accounts.put_device("bob", "A", None).unwrap();
+            assert_eq!(find_device(accounts, "bob", "A").unwrap().device_id, "A");
+            let error = find_device(accounts, "alice", "A").unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert_eq!(error.errcode, "M_NOT_FOUND");
+        });
+    }
+
+    #[test]
+    fn a_rename_keeps_clears_or_replaces_the_name() {
+        with_accounts(|accounts| {
+            accounts
+                .put_device("alice", "A", Some("laptop".to_owned()))
+                .unwrap();
+            let rename = |named: Option<Value>| {
+                let put = rename_or_create(accounts, "alice", "A", named.as_ref(), false)?;
+                assert_eq!(put, DevicePut::Renamed);
+                find_device(accounts, "alice", "A").map(|device| device.display_name)
+            };
+            assert_eq!(rename(None).unwrap().as_deref(), Some("laptop"));
+            assert_eq!(
+                rename(Some(json!("desk"))).unwrap().as_deref(),
+                Some("desk")
+            );
+            let error = rename(Some(json!(7))).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.errcode, "M_BAD_JSON");
+            // The refused name wrote nothing.
+            assert_eq!(rename(None).unwrap().as_deref(), Some("desk"));
+            assert_eq!(rename(Some(Value::Null)).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn only_a_caller_that_may_create_gets_a_new_device() {
+        with_accounts(|accounts| {
+            let name = json!("bridge bot");
+            let error = rename_or_create(accounts, "alice", "A", Some(&name), false).unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert!(accounts.device("alice", "A").unwrap().is_none());
+
+            let put = rename_or_create(accounts, "alice", "A", Some(&name), true).unwrap();
+            assert_eq!(put, DevicePut::Created);
+            let device = find_device(accounts, "alice", "A").unwrap();
+            assert_eq!(device.display_name.as_deref(), Some("bridge bot"));
+        });
+    }
 }
