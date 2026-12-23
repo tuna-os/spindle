@@ -2228,10 +2228,19 @@ async fn a_login_hint_address_goes_to_the_only_provider() {
         page.location
     );
 
+    for hint in ["Alice.O'Brien@mail-1.example.org", "alice@localhost"] {
+        let page = Browser::default()
+            .get(&server, &server.url(&authorize(hint)))
+            .await;
+        assert_eq!(login_hints(&page.location), [hint], "{}", page.location);
+    }
+
     for hint in [
         format!("mxid:{}", server.user("alice")),
         "mxid:@alice:elsewhere.example".to_owned(),
+        "mxid:@<script>:example.org".to_owned(),
         "not an address".to_owned(),
+        "alice@example.org/path?a=b&c".to_owned(),
         format!("{}@example.org", "a".repeat(300)),
     ] {
         let page = Browser::default()

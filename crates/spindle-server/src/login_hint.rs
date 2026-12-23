@@ -6,6 +6,7 @@
 //! for its own proof. No account is looked up for it, so a page cannot say
 //! whether the account exists.
 
+use ruma::UserId;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::user_ids;
@@ -25,9 +26,7 @@ impl LoginHint {
     fn parse(hint: &str) -> Option<Self> {
         let mxid = hint.strip_prefix(MXID_PREFIX);
         let value = mxid.unwrap_or(hint);
-        // MSC4198 allows only visible ASCII in a hint.
         let usable = value.len() <= MAX_VALUE_BYTES
-            && value.bytes().all(|byte| byte.is_ascii_graphic())
             && if mxid.is_some() {
                 is_user_id(value)
             } else {
@@ -62,18 +61,33 @@ impl LoginHint {
     }
 }
 
+/// The spec's current grammar, not the historical one: no account here can
+/// have a historical localpart, and that grammar allows markup.
 fn is_user_id(value: &str) -> bool {
-    value
-        .strip_prefix('@')
-        .and_then(|rest| rest.split_once(':'))
-        .is_some_and(|(localpart, server)| !localpart.is_empty() && !server.is_empty())
+    <&UserId>::try_from(value).is_ok_and(|user| user.validate_strict().is_ok())
 }
 
-/// `name@domain`, without the characters that RFC 5322 allows only in
-/// quotes. That leaves out `:`, and so each hint type that MSC4198 may get
+/// `name@domain`: the RFC 5322 dot-atom, without the quoted form, and a
+/// hostname. That leaves out `:`, and so each hint type that MSC4198 may get
 /// later: a type this server does not know is not an address.
 fn is_address(value: &str) -> bool {
     value.split_once('@').is_some_and(|(name, domain)| {
-        !name.is_empty() && !domain.is_empty() && !domain.contains('@')
-    }) && !value.contains(['"', '(', ')', ',', ':', ';', '<', '>', '[', ']', '\\'])
+        name.split('.').all(is_atom) && domain.split('.').all(is_hostname_label)
+    })
+}
+
+fn is_atom(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&byte))
+}
+
+fn is_hostname_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }

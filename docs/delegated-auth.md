@@ -256,9 +256,13 @@ about to sign in. Spindle reads two forms:
   provider, and when the person uses a "Sign in with …" button.
 - A Matrix ID does not go to the provider. The provider did not give out
   that name, and the localpart can be the name of a different person there.
-- Spindle ignores a hint that is not one of these forms, that has a
-  character that is not visible ASCII, or that is longer than 255 bytes
-  (without `mxid:`). The sign-in continues as if there was no hint.
+- Spindle ignores a hint that is not one of these forms or that is longer
+  than 255 bytes (without `mxid:`). The sign-in continues as if there was
+  no hint.
+- A Matrix ID must obey the current user ID grammar of the Matrix
+  specification. Thus, a localpart with an uppercase letter is not valid.
+- An address must be `name@domain` in ASCII, without quotes, and the domain
+  must be a hostname.
 - A hint does not select, link or authenticate an account. A browser that
   is signed in is offered its own account. Spindle does not look up the
   account in the hint, so the page is the same if the account does not

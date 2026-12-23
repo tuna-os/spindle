@@ -1664,6 +1664,16 @@ async fn an_unusable_login_hint_is_ignored() {
         format!("@alice:{name}"),
         format!("mxid:@al ice:{name}"),
         format!("mxid:@alice\n:{name}"),
+        // Localparts outside the user ID grammar.
+        format!("mxid:@<script>:{name}"),
+        format!("mxid:@al\"ice:{name}"),
+        format!("mxid:@alice@example.org:{name}"),
+        format!("mxid:@Alice:{name}"),
+        // Server parts outside the server name grammar.
+        "mxid:@alice:".to_owned(),
+        "mxid:@alice:<script>".to_owned(),
+        "mxid:@alice:example.org:port".to_owned(),
+        "mxid:@alice:example.org/path".to_owned(),
         format!("mxid:@{}:{name}", "a".repeat(300)),
         format!("{}@example.org", "a".repeat(300)),
         "phone:123@example.org".to_owned(),
@@ -1671,6 +1681,17 @@ async fn an_unusable_login_hint_is_ignored() {
         "@example.org".to_owned(),
         "alice@".to_owned(),
         "<script>@example.org".to_owned(),
+        // Names and domains outside the RFC 5322 and hostname grammars.
+        ".alice@example.org".to_owned(),
+        "alice.@example.org".to_owned(),
+        "al..ice@example.org".to_owned(),
+        "alice@example..org".to_owned(),
+        "alice@.example.org".to_owned(),
+        "alice@example.org.".to_owned(),
+        "alice@-example.org".to_owned(),
+        "alice@example-.org".to_owned(),
+        "alice@example.org/path?a=b&c".to_owned(),
+        format!("alice@{}.org", "a".repeat(64)),
     ] {
         let extra = format!("&login_hint={}", urlencode(&hint));
         assert_eq!(
