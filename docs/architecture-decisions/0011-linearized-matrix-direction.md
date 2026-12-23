@@ -179,6 +179,12 @@ applies also to code behind a feature that is off by default:
 3. This record gets the result, the reviewed commit and links to the
    published advisories only after the coordinated disclosure window.
 
+The review is complete when:
+
+- [ ] The maintainer has a private answer for each topic in the table.
+- [ ] Each finding has a private advisory, or a private reason to accept it.
+- [ ] Each fix is on `main` with a test that failed before it.
+
 ## Child issues
 
 Each section below is the text of one issue: the heading without its number
@@ -192,11 +198,11 @@ table. Issue #1271 stays open until each row has one.
 | 1 | Count what hub mode saves and costs | Not filed | — | Anyone, after the usual approval |
 | 2 | Stop following a hub when there is a proof against it | Not filed | — | A person approves it first, because it changes which server is trusted |
 | 3 | Move the hub event to our own namespace | Not filed | — | Anyone, after the usual approval |
-| 4 | Record the security review of hub mode | Not filed | — | The maintainer |
-| 5 | Decide on release builds with hub mode | Not filed | 1 to 4 | The maintainer |
+| 4 | Decide on release builds with hub mode | Not filed | 1 to 3, and the security review | The maintainer |
 
-There is no public issue for a security fix. Issue 4 tracks the review
-without details, and its fixes are planned in private advisories.
+The [security review](#security-review) is not in this table. It has no
+public issue, and neither has a fix that comes from it. The maintainer does
+that work in private advisories.
 
 ### 1. Count what hub mode saves and costs
 
@@ -207,8 +213,7 @@ test measures either, so nothing shows that the trade is good.
 No change to the protocol.
 
 - [ ] The rig can hold ordinary `/send` traffic and let hub requests through.
-- [ ] A test runs the workload and the three arms above, and asserts counts
-      only.
+- [ ] A test runs the workload in all three arms, and asserts counts only.
 - [ ] The arm with hub mode off makes forks.
 - [ ] `docs/benchmarks.md` has the counts for two, four and eight servers,
       with the extra requests and bytes.
@@ -248,26 +253,14 @@ No migration, because no release build has the feature.
 - [ ] SPEC §12 and §13, the README and `spindle.example.toml` use the new
       name.
 
-### 4. Record the security review of hub mode
-
-**Problem.** Nobody has recorded a security review of the hub-mode code, and
-release builds must not have the feature without one.
-
-**Scope.** The topics in [Security review](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#security-review). The public
-issue has no finding in it.
-
-- [ ] The maintainer has a private answer for each topic.
-- [ ] Each finding has a private advisory, or a private reason to accept it.
-- [ ] Each fix is on `main` with a test that failed before it.
-- [ ] After the disclosure window, ADR 0011 has the result, the reviewed
-      commit and links to the advisories.
-
-### 5. Decide on release builds with hub mode
+### 4. Decide on release builds with hub mode
 
 **Problem.** Release binaries and images do not have `hub-mode`, and
 [the bar](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#the-bar) says when that can change.
 
 **Scope.** The first step of the bar only. The setting stays off by default.
+This issue waits for the other child issues of ADR 0011 and for the private
+security review. It must not contain a finding from that review.
 
 - [ ] The wire checks of `hub_mode_disabled.rs` also run against a build that
       has the feature, with the setting off.
