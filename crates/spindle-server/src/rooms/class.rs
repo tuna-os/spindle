@@ -18,6 +18,12 @@ use spindle_core::{EventId, LogEntry, StateKey};
 
 use super::{RoomError, Rooms};
 
+/// The state event that names a room's hub. Spindle's namespace, not the
+/// MSC's `m.room.hub`: MSC3995 defines that type only inside its own room
+/// version, and hub mode is an overlay on the ordinary ones, where that
+/// name is ordinary state.
+pub const HUB_EVENT_TYPE: &str = "org.spindle.msc3995.hub";
+
 /// The class of a room at some position in its log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomClass {
@@ -27,7 +33,7 @@ pub enum RoomClass {
     Hub,
     /// P: another server is the room's hub.
     Participant,
-    /// A room with live remote members and no `m.room.hub`: ordinary
+    /// A room with live remote members and no [`HUB_EVENT_TYPE`]: ordinary
     /// federation, which includes what the SPEC calls class D.
     Remote,
 }
@@ -106,7 +112,7 @@ impl Rooms {
         // resolution can move either without being one.
         let relevant = resolved
             || entry.state_key.as_ref().is_some_and(|key| {
-                matches!(key.event_type().as_str(), "m.room.member" | "m.room.hub")
+                matches!(key.event_type().as_str(), "m.room.member" | HUB_EVENT_TYPE)
             });
         if !relevant || entry.li.get() <= 0 {
             return Ok(());
@@ -134,7 +140,7 @@ impl Rooms {
         if self.destinations_in(log, room_id)?.is_empty() {
             return Ok(RoomClass::Local);
         }
-        let Some(hub_id) = super::current_state_id(log, &StateKey::new("m.room.hub", "")) else {
+        let Some(hub_id) = super::current_state_id(log, &StateKey::new(HUB_EVENT_TYPE, "")) else {
             return Ok(RoomClass::Remote);
         };
         let hub = self.read_event(room_id, &EventId::new(hub_id.as_str()))?;

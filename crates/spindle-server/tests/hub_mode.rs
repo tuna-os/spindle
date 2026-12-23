@@ -32,6 +32,7 @@ mod hub_rig;
 
 use hub_rig::{Node, eventually};
 use serde_json::{Value, json};
+use spindle_server::rooms::RoomClass;
 
 /// A room hubbed by `hub`, with `alice` (on `hub`) and one user per other
 /// node joined: `(room, alice's token, the joiners' tokens)`.
@@ -39,7 +40,7 @@ async fn hub_room(hub: &Node, others: &[&Node]) -> (String, String, Vec<String>)
     hub_room_with(hub, others, &json!({})).await
 }
 
-/// [`hub_room`], with the first `m.room.hub`'s content given.
+/// [`hub_room`], with the first `org.spindle.msc3995.hub`'s content given.
 async fn hub_room_with(
     hub: &Node,
     others: &[&Node],
@@ -136,6 +137,51 @@ async fn the_hub_surface_exists_only_with_the_switch_on() {
         )
         .await;
     assert_eq!(status, 404, "{body}");
+}
+
+/// MSC3995 defines `m.room.hub` only inside its own room version, so in an
+/// ordinary room it names no hub. The overlay's own type does.
+#[tokio::test]
+async fn only_the_namespaced_event_makes_a_room_a_hub_room() {
+    let hub = Node::start(true).await;
+    let other = Node::start(true).await;
+    let (alice, _) = hub.register("alice").await;
+    let room = hub.create_room(&alice).await;
+    let (bob, _) = other.register("bob").await;
+    other.join(&bob, &room, &hub).await;
+    assert!(
+        eventually(10, async || {
+            hub.state.rooms.room_class_at(&room, i64::MAX).unwrap() == RoomClass::Remote
+        })
+        .await,
+        "the join reaches the creator's server"
+    );
+
+    let set = async |event_type: &str| {
+        let path = format!("/_matrix/client/v3/rooms/{room}/state/{event_type}");
+        let (status, body) = hub
+            .request(reqwest::Method::PUT, &path, Some(&alice), Some(&json!({})))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    };
+
+    set("m.room.hub").await;
+    assert_eq!(hub_of(&hub, &room).await, None);
+    assert_eq!(
+        hub.state.rooms.room_class_at(&room, i64::MAX).unwrap(),
+        RoomClass::Remote
+    );
+    let report = hub.state.rooms.truncate_room_log(&room, 0).unwrap();
+    assert_eq!(report.refused, None, "retention sees an ordinary room");
+
+    set("org.spindle.msc3995.hub").await;
+    assert_eq!(hub_of(&hub, &room).await, Some(hub.name.clone()));
+    assert_eq!(
+        hub.state.rooms.room_class_at(&room, i64::MAX).unwrap(),
+        RoomClass::Hub
+    );
+    let report = hub.state.rooms.truncate_room_log(&room, 0).unwrap();
+    assert!(report.refused.is_some(), "a hub room keeps its log");
 }
 
 #[tokio::test]

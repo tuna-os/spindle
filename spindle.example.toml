@@ -388,7 +388,8 @@ deny = []
 # MSC3995 hub mode (#22, SPEC section 12.6), between Spindle servers that
 # both turn it on. Only a build with the `hub-mode` Cargo feature can enable
 # it; any other build refuses to start with enabled = true. Off, an
-# m.room.hub event is ordinary state and this server speaks no hub endpoint.
+# org.spindle.msc3995.hub event is ordinary state and this server speaks no
+# hub endpoint.
 # [federation.hub]
 # enabled = false
 # How long a submission to a room's hub may take before the event is sent

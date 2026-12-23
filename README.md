@@ -178,9 +178,10 @@ CI proves this against Synapse in both directions, and the benchmark rig
 federates with Tuwunel.
 
 MSC3995 hub mode is an opt-in optimisation layered on top, negotiated per room
-via `m.room.hub`. Where every peer supports it, forks become structurally
-impossible and the exception path is dead code. It is behind the `hub-mode`
-cargo feature, which is off by default and is not in the release builds.
+via `org.spindle.msc3995.hub`. Where every peer supports it, forks become
+structurally impossible and the exception path is dead code. It is behind the
+`hub-mode` cargo feature, which is off by default and is not in the release
+builds.
 
 ---
 

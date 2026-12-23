@@ -365,8 +365,10 @@ Matrix namespace.
 
 ### 12.1 Hub designation
 
-The hub is named by the `m.room.hub` state event (empty state key). Per the
-MSC, and sketched the same way in a TODO in the I-D, the **current hub is the server of that event's `sender`**, or the
+The MSC names the hub with the `m.room.hub` state event (empty state key). It
+defines that type only inside its own room version (§12.4) and is not merged,
+so in an ordinary room version Spindle uses `org.spindle.msc3995.hub` instead
+and treats `m.room.hub` as ordinary state. Per the MSC, and sketched the same way in a TODO in the I-D, the **current hub is the server of that event's `sender`**, or the
 server of the `m.room.create` sender when the room has no `m.room.hub`. The
 MSC adds two auth rules for the room version:
 
@@ -382,20 +384,20 @@ event's content under its own namespace:
 
 ```json
 {
-  "type": "m.room.hub",
+  "type": "org.spindle.msc3995.hub",
   "state_key": "",
   "sender": "@admin:hub.example.org",
   "content": {
     "org.spindle.epoch": 7,
-    "org.spindle.prev_hub_event": "$the m.room.hub of epoch 6",
+    "org.spindle.prev_hub_event": "$the org.spindle.msc3995.hub of epoch 6",
     "org.spindle.prev_epoch_final": {"li": 10432, "event_id": "$...", "chain": "base64(chain[10432])"},
     "org.spindle.backups": ["backup.example.org"]
   }
 }
 ```
 
-The hub is still the `sender`'s server, so a peer that knows only the MSC
-reads the same hub from this event. The epoch is monotonic, and the stated
+The hub is still the `sender`'s server, as in the MSC, but a peer that knows
+only the MSC reads this event as ordinary state. The epoch is monotonic, and the stated
 final entry commits the new epoch to everything the old hub attested: no
 new epoch may start below an entry that a participant holds an attestation
 for (§13.2). §12.6 has the full rules as built. A deposed hub
@@ -449,7 +451,7 @@ a normal DAG and is unaware of the hub. An LM-only participant consumes the
 same PDUs as a linked list and never does state resolution. This is
 MSC3995's dual-representation property, and it is what allows a room to
 contain both kinds of peer simultaneously — at the cost of readmitting the
-class-D fork path, which is why `m.room.hub` rooms with legacy members are
+class-D fork path, which is why `org.spindle.msc3995.hub` rooms with legacy members are
 class D, not class H.
 
 The MSC goes further than Spindle needs: it has the hub delegate
@@ -492,7 +494,8 @@ the MSC sees ordinary LM events with extra, ignorable keys.
 
 | Extension | Where | Why the proposal is not enough |
 |---|---|---|
-| Epochs, `prev_hub_event`, `prev_epoch_final` and `backups` on `m.room.hub` (**built**, §12.6) | §12.1 | The MSC has no answer for a transfer away from a hub that is down |
+| The hub event type `org.spindle.msc3995.hub` (**built**, §12.6) | §12.1 | The MSC defines `m.room.hub` only inside its own room version |
+| Epochs, `prev_hub_event`, `prev_epoch_final` and `backups` on `org.spindle.msc3995.hub` (**built**, §12.6) | §12.1 | The MSC has no answer for a transfer away from a hub that is down |
 | Chain attestation: the hub signs `(room_id, hub, epoch, li, event_id, chain[li])` and sends it in an `org.spindle.msc3995.attestations` EDU to hub-mode peers only (**built**, §12.6) | §13.3 | The MSC's "participants don't know what they don't know" problem has "no current solutions"; a signed chain makes withheld or reordered history provable |
 | Capability probe `GET /_matrix/federation/unstable/org.spindle.msc3995/capabilities` (**built**, §12.6) | §12.6 | The MSC's `m.linearized` flag means "not DAG-capable", which Spindle is not |
 | Compare-and-append submission `POST .../org.spindle.msc3995/submit/{roomId}` (**built**, §12.6) | §12.6 | The MSC's LPDU needs its own room version; this works in any room version |
@@ -514,18 +517,18 @@ same time. That is the requirement for a room that is still a normal Matrix
 room. The MSC's own room version (§12.4) is still designed only.
 
 **Designation and epochs.** As in the MSC, the hub is the server of the
-sender of the room's current `m.room.hub` state event. A room with no
-`m.room.hub` is ordinary. That is a change from the MSC, where the creator
+sender of the room's current `org.spindle.msc3995.hub` state event. A
+room with none is ordinary. That is a change from the MSC, where the creator
 is the hub by default: in an ordinary room version, hub mode is opt-in.
 
-The first `m.room.hub` opens epoch 0 and must come from the server that
+The first `org.spindle.msc3995.hub` opens epoch 0 and must come from the server that
 sent `m.room.create`. Each later one opens the next epoch, and its content
 has these keys:
 
 ```json
 {
   "org.spindle.epoch": 1,
-  "org.spindle.prev_hub_event": "$the m.room.hub of epoch 0",
+  "org.spindle.prev_hub_event": "$the org.spindle.msc3995.hub of epoch 0",
   "org.spindle.prev_epoch_final": {"li": 41, "event_id": "$...", "chain": "base64"},
   "org.spindle.backups": ["backup.example.org"],
   "org.spindle.failover": true
@@ -535,12 +538,12 @@ has these keys:
 `prev_epoch_final` is the outgoing hub's last attested entry, or `null` if
 it attested none. `backups` names the servers that may claim the epoch after
 this one if this hub fails; only the first may. `failover` is present on a
-failover claim only. A server reads the chain of `m.room.hub` events back
+failover claim only. A server reads the chain of `org.spindle.msc3995.hub` events back
 to epoch 0 and accepts each step only if it is one of the following:
 
 - **A handoff.** The outgoing hub co-signed the event. This is the MSC rule
   that the current hub signs a hub change. A client on the incoming hub's
-  server sends `m.room.hub`. Its server adds the epoch keys and
+  server sends `org.spindle.msc3995.hub`. Its server adds the epoch keys and
   `POST`s the event to
   `/_matrix/federation/unstable/org.spindle.msc3995/handoff/{roomId}`. The
   outgoing hub attests everything up to its head. Then it checks, under the
@@ -552,14 +555,17 @@ to epoch 0 and accepts each step only if it is one of the following:
 
 Each step must also keep the attested prefix (§13.2). If any step fails,
 the room is ordinary on that server: a server never follows a hub that it
-cannot trust. Power is the room's ordinary business: `m.room.hub` is a
+cannot trust. Power is the room's ordinary business: `org.spindle.msc3995.hub` is a
 state event, and the auth rules decide who can send one.
 
 **Discovery.** A peer is asked
 `GET /_matrix/federation/unstable/org.spindle.msc3995/capabilities`. A
 definite answer is kept for `capability_ttl_ms`. Synapse's
-`404 M_UNRECOGNIZED` is a definite "no". No answer is kept as "no" for ten
-seconds.
+`404 M_UNRECOGNIZED` is a definite "no". The document states the version of
+the attestation format (`attestations`) and of the checkpoint format
+(`checkpoints`), both `1` today. A peer with another version for either, or
+with none, counts as one that does not speak hub mode. No answer is kept as
+"no" for ten seconds.
 
 **Ordering (compare-and-append).** A participant builds the event as it
 always does: on its own head, with its own `prev_events`, `auth_events`,
@@ -591,7 +597,7 @@ needs relayed-PDU acceptance and the LM room version. It is designed only.
 
 **Attestations.** After every event it sequences, local or submitted, the
 hub signs `{room_id, hub, epoch, li, event_id, chain}` for each new entry.
-An epoch's attestations start at that epoch's `m.room.hub` event. A
+An epoch's attestations start at that epoch's `org.spindle.msc3995.hub` event. A
 participant keeps them by `(room, epoch, li)`. It accepts an attestation
 only from the hub of the epoch that the attestation names.
 It sends these in an `org.spindle.msc3995.attestations` EDU to the
@@ -624,7 +630,7 @@ is the opposite of the MSC's trade (§13.1), and it is correct here.
 | The capability probe | The MSC has no advertisement for a DAG-capable hub |
 | The submit endpoint and its `409` | An ordinary room version cannot carry an LPDU |
 | The attestation EDU and its format | Neither text has attestations |
-| The epoch keys in `m.room.hub` content, and the handoff endpoint | The MSC has no transport for the dual signature, and no answer for a hub that is down |
+| The epoch keys in `org.spindle.msc3995.hub` content, and the handoff endpoint | The MSC has no transport for the dual signature, and no answer for a hub that is down |
 | `GET .../attested/{roomId}?epoch=N` and `GET .../checkpoint/{roomId}` | A backup collects the highest attestation in the room; a new participant gets an anchor |
 | Checkpoints in the attestation EDU | Neither text has them |
 

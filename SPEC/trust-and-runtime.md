@@ -41,7 +41,7 @@ Built (§12.6). The rule is conservative so that a spec can state it:
    in the room for the highest attestation of the outgoing epoch that it
    holds (`GET .../attested/{roomId}?epoch=N`). It verifies each answer
    against the outgoing hub's key and takes the highest. It fetches that
-   entry if it does not have it. Then it sends `m.room.hub` with
+   entry if it does not have it. Then it sends `org.spindle.msc3995.hub` with
    `failover: true` and that entry as `prev_epoch_final`. The claim is an
    ordinary state event from one of the backup's users, so the room's power
    levels decide whether it can be sent at all.
@@ -52,7 +52,7 @@ Built (§12.6). The rule is conservative so that a spec can state it:
    different entry at the same position, the server refuses the epoch. It
    also stores the claim and the attestation together as a proof:
    `{"kind": "org.spindle.msc3995.truncation", "room_id", "hub", "epoch",
-   "li", "claim": <the m.room.hub event>, "attestation": <the outgoing hub's
+   "li", "claim": <the org.spindle.msc3995.hub event>, "attestation": <the outgoing hub's
    signed attestation>}`. The proof is portable. The claim carries its
    sender server's signature, the attestation carries the outgoing hub's
    signature, and the two positions show the drop. For that server the room
@@ -62,7 +62,7 @@ The events in a dropped tail are not lost. They are ordinary events in the
 DAG, and they merge like any fork. What failover must not do is take back
 an order that a hub has already attested.
 
-The MSC's auth rule requires the current hub to sign `m.room.hub`, and a hub
+The MSC's auth rule requires the current hub to sign a hub change, and a hub
 that is down cannot. Failover therefore relaxes that rule, only between Spindle
 peers and only after the timeout (§12.5). A room with a non-Spindle LM peer has
 no failover: it waits for its hub, which is the MSC's own behaviour.
@@ -454,7 +454,7 @@ forward extremities.
 | **M1 — Client API, local only** | Login/register, createRoom, send, `/sync` v3, `/messages`, `/state`, receipts, account data, push rules | Element Web fully usable against a class-L-only server |
 | **M2 — E2EE + modern sync** | Device/key APIs, to-device, cross-signing, key backup, Simplified Sliding Sync, authenticated media, threads, spaces | Element X fully usable; Complement E2EE and sync suites green |
 | **M3 — Federation** | Full S2S API, class D, §9 fork handling, backfill, faster joins, EDUs | Complement federation suites green; interoperates with Synapse in a live room |
-| **M4 — Linearized mode** | `m.room.hub`, proposal endpoint, epochs, failover, chain attestations, checkpoints | Two Spindle servers run a class-H room; hub failover under induced partition |
+| **M4 — Linearized mode** | `org.spindle.msc3995.hub`, proposal endpoint, epochs, failover, chain attestations, checkpoints | Two Spindle servers run a class-H room; hub failover under induced partition |
 | **M5 — Production** | Import from Synapse, admin API, observability, benchmark harness with published results, appservices | A real deployment migrated with §20.1 step 4 passing |
 | **M6 — MLS track** | MSC4244/MSC4256 behind feature flags, MSC4038 key backup | Interop with a reference MLS implementation |
 

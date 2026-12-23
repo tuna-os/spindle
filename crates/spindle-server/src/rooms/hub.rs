@@ -18,10 +18,8 @@ use ruma::signatures::Ed25519KeyPair;
 use serde_json::Value;
 use spindle_core::EventId;
 
+use super::class::HUB_EVENT_TYPE;
 use super::{ClientTransaction, RoomError, Rooms, edge_ids};
-
-/// The state event that names a room's hub (MSC3995).
-pub const HUB_EVENT_TYPE: &str = "m.room.hub";
 
 /// One live log entry as the hub attests it: position, event, the chain
 /// value recorded when this server sequenced it, and the state root after
@@ -52,7 +50,7 @@ pub enum Sequenced {
 }
 
 impl Rooms {
-    /// The room's current `m.room.hub` event, stamped with its ID, if it
+    /// The room's current `org.spindle.msc3995.hub` event, stamped with its ID, if it
     /// has one. Whether it designates a hub is the overlay's judgement
     /// (`crate::hub`), which needs keys and attestations this does not.
     ///
@@ -67,7 +65,7 @@ impl Rooms {
         }
     }
 
-    /// The server of the room creator: MSC3995's hub when no `m.room.hub`
+    /// The server of the room creator: MSC3995's hub when no `org.spindle.msc3995.hub`
     /// has moved it.
     ///
     /// # Errors
