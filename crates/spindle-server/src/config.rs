@@ -61,6 +61,25 @@ pub struct Config {
     /// link.
     #[serde(default)]
     pub email: Option<EmailConfig>,
+    /// An operator's name, logo and stylesheet on the built-in pages.
+    /// Absent, they look as shipped.
+    #[serde(default)]
+    pub branding: Option<BrandingConfig>,
+}
+
+/// `[branding]`: see [`crate::branding`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrandingConfig {
+    /// The header on each page, in place of `server.name`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// A PNG, JPEG, WebP or SVG shown beside the name, and the favicon.
+    #[serde(default)]
+    pub logo_file: Option<PathBuf>,
+    /// CSS added after the built-in stylesheet.
+    #[serde(default)]
+    pub stylesheet_file: Option<PathBuf>,
 }
 
 /// `/search` (#830).

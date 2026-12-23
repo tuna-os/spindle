@@ -135,6 +135,20 @@ body {
   stroke-width: 2;
 }
 
+/* An operator's logo, in the mark's place. */
+img.mark {
+  align-self: center;
+  width: 10rem;
+  max-width: calc(100% - 3rem);
+  height: auto;
+  margin: 0 3rem 0 0;
+  object-fit: contain;
+}
+
+img.mark-small {
+  object-fit: contain;
+}
+
 .brand {
   padding-right: 3rem;
   font-size: 1.75rem;

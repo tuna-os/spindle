@@ -478,6 +478,17 @@ For one account, `spindle set-password-hash` and
 `POST /_spindle/admin/v1/users/{user_id}/password_hash` store a hash
 without a scheme (see [lifecycle.md](lifecycle.md)).
 
+### Branding the pages
+
+`[branding]` puts your own `name`, `logo_file` and `stylesheet_file` on each
+page above. The default look stays for a server without it.
+`spindle.example.toml` has the limits. The stylesheet comes after the
+built-in one, so most themes only set its variables (`--bg`, `--surface`,
+`--text`, `--accent` and the rest in `src/web.css`), once for light and once
+inside `@media (prefers-color-scheme: dark)`. The pages still load nothing
+from a URL: a font or an image in the stylesheet must be a `data:` URI. A
+file that the server cannot use stops it at startup.
+
 ### Upstream identity providers (#610)
 
 Sign-in can go to another OIDC provider (Authelia, Keycloak, Kanidm).

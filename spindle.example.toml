@@ -459,6 +459,18 @@ registrations = []
 # fetch_userinfo = false             # read claims from userinfo too (Authelia)
 # insecure_http = false              # allow a plain-http issuer off loopback
 
+# Your own name, logo and colours on the built-in provider's pages (sign-in,
+# consent, registration, account). Without this table they look as shipped.
+# The files are read at startup and inlined into each page: logo_file is a
+# PNG, JPEG, WebP or SVG up to 256 KiB; stylesheet_file is CSS up to 512 KiB,
+# added after the built-in styles, so overriding the variables in
+# crates/spindle-server/src/web.css is usually enough. Images and fonts in it
+# must be data: URIs.
+# [branding]
+# name = "Example"
+# logo_file = "/etc/spindle/brand/logo.svg"
+# stylesheet_file = "/etc/spindle/brand/brand.css"
+
 # MSC3861 delegation: an external OIDC provider (typically the Matrix
 # Authentication Service) owns identity, and this server validates its
 # access tokens by introspection. Local password login and registration

@@ -7,7 +7,10 @@
 use crate::AppState;
 use crate::accounts::{AccountError, Accounts};
 use crate::errors::MatrixError;
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{HeaderValue, header};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -437,6 +440,10 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             federation_gate,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            allow_inline_assets,
+        ))
         .layer(axum::middleware::from_fn(cors))
         .layer(axum::middleware::from_fn(key_fetch_budget))
         .layer(axum::middleware::from_fn_with_state(
@@ -760,6 +767,37 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientAddr {
             .cloned()
             .unwrap_or_else(|| Self("unknown".to_owned())))
     }
+}
+
+/// The policy every built-in page starts with; see [`crate::web`].
+const PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline';";
+
+/// On a branded server, let the built-in pages use inline (`data:`)
+/// images and fonts, which is what the logo and a stylesheet's own assets
+/// are. Nothing may still be fetched from a URL.
+async fn allow_inline_assets(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if state.branding.is_none() {
+        return response;
+    }
+    let widened = response
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .filter(|policy| policy.starts_with(PAGE_POLICY))
+        .and_then(|policy| {
+            HeaderValue::from_str(&format!("{policy}; img-src data:; font-src data:")).ok()
+        });
+    if let Some(policy) = widened {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    response
 }
 
 /// Charge the key fetches a federation request starts to its source (#943).
