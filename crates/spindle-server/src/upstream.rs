@@ -183,6 +183,10 @@ struct Failure {
     status: StatusCode,
     shown: &'static str,
     logged: String,
+    /// The upstream `sub`, for the log only. It identifies a person, so it
+    /// is set only where an operator needs it: to link the existing account
+    /// whose name the sign-in asked for.
+    subject: Option<String>,
 }
 
 impl Failure {
@@ -192,6 +196,7 @@ impl Failure {
             shown: "The identity provider could not be reached, or its answer could not be \
                     verified. Try again later.",
             logged: logged.into(),
+            subject: None,
         }
     }
 
@@ -200,6 +205,7 @@ impl Failure {
             status,
             shown,
             logged: logged.into(),
+            subject: None,
         }
     }
 
@@ -789,7 +795,13 @@ async fn callback(
             let provider = upstream
                 .provider(&id)
                 .map(|provider| provider.config.id.as_str());
-            tracing::warn!(provider = ?provider, reason = ?failure.logged, "upstream sign-in refused");
+            // A `None` subject leaves the field out of the line.
+            tracing::warn!(
+                provider = ?provider,
+                reason = ?failure.logged,
+                subject = failure.subject.as_deref().map(tracing::field::debug),
+                "upstream sign-in refused"
+            );
             return Ok(notice(
                 &state,
                 failure.status,
@@ -1088,7 +1100,7 @@ fn resolve_account(
         }
     }
 
-    let localpart = provision(state, config, claims)?;
+    let localpart = provision(state, config, subject, claims)?;
     write_link(state, &config.id, subject, &localpart)?;
     let user_id = accounts.user_id(&localpart);
     if let Some(name) = claims
@@ -1119,6 +1131,7 @@ fn resolve_account(
 fn provision(
     state: &AppState,
     config: &UpstreamOidcConfig,
+    subject: &str,
     claims: &Map<String, Value>,
 ) -> Result<String, Failure> {
     let Some(wanted) = claims
@@ -1160,7 +1173,11 @@ fn provision(
     };
     match created {
         Ok(_) => Ok(wanted),
-        Err(AccountError::UserInUse) => Err(taken()),
+        // Not for the reserved names above: a link is not their remedy.
+        Err(AccountError::UserInUse) => Err(Failure {
+            subject: Some(subject.to_owned()),
+            ..taken()
+        }),
         Err(AccountError::InvalidUsername) => Err(Failure::refused(
             StatusCode::FORBIDDEN,
             "Your username at the identity provider cannot be used as a Matrix username here.",

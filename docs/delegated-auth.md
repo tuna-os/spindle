@@ -555,11 +555,24 @@ one of these ways:
   verify addresses.
 
 `<provider>` is the `id` in `[[auth.upstream_oidc]]`. `<subject>` is the
-`sub` that the provider gives to the user. Get it from the
-administration pages of the provider: Spindle does not show the `sub` of
-a refused sign-in. It is frequently an opaque ID and not the username.
-Some providers give each client a different `sub` for the same user. Use
-the one for the client of Spindle.
+`sub` that the provider gives to the user. It is frequently an opaque ID
+and not the username. Some providers give each client a different `sub`
+for the same user. Use the one for the client of Spindle.
+
+Get the `sub` from the administration pages of the provider or from the
+server log. When Spindle refuses a sign-in because an account with that
+name exists, the `upstream sign-in refused` warning has the `provider` and
+the `sub` (in the field `subject`). The log shows the value in quotation
+marks, with a backslash before special characters. The page that the user
+sees does not show the `sub`, and no other refusal logs it.
+
+**A `sub` in the log shows only who signed in at the provider.** It does
+not show that this person owns the local account. Before you link the
+account, ask its owner, through a channel that you trust, if they made
+that sign-in.
+
+The `sub` is a personal identifier. Control the access to the server log
+and the time that you keep it accordingly.
 
 **A wrong link gives one person the account of another person.** Make sure
 that the `sub` is correct before you link it, and check the result with
