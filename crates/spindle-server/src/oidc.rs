@@ -43,6 +43,7 @@ use spindle_store::{ReadView, Store};
 use crate::AppState;
 use crate::accounts::Accounts;
 use crate::errors::MatrixError;
+use crate::login_hint::LoginHint;
 use crate::metrics::{GrantResult, LoginMethod, LoginResult, TokenGrant};
 use crate::routes::ClientAddr;
 use crate::web::{self, FormTargets, escape, hidden, urlencode};
@@ -878,7 +879,7 @@ fn load_client(state: &AppState, client_id: &str) -> Result<Option<ClientRecord>
 
 /// The query parameters an authorization request carries, echoed
 /// through the login form so the POST still knows them.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct AuthorizeParams {
     client_id: String,
     redirect_uri: String,
@@ -893,6 +894,9 @@ struct AuthorizeParams {
     /// OIDC's `prompt`: `login` asks for the password even when a browser
     /// session could continue. Anything else is ignored.
     prompt: Option<String>,
+    /// Who the client thinks will sign in (MSC4198).
+    #[serde(default, deserialize_with = "LoginHint::lenient")]
+    login_hint: Option<LoginHint>,
 }
 
 impl AuthorizeParams {
@@ -914,6 +918,9 @@ impl AuthorizeParams {
         if let Some(prompt) = prompt {
             query.append_pair("prompt", prompt);
         }
+        if let Some(hint) = &self.login_hint {
+            query.append_pair("login_hint", hint.as_str());
+        }
         query.finish()
     }
 
@@ -932,6 +939,9 @@ impl AuthorizeParams {
         fields.push_str(&hidden("response_type", "code"));
         if let Some(value) = &self.state {
             fields.push_str(&hidden("state", value));
+        }
+        if let Some(hint) = &self.login_hint {
+            fields.push_str(&hidden("login_hint", hint.as_str()));
         }
         fields
     }
@@ -1078,7 +1088,13 @@ async fn authorize_page(
     if !state.password_login_enabled()
         && let Some(provider) = crate::upstream::only_provider(&state)
     {
-        return Ok(crate::upstream::begin_page(&state, &provider, &return_to(&params)).await?);
+        return Ok(crate::upstream::begin_page(
+            &state,
+            &provider,
+            &return_to(&params),
+            params.login_hint.as_ref(),
+        )
+        .await?);
     }
     Ok(login_response(
         &state,
@@ -1091,8 +1107,13 @@ async fn authorize_page(
 }
 
 /// This authorization request as an upstream sign-in's destination: it ends
-/// back here, where the browser session it started is found.
+/// back here, where the browser session it started is found. The hint is
+/// left out: the person has signed in by then.
 fn return_to(params: &AuthorizeParams) -> String {
+    let params = AuthorizeParams {
+        login_hint: None,
+        ..params.clone()
+    };
     format!("/oauth2/authorize?{}", params.query(None))
 }
 
@@ -1175,7 +1196,7 @@ fn login_page(
         format!("<p class=\"error\">{}</p>", escape(message))
     });
     let forgot = crate::recovery::recovery_links(state);
-    let upstream = crate::upstream::buttons(state, &return_to(params));
+    let upstream = crate::upstream::buttons(state, &return_to(params), params.login_hint.as_ref());
     let intro = format!(
         "<h1>Sign in to {server}</h1>\
          <p>{client} (<code>{host}</code>) is asking to sign in as you.</p>{notice}",
@@ -1186,9 +1207,14 @@ fn login_page(
     if !state.password_login_enabled() {
         return web::page(state, "Sign in", &format!("{intro}{upstream}"));
     }
+    let username = params
+        .login_hint
+        .as_ref()
+        .and_then(|hint| hint.username(&state.config.server.name))
+        .map_or(String::new(), |name| format!(" value=\"{}\"", escape(name)));
     let body = format!(
         "<form method=\"post\" action=\"/oauth2/authorize\">{intro}{fields}{csrf}\
-         <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
+         <label>Username <input name=\"username\"{username} autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
          <label>Password <input name=\"password\" type=\"password\" \
          autocomplete=\"current-password\" required></label>\
          <button type=\"submit\">Sign in</button></form>{upstream}{forgot}\
@@ -1225,6 +1251,8 @@ struct AuthorizeForm {
     #[serde(default = "default_response_mode")]
     response_mode: String,
     response_type: Option<String>,
+    #[serde(default, deserialize_with = "LoginHint::lenient")]
+    login_hint: Option<LoginHint>,
 }
 
 impl AuthorizeForm {
@@ -1239,6 +1267,7 @@ impl AuthorizeForm {
             response_mode: self.response_mode.clone(),
             response_type: self.response_type.clone(),
             prompt: None,
+            login_hint: self.login_hint.clone(),
         }
     }
 }
@@ -1473,6 +1502,8 @@ struct SignupForm {
     #[serde(default = "default_response_mode")]
     response_mode: String,
     response_type: Option<String>,
+    #[serde(default, deserialize_with = "LoginHint::lenient")]
+    login_hint: Option<LoginHint>,
 }
 
 impl SignupForm {
@@ -1487,6 +1518,7 @@ impl SignupForm {
             response_mode: self.response_mode.clone(),
             response_type: self.response_type.clone(),
             prompt: None,
+            login_hint: self.login_hint.clone(),
         }
     }
 
@@ -2148,7 +2180,7 @@ fn device_login_page(
         Some(code) => format!("/oauth2/device?user_code={}", urlencode(code)),
         None => "/oauth2/device".to_owned(),
     };
-    let upstream = crate::upstream::buttons(state, &return_to);
+    let upstream = crate::upstream::buttons(state, &return_to, None);
     let intro = format!(
         "<h1>Sign in to {server}</h1>\
          <p>A device is asking to sign in to your account. Sign in, then check its code before you approve anything.</p>{notice}",

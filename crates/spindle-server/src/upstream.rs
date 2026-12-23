@@ -55,6 +55,7 @@ use crate::AppState;
 use crate::accounts::{AccountError, Accounts};
 use crate::config::{UpstreamClientAuth, UpstreamOidcConfig};
 use crate::errors::MatrixError;
+use crate::login_hint::LoginHint;
 use crate::metrics::{LoginMethod, LoginResult};
 use crate::ratelimit::FAILED_LOGIN_PER_SOURCE;
 use crate::routes::ClientAddr;
@@ -469,18 +470,25 @@ pub(crate) fn label(config: &UpstreamOidcConfig) -> &str {
 }
 
 /// The "Sign in with …" buttons for a sign-in page whose sign-in should
-/// end at `next`; empty without providers.
-pub(crate) fn buttons(state: &AppState, next: &str) -> String {
+/// end at `next`; empty without providers. The hint is beside `next` and not
+/// in it, because it is for the provider and not for the page after it.
+pub(crate) fn buttons(state: &AppState, next: &str, hint: Option<&LoginHint>) -> String {
     let Some(upstream) = &state.upstream else {
         return String::new();
     };
+    let hint = hint
+        .and_then(LoginHint::address)
+        .map_or(String::new(), |address| {
+            format!("&login_hint={}", urlencode(address))
+        });
     let mut html = String::new();
     for provider in &upstream.providers {
         let _ = write!(
             html,
-            "<p><a class=\"btn secondary\" href=\"/upstream/authorize/{id}?next={next}\">Sign in with {name}</a></p>",
+            "<p><a class=\"btn secondary\" href=\"/upstream/authorize/{id}?next={next}{hint}\">Sign in with {name}</a></p>",
             id = escape(&urlencode(&provider.config.id)),
             next = escape(&urlencode(next)),
+            hint = escape(&hint),
             name = escape(label(&provider.config)),
         );
     }
@@ -501,9 +509,10 @@ pub(crate) async fn begin_page(
     state: &AppState,
     id: &str,
     next: &str,
+    hint: Option<&LoginHint>,
 ) -> Result<Response, MatrixError> {
     let next = safe_next(Some(next));
-    begin(state, id, Target::Page { next }, false).await
+    begin(state, id, Target::Page { next }, false, hint).await
 }
 
 /// Send the browser to `id` to sign in again, for the user-interactive
@@ -513,7 +522,7 @@ pub(crate) async fn begin_reauth(
     id: &str,
     session: String,
 ) -> Result<Response, MatrixError> {
-    begin(state, id, Target::Reauth { session }, false).await
+    begin(state, id, Target::Reauth { session }, false, None).await
 }
 
 /// Where a page sign-in may end: an authorization request or the device
@@ -552,6 +561,8 @@ pub(crate) fn notice(state: &AppState, status: StatusCode, title: &str, text: &s
 #[derive(Deserialize)]
 struct NextQuery {
     next: Option<String>,
+    #[serde(default, deserialize_with = "LoginHint::lenient")]
+    login_hint: Option<LoginHint>,
 }
 
 /// `GET /upstream/authorize/{id}` — a sign-in page's button.
@@ -561,7 +572,13 @@ async fn authorize(
     Query(query): Query<NextQuery>,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
-    begin_page(&state, &id, query.next.as_deref().unwrap_or_default()).await
+    begin_page(
+        &state,
+        &id,
+        query.next.as_deref().unwrap_or_default(),
+        query.login_hint.as_ref(),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -639,6 +656,7 @@ async fn sso_redirect(
             &only.config.id,
             Target::Sso { redirect_url },
             registering,
+            None,
         )
         .await;
     }
@@ -680,7 +698,14 @@ async fn sso_redirect_to(
     }
     let registering = query.registering();
     let redirect_url = check_redirect_url(query.redirect_url)?;
-    begin(&state, &idp_id, Target::Sso { redirect_url }, registering).await
+    begin(
+        &state,
+        &idp_id,
+        Target::Sso { redirect_url },
+        registering,
+        None,
+    )
+    .await
 }
 
 /// Open a flow and send the browser upstream. Nothing is stored: the flow
@@ -691,6 +716,7 @@ async fn begin(
     id: &str,
     target: Target,
     registering: bool,
+    hint: Option<&LoginHint>,
 ) -> Result<Response, MatrixError> {
     let upstream = state.upstream.clone().ok_or_else(not_configured)?;
     let Some(provider) = upstream.provider(id) else {
@@ -739,6 +765,9 @@ async fn begin(
         .append_pair("nonce", &flow.nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
+    if let Some(address) = hint.and_then(LoginHint::address) {
+        query.append_pair("login_hint", address);
+    }
     // MSC3824: OIDC's `prompt=create` opens the provider's sign-up page.
     // Sent only when discovery lists it: a provider that does not know the
     // value may refuse the whole request.
