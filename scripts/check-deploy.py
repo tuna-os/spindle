@@ -62,6 +62,14 @@ def check_toml() -> None:
     full.pop("rtc")
     if base != full:
         fail("compose/spindle.toml and spindle-rtc.toml differ outside [rtc.livekit]")
+    # Caddy is every client's peer address. Untrusted, all clients share one
+    # login limit, so the range the network is given must be the one trusted.
+    compose = yaml.safe_load((DEPLOY / "compose/compose.yaml").read_text())
+    ranges = compose.get("networks", {}).get("default", {}).get("ipam", {}).get("config", [])
+    subnets = [entry["subnet"] for entry in ranges]
+    trusted = base["server"].get("trusted_proxies", [])
+    if not subnets or trusted != subnets:
+        fail(f"compose/spindle.toml trusts {trusted}, and compose.yaml's network is {subnets}")
 
 
 def check_compose() -> None:
@@ -130,11 +138,14 @@ def check_helm() -> None:
         paths = {container["readinessProbe"]["httpGet"]["path"], container["livenessProbe"]["httpGet"]["path"]}
         if paths != {"/ready", "/health"}:
             fail(f"probe paths are {paths}")
-    plain = run(["helm", "template", "r", str(chart), "--set", "image.tag=v0.0.0"]).stdout
+    plain = run(["helm", "template", "r", str(chart), "--set", "image.tag=v0.0.0",
+                 "--set", "config.trustedProxies={10.244.0.0/16,::1}"]).stdout
     for doc in yaml.safe_load_all(plain):
         if doc and doc["kind"] == "ConfigMap":
             try:
-                tomllib.loads(doc["data"]["spindle.toml"])
+                config = tomllib.loads(doc["data"]["spindle.toml"])
+                if config["server"].get("trusted_proxies") != ["10.244.0.0/16", "::1"]:
+                    fail("the chart does not pass config.trustedProxies on")
             except tomllib.TOMLDecodeError as error:
                 fail(f"the chart's spindle.toml is not TOML: {error}")
 

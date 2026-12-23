@@ -7,6 +7,9 @@
 name = "matrix.example.org"
 bind = "0.0.0.0:8008"
 public_base_url = "https://matrix.example.org"
+# Caddy's network, from compose.yaml. Without this every client has Caddy's
+# address, and one of them can use up the login limit of all the others.
+trusted_proxies = ["172.31.250.0/24"]
 
 [storage]
 path = "/var/lib/spindle"

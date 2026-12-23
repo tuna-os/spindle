@@ -14,6 +14,11 @@ config:
   serverName: example.org
   # What .well-known tells clients. Leave empty when it is the same as serverName.
   publicBaseUrl: https://matrix.example.org
+  # The addresses or networks of the ingress controller's pods. Set this when
+  # you use an ingress: without it every client has the controller's address,
+  # and one of them can use up the login limit of all the others.
+  trustedProxies: []
+  #  - 10.244.0.0/16
   # More TOML, added as it is. See spindle.example.toml.
   extra: |
     [registration]
