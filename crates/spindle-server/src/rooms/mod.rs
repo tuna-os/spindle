@@ -8219,7 +8219,21 @@ impl Rooms {
         // a number the target does not describe.
         let started = std::time::Instant::now();
         let landed = room_store.journal_entry_with(entry, log, &extra);
-        // The id is released on *both* outcomes, before the `?`. An
+        let took = started.elapsed();
+        // The index is derived from the event that just landed, and only from
+        // an event that landed: writing it before the entry would leave a
+        // user joined to a room whose membership event was never stored.
+        //
+        // And before the id is released. A sync reads the rooms it is to
+        // describe from this index and hands out the position as its token,
+        // so one that saw the position but not the row would skip the join,
+        // and no later sync would go back for it.
+        let indexed = if landed.is_ok() && input.event_type == "m.room.member" {
+            self.index_membership(room_id, input.state_key, input.content, entry.li.get())
+        } else {
+            Ok(())
+        };
+        // The id is released on *every* outcome, before the `?`. An
         // allocated id that is never resolved holds the watermark forever,
         // which does not lose this event -- it makes every later event
         // invisible to every client.
@@ -8228,14 +8242,8 @@ impl Rooms {
             Err(_) => self.stream.abandon(stream_id),
         }
         landed?;
-        self.metrics.observe_append("group", started.elapsed());
-
-        // The index is derived from the event that just landed, and only from
-        // an event that landed: writing it before the commit would leave a
-        // user joined to a room whose membership event was never stored.
-        if input.event_type == "m.room.member" {
-            self.index_membership(room_id, input.state_key, input.content, entry.li.get())?;
-        }
+        indexed?;
+        self.metrics.observe_append("group", took);
         self.appended.notify_waiters();
         Ok(settling)
     }
@@ -9533,7 +9541,7 @@ fn highest_stream_id(
 
 #[cfg(test)]
 mod stream_index_tests {
-    use spindle_store::{FjallStore, Store};
+    use spindle_store::{FjallStore, ReadView, Store};
     use tempfile::TempDir;
 
     use super::{StreamRecord, backfill_room_stream_index, highest_stream_id, highest_stream_row};
@@ -9645,6 +9653,62 @@ mod stream_index_tests {
             "the third row is above the position this sync may describe"
         );
         assert_eq!(rooms.room_slice(room, 1, 2).unwrap(), vec![11]);
+    }
+
+    /// Once the position covers a join, the index a sync reads its rooms
+    /// from has it. A token handed out in between skips the room, and the
+    /// client waits for good for one it has just created.
+    ///
+    /// Indexing a membership starts by taking the `departures` lock, so
+    /// holding it stops the writer between the two, with no race to win.
+    #[test]
+    fn a_position_never_covers_a_join_the_index_lacks() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let user = "@alice:example.org";
+        let document = ruma::signatures::Ed25519KeyPair::generate();
+        let pair = ruma::signatures::Ed25519KeyPair::from_der(&document, "0".to_owned()).unwrap();
+        // The creator's join is the second event of the room.
+        let join = rooms.stream_position() + 2;
+        std::thread::scope(|scope| {
+            let held = rooms.departures.lock().unwrap();
+            let creating = scope.spawn(|| {
+                rooms.create(
+                    user,
+                    &pair,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &serde_json::Map::new(),
+                )
+            });
+            let waiting = std::time::Instant::now();
+            while store
+                .get(&spindle_core::keys::stream(join))
+                .unwrap()
+                .is_none()
+            {
+                assert!(waiting.elapsed().as_secs() < 30, "the join never landed");
+                std::thread::yield_now();
+            }
+            // The join is stored. Time for a writer that would publish it.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let (position, joined) = (rooms.stream_position(), rooms.joined(user).unwrap());
+            drop(held);
+            let room_id = creating.join().unwrap().unwrap();
+            assert!(
+                position < join || joined.contains(&room_id),
+                "position {position} covers the join at {join}, and the index lacks the room"
+            );
+            assert!(rooms.stream_position() >= join);
+            assert_eq!(rooms.joined(user).unwrap(), vec![room_id]);
+        });
     }
 
     /// A hole above the highest indexed id is filled; the rows below it are
