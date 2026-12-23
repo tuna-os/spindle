@@ -24,8 +24,9 @@
 //! every `checkpoint_interval` entries a checkpoint that adds the state
 //! root. Both go to hub-mode participants only, in an EDU. Participants
 //! check each against its neighbours and keep two that cannot both be true
-//! as a portable proof; a participant with no history anchors on a fresh
-//! checkpoint instead of replaying the room.
+//! as a portable proof, and stop following that hub until a different one
+//! takes over; a participant with no history anchors on a fresh checkpoint
+//! instead of replaying the room.
 //!
 //! **Epochs** (`epoch`). Every `org.spindle.msc3995.hub` after the first names the one
 //! before it and states the outgoing hub's last attested entry. A planned
@@ -118,6 +119,10 @@ pub struct Hub {
     highest: Mutex<HashMap<(String, u64), Value>>,
     /// `(room, epoch)` this server has asked the hub for a checkpoint for.
     anchored: Mutex<HashSet<(String, u64)>>,
+    /// Held while a proof is looked up and written. The two kinds share a
+    /// row, and a truncation proof written over an equivocation proof
+    /// recorded in between would restore trust in a hub that lied.
+    proving: Mutex<()>,
 }
 
 impl Hub {
@@ -166,6 +171,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/_matrix/federation/unstable/org.spindle.msc3995/checkpoint/{room_id}",
             get(attest::checkpoint),
+        )
+        .route(
+            "/_spindle/admin/v1/rooms/{room_id}/hub_proofs",
+            get(attest::hub_proofs),
         )
 }
 

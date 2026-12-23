@@ -78,7 +78,22 @@ Built (§12.6): a participant stores such a pair as
 `{"kind": "org.spindle.msc3995.equivocation", "reason":
 "conflicting_entries" | "broken_chain", "room_id", "hub", "li",
 "attestations": [a, b]}`. Anybody with the hub's public key can verify it.
-Publishing the proof to the room, and acting on it, is designed only.
+
+A server that holds such a proof against the room's current hub stops
+following that hub: the room is ordinary on that server, and its sends go
+out in the ordinary way. The server reads the proofs from its store, so a
+restart does not change this. The proof counts for the epoch it was found
+in and for each later epoch that the same server hubs without a break, so a
+hub cannot clear a proof by a handoff to itself. A valid epoch from a
+different hub restores hub mode. A truncation proof (§13.2) does not count
+against the outgoing hub, because it is evidence against the server that
+made the claim. If both kinds occur at one position, the server keeps the
+equivocation proof.
+
+The action is local. The server does not publish the proof to the room and
+sends it to no other server. Its administrator can read it:
+`GET /_spindle/admin/v1/rooms/{roomId}/hub_proofs`
+([operations guide](../docs/operations.md#check-a-proof-against-a-hub)).
 
 Spindle additionally signs periodic checkpoints carrying `chain[li]` and the
 `StateRoot` after it (built, §12.6; sent in the attestation EDU, not as

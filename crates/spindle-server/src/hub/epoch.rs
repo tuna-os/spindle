@@ -20,6 +20,13 @@
 //! keeps the claim and that attestation as a proof. A refused epoch leaves
 //! the room ordinary on that server: never a hub it cannot trust.
 //!
+//! The same holds for a valid epoch whose hub this server has caught
+//! signing two things that cannot both be true (`attest`): it does not
+//! follow that hub, until a valid epoch from a different one. The walk
+//! ([`epoch_chain`]) is kept apart from that check ([`designation`]),
+//! because a hub must still be named to be replaced, and still be heard to
+//! collect evidence.
+//!
 //! Power is the room's ordinary business: an `org.spindle.msc3995.hub` is a state event,
 //! and only a user the power levels allow can send one.
 
@@ -79,8 +86,9 @@ fn backups_of(event: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The room's hub, if hub mode is in force in it and every epoch to the
-/// current one is valid on this server's evidence.
+/// The room's hub, if hub mode is in force in it, every epoch to the
+/// current one is valid on this server's evidence, and this server holds
+/// no equivocation proof against the hub.
 ///
 /// A room with no `org.spindle.msc3995.hub` is ordinary: unlike in the MSC's own room
 /// version, the creator is not the hub by default.
@@ -95,6 +103,42 @@ pub async fn designation(state: &AppState, room_id: &str) -> Option<Designation>
 ///
 /// Why the room has no hub this server trusts.
 pub async fn designation_explained(state: &AppState, room_id: &str) -> Result<Designation, String> {
+    let current = epoch_chain(state, room_id).await?;
+    // The unbroken run of epochs this hub has held, not the last alone: a
+    // hub must not clear its proof by a handoff to itself. A proof against
+    // an earlier, different hub says nothing about this one.
+    let run = current
+        .history
+        .iter()
+        .rev()
+        .take_while(|hub| **hub == current.server)
+        .count();
+    let since = (current.epoch + 1).saturating_sub(run as u64);
+    match attest::equivocated_since(state, room_id, &current.server, since) {
+        Ok(None) => Ok(current),
+        Ok(Some(epoch)) => Err(format!(
+            "this server holds an equivocation proof against the hub {}, in epoch {epoch}",
+            current.server
+        )),
+        // Not knowing is not trust: the room is ordinary.
+        Err(error) => Err(format!(
+            "the proofs against the hub {} cannot be read: {error}",
+            current.server
+        )),
+    }
+}
+
+/// The hub the room's valid epochs lead to, whatever this server has
+/// proven against it.
+///
+/// Only for what must work with a hub that is not trusted: replacing it,
+/// and collecting and serving what it signed. Everything that would follow
+/// the hub asks [`designation`].
+///
+/// # Errors
+///
+/// Why the room's epochs lead to no hub.
+pub(crate) async fn epoch_chain(state: &AppState, room_id: &str) -> Result<Designation, String> {
     let current = state
         .rooms
         .hub_event(room_id)

@@ -555,7 +555,8 @@ to epoch 0 and accepts each step only if it is one of the following:
 
 Each step must also keep the attested prefix (§13.2). If any step fails,
 the room is ordinary on that server: a server never follows a hub that it
-cannot trust. Power is the room's ordinary business: `org.spindle.msc3995.hub` is a
+cannot trust. The same is true if the server holds an equivocation proof
+against the current hub (§13.3). Power is the room's ordinary business: `org.spindle.msc3995.hub` is a
 state event, and the auth rules decide who can send one.
 
 **Discovery.** A peer is asked
@@ -608,7 +609,11 @@ the hub's key and keeps it. It checks that `chain[li] =
 BLAKE3(domain || chain[li-1] || event_id)` holds with each neighbour that it
 holds. A second, different attestation for a position it already holds is
 not stored. Together with the first, it is kept as a proof. A broken chain
-step is also kept as a proof (§13.3).
+step is also kept as a proof. A server that holds such a proof against the
+current hub treats the room as ordinary until a different server becomes the
+hub (§13.3). It still accepts and serves that hub's attestations, because
+they are evidence for the attested-prefix check, and it can still ask that
+hub to co-sign a handoff.
 
 **Failure.** If the hub cannot place an event (it is unreachable, too slow,
 too often stale, or it refuses), the participant commits the event that it
@@ -633,6 +638,7 @@ is the opposite of the MSC's trade (§13.1), and it is correct here.
 | The epoch keys in `org.spindle.msc3995.hub` content, and the handoff endpoint | The MSC has no transport for the dual signature, and no answer for a hub that is down |
 | `GET .../attested/{roomId}?epoch=N` and `GET .../checkpoint/{roomId}` | A backup collects the highest attestation in the room; a new participant gets an anchor |
 | Checkpoints in the attestation EDU | Neither text has them |
+| `GET /_spindle/admin/v1/rooms/{roomId}/hub_proofs` | An admin lists the proofs that this server holds, and sees which hub it trusts |
 
 **Checkpoints.** Every `checkpoint_interval` entries (default 1000), the hub
 also signs a checkpoint: the attestation's fields plus `state_root`, the

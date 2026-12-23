@@ -79,3 +79,78 @@ by the example configuration. Keep the federation listener under the same
 resource controls as the client listener.
 
 If a client fails to load images or members, see [the fault guide](troubleshooting.md).
+
+## Check a proof against a hub
+
+This section applies only to a build with the `hub-mode` feature and
+`[federation.hub] enabled = true`.
+
+A server in a hub room keeps a proof when a hub breaks its promises. List the
+proofs of a room as an admin:
+
+```sh
+curl -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "https://matrix.example.org/_spindle/admin/v1/rooms/$ROOM_ID/hub_proofs"
+```
+
+Percent-encode the room ID. The answer has these fields:
+
+| Field | Contents |
+|---|---|
+| `proofs` | The proofs that this server holds, or an empty list. |
+| `hub` | The hub that this server trusts now, or `null`. |
+| `reason` | Why this server trusts no hub, or `null`. |
+
+There are two kinds of proof:
+
+- `org.spindle.msc3995.equivocation` is against the server in `hub`. It
+  signed two statements that cannot both be true. This server stops
+  following that hub, and sends in the room go out in the ordinary way.
+- `org.spindle.msc3995.truncation` is against the server that sent `claim`.
+  That server tried to become the next hub and dropped an entry that the
+  server in `hub` had attested. It is not evidence against the server in
+  `hub`.
+
+The server does not publish a proof to the room or send it to other servers.
+
+To check an equivocation proof by hand:
+
+1. Get the public key of the hub from
+   `https://<hub>/_matrix/key/v2/server`. Use the key whose ID is in
+   `signatures` of the two objects in `attestations`. If the hub has
+   changed its key, look in `old_verify_keys`.
+2. For each of the two objects, remove `signatures`, write the rest as
+   [canonical JSON](https://spec.matrix.org/latest/appendices/#canonical-json)
+   and verify the Ed25519 signature over those bytes.
+3. Make sure that `room_id`, `hub` and `epoch` are the same in both objects.
+4. If `reason` is `conflicting_entries`, make sure that `li` is the same in
+   both objects and that `event_id`, `chain` or `state_root` is different.
+5. If `reason` is `broken_chain`, make sure that `li` of the second object is
+   one more than `li` of the first. Then calculate the chain step of
+   [SPEC section 5.3](../SPEC/core-design.md) from `chain` of the first object and
+   `event_id` of the second. The result must be different from `chain` of
+   the second object.
+
+To check a truncation proof, verify `attestation` with the key of `hub`, and
+verify `claim` as an ordinary event with the key of its sender's server. Then
+compare `org.spindle.prev_epoch_final` in the claim with the attestation. The
+claim names a lower `li`, or a different entry at the same `li`, or no entry.
+
+An equivocation proof can have an innocent cause. A hub that was restored
+from an old backup can sign new entries at positions that it signed before.
+Ask the operator of the hub.
+
+To use hub mode in the room again, move the hub to a different server. A
+handoff from the hub to itself does not clear the proof. Use one of these:
+
+- **A handoff.** A user on the new hub's server, with the power to do it,
+  sends an `org.spindle.msc3995.hub` state event. The old hub must be up,
+  because it co-signs the event. The user can be on the server that holds
+  the proof.
+- **A failover claim.** If the old hub is down, the first server in its
+  `org.spindle.backups` list can claim the next epoch. A proof does not start
+  a claim. A backup that holds the proof does not send through the hub, so it
+  does not notice that the hub is down and does not claim by itself.
+
+Read the route again after the change. `hub` names the new hub. If it is
+`null`, `reason` tells why.
