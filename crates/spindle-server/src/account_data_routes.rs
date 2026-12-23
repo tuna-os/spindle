@@ -251,6 +251,10 @@ const TAG_TYPE: &str = "m.tag";
 /// tags" is an ordinary answer here, where for general account data an
 /// unset type is a 404. The difference is that this endpoint's shape is
 /// fixed by the spec and a client iterates the map unconditionally.
+///
+/// A stored value that is not an object gets the same empty map. `m.tag` is
+/// also writable as plain account data, unvalidated, and the callers index
+/// this value mutably, which panics on an array or a string.
 fn room_tags(
     account_data: &AccountData,
     user_id: &str,
@@ -259,6 +263,7 @@ fn room_tags(
     Ok(account_data
         .get(user_id, room_id, TAG_TYPE)
         .map_err(|error| account_data_error(&error))?
+        .filter(Value::is_object)
         .unwrap_or_else(|| json!({ "tags": {} })))
 }
 
@@ -503,6 +508,44 @@ mod tests {
             assert_eq!(
                 tags_with(data, ALICE, ROOM, "u.work", json!({})).unwrap(),
                 json!({ "tags": { "u.work": {} } })
+            );
+        });
+    }
+
+    /// Runs `check` once for each stored `m.tag` value that is not an object.
+    fn with_each_non_object_tag_value(check: impl Fn(&AccountData)) {
+        for stored in [json!(["u.work"]), json!("u.work"), json!(null)] {
+            with_store(|data, _| {
+                data.put(ALICE, ROOM, TAG_TYPE, &stored, 1).unwrap();
+                check(data);
+            });
+        }
+    }
+
+    #[test]
+    fn reading_tags_that_are_not_an_object_gives_an_empty_map() {
+        with_each_non_object_tag_value(|data| {
+            assert_eq!(room_tags(data, ALICE, ROOM).unwrap(), json!({ "tags": {} }));
+        });
+    }
+
+    #[test]
+    fn setting_a_tag_replaces_a_value_that_is_not_an_object() {
+        with_each_non_object_tag_value(|data| {
+            assert_eq!(
+                tags_with(data, ALICE, ROOM, "u.work", json!({ "order": 0.5 })).unwrap(),
+                json!({ "tags": { "u.work": { "order": 0.5 } } })
+            );
+        });
+    }
+
+    #[test]
+    fn deleting_a_tag_from_a_value_that_is_not_an_object_is_not_found() {
+        with_each_non_object_tag_value(|data| {
+            assert_refused(
+                tags_without(data, ALICE, ROOM, "u.work"),
+                StatusCode::NOT_FOUND,
+                "M_NOT_FOUND",
             );
         });
     }
