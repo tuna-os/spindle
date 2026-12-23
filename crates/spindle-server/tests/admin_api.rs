@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use spindle_core::keys;
 use spindle_server::accounts::Accounts;
-use spindle_store::FjallStore;
+use spindle_store::{FjallStore, ReadView};
 use tempfile::TempDir;
 
 struct Instance {
@@ -85,6 +86,29 @@ impl Instance {
             .await;
         assert_eq!(status, 200, "{body}");
         body["access_token"].as_str().unwrap().to_owned()
+    }
+
+    /// Wait until the push loop has read past the newest audit record. The
+    /// loop commits its cursor in a batch of its own up to a tick after any
+    /// stream position is taken, so a test that counts batches must know
+    /// that commit is behind it.
+    async fn push_loop_passes_newest_audit(&self) {
+        let (audit, _) = self
+            .store
+            .scan_prefix(&keys::keyspace_prefix(keys::Keyspace::AuditLog))
+            .unwrap()
+            .pop()
+            .expect("something was audited");
+        let audited = u64::from_be_bytes(*audit.last_chunk().unwrap());
+        for _ in 0..1200 {
+            let cursor = self.store.get(&keys::push_cursor()).unwrap();
+            if cursor.is_some_and(|raw| u64::from_be_bytes(*raw.first_chunk().unwrap()) >= audited)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the push loop never read past position {audited}");
     }
 
     /// The offline promotion path, as the CLI subcommand does it.
@@ -1221,16 +1245,25 @@ async fn purge_resolves_time_and_refuses_ambiguity() {
     let newest_ts = body["chunk"][0]["event"]["origin_server_ts"]
         .as_u64()
         .unwrap();
+    // A purge of nothing is still audited, so once the push loop is past that
+    // record the fixture's events cannot move the count below.
+    let (status, body) = purge(&ops, json!({ "before_li": 0 })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["events_purged"], 0, "{body}");
+    server.push_loop_passes_newest_audit().await;
     let (batches, barriers) = (server.store.journalled(), server.store.barriers());
     let (status, body) = purge(&ops, json!({ "before_ts": newest_ts })).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["events_purged"], 3, "all three messages: {body}");
     // The three body deletes are one atomic batch, not three tombstones that
     // a crash can separate (#810). The watermark and the audit row are puts.
+    // The audit row takes a stream position, and the push loop's cursor
+    // passing it is the second batch.
+    server.push_loop_passes_newest_audit().await;
     assert_eq!(
         server.store.journalled() - batches,
-        1,
-        "the body deletes are a single journalled batch"
+        2,
+        "the body deletes are a single journalled batch, beside the push cursor's"
     );
     assert!(
         server.store.barriers() > barriers,

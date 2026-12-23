@@ -340,10 +340,14 @@ impl Instance {
 
     /// `extra` is appended to the configuration: more providers.
     async fn start_with(rate_limited: bool, extra: &str) -> Instance {
+        Self::start_in(TempDir::new().unwrap(), rate_limited, extra).await
+    }
+
+    /// The same over a store that may already hold accounts.
+    async fn start_in(dir: TempDir, rate_limited: bool, extra: &str) -> Instance {
         let idp = start_idp().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\npublic_base_url = \"http://{name}\"\n\
@@ -1388,6 +1392,224 @@ async fn an_administrator_links_an_existing_account_through_external_ids() {
     )
     .await;
     assert_eq!(status, 404);
+}
+
+/// Nextest sets `NEXTEST_BIN_EXE_spindle` to the extracted binary when running
+/// from an archive, where the compile-time `CARGO_BIN_EXE_spindle` is absent.
+fn spindle_bin() -> std::ffi::OsString {
+    std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")))
+}
+
+/// A stopped server for the offline commands: a store with accounts that
+/// predate its provider `mock`, and the config that names both.
+struct Stopped {
+    dir: TempDir,
+    config: tempfile::NamedTempFile,
+}
+
+impl Stopped {
+    fn with_accounts(localparts: &[&str]) -> Stopped {
+        let dir = TempDir::new().unwrap();
+        {
+            let store = FjallStore::open(dir.path()).unwrap();
+            let accounts = spindle_server::accounts::Accounts::new(&store, "example.org");
+            for localpart in localparts {
+                accounts.register(localpart, "hunter2hunter2").unwrap();
+            }
+        }
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            format!(
+                "[server]\nname = \"example.org\"\n[storage]\npath = \"{}\"\n\
+                 [auth]\nbuiltin_oidc = true\n[[auth.upstream_oidc]]\nid = \"mock\"\n\
+                 issuer = \"https://sso.example.org\"\nclient_id = \"{CLIENT_ID}\"\n\
+                 client_secret = \"{CLIENT_SECRET}\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        Stopped { dir, config }
+    }
+
+    /// Run `spindle <command> <config> <arguments>`: whether it succeeded,
+    /// its stdout and its stderr.
+    fn run(&self, command: &str, arguments: &[&str]) -> (bool, String, String) {
+        let output = std::process::Command::new(spindle_bin())
+            .arg(command)
+            .arg(self.config.path())
+            .args(arguments)
+            .output()
+            .expect("the spindle binary runs");
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    /// Run a command that must refuse, saying `why`.
+    fn refuses(&self, command: &str, arguments: &[&str], why: &str) {
+        let (ok, _, stderr) = self.run(command, arguments);
+        assert!(!ok, "{command} {arguments:?} was accepted");
+        assert!(stderr.contains(why), "{command} {arguments:?}: {stderr}");
+    }
+
+    /// Run a command that must succeed; its stdout.
+    fn accepts(&self, command: &str, arguments: &[&str]) -> String {
+        let (ok, stdout, stderr) = self.run(command, arguments);
+        assert!(ok, "{command} {arguments:?}: {stderr}");
+        stdout
+    }
+
+    /// Every audit record in the store, oldest first.
+    fn audit(&self) -> Vec<Value> {
+        audit_records(&FjallStore::open(self.dir.path()).unwrap())
+    }
+}
+
+fn audit_records(store: &FjallStore) -> Vec<Value> {
+    let prefix = [
+        spindle_core::keys::KEY_SCHEMA_VERSION,
+        spindle_core::keys::Keyspace::AuditLog as u8,
+    ];
+    spindle_store::ReadView::scan_prefix(store, &prefix)
+        .unwrap()
+        .iter()
+        .map(|(_, raw)| serde_json::from_slice(raw).unwrap())
+        .collect()
+}
+
+/// #1270: the command line refuses what the admin API refuses, and a
+/// refusal leaves neither a link nor an audit record.
+#[test]
+fn the_link_commands_refuse_a_wrong_link_and_write_nothing() {
+    let server = Stopped::with_accounts(&["erin", "mallory"]);
+    server.accepts("link-identity", &["erin", "mock", "erin-at-idp"]);
+    let before = server.audit();
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    server.refuses("link-identity", &["erin", "mock"], "usage: spindle link-id");
+    server.refuses("link-identity", &["erin", "nowhere", "x"], "nowhere");
+    server.refuses("link-identity", &["erin", "mock", ""], "empty");
+    server.refuses("link-identity", &["nobody", "mock", "x"], "no account");
+    server.refuses(
+        "link-identity",
+        &["@erin:elsewhere.org", "mock", "x"],
+        "not a user of this server",
+    );
+    server.refuses(
+        "link-identity",
+        &["mallory", "mock", "erin-at-idp"],
+        "linked to another account",
+    );
+    server.refuses(
+        "unlink-identity",
+        &["mallory", "mock", "erin-at-idp"],
+        "linked to another account",
+    );
+    server.refuses("unlink-identity", &["erin", "mock", "x"], "not linked");
+    server.refuses("list-identities", &["nobody"], "no account");
+
+    // The link it already has is no change, so there is nothing to audit.
+    server.accepts("link-identity", &["erin", "mock", "erin-at-idp"]);
+
+    assert_eq!(server.audit(), before);
+    assert_eq!(
+        server.accepts("list-identities", &["@erin:example.org"]),
+        "mock\terin-at-idp\n"
+    );
+    assert_eq!(server.accepts("list-identities", &["mallory"]), "");
+}
+
+/// #1270: an account that predates the provider is linked from the command
+/// line with the server stopped. The server started over that store signs
+/// the identity in to it, and does not sign in one that was unlinked. Each
+/// change is audited, and the records survive the server's own: it numbers
+/// its records above the ones written while it was down.
+#[tokio::test]
+async fn an_identity_linked_offline_signs_in_to_the_existing_account() {
+    let stopped = Stopped::with_accounts(&["erin", "root"]);
+    stopped.accepts("link-identity", &["erin", "mock", "erin-at-idp"]);
+    stopped.accepts("link-identity", &["erin", "mock", "erin-old"]);
+    stopped.accepts("unlink-identity", &["erin", "mock", "erin-old"]);
+    let offline = stopped.audit();
+    let summary: Vec<_> = offline
+        .iter()
+        .map(|record| {
+            (
+                record["actor"].as_str().unwrap(),
+                record["action"].as_str().unwrap(),
+                record["target"].as_str().unwrap(),
+                record["detail"]["auth_provider"].as_str().unwrap(),
+                record["detail"]["external_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let erin = "@erin:example.org";
+    assert_eq!(
+        summary,
+        [
+            ("cli", "link_identity", erin, "mock", "erin-at-idp"),
+            ("cli", "link_identity", erin, "mock", "erin-old"),
+            ("cli", "unlink_identity", erin, "mock", "erin-old"),
+        ]
+    );
+
+    let server = Instance::start_in(stopped.dir, false, "").await;
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("erin-at-idp", "erin")),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    let home = browser.get(&server, &server.url("/account/")).await;
+    assert!(home.body.contains(&server.user("erin")), "{}", home.body);
+
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("erin-old", "erin")),
+    )
+    .await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    assert!(!browser.signed_in());
+
+    // One audited change for each offline record it could have overwritten.
+    let accounts = spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name);
+    accounts.set_admin("root", true).unwrap();
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/login",
+            Some(
+                json!({ "type": "m.login.password", "password": "hunter2hunter2",
+                         "identifier": { "type": "m.id.user", "user": "root" } }),
+            ),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let token = body["access_token"].as_str().unwrap();
+    for name in ["one", "two", "three", "four"] {
+        let (status, body) = admin_call(
+            &server,
+            token,
+            reqwest::Method::PUT,
+            format!("/_synapse/admin/v2/users/{}", server.user("erin")),
+            Some(json!({ "displayname": name })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let records = audit_records(&server.store);
+    assert_eq!(records.len(), offline.len() + 4, "{records:?}");
+    assert_eq!(records[..offline.len()], offline[..]);
 }
 
 // ---- `[auth] password_login = false` (#1272) --------------------------

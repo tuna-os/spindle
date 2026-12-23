@@ -400,6 +400,20 @@ offline, like the other commands here. For a live server, use
 Users can also recover on their own with the recovery codes of the
 account pages. See [delegated-auth.md](delegated-auth.md).
 
+## Linking an account to an upstream identity
+
+```
+spindle link-identity <config> <localpart> <provider> <subject>
+spindle unlink-identity <config> <localpart> <provider> <subject>
+spindle list-identities <config> <localpart>
+```
+
+These commands link an account to its identity at an
+`[[auth.upstream_oidc]]` provider. **Stop the server first.** The store
+has one user at a time, so a command fails while the server runs. For a
+live server, use `external_ids` in the admin API. See
+[delegated-auth.md](delegated-auth.md#adding-a-provider-to-a-server-with-accounts).
+
 ## A full disk
 
 The disk-pressure guard acts before the disk fills: the store measures

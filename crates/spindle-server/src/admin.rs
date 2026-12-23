@@ -42,6 +42,7 @@ use crate::accounts::{Account, Accounts, unguessable_password};
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::routes::ClientAddr;
+use crate::upstream::LinkRefusal;
 
 #[allow(clippy::too_many_lines, reason = "one row per route")]
 pub fn routes() -> Router<AppState> {
@@ -543,6 +544,22 @@ pub(crate) fn audit(
     target: &str,
     detail: &Value,
 ) -> Result<(), MatrixError> {
+    let stream_write = state.rooms.reserve_stream_id();
+    let (key, record) = audit_row(stream_write.id(), actor, action, target, detail);
+    Store::put(state.store.as_ref(), &key, &record)
+        .map_err(|error| MatrixError::internal(&error.to_string()))
+}
+
+/// One audit record as the store holds it. Apart from [`audit`] for the
+/// offline commands, which have no [`AppState`] and write the record in one
+/// batch with the change it describes.
+pub(crate) fn audit_row(
+    seq: u64,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: &Value,
+) -> spindle_store::Record {
     let record = json!({
         "actor": actor,
         "action": action,
@@ -550,16 +567,7 @@ pub(crate) fn audit(
         "detail": detail,
         "ts_ms": now_ms(),
     });
-    let stream_write = state.rooms.reserve_stream_id();
-    let seq = stream_write.id();
-    Store::put(
-        state.store.as_ref(),
-        &keys::audit_entry(seq),
-        serde_json::to_vec(&record)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?
-            .as_slice(),
-    )
-    .map_err(|error| MatrixError::internal(&error.to_string()))
+    (keys::audit_entry(seq), record.to_string().into_bytes())
 }
 
 /// File one event report and return its id.
@@ -984,39 +992,31 @@ fn check_external_ids(
     wanted: &[ExternalId],
 ) -> Result<(), MatrixError> {
     for id in wanted {
-        if !state
-            .config
-            .auth
-            .upstream_oidc
-            .iter()
-            .any(|provider| provider.id == id.auth_provider)
-        {
-            return Err(MatrixError::new(
+        crate::upstream::check_link(
+            state.store.as_ref(),
+            &state.config.auth.upstream_oidc,
+            &id.auth_provider,
+            &id.external_id,
+            localpart,
+        )
+        .map_err(|refusal| match refusal {
+            LinkRefusal::UnknownProvider(_) => MatrixError::new(
                 StatusCode::BAD_REQUEST,
                 "M_INVALID_PARAM",
-                format!("no upstream provider {:?} is configured", id.auth_provider),
-            ));
-        }
-        if id.external_id.is_empty() {
-            return Err(MatrixError::new(
+                refusal.to_string(),
+            ),
+            LinkRefusal::EmptySubject => MatrixError::new(
                 StatusCode::BAD_REQUEST,
                 "M_INVALID_PARAM",
                 "external_id is empty",
-            ));
-        }
-        let owner = crate::upstream::linked_account(
-            state.store.as_ref(),
-            &id.auth_provider,
-            &id.external_id,
-        )
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        if owner.is_some_and(|owner| owner != localpart) {
-            return Err(MatrixError::new(
+            ),
+            LinkRefusal::Taken => MatrixError::new(
                 StatusCode::CONFLICT,
                 "M_UNKNOWN",
                 "External id is already in use.",
-            ));
-        }
+            ),
+            LinkRefusal::Storage(error) => MatrixError::internal(&error.to_string()),
+        })?;
     }
     Ok(())
 }

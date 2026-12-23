@@ -83,6 +83,16 @@ const COMMANDS: &[Command] = &[
         admin::RESET_LINK_USAGE,
     ),
     offline(
+        "link-identity",
+        "Link an account to an upstream OIDC identity",
+        admin::LINK_IDENTITY_USAGE,
+    ),
+    offline(
+        "list-identities",
+        "List the upstream OIDC identities of an account",
+        admin::LIST_IDENTITIES_USAGE,
+    ),
+    offline(
         "maintain",
         "Run gc, then compact the store so the freed bytes return",
         maintenance::MAINTAIN_USAGE,
@@ -129,6 +139,11 @@ const COMMANDS: &[Command] = &[
         "stats",
         "Show the rows and bytes of each keyspace",
         maintenance::STATS_USAGE,
+    ),
+    offline(
+        "unlink-identity",
+        "Remove the link of an account to an upstream OIDC identity",
+        admin::UNLINK_IDENTITY_USAGE,
     ),
     offline(
         "verify",

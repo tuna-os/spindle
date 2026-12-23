@@ -14,6 +14,8 @@ const COMMANDS: &[(&str, bool)] = &[
     ("import-synapse", true),
     ("import-synapse-rehearsal", true),
     ("issue-reset-link", true),
+    ("link-identity", true),
+    ("list-identities", true),
     ("maintain", true),
     ("migrate", true),
     ("promote-admin", true),
@@ -23,6 +25,7 @@ const COMMANDS: &[(&str, bool)] = &[
     ("set-password-hash", true),
     ("sfu", true),
     ("stats", true),
+    ("unlink-identity", true),
     ("verify", true),
     ("verify-media", true),
 ];

@@ -529,6 +529,53 @@ with `insecure_http = true` for a test rig.
 The metric `spindle_auth_logins_total{method="upstream"}` counts each
 callback by result.
 
+#### Adding a provider to a server with accounts
+
+An account that is older than the provider has no link. If a first sign-in
+asks for the name of such an account, Spindle refuses it: "An account with
+your username already exists here and is not linked to this sign-in". An
+equal name does not prove that it is the same person. Link the account in
+one of these ways:
+
+- **From the command line, with the server stopped:**
+
+  ```
+  spindle link-identity <config> <localpart> <provider> <subject>
+  spindle list-identities <config> <localpart>
+  spindle unlink-identity <config> <localpart> <provider> <subject>
+  ```
+
+- **On a live server, with an admin token:** send `PUT
+  /_synapse/admin/v2/users/{user_id}` with `{"external_ids":
+  [{"auth_provider": "<provider>", "external_id": "<subject>"}]}`. The list
+  replaces all the links of the account.
+- **By email address:** set `link_existing_by_email = true` on the
+  provider. This works only for an account that already has the address
+  that the provider verified. Use it only if you trust the provider to
+  verify addresses.
+
+`<provider>` is the `id` in `[[auth.upstream_oidc]]`. `<subject>` is the
+`sub` that the provider gives to the user. Get it from the
+administration pages of the provider: Spindle does not show the `sub` of
+a refused sign-in. It is frequently an opaque ID and not the username.
+Some providers give each client a different `sub` for the same user. Use
+the one for the client of Spindle.
+
+**A wrong link gives one person the account of another person.** Make sure
+that the `sub` is correct before you link it, and check the result with
+`list-identities`.
+
+The commands make the same checks as the admin API. They refuse a provider
+that is not in the configuration, an empty subject, and an identity that
+is linked to another account. They also refuse an account that does not
+exist. `<localpart>` can be a full user ID of this server. Each link and
+each unlink writes a record in the audit log with the actor `cli`. Read
+the log at `GET /_spindle/admin/v1/audit`.
+
+An unlink does not sign out the devices of the account. After an unlink,
+the next sign-in with that identity is a first sign-in again. If
+`link_existing_by_email` is on, it can link to the same account again.
+
 #### Upstream sign-in only (#1272)
 
 `password_login = false` in `[auth]` makes the upstream providers the only
@@ -538,14 +585,14 @@ is `true`. The server does not start with `false` unless
 
 Link the existing accounts **before** you change the option. A first
 sign-in does not take over an account that has the same name, so a person
-without a link cannot get to their account. There are two ways:
+without a link cannot get to their account. There are three ways:
 
+- `spindle link-identity` links an account while the server is stopped. See
+  the section above.
 - `link_existing_by_email = true` on the provider links an account by its
   confirmed address. Read the condition above first.
 - The admin API sets `external_ids` on an account
   (`PUT /_synapse/admin/v2/users/{user_id}`).
-
-A way for users to link their own account is planned (#1270).
 
 With the option set to `false`:
 
