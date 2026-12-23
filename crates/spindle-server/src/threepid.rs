@@ -161,6 +161,7 @@ async fn request_password_token(
     source: ClientAddr,
     Json(body): Json<RequestTokenBody>,
 ) -> Result<Json<Value>, MatrixError> {
+    state.require_password_login()?;
     request_token(&state, &source.to_string(), body, Purpose::Password)
 }
 
@@ -188,6 +189,7 @@ async fn request_register_token(
     source: ClientAddr,
     Json(body): Json<RequestTokenBody>,
 ) -> Result<Json<Value>, MatrixError> {
+    state.require_password_login()?;
     sessions(&state)?;
     if !registration_by_email(&state) {
         return Err(MatrixError::new(

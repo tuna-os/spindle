@@ -143,6 +143,16 @@ struct Idp {
 }
 
 impl Idp {
+    /// This provider's configuration table under `id`.
+    fn provider(&self, id: &str, extra: &str) -> String {
+        format!(
+            "[[auth.upstream_oidc]]\nid = \"{id}\"\nname = \"Mock {id}\"\n\
+             issuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\n\
+             client_secret = \"{CLIENT_SECRET}\"\n{extra}",
+            issuer = self.issuer,
+        )
+    }
+
     fn sign(&self, claims: &Value, signer: Signer) -> String {
         let (alg, kid) = match signer {
             Signer::Rsa => ("RS256", "rsa1"),
@@ -312,8 +322,11 @@ async fn start_idp() -> Arc<Idp> {
 }
 
 struct Instance {
-    _dir: TempDir,
+    dir: TempDir,
     name: String,
+    /// Where it listens. The server name's own address until a restart.
+    address: String,
+    serving: tokio::task::JoinHandle<()>,
     client: reqwest::Client,
     idp: Arc<Idp>,
     store: Arc<FjallStore>,
@@ -336,20 +349,12 @@ impl Instance {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
-        let provider = |id: &str, extra: &str| {
-            format!(
-                "[[auth.upstream_oidc]]\nid = \"{id}\"\nname = \"Mock {id}\"\n\
-                 issuer = \"{issuer}\"\nclient_id = \"{CLIENT_ID}\"\n\
-                 client_secret = \"{CLIENT_SECRET}\"\n{extra}",
-                issuer = idp.issuer,
-            )
-        };
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\npublic_base_url = \"http://{name}\"\n\
              [ratelimit]\nenabled = {rate_limited}\n[auth]\nbuiltin_oidc = true\n{}{}{}{}",
-            provider("mock", ""),
-            provider("trusting", "link_existing_by_email = true\n"),
-            provider(
+            idp.provider("mock", ""),
+            idp.provider("trusting", "link_existing_by_email = true\n"),
+            idp.provider(
                 "info",
                 "token_endpoint_auth_method = \"client_secret_post\"\nfetch_userinfo = true\n"
             ),
@@ -357,12 +362,14 @@ impl Instance {
         ))
         .unwrap();
         let app = spindle_server::app(config.clone(), Arc::clone(&store)).expect("the app builds");
-        tokio::spawn(async move {
+        let serving = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         Instance {
-            _dir: dir,
+            dir,
+            address: name.clone(),
             name,
+            serving,
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -373,8 +380,33 @@ impl Instance {
         }
     }
 
+    /// The same server and store under a new configuration, as an operator's
+    /// edit and restart leaves it. The rate limiter is on, so a refusal that
+    /// spent an attempt budget would show as a 429.
+    async fn restart(&mut self, password_login: bool, providers: &[&str], extra: &str) {
+        self.serving.abort();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.address = listener.local_addr().unwrap().to_string();
+        let providers: String = providers
+            .iter()
+            .map(|id| self.idp.provider(id, ""))
+            .collect();
+        self.config = spindle_server::Config::parse(&format!(
+            "[server]\nname = \"{}\"\npublic_base_url = \"http://{}\"\n\
+             [email]\nfrom = \"a@example.org\"\nsmtp_host = \"127.0.0.1\"\n\
+             [auth]\nbuiltin_oidc = true\npassword_login = {password_login}\n{providers}{extra}",
+            self.name, self.address,
+        ))
+        .unwrap();
+        let app = spindle_server::app(self.config.clone(), Arc::clone(&self.store))
+            .expect("the app builds");
+        self.serving = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.name)
+        format!("http://{}{path}", self.address)
     }
 
     fn user(&self, localpart: &str) -> String {
@@ -382,7 +414,20 @@ impl Instance {
     }
 
     async fn api(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.api_as(None, method, path, body).await
+    }
+
+    async fn api_as(
+        &self,
+        token: Option<&str>,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let mut request = self.client.request(method, self.url(path));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
         if let Some(body) = body {
             request = request
                 .header("content-type", "application/json")
@@ -426,19 +471,22 @@ struct Page {
 
 impl Browser {
     async fn get(&mut self, server: &Instance, url: &str) -> Page {
+        self.send(server.client.get(url)).await
+    }
+
+    async fn post(&mut self, server: &Instance, path: &str, form: &[(&str, &str)]) -> Page {
+        self.send(server.client.post(server.url(path)).form(form))
+            .await
+    }
+
+    async fn send(&mut self, request: reqwest::RequestBuilder) -> Page {
         let cookies = self
             .jar
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join("; ");
-        let response = server
-            .client
-            .get(url)
-            .header("cookie", cookies)
-            .send()
-            .await
-            .unwrap();
+        let response = request.header("cookie", cookies).send().await.unwrap();
         for value in response.headers().get_all("set-cookie") {
             let text = value.to_str().unwrap();
             let (name, value) = text.split(';').next().unwrap().split_once('=').unwrap();
@@ -1562,4 +1610,635 @@ async fn an_identity_linked_offline_signs_in_to_the_existing_account() {
     let records = audit_records(&server.store);
     assert_eq!(records.len(), offline.len() + 4, "{records:?}");
     assert_eq!(records[..offline.len()], offline[..]);
+}
+
+// ---- `[auth] password_login = false` (#1272) --------------------------
+
+const PASSWORD: &str = "hunter2hunter2";
+const REFUSAL: &str = "password sign-in is disabled on this server; use the identity provider";
+const SSO_REDIRECT: &str =
+    "/_matrix/client/v3/login/sso/redirect?redirectUrl=https%3A%2F%2Fapp.example%2Fdone";
+
+/// The value of the first hidden field called `name`.
+fn field(page: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = page
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no field {name}: {page}"))
+        + marker.len();
+    page[start..start + page[start..].find('"').unwrap()].to_owned()
+}
+
+/// Register an OAuth client; the fields of an authorization request for it.
+async fn authorization_request(server: &Instance) -> Vec<(&'static str, String)> {
+    let (status, client) = server
+        .api(
+            reqwest::Method::POST,
+            "/oauth2/registration",
+            Some(json!({ "redirect_uris": ["https://app.example/cb"], "client_name": "App" })),
+        )
+        .await;
+    assert_eq!(status, 201);
+    vec![
+        (
+            "client_id",
+            client["client_id"].as_str().unwrap().to_owned(),
+        ),
+        ("redirect_uri", "https://app.example/cb".to_owned()),
+        (
+            "scope",
+            "urn:matrix:client:api:* urn:matrix:client:device:DEV1".to_owned(),
+        ),
+        ("state", "s".to_owned()),
+        ("code_challenge_method", "S256".to_owned()),
+        ("code_challenge", "abc".to_owned()),
+        ("response_type", "code".to_owned()),
+    ]
+}
+
+fn query_of(fields: &[(&str, String)]) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish()
+}
+
+fn assert_refused(answer: &(u16, Value), what: &str) {
+    assert_eq!(answer.0, 403, "{what}: {}", answer.1);
+    assert_eq!(answer.1["errcode"], "M_FORBIDDEN", "{what}");
+    assert_eq!(answer.1["error"], REFUSAL, "{what}");
+}
+
+/// A sign-in page of an upstream-only server: its buttons, and nothing
+/// that takes, recovers or makes a password.
+fn assert_only_buttons(page: &Page, providers: &[&str], what: &str) {
+    for id in providers {
+        assert!(
+            page.body.contains(&format!("Sign in with Mock {id}")),
+            "{what}: {}",
+            page.body
+        );
+    }
+    for absent in [
+        "type=\"password\"",
+        "name=\"username\"",
+        "/account/recover",
+        "/account/password/forgot",
+        "/oauth2/register",
+    ] {
+        assert!(
+            !page.body.contains(absent),
+            "{what} has {absent}: {}",
+            page.body
+        );
+    }
+}
+
+/// Sign in through the client API's SSO; the access token.
+async fn sso_token(server: &Instance, sub: &str, username: &str) -> String {
+    let (_, page) = sign_in(
+        server,
+        &mut Browser::default(),
+        SSO_REDIRECT,
+        plain(person(sub, username)),
+    )
+    .await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    let token = page
+        .body
+        .split("loginToken=")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the link back");
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/login",
+            Some(json!({ "type": "m.login.token", "token": token })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["user_id"], server.user(username));
+    body["access_token"].as_str().unwrap().to_owned()
+}
+
+fn password_login(username: &str) -> Value {
+    json!({
+        "type": "m.login.password", "password": PASSWORD,
+        "identifier": { "type": "m.id.user", "user": username },
+    })
+}
+
+#[tokio::test]
+async fn with_password_login_off_the_client_api_does_not_offer_one() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    let token = register_with_password(&server, "alice").await;
+    server.restart(false, &["mock"], "").await;
+
+    let (status, body) = server
+        .api(Method::GET, "/_matrix/client/v3/login", None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["flows"],
+        json!([
+            { "type": "m.login.token" },
+            { "type": "m.login.sso",
+              "identity_providers": [{ "id": "mock", "name": "Mock mock" }] },
+        ])
+    );
+    let (_, body) = server
+        .api_as(
+            Some(&token),
+            Method::GET,
+            "/_matrix/client/v3/capabilities",
+            None,
+        )
+        .await;
+    for capability in ["m.get_login_token", "m.change_password"] {
+        assert_eq!(body["capabilities"][capability]["enabled"], false, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn with_password_login_off_the_client_api_takes_no_password() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    let token = register_with_password(&server, "alice").await;
+    server.restart(false, &["mock"], "").await;
+
+    // More often than the login budget allows: a refusal spends none of it.
+    for _ in 0..40 {
+        assert_refused(
+            &server
+                .api(
+                    Method::POST,
+                    "/_matrix/client/v3/login",
+                    Some(password_login("alice")),
+                )
+                .await,
+            "login",
+        );
+    }
+
+    let password = password_login("alice");
+    let mailed = json!({
+        "type": "m.login.email.identity",
+        "threepid_creds": { "sid": "s", "client_secret": "c" },
+    });
+    let request_token =
+        json!({ "client_secret": "secret", "email": "a@example.org", "send_attempt": 1 });
+    for (token, path, body) in [
+        (None, "register", json!({ "username": "mallory" })),
+        (
+            None,
+            "register",
+            json!({ "username": "mallory", "password": PASSWORD, "auth": { "type": "m.login.dummy" } }),
+        ),
+        (None, "register/email/requestToken", request_token.clone()),
+        (None, "account/password/email/requestToken", request_token),
+        (None, "account/password", json!({ "new_password": "x" })),
+        (
+            None,
+            "account/password",
+            json!({ "new_password": "another one", "auth": mailed }),
+        ),
+        (
+            Some(&token),
+            "account/password",
+            json!({ "new_password": "another one", "auth": password }),
+        ),
+        (Some(&token), "account/deactivate", json!({})),
+        (
+            Some(&token),
+            "account/deactivate",
+            json!({ "auth": password }),
+        ),
+        (
+            Some(&token),
+            "account/3pid/add",
+            json!({ "sid": "s", "client_secret": "c", "auth": password }),
+        ),
+        (
+            Some(&token),
+            "delete_devices",
+            json!({ "devices": [], "auth": password }),
+        ),
+    ] {
+        let answer = server
+            .api_as(
+                token.map(String::as_str),
+                Method::POST,
+                &format!("/_matrix/client/v3/{path}"),
+                Some(body),
+            )
+            .await;
+        assert_refused(&answer, path);
+    }
+    let answer = server
+        .api_as(
+            Some(&token),
+            Method::POST,
+            "/_matrix/client/v1/login/get_token",
+            Some(json!({ "auth": password })),
+        )
+        .await;
+    assert_refused(&answer, "get_token");
+    assert!(server.available("mallory").await);
+
+    // The token from before the switch still works, and nothing touched
+    // the password: with the option back on it signs in.
+    let whoami = "/_matrix/client/v3/account/whoami";
+    let (status, body) = server.api_as(Some(&token), Method::GET, whoami, None).await;
+    assert_eq!(status, 200, "{body}");
+    server.restart(true, &["mock"], "").await;
+    let (status, body) = server
+        .api(
+            Method::POST,
+            "/_matrix/client/v3/login",
+            Some(password_login("alice")),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = server.api_as(Some(&token), Method::GET, whoami, None).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn with_password_login_off_the_pages_take_no_password_code_or_reset_link() {
+    let mut server = Instance::start().await;
+    register_with_password(&server, "alice").await;
+    let codes = spindle_server::recovery::generate(&server.store, "alice").unwrap();
+    server.restart(false, &["mock", "second"], "").await;
+    let (link, _) =
+        spindle_server::email::issue_reset_link(&server.store, &server.config, "alice", 600_000)
+            .unwrap();
+    let request = authorization_request(&server).await;
+    let query = query_of(&request);
+    let mut browser = Browser::default();
+
+    // Several providers: a choice of buttons, on every sign-in page.
+    for path in [
+        format!("/oauth2/authorize?{query}"),
+        "/account/login".to_owned(),
+        "/oauth2/device?user_code=ABCD-EFGH".to_owned(),
+    ] {
+        let page = browser.get(&server, &server.url(&path)).await;
+        assert_eq!(page.status, 200, "{path}");
+        assert_only_buttons(&page, &["mock", "second"], &path);
+    }
+
+    // The forms' posts, with the right password and a good CSRF token.
+    let csrf = browser.jar["spindle_csrf"].clone();
+    let credentials = [
+        ("username", "alice"),
+        ("password", PASSWORD),
+        ("csrf", csrf.as_str()),
+        ("login_csrf", csrf.as_str()),
+    ];
+    let mut authorize: Vec<(&str, &str)> = request
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    authorize.extend(credentials);
+    let device = [
+        ("username", "alice"),
+        ("password", PASSWORD),
+        ("login_csrf", csrf.as_str()),
+        ("user_code", "ABCD-EFGH"),
+    ];
+    for (path, form) in [
+        ("/account/login", credentials.as_slice()),
+        ("/oauth2/authorize", authorize.as_slice()),
+        ("/oauth2/device", device.as_slice()),
+    ] {
+        let page = browser.post(&server, path, form).await;
+        assert_eq!(page.status, 403, "{path}: {}", page.body);
+        assert!(page.body.contains(REFUSAL), "{path}: {}", page.body);
+        assert_only_buttons(&page, &["mock", "second"], path);
+        assert!(!browser.signed_in(), "{path}");
+    }
+
+    // Sign-up, recovery codes and reset links.
+    let reset = link.strip_prefix(&server.url("")).unwrap().to_owned();
+    for path in [
+        format!("/oauth2/register?{query}"),
+        "/account/recover".to_owned(),
+        "/account/password/forgot".to_owned(),
+        reset.clone(),
+    ] {
+        let page = browser.get(&server, &server.url(&path)).await;
+        assert_eq!(page.status, 403, "{path}: {}", page.body);
+        assert!(page.body.contains(REFUSAL), "{path}: {}", page.body);
+    }
+    let mut signup = authorize.clone();
+    signup.push(("confirm", PASSWORD));
+    signup.retain(|(name, _)| *name != "username" && *name != "csrf");
+    signup.push(("username", "mallory"));
+    let token = reset.split_once("token=").unwrap().1;
+    let new = [
+        ("new_password", "another password"),
+        ("confirm_password", "another password"),
+        ("csrf", csrf.as_str()),
+        ("username", "alice"),
+        ("code", codes[0].as_str()),
+        ("token", token),
+        ("email", "alice@example.org"),
+    ];
+    for (path, form) in [
+        ("/oauth2/register", signup.as_slice()),
+        ("/account/recover", new.as_slice()),
+        ("/account/password/forgot", new.as_slice()),
+        ("/account/password/reset", new.as_slice()),
+    ] {
+        let page = browser.post(&server, path, form).await;
+        assert_eq!(page.status, 403, "{path}: {}", page.body);
+        assert!(page.body.contains(REFUSAL), "{path}: {}", page.body);
+    }
+    assert!(server.available("mallory").await);
+    assert_eq!(
+        spindle_server::recovery::remaining(&server.store, "alice").unwrap(),
+        codes.len(),
+        "no code was spent"
+    );
+
+    server.restart(true, &["mock"], "").await;
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/login",
+            Some(password_login("alice")),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let page = Browser::default().get(&server, &server.url(&reset)).await;
+    assert_eq!(page.status, 200, "the reset link was not spent");
+}
+
+#[tokio::test]
+async fn with_password_login_off_one_provider_is_gone_to_directly() {
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock"], "").await;
+    let request = authorization_request(&server).await;
+    let query = query_of(&request);
+    let authorize = format!("/oauth2/authorize?{query}");
+
+    // A request this server would not honour is refused before it leaves.
+    let page = Browser::default()
+        .get(
+            &server,
+            &server.url(&authorize.replace("app.example", "evil.example")),
+        )
+        .await;
+    assert_eq!(page.status, 400, "{}", page.body);
+
+    let mut browser = Browser::default();
+    for start in [authorize.clone(), format!("{authorize}&prompt=login")] {
+        let (_, page) = sign_in(
+            &server,
+            &mut browser,
+            &start,
+            plain(person("v-1", "victor")),
+        )
+        .await;
+        assert_eq!(page.status, 303, "{}", page.body);
+        assert!(
+            page.location.starts_with("/oauth2/authorize?") && !page.location.contains("prompt"),
+            "{}",
+            page.location
+        );
+        let consent = browser.get(&server, &server.url(&page.location)).await;
+        assert_eq!(consent.status, 200, "{}", consent.body);
+        let csrf = field(&consent.body, "csrf");
+        let mut form: Vec<(&str, &str)> = request
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        form.push(("csrf", &csrf));
+        let done = browser.post(&server, "/oauth2/authorize", &form).await;
+        assert_eq!(done.status, 303, "{}", done.body);
+        assert!(
+            done.location.starts_with("https://app.example/cb?code="),
+            "{}",
+            done.location
+        );
+    }
+
+    // The account pages do not go there by themselves: signing out ends on
+    // the sign-in page and has to stay there.
+    let home = browser.get(&server, &server.url("/account/")).await;
+    let csrf = field(&home.body, "csrf");
+    let out = browser
+        .post(&server, "/account/logout", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(out.location, "/account/login");
+    let page = browser.get(&server, &server.url(&out.location)).await;
+    assert_eq!(page.status, 200);
+    assert_only_buttons(&page, &["mock"], "/account/login");
+
+    // The device page keeps its code through the provider and back.
+    let page = browser
+        .get(&server, &server.url("/oauth2/device?user_code=ABCD-EFGH"))
+        .await;
+    assert_only_buttons(&page, &["mock"], "/oauth2/device");
+    let start = page
+        .body
+        .split("href=\"")
+        .find(|rest| rest.starts_with("/upstream/authorize/mock?"))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .replace("&amp;", "&");
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        &start,
+        plain(person("v-1", "victor")),
+    )
+    .await;
+    assert_eq!(page.location, "/oauth2/device?user_code=ABCD-EFGH");
+}
+
+#[tokio::test]
+async fn with_password_login_off_the_account_page_stands_in_for_the_password() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock"], "").await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let other = sso_token(&server, "v-1", "victor").await;
+    let whoami = "/_matrix/client/v3/account/whoami";
+    let (_, body) = server.api_as(Some(&other), Method::GET, whoami, None).await;
+    let device = body["device_id"].as_str().unwrap().to_owned();
+
+    // The client API cannot remove a device: nothing here re-authenticates.
+    let path = format!("/_matrix/client/v3/devices/{device}");
+    for auth in [
+        json!({}),
+        json!({ "auth": { "type": "m.login.password", "password": PASSWORD } }),
+    ] {
+        let answer = server
+            .api_as(Some(&token), Method::DELETE, &path, Some(auth))
+            .await;
+        assert_refused(&answer, "DELETE device");
+    }
+    let (status, _) = server.api_as(Some(&other), Method::GET, whoami, None).await;
+    assert_eq!(status, 200, "the device survives");
+
+    let mut browser = Browser::default();
+    sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("v-1", "victor")),
+    )
+    .await;
+    assert!(browser.signed_in());
+    let home = browser.get(&server, &server.url("/account/")).await;
+    for absent in [
+        "action=password",
+        "action=recovery",
+        "action=org.matrix.account_deactivate",
+    ] {
+        assert!(!home.body.contains(absent), "{absent}: {}", home.body);
+    }
+    let csrf = field(&home.body, "csrf");
+    for action in [
+        "password",
+        "recovery",
+        "emails",
+        "org.matrix.account_deactivate",
+    ] {
+        let page = browser
+            .get(&server, &server.url(&format!("/account/?action={action}")))
+            .await;
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains(REFUSAL), "{action}: {}", page.body);
+        assert!(
+            !page.body.contains("type=\"password\""),
+            "{action}: {}",
+            page.body
+        );
+    }
+    for path in [
+        "/account/password",
+        "/account/recovery/generate",
+        "/account/emails/add",
+        "/account/deactivate",
+    ] {
+        let form = [
+            ("csrf", csrf.as_str()),
+            ("current_password", PASSWORD),
+            ("password", PASSWORD),
+            ("new_password", "another password"),
+            ("confirm_password", "another password"),
+            ("email", "victor@example.org"),
+            ("confirm", "yes"),
+        ];
+        let page = browser.post(&server, path, &form).await;
+        assert_eq!(page.status, 403, "{path}: {}", page.body);
+        assert!(page.body.contains(REFUSAL), "{path}: {}", page.body);
+    }
+
+    // The account page can, and that is what ends it.
+    let page = browser
+        .post(
+            &server,
+            "/account/sessions/end",
+            &[("csrf", &csrf), ("device_id", &device)],
+        )
+        .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    let (status, _) = server.api_as(Some(&other), Method::GET, whoami, None).await;
+    assert_eq!(status, 401, "the device is gone");
+}
+
+/// Replacing cross-signing keys: the OAuth stages only, and they complete
+/// once the account page has approved.
+#[tokio::test]
+async fn with_password_login_off_the_account_page_approves_a_cross_signing_reset() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock"], "").await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let upload = |master: &str, auth: Option<Value>| {
+        let mut body = json!({ "master_key": {
+            "user_id": server.user("victor"), "usage": ["master"],
+            "keys": { "ed25519:master": master },
+        } });
+        if let Some(auth) = auth {
+            body["auth"] = auth;
+        }
+        let (server, token) = (&server, &token);
+        async move {
+            let path = "/_matrix/client/v3/keys/device_signing/upload";
+            server
+                .api_as(Some(token), Method::POST, path, Some(body))
+                .await
+        }
+    };
+    assert_eq!(upload("one", None).await.0, 200);
+    let oauth = json!({ "type": "m.oauth", "session": "cross_signing_reset" });
+    let password = json!({ "type": "m.login.password", "password": PASSWORD });
+    for auth in [None, Some(password), Some(oauth.clone())] {
+        let (status, body) = upload("two", auth).await;
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(
+            body["flows"],
+            json!([
+                { "stages": ["m.oauth"] },
+                { "stages": ["org.matrix.cross_signing_reset"] },
+            ])
+        );
+    }
+    let mut browser = Browser::default();
+    sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("v-1", "victor")),
+    )
+    .await;
+    let home = browser.get(&server, &server.url("/account/")).await;
+    let csrf = field(&home.body, "csrf");
+    let page = browser
+        .post(&server, "/account/cross-signing-reset", &[("csrf", &csrf)])
+        .await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    let (status, body) = upload("two", Some(oauth)).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn with_password_login_off_an_appservice_still_registers_and_manages_devices() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    let registration = server.dir.path().join("bridge.yaml");
+    std::fs::write(
+        &registration,
+        "id: bridge\nurl: null\nas_token: as_token\nhs_token: hs_token\n\
+         sender_localpart: _bridge_bot\ndevice_management: true\nnamespaces:\n  users:\n    \
+         - exclusive: true\n      regex: \"@_bridge_.*\"\n",
+    )
+    .unwrap();
+    let extra = format!(
+        "[appservices]\nregistrations = [\"{}\"]\n",
+        registration.display()
+    );
+    server.restart(false, &["mock"], &extra).await;
+    let (status, body) = server
+        .api_as(
+            Some("as_token"),
+            Method::POST,
+            "/_matrix/client/v3/register",
+            Some(json!({ "type": "m.login.application_service", "username": "_bridge_a" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let ghost = server.user("_bridge_a").replace('@', "%40");
+    let device = format!("/_matrix/client/v3/devices/GHOST?user_id={ghost}");
+    for (method, expected) in [(Method::PUT, 201), (Method::DELETE, 200)] {
+        let (status, body) = server
+            .api_as(Some("as_token"), method, &device, Some(json!({})))
+            .await;
+        assert_eq!(status, expected, "{body}");
+    }
 }

@@ -11,6 +11,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+/// What every password path answers under `[auth] password_login = false`,
+/// the client API and the built-in pages alike.
+pub(crate) const PASSWORD_LOGIN_DISABLED: &str =
+    "password sign-in is disabled on this server; use the identity provider";
+
 /// A Matrix error response.
 #[derive(Clone, Debug)]
 pub struct MatrixError {
@@ -88,6 +93,12 @@ impl MatrixError {
     #[must_use]
     pub fn forbidden(error: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "M_FORBIDDEN", error)
+    }
+
+    /// `[auth] password_login = false` (#1272).
+    #[must_use]
+    pub fn password_login_disabled() -> Self {
+        Self::forbidden(PASSWORD_LOGIN_DISABLED)
     }
 
     #[must_use]
