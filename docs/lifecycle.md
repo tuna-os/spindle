@@ -422,11 +422,12 @@ of the socket into another container: the same uid there gets an answer too.
 The server does not start if each user of the host can write to that
 directory, or if the path holds a file that is not a socket.
 
-**Which accounts.** The account must be an admin (`promote-admin` makes the
-first one). The server refuses an account that is deactivated, locked or
-suspended. It checks again each time the token is used. With
-`[auth.delegated]`, the account also needs the admin flag here, because the
-provider is not asked.
+**Which accounts.** Give the localpart, or the full user ID. The server
+refuses a user ID of another server. The account must be an admin
+(`promote-admin` makes the first one). The server refuses an account that is
+deactivated, locked or suspended. It checks again each time the token is
+used. With `[auth.delegated]`, the account also needs the admin flag here,
+because the provider is not asked.
 
 **What the audit log has.** `GET /_spindle/admin/v1/audit` shows
 `issue_admin_token` and `revoke_admin_token` with the actor `host` and the

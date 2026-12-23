@@ -38,13 +38,12 @@ pub(super) fn issue_command() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
-    // `@alice:server` is accepted as well as `alice`.
-    let localpart = name
-        .strip_prefix('@')
-        .and_then(|rest| rest.split_once(':'))
-        .map_or(name.as_str(), |(localpart, _)| localpart)
-        .to_lowercase();
-    match request(config_path, &Request::Issue { localpart, ttl_ms }) {
+    // Sent as typed: the server knows which full user IDs are its own.
+    let issue = Request::Issue {
+        user: name.clone(),
+        ttl_ms,
+    };
+    match request(config_path, &issue) {
         Some(Response::Issued {
             access_token,
             token_id,

@@ -268,6 +268,48 @@ async fn only_an_admin_in_good_standing_gets_a_token() {
     assert_eq!(server.get(USERS, &token).await.0, 403);
 }
 
+/// The same localpart on another server is another person: a full user ID
+/// names the account here only when its server is this one.
+#[tokio::test]
+async fn a_user_id_of_another_server_is_refused() {
+    let server = start(true);
+    for name in [
+        "@alice:attacker.example",
+        "@alice:example.org.attacker.example",
+        "@alice:example.org:8448",
+        "@alice:",
+        "@alice",
+        "@:example.org",
+        "alice:attacker.example",
+        "alice:example.org",
+    ] {
+        let output = server.command("issue-admin-token", &[name]);
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "{name} got a token");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(
+            stderr.contains("is not a user of example.org"),
+            "{name}: {stderr}"
+        );
+    }
+    assert!(server.audited("issue_admin_token").await.is_empty());
+
+    // The server decides, so a peer that skips the command line is refused too.
+    let mut stream = UnixStream::connect(&server.socket).unwrap();
+    stream
+        .write_all(b"{\"op\":\"issue\",\"user\":\"@alice:attacker.example\",\"ttl_ms\":1000}\n")
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("is not a user of example.org"), "{answer}");
+
+    // Both spellings of the local account still work, in any case.
+    for name in ["Alice", "@Alice:example.org"] {
+        let (token, _) = server.issue(&[name]);
+        assert_eq!(server.get(USERS, &token).await.0, 200, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_token_expires() {
     let server = start(true);

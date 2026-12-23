@@ -24,7 +24,7 @@ use crate::AppState;
 use crate::accounts::Accounts;
 use crate::admin::{audit, now_ms};
 
-/// The longest request line read. A localpart is at most 255 bytes.
+/// The longest request line read. A user ID is at most 255 bytes.
 const MAX_REQUEST_BYTES: u64 = 4096;
 
 /// How long one connection may take. Connections are answered in turn, so
@@ -38,8 +38,14 @@ const HOST_ACTOR: &str = "host";
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Issue { localpart: String, ttl_ms: u64 },
-    Revoke { token_id: String },
+    /// `user` is a localpart, or the full ID of a user of this server.
+    Issue {
+        user: String,
+        ttl_ms: u64,
+    },
+    Revoke {
+        token_id: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -186,7 +192,7 @@ async fn converse(state: &AppState, mut stream: UnixStream, own_uid: u32) -> io:
 
 fn answer(state: &AppState, request: Request, peer_uid: u32) -> Result<Response, String> {
     match request {
-        Request::Issue { localpart, ttl_ms } => issue(state, &localpart, ttl_ms, peer_uid),
+        Request::Issue { user, ttl_ms } => issue(state, &user, ttl_ms, peer_uid),
         Request::Revoke { token_id } => {
             let grant = state
                 .host_admin
@@ -206,15 +212,26 @@ fn answer(state: &AppState, request: Request, peer_uid: u32) -> Result<Response,
     }
 }
 
-fn issue(
-    state: &AppState,
-    localpart: &str,
-    ttl_ms: u64,
-    peer_uid: u32,
-) -> Result<Response, String> {
+/// The localpart `user` names on this server, given as a localpart or as a
+/// full ID. An ID of another server is refused, never read as the local
+/// account of the same name: that is not whom the operator asked for.
+fn local_account_name(user: &str, server_name: &str) -> Result<String, String> {
+    let localpart = if user.contains(['@', ':']) {
+        crate::user_ids::local_localpart(user, server_name)
+    } else {
+        Some(user)
+    };
+    localpart
+        .filter(|localpart| !localpart.is_empty())
+        .map(str::to_lowercase)
+        .ok_or_else(|| format!("{user} is not a user of {server_name}"))
+}
+
+fn issue(state: &AppState, user: &str, ttl_ms: u64, peer_uid: u32) -> Result<Response, String> {
     if ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
         return Err("a token lives more than nothing and at most 1h".to_owned());
     }
+    let localpart = &local_account_name(user, &state.config.server.name)?;
     let account = Accounts::new(state.store.as_ref(), &state.config.server.name)
         .account(localpart)
         .map_err(|error| error.to_string())?
