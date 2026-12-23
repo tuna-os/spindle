@@ -1,8 +1,9 @@
 //! MSC3995 linearized hub mode between Spindles: the first slice (#22).
 //!
 //! Built only with `--features hub-mode`; `hub_mode_disabled.rs` is its
-//! counterpart for the default build. Every test here runs real servers on
-//! loopback, each behind a proxy that can cut it off (`support/hub_rig.rs`).
+//! counterpart for the setting off, with and without the feature. Every
+//! test here runs real servers on loopback, each behind a proxy that can cut
+//! it off (`support/hub_rig.rs`).
 //!
 //! What is under test, from SPEC section 12.6:
 //!
