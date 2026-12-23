@@ -72,7 +72,16 @@ async fn capabilities(
             json!({ "default": default, "available": Value::Object(available) }),
         );
     }
-    capabilities.insert("m.get_login_token".to_owned(), json!({ "enabled": true }));
+    let passwords = state.password_login_enabled();
+    capabilities.insert(
+        "m.get_login_token".to_owned(),
+        json!({ "enabled": passwords }),
+    );
+    // The spec reads its absence as "can be changed", so only the refusal
+    // has to be stated.
+    if !passwords {
+        capabilities.insert("m.change_password".to_owned(), json!({ "enabled": false }));
+    }
     // MSC4267: a leave that also forgets is a server-wide behaviour, not
     // a per-user choice, so this is the same for every caller. The
     // capability is always present -- the MSC gives its absence the same

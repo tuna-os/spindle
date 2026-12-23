@@ -424,6 +424,15 @@ registrations = []
 # MSC4191's account_management_uri.
 # builtin_oidc = false
 #
+# Whether local passwords work (#1272). false makes the upstream providers
+# below the only way to sign in: password login, registration, password
+# change, recovery codes and reset links are all refused. Requires
+# builtin_oidc = true and at least one [[auth.upstream_oidc]]; the server
+# does not start otherwise. Link existing accounts BEFORE you turn it off.
+# Password hashes are kept, so true (and a restart) is the way back if the
+# provider is down. See docs/delegated-auth.md.
+# password_login = true
+#
 # The built-in provider's issuer, when it should not be the client base URL
 # (#609) -- e.g. the issuer a retired MAS used, so clients that stored it
 # keep working. Discovery, `auth_metadata` and every endpoint URL are built

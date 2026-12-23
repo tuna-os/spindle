@@ -563,13 +563,20 @@ pub(crate) fn emails_view(
             field = hidden("email", &address),
         );
     }
-    let list = if list.is_empty() {
+    let passwords = state.password_login_enabled();
+    let list = if list.is_empty() && !passwords {
+        "<p>No email address is confirmed on this account.</p>".to_owned()
+    } else if list.is_empty() {
         "<p>No email address is confirmed on this account. Add one so you can reset a \
          forgotten password.</p>"
             .to_owned()
     } else {
         format!("<table>{list}</table>")
     };
+    // Adding one asks for the password again; removing one does not.
+    if !passwords {
+        return Ok(format!("{list}{}", crate::account::password_login_notice()));
+    }
     Ok(format!(
         "{list}<h2>Add an address</h2>\
          <form method=\"post\" action=\"/account/emails/add\">{csrf}\
@@ -802,6 +809,9 @@ async fn forgot_page(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, MatrixError> {
+    if let Some(refusal) = crate::account::password_login_refusal(&state) {
+        return Ok(refusal);
+    }
     if !configured(&state) {
         return Err(not_configured());
     }
@@ -850,6 +860,9 @@ async fn forgot(
     source: ClientAddr,
     Form(form): Form<ForgotForm>,
 ) -> Result<Response, MatrixError> {
+    if let Some(refusal) = crate::account::password_login_refusal(&state) {
+        return Ok(refusal);
+    }
     if !configured(&state) {
         return Err(not_configured());
     }
@@ -976,6 +989,9 @@ async fn reset_page(
     Query(query): Query<TokenQuery>,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
+    if let Some(refusal) = crate::account::password_login_refusal(&state) {
+        return Ok(refusal);
+    }
     let token = query.token.unwrap_or_default();
     let Some(row) = token_row(&state, &token, TokenKind::Reset, false)? else {
         return Ok(dead_link(&state));
@@ -1002,6 +1018,9 @@ async fn reset(
     Form(form): Form<ResetForm>,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
+    if let Some(refusal) = crate::account::password_login_refusal(&state) {
+        return Ok(refusal);
+    }
     if state
         .limiter
         .check(&format!("reset:redeem:{source}"), FAILED_LOGIN_PER_SOURCE)

@@ -206,6 +206,25 @@ pub struct AppState {
     pub hub: Arc<hub::Hub>,
 }
 
+impl AppState {
+    /// Whether a local password can sign anyone in or change anything:
+    /// `[auth] password_login`.
+    #[must_use]
+    pub fn password_login_enabled(&self) -> bool {
+        self.config.auth.password_login
+    }
+
+    /// The shared refusal of every client API path that takes, sets or
+    /// recovers a password.
+    pub(crate) fn require_password_login(&self) -> Result<(), errors::MatrixError> {
+        if self.password_login_enabled() {
+            Ok(())
+        } else {
+            Err(errors::MatrixError::password_login_disabled())
+        }
+    }
+}
+
 /// Why the application cannot be built. Both are startup-fatal on purpose:
 /// a server without a signing key cannot create a single valid event, and a
 /// preview allow-list that failed to parse must not fail *open*.

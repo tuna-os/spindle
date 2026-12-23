@@ -1028,8 +1028,16 @@ pub struct RtcFocus {
 }
 
 /// How callers prove who they are.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
+    /// Whether local passwords sign anyone in (#1272). `false` leaves the
+    /// built-in provider issuing Matrix tokens with the upstream providers
+    /// as the only way to authenticate: no password, recovery code, reset
+    /// link or registration makes a session or changes a credential.
+    /// Needs `builtin_oidc` and at least one `[[auth.upstream_oidc]]`.
+    /// Stored password hashes stay, so `true` brings password login back.
+    #[serde(default = "default_password_login")]
+    pub password_login: bool,
     /// MSC3861 delegation: when set, an OIDC provider (typically the
     /// Matrix Authentication Service) owns identity, and this server
     /// validates its access tokens by introspection. Local password
@@ -1070,6 +1078,25 @@ pub struct AuthConfig {
     /// server read the same file from different working directories.
     #[serde(default)]
     pub admin_token_socket: Option<PathBuf>,
+}
+
+const fn default_password_login() -> bool {
+    true
+}
+
+/// Written out because an absent `[auth]` table must leave password login
+/// on, which a derived `false` would not.
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            password_login: default_password_login(),
+            delegated: None,
+            builtin_oidc: false,
+            oidc_issuer: None,
+            upstream_oidc: Vec::new(),
+            admin_token_socket: None,
+        }
+    }
 }
 
 /// One upstream identity provider.
@@ -2658,6 +2685,7 @@ impl Config {
         }
         self.validate_builtin_oidc()?;
         self.validate_upstream_oidc()?;
+        self.validate_password_login()?;
         if let Some(email) = &self.email {
             email.validate(self.auth.builtin_oidc)?;
         }
@@ -2905,6 +2933,25 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// `auth.password_login = false` only where another way in exists: a
+    /// server without one would start and lock everybody out.
+    fn validate_password_login(&self) -> Result<(), ConfigError> {
+        if self.auth.password_login {
+            return Ok(());
+        }
+        let missing = if !self.auth.builtin_oidc {
+            "auth.builtin_oidc = true (auth.delegated turns local passwords off by itself)"
+        } else if self.auth.upstream_oidc.is_empty() {
+            "at least one [[auth.upstream_oidc]] provider"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::Invalid {
+            field: "auth.password_login",
+            message: format!("false needs {missing}, or nobody could sign in"),
+        })
     }
 
     /// The built-in provider's settings: never beside delegation, and

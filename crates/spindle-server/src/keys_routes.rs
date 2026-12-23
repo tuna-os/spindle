@@ -467,6 +467,10 @@ async fn upload_cross_signing(
                 if !state.devices.take_cross_signing_reset(&identity.user_id) {
                     return Ok(builtin_reset_challenge(&state, None).into_response());
                 }
+            } else if !state.password_login_enabled() {
+                // The approval page is the way through, so a password
+                // attempt gets the challenge that names it, not a refusal.
+                return Ok(builtin_reset_challenge(&state, None).into_response());
             } else if let Some(challenge) = crate::routes::password_uia(
                 &state,
                 &crate::routes::localpart_of(&identity.user_id),
@@ -507,8 +511,8 @@ async fn upload_cross_signing(
 }
 
 /// The 401 for a replacement under the built-in provider: the password
-/// flow `password_uia` offers, plus the two OAuth stages that complete once
-/// the user approves on the account page.
+/// flow `password_uia` offers (while passwords are on), plus the two OAuth
+/// stages that complete once the user approves on the account page.
 fn builtin_reset_challenge(
     state: &AppState,
     password: Option<&Value>,
@@ -519,15 +523,18 @@ fn builtin_reset_challenge(
         .unwrap_or("cross_signing_reset")
         .to_owned();
     let params = json!({ "url": crate::account::management_uri(state) });
+    let mut flows = vec![
+        json!({ "stages": ["m.oauth"] }),
+        json!({ "stages": ["org.matrix.cross_signing_reset"] }),
+    ];
+    if state.password_login_enabled() {
+        flows.insert(0, json!({ "stages": ["m.login.password"] }));
+    }
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({
             "session": session,
-            "flows": [
-                { "stages": ["m.login.password"] },
-                { "stages": ["m.oauth"] },
-                { "stages": ["org.matrix.cross_signing_reset"] },
-            ],
+            "flows": flows,
             "params": { "m.oauth": params, "org.matrix.cross_signing_reset": params },
         })),
     )
