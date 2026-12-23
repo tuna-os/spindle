@@ -215,11 +215,15 @@ async fn audit_with(
     }
 }
 
+pub(super) const BACKUP_USAGE: &str = "usage: spindle backup <config> <file>";
+pub(super) const RESTORE_USAGE: &str = "usage: spindle restore <config> <file>";
+pub(super) const VERIFY_MEDIA_USAGE: &str = "usage: spindle verify-media <config>";
+
 /// `spindle backup <config> <file>` -- offline because the store is opened
 /// directly: fjall holds a lock, so this runs with the server stopped.
 pub(super) fn backup_command() -> ExitCode {
     let (Some(config_path), Some(file)) = (std::env::args().nth(2), std::env::args().nth(3)) else {
-        eprintln!("usage: spindle backup <config> <file>");
+        eprintln!("{BACKUP_USAGE}");
         return ExitCode::FAILURE;
     };
     backup(&config_path, &file)
@@ -229,7 +233,7 @@ pub(super) fn backup_command() -> ExitCode {
 /// the only way a restore can be sure nothing is writing behind it (#20).
 pub(super) async fn restore_command() -> ExitCode {
     let (Some(config_path), Some(file)) = (std::env::args().nth(2), std::env::args().nth(3)) else {
-        eprintln!("usage: spindle restore <config> <file>");
+        eprintln!("{RESTORE_USAGE}");
         return ExitCode::FAILURE;
     };
     restore(&config_path, &file).await
@@ -242,7 +246,7 @@ pub(super) async fn restore_command() -> ExitCode {
 /// right up to the moment someone opens the file.
 pub(super) async fn verify_media_command() -> ExitCode {
     let Some(config_path) = std::env::args().nth(2) else {
-        eprintln!("usage: spindle verify-media <config>");
+        eprintln!("{VERIFY_MEDIA_USAGE}");
         return ExitCode::FAILURE;
     };
     verify_media(&config_path).await

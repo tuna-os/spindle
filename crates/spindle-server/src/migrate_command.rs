@@ -19,7 +19,7 @@ use spindle_store::migrate::{
     Stage, Status,
 };
 
-const USAGE: &str = "usage: spindle migrate <config> [--dry-run] [--progress text|json]\n       \
+pub(crate) const USAGE: &str = "usage: spindle migrate <config> [--dry-run] [--progress text|json]\n       \
                      spindle migrate --list [<config>]";
 
 /// The arguments after `migrate`.
