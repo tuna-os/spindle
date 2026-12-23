@@ -4,9 +4,9 @@ Part of the [Spindle specification](../SPEC.md). Section numbers are global, so 
 
 ## 13. Trust model
 
-The hub-mode code does not yet meet every rule in §13.1 to §13.3.
-[ADR 0011](../docs/architecture-decisions/0011-linearized-matrix-direction.md#security-review)
-lists the known gaps.
+§13.1 to §13.3 are the rules that hub mode must meet. A security review
+against them must be recorded before a release build has the feature
+([ADR 0011](../docs/architecture-decisions/0011-linearized-matrix-direction.md#security-review)).
 
 ### 13.1 What the hub can and cannot do
 

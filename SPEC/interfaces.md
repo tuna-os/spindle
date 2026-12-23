@@ -681,9 +681,9 @@ is the decision record (#1271). In short:
 - **Identifiers.** `m.room.hub` moves to `org.spindle.msc3995.hub` before a
   release build has the feature, because an ordinary room version does not
   define the `m.` name.
-- **Known gaps.** The code does not yet give all that §13 says about
-  failover, truncation and equivocation. The ADR lists the gaps, the security
-  review and the child issues that close them.
+- **Security review.** The maintainer reviews equivocation, failover and
+  truncation against §13 before a release build has the feature. Findings
+  follow [SECURITY.md](../SECURITY.md) and are not in the ADR.
 
 ---
 

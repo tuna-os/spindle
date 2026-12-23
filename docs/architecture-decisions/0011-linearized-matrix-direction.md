@@ -1,6 +1,6 @@
 # ADR 0011: Direction for linearized Matrix (hub) mode
 
-**Status:** Proposed. No code changes with this record. The work it chooses is in [Child issues](#child-issues). A maintainer does the security review.
+**Status:** Proposed. No code changes with this record. The work it chooses is in [Child issues](#child-issues). A maintainer does the [security review](#security-review), in private.
 
 ## Context
 
@@ -23,8 +23,8 @@ the check in SPEC §12.0.
 
 ## Decision
 
-1. **Keep the Spindle-to-Spindle overlay as the only target.** Fix its known
-   gaps and measure it. Add no new protocol surface until the benchmark
+1. **Keep the Spindle-to-Spindle overlay as the only target.** Measure it
+   and review its security. Add no new protocol surface until the benchmark
    shows a gain.
 2. **Defer the MSC3995 room version.** A room keeps its version for life. A
    room made at `org.matrix.msc3995` depends on a text that can change, and
@@ -59,7 +59,9 @@ operator can read the fraction today:
 `spindle_events_appended_total{origin="federated"}`.
 
 The second benefit is evidence, not speed. The hub signs its order, so two
-conflicting orders can be proven. The gaps below limit that benefit now.
+conflicting orders can be proven. A server records such a proof, but it does
+not act on it yet (SPEC §13.3). [Child issue 2](#2-stop-following-a-hub-when-there-is-a-proof-against-it)
+changes that.
 
 ### The benchmark
 
@@ -98,8 +100,9 @@ There are two steps. The second does not follow from the first.
 these are true:
 
 - [ ] The benchmark passes and its counts are in the repository.
-- [ ] Child issues 2 to 6 are closed.
-- [ ] The maintainer has recorded the [security review](#security-review).
+- [ ] Child issues 2 and 3 are closed.
+- [ ] The maintainer has recorded the result of the
+      [security review](#security-review), and no finding from it is open.
 - [ ] A build with the feature and the setting off passes the wire checks of
       `hub_mode_disabled.rs`. That file is compiled only without the feature
       today.
@@ -126,7 +129,7 @@ If no operator asks by 2027-12-31, decide again whether the code stays on
 | MSC3995 room version and LPDUs | **Defer** | No peer speaks it, and a room cannot leave its version | A second maintained implementation, or a revision of the MSC that settles hub transfer |
 | Relayed (star) delivery | **Defer** | It needs the room version above (SPEC §12.6). It moves the N-1 deliveries from the origin to the hub and does not remove them. It also makes the hub necessary for delivery, not only for order | The room version is built, and an operator shows that an origin's outbound requests are the limit |
 | Publishing proofs to the room | **Drop** | A room event sends Spindle data to servers that do not speak hub mode and cannot use it. SPEC §12.5 keeps attestations in an EDU for that reason. The event also stays in the history of the room for good | Nothing planned |
-| Acting on a proof (in place of publishing) | **Build** | Today a server records a proof and still follows that hub. The server must stop, and the operator must see the proof | — |
+| Acting on a proof (in place of publishing) | **Build** | SPEC §13.3 has the proof but no action on it. The server must stop following that hub, and the operator must see the proof | — |
 | Failover by backups after the first | **Defer** | With one claimant there is no tie. A second claimant needs a rule for two claims at one epoch. The room stays live without a hub, so the loss is order only | An operator loses a hub and its first backup together |
 
 ## Identifiers and migration
@@ -155,60 +158,51 @@ If no operator asks by 2027-12-31, decide again whether the code stays on
 
 ## Security review
 
-The review belongs to the maintainer. This section lists its questions and
-the gaps that reading the code on 2026-12-23 found. No release build has
-this code. No test reproduces these gaps yet: each child issue starts with
-the test that fails.
+The review belongs to the maintainer and must finish before a release build
+has the feature. This record gives its scope only. It does not say what the
+review found or will find.
 
-**Equivocation.** Can a hub show two orders and not be caught?
+| Topic | The rule to check | What the review must decide |
+|---|---|---|
+| Equivocation | SPEC §13.1 and §13.3: a hub cannot show different histories without detection, and a conflict gives a portable proof | Whether the code meets the rule, and which test shows it |
+| Failover | SPEC §13.2, points 1 to 3: who may claim an epoch, when, and from which entry | Whether the checks are sufficient, given that other servers cannot check the timeout |
+| Truncation | SPEC §13.2, point 4: a new epoch cannot drop an attested prefix | Whether the code meets the rule, and which test shows it |
+| General hardening | SPEC §13.4, and the classes in [SECURITY.md](../../SECURITY.md) | Whether the hub endpoints meet the same rules as the other federation endpoints |
 
-- Participants do not compare attestations with each other. They ask each
-  other only when a backup claims an epoch (`best_attested` in
-  `hub/epoch.rs`), and that code takes the highest answer and does not look
-  for conflicts. A hub that gives each participant its own order is not
-  detected. SPEC §13.1 says it is, which is true only if one server holds
-  both signatures.
-- A recorded proof has no effect on `designation`, and only a log line and a
-  counter show it to the operator.
+**Findings stay private until they are cleared.** [SECURITY.md](../../SECURITY.md)
+applies also to code behind a feature that is off by default:
 
-**Failover.** Can a backup take the hub when it should not?
-
-- No other server can check that the hub was down for `failover_after_ms`.
-  The first backup can claim at any time that the power levels allow. The
-  review must say if that is acceptable.
-- A hub can sign an attestation for any position, and a participant does not
-  check that it holds the event. One attestation at a very high position
-  makes every later claim look like a truncation, so the room can never
-  fail over.
-
-**Truncation.** Can a new epoch drop an attested entry?
-
-- `keeps_attested_prefix` refuses a final entry that is below the held
-  attestation, or different at the same position. It accepts a final entry
-  **above** it, and nothing checks the attestation in the claim. A backup
-  can drop entries and state a higher position that does not exist.
-- An outgoing hub keeps its last attested position in memory only. After a
-  restart, `highest_proven` returns nothing for its old epoch, so it accepts
-  any final entry from the first backup. SPEC §13.2 says that it uses its own last entry.
-
-**Access and limits.**
-
-- `submit` and `handoff` check that the origin is in the room. They do not
-  check `m.room.server_acl`, which the other hub room endpoints do.
-- The hub endpoints have no rate limit of their own, only the key-fetch
-  budget that every request has. `scripts/limits-ledger.py` does not read
-  the routes of a build behind a feature.
-- A hub can make a participant store one row for each position it signs, with
-  no cap.
-- Attestations carry no time, and the code checks them with no key validity
-  window. The review must say what a rotated or stolen hub key can sign.
+1. Report each finding with **Security → Report a vulnerability**. Do not put
+   it in this record, in a public issue, or in a pull request or commit
+   message.
+2. The maintainer triages it and plans the fix in the private advisory.
+3. This record gets the result, the reviewed commit and links to the
+   published advisories only after the coordinated disclosure window.
 
 ## Child issues
 
-File these in order. Numbers 2 to 5 are security work, so a person must
-approve them before an agent takes one.
+Each section below is the text of one issue: the heading is the title. They
+are **not filed yet**. When they are filed, put the issue number in this
+table. Issue #1271 stays open until each row has a number.
+
+| | Title | Issue | Depends on | Who |
+|---|---|---|---|---|
+| 1 | Count what hub mode saves and costs | Not filed | — | Anyone, after the usual approval |
+| 2 | Stop following a hub when there is a proof against it | Not filed | — | A person approves it first, because it changes which server is trusted |
+| 3 | Move the hub event to our own namespace | Not filed | — | Anyone, after the usual approval |
+| 4 | Record the security review of hub mode | Not filed | — | The maintainer |
+| 5 | Decide on release builds with hub mode | Not filed | 1 to 4 | The maintainer |
+
+There is no public issue for a security fix. Issue 4 tracks the review
+without details, and its fixes are planned in private advisories.
 
 ### 1. Count what hub mode saves and costs
+
+**Problem.** Hub mode adds requests to each event and can save forks. No
+test measures either, so nothing shows that the trade is good.
+
+**Scope.** The workload, arms and counts of [the benchmark](#the-benchmark).
+No change to the protocol.
 
 - [ ] The rig can hold ordinary `/send` traffic and let hub requests through.
 - [ ] A test runs the workload and the three arms above, and asserts counts
@@ -219,17 +213,13 @@ approve them before an agent takes one.
 - [ ] If the pass condition fails, the result is published and this record
       is updated.
 
-### 2. Check the final entry of a failover claim, and keep it over a restart
+### 2. Stop following a hub when there is a proof against it
 
-- [ ] A failover claim must carry the outgoing hub's attestation of its final
-      entry. Each server verifies the signature, the room, the epoch and that
-      the entry matches.
-- [ ] A test shows that a claim with an invented higher position is refused.
-- [ ] A server that holds an attestation still refuses a `null` final entry.
-- [ ] An outgoing hub finds its last attested position after a restart. A
-      test restarts it and shows that it refuses a truncating claim.
+**Problem.** A server stores an equivocation proof, but acting on it is
+designed only (SPEC §13.3).
 
-### 3. Stop following a hub when there is a proof against it
+**Scope.** Local action on a stored proof, and a way for the operator to
+see it. Publishing the proof to the room is out of scope: it is dropped.
 
 - [ ] A server that holds an equivocation proof for the current epoch treats
       the room as ordinary, also after a restart.
@@ -240,52 +230,54 @@ approve them before an agent takes one.
 - [ ] No event and no EDU about the proof goes to a server that does not
       speak hub mode.
 
-### 4. Compare attestations between participants
+### 3. Move the hub event to our own namespace
 
-- [ ] Hub-mode participants compare what they hold for an epoch at a fixed
-      interval of positions, with a bounded number of requests.
-- [ ] A test has one hub sign a different order for each of two participants.
-      Both record a proof with no failover.
-- [ ] A backup that collects attestations records a conflict as a proof.
-- [ ] SPEC §13.1 and §13.3 say what is detected and when.
+**Problem.** The overlay uses `m.room.hub` in ordinary room versions, which
+do not define it. See [Identifiers and migration](#identifiers-and-migration).
 
-### 5. Bound and authorize the hub endpoints
-
-- [ ] `submit` and `handoff` refuse a server that the room ACL denies. A test
-      shows the refusal.
-- [ ] Each hub endpoint has a limit for each origin, and the limits ledger
-      covers the routes of the feature.
-- [ ] An attestation far above the known head does not become the highest,
-      and the rows for each room and epoch have a cap.
-- [ ] A test shows that such an attestation does not stop a failover.
-
-### 6. Move the hub event to our own namespace
+**Scope.** The event type and the version check in the capability document.
+No migration, because no release build has the feature.
 
 - [ ] The overlay reads and writes `org.spindle.msc3995.hub`. It treats
       `m.room.hub` as ordinary state.
 - [ ] A server compares the versions in the capability document, and a peer
       with an unknown version counts as one that does not speak hub mode.
 - [ ] The Complement hub tests pass with the new name.
-- [ ] SPEC §12 and the README use the new name.
+- [ ] SPEC §12 and §13, the README and `spindle.example.toml` use the new
+      name.
 
-### 7. Record the security review
+### 4. Record the security review of hub mode
 
-- [ ] The maintainer answers each question in [Security review](#security-review).
-- [ ] Each finding has an issue or a recorded reason to accept it.
-- [ ] The result and the reviewed commit are in this record.
+**Problem.** Nobody has recorded a security review of the hub-mode code, and
+release builds must not have the feature without one.
 
-### 8. Decide on release builds
+**Scope.** The topics in [Security review](#security-review). The public
+issue has no finding in it.
 
-- [ ] Each line of the first step of the [bar](#the-bar) has a link to its
-      evidence.
+- [ ] The maintainer has a private answer for each topic.
+- [ ] Each finding has a private advisory, or a private reason to accept it.
+- [ ] Each fix is on `main` with a test that failed before it.
+- [ ] After the disclosure window, this record has the result, the reviewed
+      commit and links to the advisories.
+
+### 5. Decide on release builds with hub mode
+
+**Problem.** Release binaries and images do not have `hub-mode`, and
+[the bar](#the-bar) says when that can change.
+
+**Scope.** The first step of the bar only. The setting stays off by default.
+
+- [ ] The wire checks of `hub_mode_disabled.rs` also run against a build that
+      has the feature, with the setting off.
+- [ ] Each line of the first step of the bar has a link to its evidence.
 - [ ] `FEATURES` in `release.yml` and the Dockerfile change together, or this
       record says why they do not.
 
 ## Options that this decision rejects
 
 - **Turn the feature on in release builds now, because the setting is off.**
-  An operator who finds the setting would get the gaps above, and the event
-  name would become hard to change.
+  An operator who finds the setting would run code with no recorded security
+  review and no measured gain, and the event name would become hard to change.
 - **Build the room version first, because it makes forks impossible.** It
   does so only in rooms that no other homeserver can join.
 - **Remove the code now.** It has tests against Synapse, costs a default

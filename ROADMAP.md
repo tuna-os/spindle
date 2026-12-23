@@ -122,8 +122,8 @@ Recorded so that absence reads as a decision rather than an oversight:
   off-by-default `hub-mode` cargo feature and has tests between Spindle
   peers ([#22](https://github.com/tuna-os/spindle/issues/22)). It stays an
   overlay between Spindle peers, and it stays out of the release builds until
-  a benchmark shows its gain, its known gaps are closed and a security review
-  is recorded. The MSC3995 room version is deferred, and MIMI is not a target
+  a benchmark shows its gain, a security review is recorded and the rest of
+  the bar in ADR 0011 is met. The MSC3995 room version is deferred, and MIMI is not a target
   ([#1271](https://github.com/tuna-os/spindle/issues/1271),
   [ADR 0011](docs/architecture-decisions/0011-linearized-matrix-direction.md))
 - **TURN, push gateway, identity server** — deliberately unbundled services, per
