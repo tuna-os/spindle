@@ -48,7 +48,7 @@ use crate::signing::ServerKey;
 /// Servers asked in one pass for one room.
 const MAX_PEERS: usize = 4;
 /// IDs a `/state_ids` answer may name before it is not read at all.
-const MAX_STATE_IDS: usize = 500_000;
+pub(super) const MAX_STATE_IDS: usize = 500_000;
 /// The largest `/state` answer read: a room of a hundred thousand members
 /// is tens of megabytes of member events.
 const MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
@@ -622,7 +622,7 @@ struct Unchecked {
 /// signature-checks ten thousand events over canonical JSON; on one thread
 /// that was most of the resync (#766). Each item is judged alone, so the
 /// split changes nothing but the wall time.
-async fn on_every_core<T, U, F>(items: Vec<T>, work: F) -> Result<Vec<U>, Failure>
+pub(super) async fn on_every_core<T, U, F>(items: Vec<T>, work: F) -> Result<Vec<U>, Failure>
 where
     T: Send + 'static,
     U: Send + 'static,
@@ -675,7 +675,7 @@ fn holds(peers: &Peers<'_>, room_id: &str, id: &str) -> Result<bool, Failure> {
 
 /// The auth event IDs a body cites: plain IDs from room version 3, and
 /// `[id, hashes]` pairs before it.
-fn auth_event_ids(body: &Value) -> impl Iterator<Item = &str> {
+pub(super) fn auth_event_ids(body: &Value) -> impl Iterator<Item = &str> {
     body["auth_events"]
         .as_array()
         .into_iter()
