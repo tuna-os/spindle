@@ -37,6 +37,9 @@ use serde_json::{Map, Value, json};
 
 use crate::api::idempotent;
 use crate::auth::{AppState, Authenticated};
+use std::collections::BTreeMap;
+
+use crate::config::Credential;
 use crate::error::ApiError;
 use crate::journal::{Change, RegistrationDecision};
 use crate::model::{Connection, Role};
@@ -92,7 +95,15 @@ async fn send(
         .engine
         .read(|state| state.connections.get(connection).cloned())
         .ok_or_else(|| ApiError::not_found("connection"))?;
-    call(app.engine.http(), &connection, method, path, None).await
+    call(
+        app.engine.http(),
+        &app.credentials,
+        &connection,
+        method,
+        path,
+        None,
+    )
+    .await
 }
 
 /// One request to a connection's homeserver, with its admin credential:
@@ -100,6 +111,7 @@ async fn send(
 /// ([`crate::administration`]).
 pub(crate) async fn call(
     http: &reqwest::Client,
+    declared: &BTreeMap<String, Credential>,
     connection: &Connection,
     method: reqwest::Method,
     path: &str,
@@ -111,6 +123,17 @@ pub(crate) async fn call(
             "this connection has no admin credential; give it one to browse people and rooms",
         )
     })?;
+    // Checked at every use: a connection outlives the configuration it was
+    // made under, and the journal replays ones made before this check.
+    if !declared
+        .values()
+        .any(|known| known.reference == *credential && known.is_for(&connection.base_url))
+    {
+        return Err(ApiError::conflict(
+            "credential_not_declared",
+            "the operator configuration does not declare this credential for this homeserver address",
+        ));
+    }
     let token = credential.resolve().map_err(|why| {
         // The detail names the reference and the filesystem's answer:
         // that is the operator's to read, in the log. The caller gets

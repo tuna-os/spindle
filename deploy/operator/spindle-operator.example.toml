@@ -37,6 +37,12 @@ operator = ["group:matrix-operators"]
 # give the role to a separate group, not to every operator.
 approver = ["group:matrix-approvers"]
 
+# A homeserver admin token, and the one homeserver it is for. A connection
+# names it as "credential": "synapse_admin", and only with this base_url.
+# [credentials.synapse_admin]
+# ref = "file:/run/secrets/spindle-operator/synapse-admin-token"
+# base_url = "https://matrix.example.org"
+
 # An out-of-process driver. The operator runs the command once per call,
 # with the request on stdin and only PATH plus the secrets below in its
 # environment.

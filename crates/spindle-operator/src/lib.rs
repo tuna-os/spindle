@@ -96,7 +96,8 @@ pub fn build(
     }
     let probe_timeout = Duration::from_secs(config.operator.probe_timeout_secs);
     let administration =
-        administration::Administration::new(probe_timeout).map_err(std::io::Error::other)?;
+        administration::Administration::new(probe_timeout, config.credentials.clone())
+            .map_err(std::io::Error::other)?;
     let built_in = (
         administration::DRIVER.to_owned(),
         Arc::new(administration) as Arc<dyn Driver>,

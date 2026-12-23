@@ -91,7 +91,7 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     /// The credentials a connection may name, from the operator
     /// configuration. Fixed at startup; no API call extends it.
-    pub credentials: std::collections::BTreeMap<String, crate::secret::SecretRef>,
+    pub credentials: std::collections::BTreeMap<String, crate::config::Credential>,
     /// The proxies whose `X-Forwarded-For` names the caller, from the
     /// operator configuration.
     pub trusted_proxies: Vec<crate::source::TrustedProxy>,
@@ -198,6 +198,14 @@ impl Auth {
             return Err(unavailable(
                 "the provider's discovery names a different issuer".to_owned(),
             ));
+        }
+        // The client secret and the code go to the token endpoint, and the ID
+        // token is trusted because it came back over TLS.
+        for (what, url) in [
+            ("authorization_endpoint", &found.authorization_endpoint),
+            ("token_endpoint", &found.token_endpoint),
+        ] {
+            crate::config::secure_endpoint(what, url).map_err(unavailable)?;
         }
         if let Ok(mut slot) = self.discovery.lock() {
             *slot = Some(found.clone());
