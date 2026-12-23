@@ -898,10 +898,12 @@ struct PutUser {
     /// Synapse signs the user out everywhere when an administrator sets
     /// their password, unless told not to.
     logout_devices: Option<bool>,
-    /// Verified third-party IDs, in Synapse's spelling. Each address is
-    /// bound as verified: an administrator says it belongs to the account,
-    /// so no confirmation mail is involved. Addresses already on another
-    /// account are refused, and an omitted field changes nothing.
+    /// The account's verified third-party IDs, replacing the ones it has,
+    /// as Synapse's `threepids`. Each address is bound as verified: an
+    /// administrator says it belongs to the account, so no confirmation
+    /// mail is involved. Addresses already on another account are refused,
+    /// an empty list removes every address, and an omitted field changes
+    /// nothing.
     threepids: Option<Vec<Threepid>>,
     /// The account's upstream identities, replacing the ones it has, as
     /// Synapse's `external_ids`: how an existing account is tied to an
@@ -941,12 +943,17 @@ fn verified_threepids(
     Ok(addresses)
 }
 
-/// Bind the addresses [`verified_threepids`] passed.
-fn bind_threepids(
+/// Make the addresses [`verified_threepids`] passed the account's only ones.
+fn set_threepids(
     state: &AppState,
     localpart: &str,
     addresses: &[String],
 ) -> Result<(), MatrixError> {
+    for (held, _) in crate::email::addresses_of(state, localpart)? {
+        if !addresses.contains(&held) {
+            crate::email::unbind(state, localpart, &held)?;
+        }
+    }
     for address in addresses {
         // Re-binding an address the account already holds would only move
         // its `added_at`, so leave it as it is.
@@ -1149,7 +1156,9 @@ async fn put_user(
             )
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
-    bind_threepids(&state, &localpart, threepids.as_deref().unwrap_or_default())?;
+    if let Some(addresses) = &threepids {
+        set_threepids(&state, &localpart, addresses)?;
+    }
     if let Some(wanted) = &request.external_ids {
         set_external_ids(&state, &localpart, wanted)?;
     }
