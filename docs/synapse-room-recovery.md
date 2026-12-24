@@ -66,7 +66,18 @@ the reasons, and each local membership row with its forgotten flag.
 | `archived` | All local users are out, and one or more left in the timeline | Replays the room and records its state heads |
 | `pending_invite` | Only outliers, with an open local invite | Keeps the events word for word |
 | `custody_only` | Only outliers, with no open invite | Keeps the events word for word |
-| `needs_review` | A local user is still joined, or the replay or a check failed | Records the reason |
+| `needs_review` | A local user is still joined, no local user left in the timeline, or the replay or a check failed | Records the reason |
+
+A room that has a timeline can also have events that the replay does not
+show. For an `archived` or `needs_review` room, the plan keeps these local
+membership events word for word:
+
+- each one that is not in the timeline, for example an invite from another
+  server, or the refusal of that invite
+- an open invite or knock, also when it is in the timeline.
+
+The forgotten flag of a user follows the rule in Synapse: a room is
+forgotten only if all the membership rows of the user have the flag.
 
 An archived room goes through the same replay and checks as in the full
 import, into a temporary store. Synapse deletes the current state of a room
@@ -75,7 +86,9 @@ state of the forward extremities from the state groups.
 
 Each local user who left has an archive head: the position of the
 departure and a digest of the state at that point. Two users who left at
-different times have different heads.
+different times have different heads. A user who got a new invite after the departure
+keeps the head of that departure. The new invite, or its refusal, stays in
+the bundle as separate evidence.
 
 The plan does not make a timeline, a leave position or an invite for a room
 that has only outliers.

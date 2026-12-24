@@ -280,6 +280,28 @@ impl Source {
         )
     }
 
+    /// A membership that reached this server outside the room's timeline.
+    fn outlier(&mut self, room: &mut Room, sender: &str, user: &str, membership: &str) -> String {
+        self.send(
+            room,
+            Standing::Outlier,
+            ("m.room.member", Some(user)),
+            sender,
+            &json!({"membership": membership}),
+        )
+    }
+
+    /// The text Synapse stores for an event.
+    fn stored(&mut self, event_id: &str) -> String {
+        self.client
+            .query_one(
+                "SELECT json FROM event_json WHERE event_id = $1",
+                &[&event_id],
+            )
+            .unwrap()
+            .get(0)
+    }
+
     fn message(&mut self, room: &mut Room, sender: &str) -> String {
         self.send(
             room,
@@ -422,6 +444,16 @@ fn assert_private(output: &Output) {
 
 fn read(bundle: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(bundle).unwrap()).unwrap()
+}
+
+/// The IDs of the events a room keeps word for word.
+fn custody_ids(room: &Value) -> Vec<&str> {
+    room["custody"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|event| event["event_id"].as_str().unwrap())
+        .collect()
 }
 
 /// The replay wrote rows, and none of them is account, device or key data.
@@ -604,32 +636,12 @@ fn a_stale_invite_and_an_outlier_only_room_stay_custody_evidence() {
         return;
     };
     let mut invited = source.room("invited");
-    let invite = source.send(
-        &mut invited,
-        Standing::Outlier,
-        ("m.room.member", Some(ALICE)),
-        BOB,
-        &json!({"membership": "invite"}),
-    );
+    let invite = source.outlier(&mut invited, BOB, ALICE, "invite");
     // An invite carol refused: her leave is an outlier too.
     let mut outliers = source.room("outliers");
-    for (sender, membership) in [(BOB, "invite"), (CAROL, "leave")] {
-        source.send(
-            &mut outliers,
-            Standing::Outlier,
-            ("m.room.member", Some(CAROL)),
-            sender,
-            &json!({"membership": membership}),
-        );
-    }
-    let stored: String = source
-        .client
-        .query_one(
-            "SELECT json FROM event_json WHERE event_id = $1",
-            &[&invite],
-        )
-        .unwrap()
-        .get(0);
+    source.outlier(&mut outliers, BOB, CAROL, "invite");
+    source.outlier(&mut outliers, CAROL, CAROL, "leave");
+    let stored = source.stored(&invite);
 
     let bundle = source.planned(&[&invited.id, &outliers.id]);
     let rooms = bundle["rooms"].as_array().unwrap();
@@ -653,6 +665,174 @@ fn a_stale_invite_and_an_outlier_only_room_stay_custody_evidence() {
         rooms[1]["local_members"][0]["current"]["membership"],
         "leave"
     );
+}
+
+/// Synapse forgets a room for a user only when every membership row is
+/// flagged, so a row stored after the user forgot the room brings it back.
+#[test]
+fn a_room_with_one_unflagged_membership_row_is_not_forgotten() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("mixed");
+    let joined = source.member(&mut room, CAROL, "join");
+    source.member(&mut room, CAROL, "leave");
+    let left = source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+    // Alice's current row is flagged and her join is not; carol's reverse.
+    source
+        .client
+        .execute(
+            "UPDATE room_memberships SET forgotten = 1 WHERE event_id IN ($1, $2)",
+            &[&left, &joined],
+        )
+        .unwrap();
+
+    let bundle = source.planned(&[&room.id]);
+    let members = bundle["rooms"][0]["local_members"].as_array().unwrap();
+    assert_eq!(members[0]["history"][0]["forgotten"], false);
+    assert_eq!(members[0]["history"][1]["forgotten"], true);
+    assert_eq!(members[0]["forgotten"], false);
+    assert_eq!(members[1]["history"][0]["forgotten"], true);
+    assert_eq!(members[1]["history"][1]["forgotten"], false);
+    assert_eq!(members[1]["forgotten"], false);
+}
+
+/// An invite that came after the departure, and its refusal, are outliers:
+/// this server was out of the room. The departure in the timeline stands.
+#[test]
+fn a_user_invited_again_after_leaving_keeps_the_departure() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut open = source.conversation("open");
+    let open_left = source.member(&mut open, ALICE, "leave");
+    source.close(&open);
+    let open_invite = source.outlier(&mut open, BOB, ALICE, "invite");
+
+    let mut declined = source.conversation("refused");
+    let declined_left = source.member(&mut declined, ALICE, "leave");
+    source.close(&declined);
+    let declined_invite = source.outlier(&mut declined, BOB, ALICE, "invite");
+    let refusal = source.outlier(&mut declined, ALICE, ALICE, "leave");
+
+    let bundle = source.planned(&[&open.id, &declined.id]);
+    let rooms = bundle["rooms"].as_array().unwrap();
+    for (room, left, custody, current) in [
+        (&rooms[0], &open_left, vec![&open_invite], "invite"),
+        (
+            &rooms[1],
+            &declined_left,
+            vec![&declined_invite, &refusal],
+            "leave",
+        ),
+    ] {
+        assert_eq!(room["class"], "archived", "{room}");
+        let member = &room["local_members"][0];
+        assert_eq!(member["archive_head"]["event_id"], **left);
+        assert_eq!(
+            member["archive_head"]["state"],
+            room["replay"]["head_state"]
+        );
+        assert_eq!(member["current"]["membership"], current);
+        assert_eq!(custody_ids(room), custody);
+        assert_only_room_rows(room);
+    }
+}
+
+/// The new invite can be in the timeline too, while another local user is
+/// still in the room. Neither kind takes the archive head away.
+#[test]
+fn a_user_invited_again_beside_another_departure_keeps_an_archive_head() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    for standing in [Standing::Outlier, Standing::Accepted] {
+        let mut room = source.conversation(if standing == Standing::Outlier {
+            "beside"
+        } else {
+            "inside"
+        });
+        source.member(&mut room, CAROL, "join");
+        let alice_left = source.member(&mut room, ALICE, "leave");
+        let invite = |source: &mut Source, room: &mut Room| {
+            source.send(
+                room,
+                standing,
+                ("m.room.member", Some(ALICE)),
+                BOB,
+                &json!({"membership": "invite"}),
+            )
+        };
+        let (invited, carol_left);
+        if standing == Standing::Outlier {
+            carol_left = source.member(&mut room, CAROL, "leave");
+            invited = invite(&mut source, &mut room);
+        } else {
+            invited = invite(&mut source, &mut room);
+            carol_left = source.member(&mut room, CAROL, "leave");
+        }
+        source.close(&room);
+
+        let bundle = source.planned(&[&room.id]);
+        let planned = &bundle["rooms"][0];
+        assert_eq!(planned["class"], "archived");
+        let members = &planned["local_members"];
+        assert_eq!(members[0]["current"]["event_id"], invited);
+        assert_eq!(members[0]["archive_head"]["event_id"], alice_left);
+        assert_eq!(members[1]["archive_head"]["event_id"], carol_left);
+        assert_eq!(custody_ids(planned), [&invited]);
+    }
+}
+
+#[test]
+fn a_pending_invite_beside_a_timeline_is_custody_evidence() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut archived = source.conversation("archived");
+    source.member(&mut archived, ALICE, "leave");
+    source.close(&archived);
+    // Alice is still joined, so this one needs review.
+    let mut review = source.conversation("joined");
+    source.close(&review);
+    let mut stored = Vec::new();
+    for room in [&mut archived, &mut review] {
+        // An outlier of a remote user is not a local membership.
+        source.outlier(room, BOB, "@dave:remote.example", "invite");
+        let invite = source.outlier(room, BOB, CAROL, "invite");
+        let mut body: Value = serde_json::from_str(&source.stored(&invite)).unwrap();
+        body["unsigned"] = json!({"invite_room_state": [
+            {"type": "m.room.name", "state_key": "", "sender": BOB, "content": {"name": "x"}},
+        ]});
+        let body = body.to_string();
+        source
+            .client
+            .execute(
+                "UPDATE event_json SET json = $1 WHERE event_id = $2",
+                &[&body, &invite],
+            )
+            .unwrap();
+        stored.push((invite, body));
+    }
+
+    let (output, bundle) = source.plan(&[&archived.id, &review.id]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let bundle = read(&bundle);
+    for ((room, class), (invite, body)) in bundle["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["archived", "needs_review"])
+        .zip(&stored)
+    {
+        assert_eq!(room["class"], class);
+        assert_eq!(custody_ids(room), [invite]);
+        assert_eq!(room["custody"][0]["json"], *body);
+        assert_eq!(room["custody"][0]["outlier"], true);
+        // The invite is evidence and gives no departure.
+        assert!(room["local_members"][1].get("archive_head").is_none());
+    }
 }
 
 #[test]

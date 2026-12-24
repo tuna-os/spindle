@@ -17,7 +17,7 @@
 //! `PostgreSQL` error codes, because the messages of the errors underneath
 //! it name IDs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -176,7 +176,7 @@ pub fn parse_manifest(text: &str) -> Result<SourceManifest, Error> {
 ///
 /// Returns [`Error`] naming the line that is wrong, never its contents.
 pub fn parse_rooms(text: &str) -> Result<Vec<String>, Error> {
-    let mut rooms = std::collections::BTreeSet::new();
+    let mut rooms = BTreeSet::new();
     for (index, line) in text.lines().map(str::trim).enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -269,6 +269,16 @@ pub struct MembershipRow {
     pub rejected: bool,
 }
 
+impl MembershipRow {
+    fn in_timeline(&self) -> bool {
+        self.stream_ordering.is_some() && !self.outlier && !self.rejected
+    }
+
+    fn is_out(&self) -> bool {
+        matches!(self.membership.as_str(), "leave" | "ban")
+    }
+}
+
 /// One `local_current_membership` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CurrentMembership {
@@ -304,8 +314,9 @@ pub struct StateDigest {
 pub struct LocalMember {
     pub user_id: String,
     pub current: Option<CurrentMembership>,
-    /// Whether Synapse treats the room as forgotten: the flag on the row of
-    /// the current membership, which is the one Synapse reads.
+    /// Whether Synapse treats the room as forgotten: there is a row, and
+    /// every row has the flag. One row without it, such as a membership
+    /// stored after the user forgot the room, brings the room back.
     pub forgotten: bool,
     /// Every row, oldest first.
     pub history: Vec<MembershipRow>,
@@ -321,18 +332,49 @@ impl LocalMember {
             .is_some_and(|current| current.membership == membership)
     }
 
-    /// The event that put the user out, if the timeline holds it. A refused
-    /// invite leaves an outlier here, and an outlier has no position.
+    /// The event that put the user out, if the timeline holds it.
+    ///
+    /// That is the current membership when it is a departure in the timeline.
+    /// Otherwise it is the last departure after the last join. An invite that
+    /// came later, or the refusal of one, does not undo the departure, and as
+    /// an outlier it has no position to be a departure itself. A later join
+    /// does undo it: the user then saw more than that departure shows.
     fn departure(&self) -> Option<&str> {
-        let current = self.current.as_ref()?;
-        if !matches!(current.membership.as_str(), "leave" | "ban") {
+        if self.current_is("join") {
             return None;
         }
+        let current = self.current.as_ref().and_then(|current| {
+            self.history
+                .iter()
+                .find(|row| row.event_id == current.event_id)
+        });
+        if let Some(row) = current.filter(|row| row.in_timeline() && row.is_out()) {
+            return Some(&row.event_id);
+        }
+        let joined = self
+            .history
+            .iter()
+            .rposition(|row| row.membership == "join" && !row.rejected)?;
+        self.history[joined..]
+            .iter()
+            .rfind(|row| row.in_timeline() && row.is_out())
+            .map(|row| row.event_id.as_str())
+    }
+
+    /// The events of this user that the bundle keeps word for word: those the
+    /// timeline does not hold, and an invite or a knock still open, wherever
+    /// it is. The replay is thrown away, so nothing else would hold them.
+    fn custody(&self) -> impl Iterator<Item = &str> {
+        let open = self
+            .current
+            .as_ref()
+            .filter(|current| matches!(current.membership.as_str(), "invite" | "knock"))
+            .map(|current| current.event_id.as_str());
         self.history
             .iter()
-            .find(|row| row.event_id == current.event_id)
-            .filter(|row| row.stream_ordering.is_some() && !row.outlier && !row.rejected)
+            .filter(|row| !row.in_timeline())
             .map(|row| row.event_id.as_str())
+            .chain(open)
     }
 }
 
@@ -367,7 +409,9 @@ pub struct RoomPlan {
     pub local_members: Vec<LocalMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayEvidence>,
-    /// The events of a room that is not replayed because it has no timeline.
+    /// Events kept word for word: all of them for a room with no timeline,
+    /// and for any other room the local memberships outside the timeline and
+    /// the open local invites and knocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custody: Vec<CustodyEvent>,
 }
@@ -423,10 +467,25 @@ fn digest_state(state: &StateMap) -> StateDigest {
 }
 
 /// A private directory that goes away with the value.
-struct WorkDirectory(PathBuf);
+struct WorkDirectory {
+    path: PathBuf,
+    /// It is inside another one, whose own removal takes it along and
+    /// reports a failure.
+    nested: bool,
+}
+
+/// What to say about a work directory that could not be removed. Only the
+/// generated name: the path starts with an argument, which can name a room.
+fn left_behind(path: &Path, kind: std::io::ErrorKind) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!(
+        "spindle: the temporary directory {name}, beside the output, holds private data \
+         and could not be removed: {kind}; remove it"
+    )
+}
 
 impl WorkDirectory {
-    fn create(parent: &Path) -> Result<Self, Error> {
+    fn create(parent: &Path, nested: bool) -> Result<Self, Error> {
         let path = parent.join(format!(
             ".spindle-recovery-{}-{:032x}",
             std::process::id(),
@@ -441,18 +500,16 @@ impl WorkDirectory {
         builder
             .create(&path)
             .map_err(|error| Error::io("cannot make the temporary directory", &error))?;
-        Ok(Self(path))
+        Ok(Self { path, nested })
     }
 }
 
 impl Drop for WorkDirectory {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            eprintln!(
-                "spindle: remove {}: it holds private data and could not be removed: {}",
-                self.0.display(),
-                error.kind()
-            );
+        if let Err(error) = std::fs::remove_dir_all(&self.path)
+            && !self.nested
+        {
+            eprintln!("{}", left_behind(&self.path, error.kind()));
         }
     }
 }
@@ -494,12 +551,12 @@ pub fn plan(
             .into_iter()
             .map(|facts| (facts.room_id.clone(), facts))
             .collect();
-    let work = WorkDirectory::create(work_parent)?;
+    let work = WorkDirectory::create(work_parent, false)?;
     let mut planner = Planner {
         snapshot,
         server_name: &manifest.server_name,
         keys: &keys,
-        work: &work.0,
+        work: &work.path,
     };
     let mut plans = Vec::with_capacity(rooms.len());
     for (index, room_id) in rooms.iter().enumerate() {
@@ -575,7 +632,7 @@ fn classify(accepted: u64, local_joined: u64, members: &[LocalMember]) -> (Class
     if members.iter().any(|member| member.departure().is_some()) {
         (Class::Archived, None)
     } else {
-        review("the timeline holds no departure of a local user")
+        review("the timeline holds no departure of a local user after their last join")
     }
 }
 
@@ -592,6 +649,12 @@ struct EventRow {
     stream_ordering: i64,
     outlier: bool,
     rejection: Option<String>,
+}
+
+impl EventRow {
+    fn in_timeline(&self) -> bool {
+        !self.outlier && self.rejection.is_none()
+    }
 }
 
 /// Why an archived room was not replayed: a reason for the bundle, or an
@@ -628,7 +691,14 @@ impl Planner<'_, '_> {
         if facts.is_none() && rows.is_empty() && members.is_empty() {
             return Err(Error::new("a selected room is not in the source"));
         }
-        let (events, _) = self.digest(&rows, false)?;
+        // Without a timeline every event is evidence, whatever the class.
+        let keep: Option<BTreeSet<&str>> = rows
+            .iter()
+            .any(EventRow::in_timeline)
+            .then(|| members.iter().flat_map(LocalMember::custody).collect());
+        let (events, custody) = self.digest(&rows, |event_id| {
+            keep.as_ref().is_none_or(|keep| keep.contains(event_id))
+        })?;
         let local_joined = facts.as_ref().map_or(0, |facts| facts.local_joined);
         let (mut class, mut review_reason) =
             classify(events.accepted.count, local_joined, &members);
@@ -658,11 +728,6 @@ impl Planner<'_, '_> {
                 }
             }
         }
-        let custody = if matches!(class, Class::PendingInvite | Class::CustodyOnly) {
-            self.digest(&rows, true)?.1
-        } else {
-            Vec::new()
-        };
         Ok(RoomPlan {
             room_id: room_id.to_owned(),
             room_version,
@@ -704,11 +769,11 @@ impl Planner<'_, '_> {
     }
 
     /// Count and digest a room's events from the stored text, a chunk at a
-    /// time; with `keep`, return the text too.
+    /// time, and return the text of those `keep` picks.
     fn digest(
         &mut self,
         rows: &[EventRow],
-        keep: bool,
+        keep: impl Fn(&str) -> bool,
     ) -> Result<(EventCounts, Vec<CustodyEvent>), Error> {
         // Accepted, outliers, rejected.
         let mut sets: [(u64, Fields); 3] = Default::default();
@@ -741,7 +806,7 @@ impl Planner<'_, '_> {
                     fields.absent();
                     missing_bodies += 1;
                 }
-                if keep {
+                if keep(&row.event_id) {
                     custody.push(CustodyEvent {
                         event_id: row.event_id.clone(),
                         stream_ordering: row.stream_ordering,
@@ -842,11 +907,7 @@ impl Planner<'_, '_> {
             .into_iter()
             .map(|(user_id, history)| {
                 let current = current.remove(&user_id);
-                let forgotten = current.as_ref().is_some_and(|current| {
-                    history
-                        .iter()
-                        .any(|row| row.event_id == current.event_id && row.forgotten)
-                });
+                let forgotten = !history.is_empty() && history.iter().all(|row| row.forgotten);
                 LocalMember {
                     user_id,
                     current,
@@ -872,7 +933,7 @@ impl Planner<'_, '_> {
         if !source.current_state.is_empty() {
             return Ok("current_state_events");
         }
-        let accepted: std::collections::BTreeSet<&str> = source
+        let accepted: BTreeSet<&str> = source
             .events
             .iter()
             .filter(|event| !event.outlier && !event.rejected)
@@ -934,9 +995,9 @@ impl Planner<'_, '_> {
 
         // One store for each room, so that a room that fails part way leaves
         // nothing in the evidence of the next one.
-        let disposable = WorkDirectory::create(self.work).map_err(Stop::Fatal)?;
+        let disposable = WorkDirectory::create(self.work, true).map_err(Stop::Fatal)?;
         let store = Arc::new(
-            FjallStore::open(&disposable.0)
+            FjallStore::open(&disposable.path)
                 .map_err(|_| Stop::Fatal(Error::new("cannot open the temporary store")))?,
         );
         let rooms = Rooms::new(Arc::clone(&store), self.server_name);
@@ -1173,6 +1234,68 @@ mod tests {
             classify(5, 1, &[member("leave", false, false)]).0,
             Class::NeedsReview
         );
+    }
+
+    /// Alice's departure when her rows are `history`, oldest first, and the
+    /// last one that was not rejected is current.
+    fn departure(history: &[(&str, &str)]) -> Option<usize> {
+        let mut user = member("leave", false, false);
+        let row = user.history.remove(0);
+        for (index, (membership, standing)) in history.iter().enumerate() {
+            let row = MembershipRow {
+                event_id: index.to_string(),
+                membership: (*membership).to_owned(),
+                outlier: *standing == "outlier",
+                rejected: *standing == "rejected",
+                ..row.clone()
+            };
+            if !row.rejected {
+                user.current = Some(CurrentMembership {
+                    event_id: row.event_id.clone(),
+                    membership: row.membership.clone(),
+                });
+            }
+            user.history.push(row);
+        }
+        user.departure().map(|event_id| event_id.parse().unwrap())
+    }
+
+    #[test]
+    fn a_departure_is_the_last_one_the_timeline_holds_after_the_last_join() {
+        let (join, leave) = (("join", ""), ("leave", ""));
+        let (invited, refused) = (("invite", "outlier"), ("leave", "outlier"));
+        assert_eq!(departure(&[join, leave]), Some(1));
+        assert_eq!(departure(&[join, leave, invited]), Some(1));
+        assert_eq!(departure(&[join, leave, invited, refused]), Some(1));
+        assert_eq!(departure(&[join, ("ban", ""), invited]), Some(1));
+        assert_eq!(departure(&[join, leave, join, leave, invited]), Some(3));
+        // An invite, a knock and a refusal inside the timeline.
+        assert_eq!(departure(&[join, leave, ("invite", "")]), Some(1));
+        assert_eq!(departure(&[join, leave, ("knock", "")]), Some(1));
+        assert_eq!(departure(&[join, leave, ("invite", ""), leave]), Some(3));
+        // A refused event changes nothing.
+        assert_eq!(
+            departure(&[join, leave, ("leave", "rejected"), invited]),
+            Some(1)
+        );
+        // Still in, or out by an event the timeline does not hold.
+        assert_eq!(departure(&[join, leave, join]), None);
+        assert_eq!(departure(&[join, leave, join, refused]), None);
+        assert_eq!(departure(&[join, ("leave", "rejected"), refused]), None);
+        // Never in.
+        assert_eq!(departure(&[invited, refused]), None);
+        assert_eq!(departure(&[leave, invited]), None);
+    }
+
+    #[test]
+    fn a_directory_left_behind_is_named_without_the_path_to_it() {
+        let text = left_behind(
+            Path::new("/srv/!room:example.org/.spindle-recovery-7-ab"),
+            std::io::ErrorKind::PermissionDenied,
+        );
+        assert!(text.contains(".spindle-recovery-7-ab"), "{text}");
+        assert!(!text.contains("example.org"), "{text}");
+        assert!(!text.contains("/srv"), "{text}");
     }
 
     #[test]
