@@ -326,6 +326,7 @@ orders and fans out.
 
 Checked on 2026-10-02, and again on 2026-10-08 before the first wire code
 landed (#22): the MSC's head is still `ad2b46f`, last updated 2023-08-19.
+The two IETF drafts, and not the MSC, were checked again on 2026-12-23.
 
 - **[MSC3995](https://github.com/matrix-org/matrix-spec-proposals/pull/3995)**
   is open, titled "[WIP] Linearized Matrix", labelled `needs-implementation`,
@@ -684,15 +685,21 @@ is the decision record (#1271). In short:
   MSC settles hub transfer. MIMI is not a target of hub mode.
 - **Designed-only items.** The room version, LPDUs, relayed delivery and
   backups after the first are deferred. Publishing proofs to the room is
-  dropped. In its place, a server will stop following a hub that it holds a
-  proof against, and will show the proof to its operator.
-- **Gain.** Fewer forks and state resolutions is the only possible gain in
-  cost. The overlay does not make a join faster, and it adds requests to the
-  fan-out. A benchmark that counts both must exist before release builds
-  have the feature.
-- **Identifiers.** `m.room.hub` moves to `org.spindle.msc3995.hub` before a
-  release build has the feature, because an ordinary room version does not
+  dropped. In its place, a server stops following a hub that it holds an
+  equivocation proof against, and shows the proof to its administrator
+  (built, §13.3).
+- **Gain.** Fewer forks and state resolutions is the only gain in cost. The
+  overlay does not make a join faster, and it adds requests to the fan-out.
+  `tests/hub_cost.rs` counts both sides, and
+  [docs/benchmarks.md](../docs/benchmarks.md#hub-mode-what-it-saves-and-what-it-costs-1278-2026-12-23)
+  has the result: with all servers in hub mode there are no case-3 forks, for
+  about 1.5 to 3 times the requests. Messages alone cause no case-3 forks, so
+  for them hub mode saves no state resolution.
+- **Identifiers.** The hub event is `org.spindle.msc3995.hub` and not
+  `m.room.hub` (built, §12.1), because an ordinary room version does not
   define the `m.` name.
+- **Release builds.** They do not have the feature. The ADR has the bar, and
+  #1281 tracks what is still open.
 - **Security review.** The maintainer reviews equivocation, failover and
   truncation against §13 before a release build has the feature. Findings
   follow [SECURITY.md](../SECURITY.md) and are not in the ADR.

@@ -121,9 +121,13 @@ Recorded so that absence reads as a decision rather than an oversight:
 - **Hub mode (MSC3995) in release builds** — the code is on `main` behind the
   off-by-default `hub-mode` cargo feature and has tests between Spindle
   peers ([#22](https://github.com/tuna-os/spindle/issues/22)). It stays an
-  overlay between Spindle peers, and it stays out of the release builds until
-  a benchmark shows its gain, a security review is recorded and the rest of
-  the bar in ADR 0011 is met. The MSC3995 room version is deferred, and MIMI is not a target
+  overlay between Spindle peers. The
+  [benchmark](docs/benchmarks.md#hub-mode-what-it-saves-and-what-it-costs-1278-2026-12-23)
+  passes. The feature stays out of the release builds until a security review
+  is recorded, the interop job has passed 30 nights in a row and an operator
+  with two or more Spindle servers asks for it
+  ([#1281](https://github.com/tuna-os/spindle/issues/1281)). The MSC3995 room
+  version is deferred, and MIMI is not a target
   ([#1271](https://github.com/tuna-os/spindle/issues/1271),
   [ADR 0011](docs/architecture-decisions/0011-linearized-matrix-direction.md))
 - **TURN, push gateway, identity server** — deliberately unbundled services, per

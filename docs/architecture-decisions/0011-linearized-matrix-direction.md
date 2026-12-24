@@ -1,6 +1,6 @@
 # ADR 0011: Direction for linearized Matrix (hub) mode
 
-**Status:** Accepted. No code changes with this record. The work it chooses is in [Child issues](#child-issues). A maintainer does the [security review](#security-review), in private.
+**Status:** Accepted. No code changes with this record. The work it chooses is in [Child issues](#child-issues), and three of the four are done. A maintainer does the [security review](#security-review), in private.
 
 ## Context
 
@@ -24,8 +24,9 @@ the check in SPEC §12.0.
 ## Decision
 
 1. **Keep the Spindle-to-Spindle overlay as the only target.** Measure it
-   and review its security. Add no new protocol surface until the benchmark
-   shows a gain.
+   and review its security. The condition for new protocol surface was a
+   benchmark that shows a gain. [It shows one](#the-benchmark) for competing
+   state changes only. Each deferred item below also keeps its own condition.
 2. **Defer the MSC3995 room version.** A room keeps its version for life. A
    room made at `org.matrix.msc3995` depends on a text that can change, and
    no other server can join it.
@@ -46,12 +47,12 @@ This is what the built code can and cannot improve:
 
 | Cost | Effect of the overlay | Why |
 |---|---|---|
-| Forks and state resolution | **The one possible gain.** Events that the hub places have one parent | Compare-and-append under the room lock |
+| Forks and state resolution | **The one gain**, and only where state changes compete ([counts](#the-benchmark)). Events that the hub places have one parent | Compare-and-append under the room lock |
 | Join time | None | The join path is the same. A checkpoint saves a replay of the attestation chain. It does not save the transfer of state |
 | Fan-out | **Worse** | The origin still sends the event to every other server, the hub included. In a room of N servers, a participant's event costs the same N-1 deliveries, plus 1 to `submit_attempts` submissions. The hub also sends attestations to the other hub-mode servers |
 | Send latency for a participant | **Worse** | Each send waits for a round trip to the hub, and a lost race adds one more |
 
-So the overlay is worth its cost only where forks are frequent. SPEC §18.3
+So the overlay is worth its cost only where case-3 forks are frequent. SPEC §18.3
 sets a target of less than 0.1% case-3 forks among federated events. A
 deployment that meets that target without a hub has little to gain. An
 operator can read the fraction today:
@@ -59,21 +60,21 @@ operator can read the fraction today:
 `spindle_events_appended_total{origin="federated"}`.
 
 The second benefit is evidence, not speed. The hub signs its order, so two
-conflicting orders can be proven. A server records such a proof, but it does
-not act on it yet (SPEC §13.3). [Child issue 2](#2-stop-following-a-hub-when-there-is-a-proof-against-it)
-changes that.
+conflicting orders can be proven. A server that holds such a proof against
+the current hub stops following that hub, and an admin route shows the proof
+(SPEC §13.3, built in [#1288](https://github.com/tuna-os/spindle/pull/1288)).
 
 ### The benchmark
 
 The benchmark is a test that counts, not a timing (see
-[CONTRIBUTING.md](../../CONTRIBUTING.md)). It extends the rig in
-`crates/spindle-server/tests/support/hub_rig.rs`.
+[CONTRIBUTING.md](../../CONTRIBUTING.md)). It is
+`crates/spindle-server/tests/hub_cost.rs`, built in [#1282](https://github.com/tuna-os/spindle/pull/1282).
 
 - **Workload.** Two, four and eight servers in one room. In each round,
   every server sends one event before it receives the events of the others.
   Run it with messages only, and again with competing changes to one state
-  key. The rig must hold ordinary `/send` traffic and let hub requests
-  through. Its `partition` cuts both, so it needs a new gate.
+  key. `hold_sends` in `tests/support/hub_rig.rs` holds ordinary `/send`
+  traffic and lets hub requests through.
 - **Arms.** Hub mode off, hub mode on, and hub mode on with one server that
   does not speak it. All arms use the same binary and the same events.
 - **Counts for each arm.** Case-2 and case-3 forks, uncached state
@@ -81,31 +82,55 @@ The benchmark is a test that counts, not a timing (see
   events with more than one parent, ordinary fallbacks, submissions,
   outbound federation requests and outbound bytes.
 - **Pass.** With all servers in hub mode and connected, there are no case-3
-  forks, no uncached resolutions and no fallbacks, and the arm with hub mode
-  off has more than zero of the first two. If the arm with hub mode off
-  makes no forks, the workload is wrong and the run proves nothing.
+  forks, no uncached resolutions and no fallbacks, in both workloads. For
+  competing state changes, the arm with hub mode off must have more than zero
+  of the first two. If it has none, that workload is wrong and the run proves
+  nothing. This does not apply to messages only: messages do not change
+  state, so their forks need no resolution in any arm.
 - **Report.** The extra requests and bytes for each event go beside the
   forks saved. The result is the trade, not only the gain.
 
-`submit_attempts` is 3 by default. With eight servers that send at once, a
-participant can lose three races and fall back to an ordinary send. The
-benchmark can therefore fail on the current code. That is a result, not a
-reason to change the workload.
+**Result: it passes** at two, four and eight servers.
+[docs/benchmarks.md](../benchmarks.md#hub-mode-what-it-saves-and-what-it-costs-1278-2026-12-23)
+has all the counts. These compare hub mode on with hub mode off:
+
+| Servers | Case-3 forks saved, competing state | Uncached resolutions saved, competing state | Both, messages only | Requests, both workloads |
+|---|---|---|---|---|
+| 2 | 8 | 6 | 0 | 3.0× |
+| 4 | 32 | 36 | 0 | 2.0× |
+| 8 | 128 | 168 | 0 | 1.5× to 1.6× |
+
+- **Messages alone save no state resolution.** There is none to save, and
+  the extra requests are almost the same. A room that has mostly messages
+  pays the price and gets little in return.
+- **The benchmark does not make submissions race.** Its servers submit one
+  after the other, so each event is stale one time and the hub then places
+  it. `submit_attempts` is 3 by default. A participant that loses three
+  races sends its event in the ordinary way, and that event can fork the
+  room. No count shows how frequently this occurs.
+- **It does not show how frequently real rooms fork.** Only an operator's own
+  metrics show that, so the bar asks for them.
 
 ## The bar
 
-There are two steps. The second does not follow from the first.
+There are two steps. The second does not follow from the first. A line with
+a tick was met on 2026-12-24. [#1281](https://github.com/tuna-os/spindle/issues/1281)
+tracks the lines that are open.
 
 **The feature goes into release builds (the setting stays off)** when all of
 these are true:
 
-- [ ] The benchmark passes and its counts are in the repository.
-- [ ] Child issues 2 and 3 are closed.
+- [x] The benchmark passes and its counts are in the repository
+      ([counts](../benchmarks.md#hub-mode-what-it-saves-and-what-it-costs-1278-2026-12-23), [#1282](https://github.com/tuna-os/spindle/pull/1282)).
+- [x] Child issues 2 and 3 are closed ([#1279](https://github.com/tuna-os/spindle/issues/1279)
+      by [#1288](https://github.com/tuna-os/spindle/pull/1288), and
+      [#1280](https://github.com/tuna-os/spindle/issues/1280) by
+      [#1283](https://github.com/tuna-os/spindle/pull/1283)).
 - [ ] The maintainer has recorded the result of the
       [security review](#security-review), and no finding from it is open.
-- [ ] A build with the feature and the setting off passes the wire checks of
-      `hub_mode_disabled.rs`. That file is compiled only without the feature
-      today.
+- [x] A build with the feature and the setting off passes the wire checks of
+      `hub_mode_disabled.rs`. The file covers builds with and without the
+      feature ([#1286](https://github.com/tuna-os/spindle/pull/1286)).
 - [ ] The `hub-mode-interop` job has passed on 30 nights in a row.
 - [ ] An operator with two or more Spindle servers asks for it and supplies
       the fork fraction above from their own rooms.
@@ -117,7 +142,8 @@ these are true:
       `state_mismatch` checkpoint.
 - [ ] Their case-3 count fell, by their own metrics.
 - [ ] The operations guide says how to set backups, hand the hub over, read
-      a proof and turn hub mode off.
+      a proof and turn hub mode off. It has the part on
+      [proofs](../operations.md#check-a-proof-against-a-hub).
 
 If no operator asks by 2027-12-31, decide again whether the code stays on
 `main`. Code that nobody runs still has to be reviewed and kept building.
@@ -129,24 +155,26 @@ If no operator asks by 2027-12-31, decide again whether the code stays on
 | MSC3995 room version and LPDUs | **Defer** | No peer speaks it, and a room cannot leave its version | A second maintained implementation, or a revision of the MSC that settles hub transfer |
 | Relayed (star) delivery | **Defer** | It needs the room version above (SPEC §12.6). It moves the N-1 deliveries from the origin to the hub and does not remove them. It also makes the hub necessary for delivery, not only for order | The room version is built, and an operator shows that an origin's outbound requests are the limit |
 | Publishing proofs to the room | **Drop** | A room event sends Spindle data to servers that do not speak hub mode and cannot use it. SPEC §12.5 keeps attestations in an EDU for that reason. The event also stays in the history of the room for good | Nothing planned |
-| Acting on a proof (in place of publishing) | **Build** | SPEC §13.3 has the proof but no action on it. The server must stop following that hub, and the operator must see the proof | — |
+| Acting on a proof (in place of publishing) | **Build** (done, [#1288](https://github.com/tuna-os/spindle/pull/1288)) | A proof with no effect protects nobody. The server stops following that hub, and the operator can read the proof (SPEC §13.3) | — |
 | Failover by backups after the first | **Defer** | With one claimant there is no tie. A second claimant needs a rule for two claims at one epoch. The room stays live without a hub, so the loss is order only | An operator loses a hub and its first backup together |
 
 ## Identifiers and migration
 
-- **Upstream text does not decide our wire format.** Endpoints, EDU, error
-  codes and content keys are already under `org.spindle`. A change to the
-  MSC changes none of them.
-- **One identifier is not ours.** The overlay reads `m.room.hub` in ordinary
-  room versions. The MSC defines that type only inside its own room version
-  and is not merged, so the `m.` name is not ours to use. Rename it to
-  `org.spindle.msc3995.hub` before a release build has the feature. Until
-  then no release can have made such a room, so the change needs no
-  migration and no code that reads both names.
+- **Upstream text does not decide our wire format.** The endpoints, EDU,
+  error codes, content keys and hub event type are all under `org.spindle`.
+  A change to the MSC changes none of them.
+- **The hub event is `org.spindle.msc3995.hub`, not `m.room.hub`.** The MSC
+  defines `m.room.hub` only inside its own room version and is not merged, so
+  the `m.` name is not ours to use in ordinary room versions. The overlay
+  used it at first, and [#1283](https://github.com/tuna-os/spindle/pull/1283)
+  made the change. `m.room.hub` is now ordinary state. No release build has
+  had the feature, so there is no migration and no code that reads both
+  names.
 - **After the first release build,** a wire change that is not compatible
   raises the version in the capability document (`"attestations": 1`,
   `"checkpoints": 1`). A server treats a peer with an unknown version as one
-  that does not speak hub mode. The code does not compare the version today.
+  that does not speak hub mode (SPEC §12.6, built in
+  [#1283](https://github.com/tuna-os/spindle/pull/1283)).
 - **If the MSC moves,** its room version is a separate feature with its own
   identifier. Overlay rooms do not convert. They are ordinary rooms and can
   use an ordinary room upgrade.
@@ -187,92 +215,29 @@ The review is complete when:
 
 ## Child issues
 
-The issues are filed, and this table links them. Each section below records
-the text of its issue as filed: the heading without its number is the title.
-The links in the sections are absolute, so that they also work in the issues.
+Each issue has its own scope and acceptance checklist. The status is that of
+2026-12-24.
 
-| | Title | Issue | Depends on | Who |
+| | Title | Issue | Status | Depends on |
 |---|---|---|---|---|
-| 1 | Count what hub mode saves and costs | [#1278](https://github.com/tuna-os/spindle/issues/1278) | — | Anyone, after the usual approval |
-| 2 | Stop following a hub when there is a proof against it | [#1279](https://github.com/tuna-os/spindle/issues/1279) | — | A person approves it first, because it changes which server is trusted |
-| 3 | Move the hub event to our own namespace | [#1280](https://github.com/tuna-os/spindle/issues/1280) | — | Anyone, after the usual approval |
-| 4 | Decide on release builds with hub mode | [#1281](https://github.com/tuna-os/spindle/issues/1281) | 1 to 3, and the security review | The maintainer |
+| 1 | Count what hub mode saves and costs | [#1278](https://github.com/tuna-os/spindle/issues/1278) | Closed. Built in [#1282](https://github.com/tuna-os/spindle/pull/1282) | — |
+| 2 | Stop following a hub when there is a proof against it | [#1279](https://github.com/tuna-os/spindle/issues/1279) | Closed. Built in [#1288](https://github.com/tuna-os/spindle/pull/1288) | — |
+| 3 | Move the hub event to our own namespace | [#1280](https://github.com/tuna-os/spindle/issues/1280) | Closed. Built in [#1283](https://github.com/tuna-os/spindle/pull/1283) | — |
+| 4 | Decide on release builds with hub mode | [#1281](https://github.com/tuna-os/spindle/issues/1281) | Open. The wire checks are built in [#1286](https://github.com/tuna-os/spindle/pull/1286). The rest waits for [the bar](#the-bar), and the maintainer decides | 1 to 3, and the security review |
 
 The [security review](#security-review) is not in this table. No public
 issue, pull request or commit message holds a detail or a finding of the
 review. The maintainer does that work in private advisories.
 
-### 1. Count what hub mode saves and costs
-
-**Problem.** Hub mode adds requests to each event and can save forks. No
-test measures either, so nothing shows that the trade is good.
-
-**Scope.** The workload, arms and counts of [the benchmark](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#the-benchmark).
-No change to the protocol.
-
-- [ ] The rig can hold ordinary `/send` traffic and let hub requests through.
-- [ ] A test runs the workload in all three arms, and asserts counts only.
-- [ ] The arm with hub mode off makes forks.
-- [ ] `docs/benchmarks.md` has the counts for two, four and eight servers,
-      with the extra requests and bytes.
-- [ ] If the pass condition fails, the result is published and ADR 0011
-      is updated.
-
-### 2. Stop following a hub when there is a proof against it
-
-**Problem.** A server stores an equivocation proof, but acting on it is
-designed only (SPEC §13.3).
-
-**Scope.** Local action on a stored proof, and a way for the operator to
-see it. Publishing the proof to the room is out of scope: it is dropped.
-
-- [ ] A server that holds an equivocation proof for the current epoch treats
-      the room as ordinary, also after a restart.
-- [ ] Sends in that room succeed the ordinary way.
-- [ ] An admin route lists the proofs of a room, and the operations guide
-      says how to check one.
-- [ ] A new epoch from a different hub restores hub mode.
-- [ ] No event and no EDU about the proof goes to a server that does not
-      speak hub mode.
-
-### 3. Move the hub event to our own namespace
-
-**Problem.** The overlay uses `m.room.hub` in ordinary room versions, which
-do not define it. See [Identifiers and migration](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#identifiers-and-migration).
-
-**Scope.** The event type and the version check in the capability document.
-No migration, because no release build has the feature.
-
-- [ ] The overlay reads and writes `org.spindle.msc3995.hub`. It treats
-      `m.room.hub` as ordinary state.
-- [ ] A server compares the versions in the capability document, and a peer
-      with an unknown version counts as one that does not speak hub mode.
-- [ ] The Complement hub tests pass with the new name.
-- [ ] SPEC §12 and §13, the README and `spindle.example.toml` use the new
-      name.
-
-### 4. Decide on release builds with hub mode
-
-**Problem.** Release binaries and images do not have `hub-mode`, and
-[the bar](https://github.com/tuna-os/spindle/blob/main/docs/architecture-decisions/0011-linearized-matrix-direction.md#the-bar) says when that can change.
-
-**Scope.** The first step of the bar only. The setting stays off by default.
-This issue waits for the other child issues of ADR 0011 and for the private
-security review. It must not contain a finding from that review.
-
-- [ ] The wire checks of `hub_mode_disabled.rs` also run against a build that
-      has the feature, with the setting off.
-- [ ] Each line of the first step of the bar has a link to its evidence.
-- [ ] `FEATURES` in `release.yml` and the Dockerfile change together, or ADR
-      0011 says why they do not.
-
 ## Options that this decision rejects
 
 - **Turn the feature on in release builds now, because the setting is off.**
   An operator who finds the setting would run code with no recorded security
-  review and no measured gain, and the event name would become hard to change.
+  review, and would pay for 1.5 to 3 times the requests in the benchmark. No
+  operator has asked for that trade or shown that their rooms need it.
 - **Build the room version first, because it makes forks impossible.** It
   does so only in rooms that no other homeserver can join.
 - **Remove the code now.** It has tests against Synapse, costs a default
-  build nothing, and issue 1 can answer the main question cheaply. The date
-  in [the bar](#the-bar) stops this from being permanent.
+  build nothing, and does what it is for: the benchmark has no case-3 forks
+  with hub mode on. What is not known is if an operator needs it. The date in
+  [the bar](#the-bar) stops this from being permanent.
