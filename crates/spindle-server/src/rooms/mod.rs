@@ -107,6 +107,15 @@ pub enum StateBlock {
     Deferred,
 }
 
+/// See [`Rooms::has_joined_member_of`].
+#[derive(Clone)]
+enum ServerWitness {
+    /// A joined user of the server, to be checked again before use.
+    Member(String),
+    /// Nobody, as of this state root.
+    Nobody([u8; 32]),
+}
+
 /// A room's joined user IDs, with the state root they were read from.
 type MemberIds = ([u8; 32], Arc<Roster>);
 
@@ -299,6 +308,9 @@ pub struct Rooms {
     /// stored-body read and a JSON parse per member, per ask. The root is
     /// the answer's identity, so a hit is provably current.
     member_ids: Mutex<HashMap<String, MemberIds>>,
+    /// For each room, what [`Rooms::has_joined_member_of`] last found, by
+    /// server name.
+    server_witnesses: Mutex<HashMap<(String, String), ServerWitness>>,
     /// The erased local users, keyed by the erasure generation it was read
     /// at ([`crate::accounts::Accounts::erasure_generation`]).
     ///
@@ -684,6 +696,7 @@ impl Rooms {
             receipt_marks: Mutex::new(HashMap::new()),
             state_render: Mutex::new(HashMap::new()),
             member_ids: Mutex::new(HashMap::new()),
+            server_witnesses: Mutex::new(HashMap::new()),
             erased: Mutex::new(erasure::ErasedCache::default()),
             destinations: Mutex::new(HashMap::new()),
             participants: Mutex::new(HashMap::new()),
@@ -2479,6 +2492,75 @@ impl Rooms {
     /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
     pub fn joined_member_ids(&self, room_id: &str) -> Result<Arc<Vec<String>>, RoomError> {
         Ok(Arc::clone(&self.roster(room_id)?.joined))
+    }
+
+    /// Whether some user of `server_name` is joined to the room.
+    ///
+    /// Not [`Self::roster`]: that reads every member's event body, and is
+    /// rebuilt after every state change. Presence asks this for every user
+    /// a peer pushes, so in a large room that was most of the server's time
+    /// and, through the allocator, most of its memory. A member once found
+    /// is remembered and checked with one read of the membership index; a
+    /// "no" holds for the state it was found in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
+    pub fn has_joined_member_of(
+        &self,
+        room_id: &str,
+        server_name: &str,
+    ) -> Result<bool, RoomError> {
+        let key = (room_id.to_owned(), server_name.to_owned());
+        let cached = self
+            .server_witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(ServerWitness::Member(user_id)) = &cached
+            && self.is_joined(user_id, room_id)?
+        {
+            return Ok(true);
+        }
+        let (root, candidates) = self.with_room_read(room_id, |_, log| {
+            let Some(state) = log.current_state() else {
+                return Ok((None, Vec::new()));
+            };
+            let root = *state.root().as_bytes();
+            if matches!(&cached, Some(ServerWitness::Nobody(at)) if *at == root) {
+                return Ok((None, Vec::new()));
+            }
+            let mut candidates = Vec::new();
+            state.for_each(|state_key, _| {
+                if state_key.event_type().as_str() == "m.room.member"
+                    && state_key
+                        .state_key()
+                        .split_once(':')
+                        .is_some_and(|(_, domain)| domain == server_name)
+                {
+                    candidates.push(state_key.state_key().to_owned());
+                }
+            });
+            Ok((Some(root), candidates))
+        })?;
+        // No state, or nothing has changed since there was nobody.
+        let Some(root) = root else {
+            return Ok(false);
+        };
+        let mut found = ServerWitness::Nobody(root);
+        for user_id in candidates {
+            if self.is_joined(&user_id, room_id)? {
+                found = ServerWitness::Member(user_id);
+                break;
+            }
+        }
+        let joined = matches!(found, ServerWitness::Member(_));
+        self.server_witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, found);
+        Ok(joined)
     }
 
     /// Who is joined, who is invited, and the first few of them with a
@@ -6637,6 +6719,10 @@ impl Rooms {
         clear(&self.state_heads, room_id);
         clear(&self.state_render, room_id);
         clear(&self.member_ids, room_id);
+        self.server_witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(room, _), _| room != room_id);
         clear(&self.destinations, room_id);
         clear(&self.participants, room_id);
         clear(&self.room_versions, room_id);

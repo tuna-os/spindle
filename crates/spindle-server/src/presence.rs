@@ -784,11 +784,9 @@ pub(crate) fn shares_room_with_local(rooms: &Rooms, user_id: &str, server_name: 
         return false;
     };
     joined.iter().any(|room_id| {
-        rooms.joined_member_ids(room_id).is_ok_and(|members| {
-            members
-                .iter()
-                .any(|member| server_of(member) == Some(server_name))
-        })
+        rooms
+            .has_joined_member_of(room_id, server_name)
+            .unwrap_or(false)
     })
 }
 
