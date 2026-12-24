@@ -1161,6 +1161,39 @@ impl Rooms {
         Ok(applied)
     }
 
+    /// Where an imported event stands in its room's log, and the state after
+    /// it as the store holds it. `None` for an event outside the timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the room or its state cannot be read.
+    #[cfg(feature = "synapse-import")]
+    pub(crate) fn imported_state_after(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<Option<(i64, crate::import::StateMap)>, RoomError> {
+        let held = self.with_room_read(room_id, |_, log| {
+            Ok(log
+                .get(&EventId::new(event_id))
+                .map(|entry| (entry.li.get(), entry.state_root)))
+        })?;
+        let Some((li, root)) = held else {
+            return Ok(None);
+        };
+        let mut state = crate::import::StateMap::new();
+        self.snapshot_at(root)?.for_each(|key, id| {
+            state.insert(
+                (
+                    key.event_type().as_str().to_owned(),
+                    key.state_key().to_owned(),
+                ),
+                id.to_owned(),
+            );
+        });
+        Ok(Some((li, state)))
+    }
+
     /// Drop a room's in-memory log after an import has written it.
     ///
     /// A full import walks every room once; keeping each log resident
@@ -3374,6 +3407,18 @@ impl Rooms {
         room_id: &str,
         root: spindle_core::StateRoot,
     ) -> Result<Vec<Value>, RoomError> {
+        let snapshot = self.snapshot_at(root)?;
+        let mut ids = Vec::with_capacity(snapshot.len());
+        snapshot.for_each(|_, event_id| ids.push(event_id.to_owned()));
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.event(room_id, &id)?);
+        }
+        Ok(out)
+    }
+
+    /// The state a content address names, as `(type, state_key)` to event ID.
+    fn snapshot_at(&self, root: spindle_core::StateRoot) -> Result<StateSnapshot, RoomError> {
         let mut load = |address: &spindle_core::StateRoot| {
             spindle_store::ReadView::get(
                 self.store.as_ref(),
@@ -3385,20 +3430,12 @@ impl Rooms {
             .ok()
             .flatten()
         };
-        let snapshot = spindle_core::StateSnapshot::rehydrate(
+        spindle_core::StateSnapshot::rehydrate(
             root,
             &mut load,
             spindle_store::ReadView::key_table(self.store.as_ref()),
         )
-        .map_err(|error| RoomError::Build(format!("cannot rebuild state: {error:?}")))?;
-
-        let mut ids = Vec::with_capacity(snapshot.len());
-        snapshot.for_each(|_, event_id| ids.push(event_id.to_owned()));
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(self.event(room_id, &id)?);
-        }
-        Ok(out)
+        .map_err(|error| RoomError::Build(format!("cannot rebuild state: {error:?}")))
     }
 
     /// Resolve a [`StateAtAnchor`] to the log entry it names — shared by

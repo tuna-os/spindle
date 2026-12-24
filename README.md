@@ -137,6 +137,8 @@ verify the provenance of an image or a tarball.
 builds have it; from source, build with `--features mas-import`.
 `import-synapse` reads a Synapse PostgreSQL database. The release builds
 have it too; from source, build with `--features synapse-import`.
+`recover-synapse-rooms plan` records what the recovery of departed rooms needs
+([docs/synapse-room-recovery.md](docs/synapse-room-recovery.md)).
 See [docs/lifecycle.md](docs/lifecycle.md) and
 [docs/migration-workspace.md](docs/migration-workspace.md).
 
@@ -300,6 +302,7 @@ The risks that would invalidate the headline claim are enumerated in
 | [docs/lifecycle.md](docs/lifecycle.md) | Backup, restore, migrations |
 | [docs/migration-workspace.md](docs/migration-workspace.md) | Synapse cutover gates, evidence, authority, and recovery |
 | [docs/synapse-kubernetes-cutover.md](docs/synapse-kubernetes-cutover.md) | Reversible ESS/Kubernetes quiesce and the production cutover gates |
+| [docs/synapse-room-recovery.md](docs/synapse-room-recovery.md) | Plan the recovery of the rooms every local user left before the cutover |
 | [docs/ess-kubernetes-driver.md](docs/ess-kubernetes-driver.md) | Discover, fence, switch, and recover an ESS deployment without two writers |
 | [docs/rate-limits.md](docs/rate-limits.md) | Every rate and cap, and the growth nothing bounds yet |
 | [docs/matrix-rtc.md](docs/matrix-rtc.md) | Calls end to end: the SFU, the JWT service built in or beside, and what a token cannot promise |
