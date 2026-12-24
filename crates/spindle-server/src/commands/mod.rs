@@ -2,7 +2,7 @@
 //!
 //! `dispatch` is the one routing table. Every command here runs offline,
 //! against the store with the server stopped (fjall holds a directory lock),
-//! except `prune-snapshots` and `recover-synapse-rooms`, which never open it,
+//! except `prune-snapshots` and `recover-synapse-rooms plan`, which never open it,
 //! and `help` and `--version`, which need nothing. `help` holds the list of commands: an
 //! argument that is not in it is a config path, for which `main` starts the
 //! server, or a mistake, which is refused.

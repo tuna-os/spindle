@@ -1,9 +1,11 @@
-//! `spindle recover-synapse-rooms plan` (#1306), driven through the binary.
+//! `spindle recover-synapse-rooms` (#1306, #1310), driven through the binary.
+//! A run that is cut short is driven through the library, which can stop at
+//! any batch.
 //!
 //! `cargo test -p spindle-server --features synapse-import --test
 //! synapse_room_recovery`
 //!
-//! The planning tests need a `PostgreSQL` in `SPINDLE_SYNAPSE_TEST_POSTGRES`
+//! Most tests need a `PostgreSQL` in `SPINDLE_SYNAPSE_TEST_POSTGRES`
 //! (`just import-pg`) and skip without one. Each makes a schema of its own.
 //! The schema has the tables a room is read from and **no others**: there is
 //! no `users`, `devices`, `account_data` or key table, so a planner that
@@ -11,13 +13,22 @@
 
 #![cfg(feature = "synapse-import")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 use postgres::{Client, NoTls};
 use ruma::signatures::Ed25519KeyPair;
 use serde_json::{Value, json};
+use spindle_core::keys::{self, Keyspace};
+use spindle_server::import::synapse::postgres::Reader;
+use spindle_server::import::synapse::recover;
+use spindle_server::import::synapse::recover::apply::{Apply, Report, Stage, parse_bundle};
+use spindle_server::rooms::recovered::Row;
+use spindle_store::{Fault, FjallStore, ReadView as _, Store as _};
 use tempfile::TempDir;
+use tower::ServiceExt as _;
 
 const SERVER: &str = "fixture.example";
 const ALICE: &str = "@alice:fixture.example";
@@ -975,4 +986,842 @@ fn a_refused_input_is_not_repeated_in_the_error() {
         assert!(error.contains(expected), "{expected}: {error}");
         assert!(!output.exists());
     }
+}
+
+type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// A Spindle deployment the rooms are recovered into.
+struct Target {
+    work: TempDir,
+    config: PathBuf,
+}
+
+impl Target {
+    fn new() -> Self {
+        let work = TempDir::new().unwrap();
+        let config = work.path().join("spindle.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\nname = \"{SERVER}\"\n[storage]\npath = \"{}\"\n\
+                 [ratelimit]\nenabled = false\n",
+                work.path().join("store").display()
+            ),
+        )
+        .unwrap();
+        let target = Self { work, config };
+        drop(target.store());
+        target
+    }
+
+    fn store(&self) -> Arc<FjallStore> {
+        Arc::new(FjallStore::open(self.work.path().join("store")).unwrap())
+    }
+
+    fn rows(&self) -> Rows {
+        self.store().scan_prefix(&[]).unwrap().into_iter().collect()
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) {
+        self.store().put(key, value).unwrap();
+    }
+
+    fn report_path(&self) -> PathBuf {
+        self.work.path().join("report.json")
+    }
+
+    fn report(&self) -> Report {
+        serde_json::from_slice(&std::fs::read(self.report_path()).unwrap()).unwrap()
+    }
+
+    /// The outcome of each room and its reason, by the report.
+    fn outcome(&self, room_id: &str) -> (Value, String) {
+        let room = &self.report().rooms[room_id];
+        (json!(room.outcome), room.reason.clone().unwrap_or_default())
+    }
+
+    /// Run the server for `requests`, `(method, path, token, body)`, in order.
+    fn serve(&self, requests: &[(&str, String, &str, Value)]) -> Vec<(u16, Value)> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let config = spindle_server::Config::load(&self.config).unwrap();
+        let store = self.store();
+        runtime.block_on(async {
+            let app = spindle_server::app(config, store).unwrap();
+            let mut answers = Vec::new();
+            for (method, path, token, body) in requests {
+                let request = axum::http::Request::builder()
+                    .method(*method)
+                    .uri(format!("/_matrix/client/v3/{path}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 22)
+                    .await
+                    .unwrap();
+                answers.push((
+                    status,
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                ));
+            }
+            answers
+        })
+    }
+
+    fn get(&self, token: &str, path: &str) -> (u16, Value) {
+        self.serve(&[("GET", path.to_owned(), token, json!({}))])
+            .remove(0)
+    }
+
+    /// A registered user's access token.
+    fn register(&self, localpart: &str) -> String {
+        let body = json!({"username": localpart, "password": "hunter22",
+            "auth": {"type": "m.login.dummy", "session": "register"}});
+        let (status, body) = self
+            .serve(&[("POST", "register".to_owned(), "", body)])
+            .remove(0);
+        assert_eq!(status, 200, "{body}");
+        body["access_token"].as_str().unwrap().to_owned()
+    }
+
+    fn apply(&self, source: &mut Source, bundle: &Path) -> Output {
+        let manifest = source.manifest(source.stream);
+        self.apply_from(&manifest, bundle, &self.report_path())
+    }
+
+    fn apply_from(&self, manifest: &Path, bundle: &Path, report: &Path) -> Output {
+        let bin = std::env::var_os("NEXTEST_BIN_EXE_spindle")
+            .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")));
+        let output = Command::new(bin)
+            .args(["recover-synapse-rooms", "apply"])
+            .args([&self.config, bundle])
+            .arg("--source")
+            .arg(manifest)
+            .arg("--checkpoint")
+            .arg(report)
+            .env_remove("SPINDLE_SYNAPSE_PASSWORD")
+            .env_remove("SPINDLE_SYNAPSE_SIGNING_KEY_FILE")
+            .output()
+            .expect("the spindle binary runs");
+        assert_private(&output);
+        output
+    }
+
+    /// Apply two events at a time, until `stop` says that the process dies.
+    fn cut_short(&self, source: &mut Source, bundle: &Path, stop: impl Fn(&Stage<'_>) -> bool) {
+        let manifest = source.manifest(source.stream);
+        let mut stopped = false;
+        let result = self.run(&manifest, bundle, &self.store(), &mut |stage| {
+            stopped = stop(&stage);
+            if stopped {
+                // Any error does: the run ends where it is.
+                return Err(recover::parse_rooms("").unwrap_err());
+            }
+            Ok(())
+        });
+        assert!(stopped && result.is_err(), "the run was not cut short");
+    }
+
+    /// Apply through the library, two events at a time.
+    fn run(
+        &self,
+        manifest: &Path,
+        bundle: &Path,
+        store: &Arc<FjallStore>,
+        observe: &mut dyn FnMut(Stage<'_>) -> Result<(), recover::Error>,
+    ) -> Result<Report, recover::Error> {
+        let manifest =
+            recover::parse_manifest(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+        let bundle = parse_bundle(&std::fs::read_to_string(bundle).unwrap()).unwrap();
+        let mut reader = Reader::connect_no_tls(&manifest.postgres, None).unwrap();
+        Apply {
+            bundle: &bundle,
+            manifest: &manifest,
+            server_name: SERVER,
+            signing_key: None,
+            snapshot: &mut reader.snapshot().unwrap(),
+            store,
+            work_parent: self.work.path(),
+            batch: Some(2),
+        }
+        .run(observe)
+    }
+
+    /// The rows, without those that hold positions of the global stream.
+    fn settled(&self) -> Rows {
+        let mut rows = self.rows();
+        rows.retain(|key, _| {
+            !matches!(
+                Keyspace::from_tag(key[1]),
+                Some(Keyspace::Stream | Keyspace::RoomStream | Keyspace::RecoveredRoom)
+            )
+        });
+        rows
+    }
+
+    /// What a pusher or a bridge that starts from nothing would deliver.
+    fn news(&self) -> Vec<(String, Value)> {
+        let rooms = spindle_server::rooms::Rooms::new(self.store(), SERVER);
+        let (news, _) = rooms
+            .stream_events(0, rooms.stream_position(), 1_000)
+            .unwrap();
+        news
+    }
+}
+
+/// The keyspaces an apply may add rows to, written out here on purpose.
+fn may_grow(key: &[u8]) -> bool {
+    let keyspace = Keyspace::from_tag(key[1]).unwrap();
+    matches!(
+        keyspace,
+        Keyspace::Log
+            | Keyspace::EventIndex
+            | Keyspace::EventRoom
+            | Keyspace::EventPosition
+            | Keyspace::PositionMarker
+            | Keyspace::StateNode
+            | Keyspace::StateRoot
+            | Keyspace::StateKeyIntern
+            | Keyspace::RoomMeta
+            | Keyspace::Stream
+            | Keyspace::RoomStream
+            | Keyspace::Membership
+            | Keyspace::MemberHistory
+            | Keyspace::Forgotten
+            | Keyspace::HistoricalRejection
+            | Keyspace::ImportedAuthOnly
+            | Keyspace::ChainCheckpoint
+            | Keyspace::SynapsePosition
+            | Keyspace::SynapseTopologicalPosition
+            | Keyspace::RecoveredRoom
+    )
+}
+
+/// Alice leaves first; Carol sees one more topic and message, then leaves.
+/// Returns the room, the last message Alice saw and the one she did not.
+fn two_departures(source: &mut Source, name: &str) -> (Room, String, String) {
+    let mut room = source.conversation(name);
+    let seen = source.message(&mut room, BOB);
+    source.member(&mut room, CAROL, "join");
+    source.member(&mut room, ALICE, "leave");
+    source.state(&mut room, "m.room.topic", BOB, &json!({"topic": "later"}));
+    let unseen = source.message(&mut room, CAROL);
+    source.member(&mut room, CAROL, "leave");
+    source.close(&room);
+    (room, seen, unseen)
+}
+
+fn event_ids(events: &Value) -> Vec<&str> {
+    events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["event_id"].as_str().unwrap())
+        .collect()
+}
+
+/// None of a room's history is news to a pusher or a bridge, which walk the
+/// global stream from a cursor. What else is in the store still is.
+fn assert_old_news(target: &Target, room: &Room) {
+    let news = target.news();
+    assert!(!news.is_empty(), "the room made here is news");
+    assert!(news.iter().all(|(id, _)| *id != room.id), "{news:?}");
+}
+
+#[test]
+fn a_departed_user_reads_a_recovered_room_up_to_the_departure() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, seen, unseen) = two_departures(&mut source, "recovered");
+    let (_, bundle) = source.plan(&[&room.id]);
+    // The bundle was made from another restore of the same dump.
+    let mut other = read(&bundle);
+    other["source"]["system_identifier"] = json!("1");
+    let bundle = source.write("other-restore.json", &other.to_string());
+
+    let target = Target::new();
+    let alice = target.register("alice");
+    let account = target.serve(&[
+        (
+            "PUT",
+            format!("user/{ALICE}/account_data/org.example.newer"),
+            &alice,
+            json!({"kept": true}),
+        ),
+        (
+            "PUT",
+            format!(
+                "user/{ALICE}/rooms/{}/account_data/org.example.newer",
+                room.id
+            ),
+            &alice,
+            json!({"kept": true}),
+        ),
+        ("POST", "createRoom".to_owned(), &alice, json!({})),
+        ("GET", "sync".to_owned(), &alice, json!({})),
+    ]);
+    assert!(
+        account.iter().all(|(status, _)| *status == 200),
+        "{account:?}"
+    );
+    let since = account[3].1["next_batch"].as_str().unwrap();
+    // A device with keys and a pusher, both newer than the source.
+    target.put(
+        &keys::device_scoped(Keyspace::DeviceKeys, ALICE, "PHONE", b""),
+        b"newer keys",
+    );
+    target.put(&keys::pusher(ALICE, "app", "key"), b"{}");
+    let before = target.rows();
+
+    let output = target.apply(&mut source, &bundle);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let after = target.rows();
+    for (key, value) in &before {
+        assert_eq!(after.get(key), Some(value), "a row changed: {key:?}");
+    }
+    for key in after.keys().filter(|key| !before.contains_key(*key)) {
+        assert!(may_grow(key), "{:?}", Keyspace::from_tag(key[1]));
+    }
+    let report = target.report();
+    assert_eq!(json!(report.rooms[&room.id].outcome), "installed");
+    assert_eq!(report.rooms[&room.id].missing_users, [CAROL]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(target.report_path())
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
+
+    assert_old_news(&target, &room);
+
+    let again = target.apply(&mut source, &bundle);
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
+    assert_eq!(target.outcome(&room.id).0, "already_applied");
+    assert_eq!(target.rows(), after, "a second apply is a no-op");
+
+    let (status, page) = target.get(
+        &alice,
+        &format!("rooms/{}/messages?dir=b&limit=100", room.id),
+    );
+    assert_eq!(status, 200, "{page}");
+    let read = event_ids(&page["chunk"]);
+    // Create, join, power levels, join rules, bob, two messages, carol, leave.
+    assert_eq!(read.len(), 9, "{page}");
+    assert_eq!(page["chunk"][0]["content"]["membership"], "leave");
+    assert!(read.contains(&seen.as_str()));
+    let event = |id: &str| {
+        target
+            .get(&alice, &format!("rooms/{}/event/{id}", room.id))
+            .0
+    };
+    assert_eq!(event(&seen), 200);
+    assert_ne!(event(&unseen), 200);
+    let (status, state) = target.get(&alice, &format!("rooms/{}/state", room.id));
+    assert_eq!(status, 200, "{state}");
+    assert!(
+        state
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["type"] != "m.room.topic"),
+        "{state}"
+    );
+    // A client that was up to date learns of the room by its departure, and
+    // not by the whole history in one window.
+    let (_, sync) = target.get(&alice, &format!("sync?since={since}"));
+    let left = &sync["rooms"]["leave"][&room.id]["timeline"]["events"];
+    assert_eq!(event_ids(left), [read[0]], "{sync}");
+    assert!(
+        sync["rooms"]["invite"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+    );
+}
+
+#[test]
+fn an_apply_that_was_cut_short_resumes() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (first, ..) = two_departures(&mut source, "aaaa");
+    let (second, ..) = two_departures(&mut source, "bbbb");
+    source
+        .client
+        .execute(
+            "UPDATE room_memberships SET forgotten = 1 WHERE user_id = $1",
+            &[&ALICE],
+        )
+        .unwrap();
+    let (_, bundle) = source.plan(&[&first.id, &second.id]);
+    let whole = Target::new();
+    assert!(whole.apply(&mut source, &bundle).status.success());
+
+    let target = Target::new();
+    let batches = std::cell::Cell::new(0);
+    target.cut_short(&mut source, &bundle, |stage| {
+        batches.set(batches.get() + usize::from(matches!(stage, Stage::Batch)));
+        batches.get() == 2
+    });
+    let log = |target: &Target, room: &Room| {
+        target
+            .store()
+            .scan_prefix(&keys::room_prefix(Keyspace::Log, &room.id))
+            .unwrap()
+            .len()
+    };
+    assert_eq!(log(&target, &first), 4);
+    assert_eq!(log(&target, &second), 0);
+
+    // Dead again, right after the first room is complete.
+    target.cut_short(&mut source, &bundle, |stage| {
+        matches!(stage, Stage::Completed(_))
+    });
+    assert_eq!(log(&target, &first), log(&whole, &first));
+    assert_eq!(log(&target, &second), 0);
+
+    // The first room changes on the target; it is not touched again.
+    let note = keys::purge_watermark(&first.id);
+    target.put(&note, b"changed");
+    let output = target.apply(&mut source, &bundle);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(target.outcome(&first.id).0, "already_applied");
+    assert_eq!(target.outcome(&second.id).0, "installed");
+    let mut rows = target.settled();
+    assert_eq!(rows.remove(&note).as_deref(), Some(&b"changed"[..]));
+    assert_eq!(rows, whole.settled());
+    for room in [&first, &second] {
+        let forgotten = keys::user_room(Keyspace::Forgotten, ALICE, &room.id);
+        assert!(rows.contains_key(&forgotten));
+    }
+}
+
+/// A room whose history only members may read, where Alice was twice. Returns
+/// the room, what Bob said while she was out, and her first departure.
+///
+/// The state Synapse has from the last message on names two memberships that
+/// are not in the timeline, so the import takes that state from the source.
+fn two_stints(source: &mut Source, name: &str) -> (Room, String, String) {
+    let mut room = source.conversation(name);
+    source.state(
+        &mut room,
+        "m.room.history_visibility",
+        ALICE,
+        &json!({"history_visibility": "joined"}),
+    );
+    let left = source.member(&mut room, ALICE, "leave");
+    let unseen = source.message(&mut room, BOB);
+    source.member(&mut room, ALICE, "join");
+    for user in ["@dave:remote.example", "@erin:remote.example"] {
+        let hidden = source.outlier(&mut room, user, user, "join");
+        room.state
+            .push(("m.room.member".to_owned(), user.to_owned(), hidden));
+    }
+    source.message(&mut room, BOB);
+    source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+    (room, unseen, left)
+}
+
+/// The process can die between any two writes, and not only between batches.
+#[test]
+fn a_run_killed_at_any_write_resumes_to_the_same_room() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, ..) = two_stints(&mut source, "killed");
+    source
+        .client
+        .execute(
+            "UPDATE room_memberships SET forgotten = 1 WHERE user_id = $1",
+            &[&ALICE],
+        )
+        .unwrap();
+    let (_, bundle) = source.plan(&[&room.id]);
+    let manifest = source.manifest(source.stream);
+    let whole = Target::new();
+    assert!(whole.apply(&mut source, &bundle).status.success());
+    let whole = whole.settled();
+    // The memberships outside the timeline are there, by the seeded state.
+    for user in ["@dave:remote.example", "@erin:remote.example"] {
+        assert!(whole.contains_key(&keys::user_room(Keyspace::Membership, user, &room.id)));
+    }
+
+    // Whether the run ended before it was killed.
+    let kill_after = |writes: u64| {
+        let target = Target::new();
+        let store = target.store();
+        let killed = target.run(&manifest, &bundle, &store, &mut |stage| {
+            if matches!(stage, Stage::Checked(_)) {
+                store.inject_fault(Fault::AfterWrites(writes));
+            }
+            Ok(())
+        });
+        drop(store);
+        assert!(target.news().is_empty(), "{writes}: history is news");
+        if killed.is_ok() {
+            return true;
+        }
+        let report = target.run(&manifest, &bundle, &target.store(), &mut |_| Ok(()));
+        let outcome = report.unwrap().rooms[&room.id].outcome;
+        let row = Row::read(target.store().as_ref(), &room.id)
+            .unwrap()
+            .unwrap();
+        // Killed by the last sync, the run had written all there is.
+        assert!(matches!(
+            json!(outcome).as_str(),
+            Some("installed" | "already_applied")
+        ));
+        assert!(row.complete, "{writes}");
+        assert!(target.news().is_empty(), "{writes}: history is news");
+        let rows = target.settled();
+        for (key, value) in &whole {
+            let keyspace = Keyspace::from_tag(key[1]);
+            assert_eq!(rows.get(key), Some(value), "{writes}: {keyspace:?} {key:?}");
+        }
+        assert_eq!(rows.len(), whole.len(), "{writes}: rows too many");
+        false
+    };
+    let kill_after = &kill_after;
+    // Four at a time, until a run is not killed any more.
+    let ended = (0..100_u64).any(|step| {
+        std::thread::scope(|scope| {
+            let runs = [0, 1, 2, 3].map(|lane| scope.spawn(move || kill_after(step * 4 + lane)));
+            runs.map(|run| run.join().unwrap()).contains(&true)
+        })
+    });
+    assert!(ended, "no run got to its end");
+}
+
+/// The membership rows follow their event in commits of their own. Without
+/// the row of a departure, the stint it ended reads as one that went on.
+#[test]
+fn a_lost_history_row_does_not_open_what_was_said_while_the_user_was_out() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, unseen, left) = two_stints(&mut source, "stints");
+    let (_, bundle) = source.plan(&[&room.id]);
+    let target = Target::new();
+    let alice = target.register("alice");
+    let position = || {
+        let raw = target
+            .store()
+            .get(&keys::event_position(&room.id, &left))
+            .unwrap();
+        raw.map(|raw| i64::from_be_bytes(raw.try_into().unwrap()))
+    };
+    // Create, join, power levels, join rules, bob, message, visibility, leave.
+    let batches = std::cell::Cell::new(0);
+    target.cut_short(&mut source, &bundle, |stage| {
+        batches.set(batches.get() + usize::from(matches!(stage, Stage::Batch)));
+        batches.get() == 4
+    });
+    let row = keys::member_history(ALICE, &room.id, position().unwrap());
+    let store = target.store();
+    assert!(store.get(&row).unwrap().is_some());
+    store.delete(&row).unwrap();
+    drop(store);
+
+    let output = target.apply(&mut source, &bundle);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(target.outcome(&room.id).0, "installed");
+    assert_eq!(
+        target.rows().get(&row).map(Vec::as_slice),
+        Some(&b"leave"[..])
+    );
+    let (status, body) = target.get(&alice, &format!("rooms/{}/event/{unseen}", room.id));
+    assert_eq!(status, 404, "{body}");
+}
+
+/// Whoever used the room or decided about it in between is not overruled.
+#[test]
+fn an_unfinished_room_that_changed_is_not_resumed() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, ..) = two_departures(&mut source, "changed");
+    let (_, bundle) = source.plan(&[&room.id]);
+    let id = room.id.as_str();
+    let stranger = "@stranger:fixture.example";
+    let cut = Target::new();
+    cut.cut_short(&mut source, &bundle, |stage| matches!(stage, Stage::Batch));
+    let log = keys::room_prefix(Keyspace::Log, id);
+    for (key, value) in [
+        (keys::user_room(Keyspace::PendingInvite, ALICE, id), "{}"),
+        (keys::user_room(Keyspace::PendingKnock, stranger, id), "{}"),
+        // Neither user is in the room, or forgot it, by the source.
+        (keys::user_room(Keyspace::Membership, stranger, id), "leave"),
+        (keys::user_room(Keyspace::Forgotten, ALICE, id), ""),
+        (keys::room_block(id), "{}"),
+        (keys::purge_watermark(id), "\0\0\0\0\0\0\0\x01"),
+        (keys::partial_state_room(id), "{}"),
+        (keys::owed_event(id, "$owed"), "{}"),
+        (keys::federation_gap(id, "$gap"), "{}"),
+        (keys::pending_redaction(id, "$target"), "{}"),
+        // Stands for the whole log: somebody removed it.
+        (log.clone(), ""),
+    ] {
+        let target = Target::new();
+        let store = target.store();
+        for (row, value) in cut.rows() {
+            if key != log || !row.starts_with(&log) {
+                store.put(&row, &value).unwrap();
+            }
+        }
+        if key == log {
+            store
+                .delete(&keys::room_prefix(Keyspace::RoomMeta, id))
+                .unwrap();
+        } else {
+            store.put(&key, value.as_bytes()).unwrap();
+        }
+        drop(store);
+        let keyspace = Keyspace::from_tag(key[1]);
+        let before = target.rows();
+        let output = target.apply(&mut source, &bundle);
+        assert_eq!(output.status.code(), Some(2), "{keyspace:?} {output:?}");
+        let (outcome, reason) = target.outcome(id);
+        assert_eq!(outcome, "conflict", "{keyspace:?}");
+        assert!(reason.contains("interrupted"), "{reason}");
+        assert_eq!(target.rows(), before, "{keyspace:?}");
+    }
+}
+
+/// Somebody started the server on an unfinished room. If nobody touched the
+/// room, the recovery goes on. If Alice, who has not left yet in the part that
+/// is there, says something, it does not, and the room works like any other.
+#[test]
+fn an_unfinished_room_that_was_served_still_delivers_what_is_new() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, ..) = two_departures(&mut source, "served");
+    let (_, bundle) = source.plan(&[&room.id]);
+    for used in [false, true] {
+        let target = Target::new();
+        let alice = target.register("alice");
+        target.cut_short(&mut source, &bundle, |stage| matches!(stage, Stage::Batch));
+        let (status, sync) = target.get(&alice, "sync");
+        assert_eq!(status, 200, "{sync}");
+        let send = |transaction: &str| {
+            let path = format!("rooms/{}/send/m.room.message/{transaction}", room.id);
+            let body = json!({"msgtype": "m.text", "body": "still here"});
+            let (status, body) = target.serve(&[("PUT", path, &alice, body)]).remove(0);
+            assert_eq!(status, 200, "{body}");
+            body["event_id"].clone()
+        };
+        let mut said = Vec::new();
+        if used {
+            said.push(send("1"));
+        }
+        let output = target.apply(&mut source, &bundle);
+        let (outcome, _) = target.outcome(&room.id);
+        if used {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(outcome, "conflict");
+            said.push(send("2"));
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(outcome, "installed");
+        }
+        // What was said since is delivered, and none of the history is.
+        let news: Vec<Value> = target
+            .news()
+            .into_iter()
+            .filter(|(id, _)| *id == room.id)
+            .map(|(_, event)| event["event_id"].clone())
+            .collect();
+        assert_eq!(news, said);
+    }
+}
+
+#[test]
+fn a_room_the_target_knows_is_left_as_it_is() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, seen, _) = two_departures(&mut source, "known");
+    let id = room.id.as_str();
+    let (_, bundle) = source.plan(&[id]);
+    let stranger = "@stranger:fixture.example";
+    for (key, value, outcome) in [
+        (
+            keys::room_prefix(Keyspace::RoomMeta, id),
+            &b"x"[..],
+            "needs_coalescing",
+        ),
+        (
+            keys::user_room(Keyspace::PendingInvite, stranger, id),
+            b"{}",
+            "conflict",
+        ),
+        (
+            keys::user_room(Keyspace::PendingKnock, ALICE, id),
+            b"{}",
+            "conflict",
+        ),
+        (
+            keys::user_room(Keyspace::Membership, ALICE, id),
+            b"leave",
+            "conflict",
+        ),
+        (keys::member_history(ALICE, id, 3), b"leave", "conflict"),
+        (
+            keys::user_room(Keyspace::Forgotten, ALICE, id),
+            b"",
+            "conflict",
+        ),
+        (keys::room_block(id), b"{}", "conflict"),
+        // An event of the room, under another room.
+        (
+            keys::event_room(&seen),
+            b"!other:remote.example",
+            "conflict",
+        ),
+    ] {
+        let target = Target::new();
+        target.put(&key, value);
+        let before = target.rows();
+        let output = target.apply(&mut source, &bundle);
+        let keyspace = Keyspace::from_tag(key[1]);
+        assert_eq!(output.status.code(), Some(2), "{keyspace:?} {output:?}");
+        assert_eq!(target.outcome(id).0, outcome, "{keyspace:?}");
+        assert_eq!(target.rows(), before, "{keyspace:?}");
+    }
+}
+
+#[test]
+fn only_archived_rooms_are_installed_and_no_invite_goes_live() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut invited = source.room("invited");
+    source.outlier(&mut invited, BOB, ALICE, "invite");
+    let mut custody = source.room("custody");
+    source.outlier(&mut custody, ALICE, ALICE, "leave");
+    // Archived, with an invite after the departure: one outside the timeline
+    // stays evidence, and one inside would be live.
+    let mut outside = source.conversation("outside");
+    source.member(&mut outside, ALICE, "leave");
+    source.close(&outside);
+    source.outlier(&mut outside, BOB, ALICE, "invite");
+    let mut inside = source.conversation("inside");
+    source.member(&mut inside, ALICE, "leave");
+    source.send(
+        &mut inside,
+        Standing::Accepted,
+        ("m.room.member", Some(ALICE)),
+        BOB,
+        &json!({"membership": "invite"}),
+    );
+    source.close(&inside);
+
+    let rooms = [&invited.id, &custody.id, &outside.id, &inside.id];
+    let (_, bundle) = source.plan(&rooms.map(String::as_str));
+    let target = Target::new();
+    let output = target.apply(&mut source, &bundle);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let outcomes = rooms.map(|id| target.outcome(id).0);
+    assert_eq!(
+        outcomes,
+        ["not_archived", "not_archived", "installed", "conflict"]
+    );
+    for (key, value) in target.rows() {
+        let keyspace = Keyspace::from_tag(key[1]);
+        assert_ne!(keyspace, Some(Keyspace::PendingInvite));
+        assert!(keyspace != Some(Keyspace::Membership) || value != b"invite");
+        if keyspace == Some(Keyspace::Log) {
+            assert_eq!(keys::room_from_prefixed(&key), Some(outside.id.as_str()));
+        }
+    }
+}
+
+#[test]
+fn a_source_or_a_bundle_that_does_not_match_changes_nothing() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    // The first room is good. It is not installed either.
+    let (good, ..) = two_departures(&mut source, "aaaa");
+    let (room, seen, _) = two_departures(&mut source, "bbbb");
+    let (_, path) = source.plan(&[&good.id, &room.id]);
+    let bundle = read(&path);
+    let target = Target::new();
+    let before = target.rows();
+    let refused = |source: &mut Source, bundle: &Value, expected: &str| {
+        let path = source.write("edited.json", &bundle.to_string());
+        let output = target.apply(source, &path);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert_eq!(target.rows(), before, "{expected}");
+        assert!(!target.report_path().exists());
+    };
+
+    let mut edited = bundle.clone();
+    edited["rooms"][1]["local_members"][0]["archive_head"]["position"] = json!(1);
+    refused(&mut source, &edited, "not the room the bundle describes");
+    let mut edited = bundle.clone();
+    edited["source"]["max_stream_ordering"] = json!(1);
+    refused(&mut source, &edited, "planned from another source");
+    let mut edited = bundle.clone();
+    edited["rooms"][1] = edited["rooms"][0].clone();
+    refused(&mut source, &edited, "names a room twice");
+    // One body differs. The identifier, the stream and the counts do not.
+    source
+        .client
+        .execute(
+            "UPDATE event_json SET json = json || ' ' WHERE event_id = $1",
+            &[&seen],
+        )
+        .unwrap();
+    refused(&mut source, &bundle, "not the room the bundle describes");
+}
+
+/// Needs no database: the store and the files are judged before the source.
+#[test]
+fn an_apply_needs_a_stopped_server_and_its_own_files() {
+    let target = Target::new();
+    let file = |name: &str, value: &Value| {
+        let path = target.work.path().join(name);
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    };
+    let identity = json!({"server_name": SERVER, "system_identifier": "1", "database": "d",
+        "max_stream_ordering": 1});
+    let bundle = file(
+        "bundle.json",
+        &json!({"format_version": 1, "spindle_version": "0", "source": identity, "rooms": []}),
+    );
+    let manifest = file(
+        "manifest.json",
+        &json!({"format_version": 1, "server_name": SERVER, "postgres": "host=127.0.0.1 port=1",
+            "system_identifier": "1", "max_stream_ordering": 1}),
+    );
+    let refused = |target: &Target, report: &Path, expected: &str| {
+        let output = target.apply_from(&manifest, &bundle, report);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(error.contains(expected), "{expected}: {error}");
+    };
+
+    let running = target.store();
+    refused(&target, &target.report_path(), "stop the server");
+    drop(running);
+    let before = std::fs::read(&bundle).unwrap();
+    refused(&target, &bundle, "not a report of this command");
+    assert_eq!(std::fs::read(&bundle).unwrap(), before);
+    refused(
+        &target,
+        &target.report_path(),
+        "cannot connect to the source",
+    );
+    std::fs::remove_dir_all(target.work.path().join("store")).unwrap();
+    refused(&target, &target.report_path(), "no store at the configured");
+    assert!(!target.work.path().join("store").exists());
 }
