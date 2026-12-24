@@ -4,6 +4,10 @@ Part of the [Spindle specification](../SPEC.md). Section numbers are global, so 
 
 ## 13. Trust model
 
+§13.1 to §13.3 are the rules that hub mode must meet. A security review
+against them must be recorded before a release build has the feature
+([ADR 0011](../docs/architecture-decisions/0011-linearized-matrix-direction.md#security-review)).
+
 ### 13.1 What the hub can and cannot do
 
 | Capability | Hub | Rationale |
@@ -90,8 +94,8 @@ against the outgoing hub, because it is evidence against the server that
 made the claim. If both kinds occur at one position, the server keeps the
 equivocation proof.
 
-The action is local. The server does not publish the proof to the room and
-sends it to no other server. Its administrator can read it:
+The action is local. The server does not publish the proof to the room
+(§12.7) and sends it to no other server. Its administrator can read it:
 `GET /_spindle/admin/v1/rooms/{roomId}/hub_proofs`
 ([operations guide](../docs/operations.md#check-a-proof-against-a-hub)).
 
