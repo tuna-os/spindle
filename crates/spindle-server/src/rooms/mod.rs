@@ -3639,8 +3639,8 @@ impl Rooms {
                 let after = match before {
                     Ok((li, _)) => self.with_room_read(room_id, |_, log| {
                         Ok(log
-                            .entries()
-                            .find(|entry| entry.li.get() > li)
+                            .entries_in((std::ops::Bound::Excluded(li), std::ops::Bound::Unbounded))
+                            .next()
                             .map(|entry| entry.event_id.as_str().to_owned()))
                     })?,
                     // Nothing before it, so the room's first entry is the
@@ -5318,9 +5318,10 @@ impl Rooms {
                 continue;
             };
             let event_id = self.with_room(&record.room_id, |_, log| {
+                // By position, not by walking to it: the walk reads the
+                // room's whole history out of the store for each event.
                 Ok(log
-                    .entries()
-                    .find(|entry| entry.li.get() == record.li)
+                    .entry_at(record.li)
                     .map(|entry| entry.event_id.as_str().to_owned()))
             })?;
             if let Some(event_id) = event_id {
