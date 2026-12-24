@@ -15,7 +15,7 @@ use spindle_core::{
     keys::{KEY_SCHEMA_VERSION, state_key_intern, state_key_intern_prefix, store_marker},
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// When [`FjallStore::inject_fault`] starts to refuse writes.
@@ -100,8 +100,9 @@ pub struct FjallStore {
     /// What [`Self::inject_fault`] armed: [`NO_FAULT`], [`FAULT_AT_SYNC`],
     /// [`FAULT_AFTER_WRITES`] or [`FAULT_REFUSING`].
     fault: AtomicU8,
-    /// The writes [`FAULT_AFTER_WRITES`] still lets through.
-    fault_after: AtomicU64,
+    /// The writes [`FAULT_AFTER_WRITES`] still lets through. Signed, so that
+    /// two writes that race past the last one are both refused.
+    fault_after: AtomicI64,
     /// The intern table every snapshot in this process shares (#79).
     ///
     /// Loaded whole from [`Keyspace::StateKeyIntern`] at open: a room's
@@ -459,7 +460,8 @@ impl FjallStore {
             Fault::Now => FAULT_REFUSING,
             Fault::AtNextSync => FAULT_AT_SYNC,
             Fault::AfterWrites(writes) => {
-                self.fault_after.store(writes, Ordering::Release);
+                self.fault_after
+                    .store(i64::try_from(writes).unwrap_or(i64::MAX), Ordering::Release);
                 FAULT_AFTER_WRITES
             }
         };
@@ -486,13 +488,7 @@ impl FjallStore {
                     .map_or_else(|now| now == FAULT_REFUSING, |_| true)
             }
             FAULT_AFTER_WRITES => {
-                let spent = !sync
-                    && self
-                        .fault_after
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-                            left.checked_sub(1)
-                        })
-                        .is_err();
+                let spent = !sync && self.fault_after.fetch_sub(1, Ordering::AcqRel) <= 0;
                 if spent {
                     self.fault.store(FAULT_REFUSING, Ordering::Release);
                 }
@@ -599,7 +595,7 @@ impl FjallStore {
             periodic_seen: AtomicU64::new(0),
             write_refused: AtomicBool::new(false),
             fault: AtomicU8::new(NO_FAULT),
-            fault_after: AtomicU64::new(0),
+            fault_after: AtomicI64::new(0),
             db,
             partition,
             state_table,
