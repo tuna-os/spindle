@@ -388,7 +388,8 @@ deny = []
 # MSC3995 hub mode (#22, SPEC section 12.6), between Spindle servers that
 # both turn it on. Only a build with the `hub-mode` Cargo feature can enable
 # it; any other build refuses to start with enabled = true. Off, an
-# m.room.hub event is ordinary state and this server speaks no hub endpoint.
+# org.spindle.msc3995.hub event is ordinary state and this server speaks no
+# hub endpoint.
 # [federation.hub]
 # enabled = false
 # How long a submission to a room's hub may take before the event is sent
@@ -423,6 +424,15 @@ registrations = []
 # email and password reset with [email] below), advertised to clients as
 # MSC4191's account_management_uri.
 # builtin_oidc = false
+#
+# Whether local passwords work (#1272). false makes the upstream providers
+# below the only way to sign in: password login, registration, password
+# change, recovery codes and reset links are all refused. Requires
+# builtin_oidc = true and at least one [[auth.upstream_oidc]]; the server
+# does not start otherwise. Link existing accounts BEFORE you turn it off.
+# Password hashes are kept, so true (and a restart) is the way back if the
+# provider is down. See docs/delegated-auth.md.
+# password_login = true
 #
 # The built-in provider's issuer, when it should not be the client base URL
 # (#609) -- e.g. the issuer a retired MAS used, so clients that stored it

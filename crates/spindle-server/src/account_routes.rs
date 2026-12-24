@@ -7,6 +7,7 @@ use crate::auth::{AccountAuthenticated, Authenticated};
 use crate::errors::MatrixError;
 use crate::metrics::LoginResult;
 use crate::ratelimit::{FAILED_LOGIN_PER_ACCOUNT, FAILED_LOGIN_PER_SOURCE, REGISTER_PER_SOURCE};
+use crate::reauth::{self, Operation};
 use crate::routes::{ClientAddr, internal, localpart_of, optional_body, password_uia};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
@@ -133,10 +134,16 @@ async fn login_flows(State(state): State<AppState>) -> Result<Json<Value>, Matri
     if state.delegated.is_some() {
         return Err(delegated_refusal());
     }
-    let mut flows = vec![
-        json!({ "type": "m.login.password" }),
-        json!({ "type": "m.login.token", "get_login_token": true }),
-    ];
+    // Without passwords `POST /login/get_token` has no stage to offer, so
+    // only the SSO callback's tokens are left to redeem.
+    let mut flows = if state.password_login_enabled() {
+        vec![
+            json!({ "type": "m.login.password" }),
+            json!({ "type": "m.login.token", "get_login_token": true }),
+        ]
+    } else {
+        vec![json!({ "type": "m.login.token" })]
+    };
     if let Some(providers) = crate::upstream::identity_providers(&state) {
         flows.push(json!({ "type": "m.login.sso", "identity_providers": providers }));
     }
@@ -222,6 +229,7 @@ async fn login(
             format!("unsupported login type {:?}", request.kind),
         ));
     }
+    state.require_password_login()?;
 
     let localpart = match (&request.identifier, &request.user) {
         (Some(Identifier::User { user }), _) | (None, Some(user)) => localpart_of(user),
@@ -514,10 +522,12 @@ async fn register(
     // Under MSC3861 delegation, humans register at the provider — but an
     // appservice still provisions its ghosts here, because the as_token
     // is an authority delegation never displaced.
-    if state.delegated.is_some()
-        && request.login_type.as_deref() != Some("m.login.application_service")
-    {
-        return Err(delegated_refusal());
+    // `password_login = false` is the same rule with the same exception.
+    if request.login_type.as_deref() != Some("m.login.application_service") {
+        if state.delegated.is_some() {
+            return Err(delegated_refusal());
+        }
+        state.require_password_login()?;
     }
     // Counted after the UIA hand-shake, so the mandatory first 401 does not
     // spend a client's budget on the flow the server itself required.
@@ -1091,6 +1101,8 @@ async fn change_password(
     mut parts: axum::http::request::Parts,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
+    // Before either path, so a confirmed email session is not spent on it.
+    state.require_password_login()?;
     // A token that is present still has to be good, and its account not
     // locked: the full extractor, not `MaybeAuthenticated`.
     let identity = if crate::auth::bearer(&parts).is_some() {
@@ -1194,13 +1206,9 @@ async fn deactivate_account(
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
     let request: DeactivateRequest = optional_body(&body)?;
     let localpart = localpart_of(&identity.user_id);
-    if let Some(challenge) = password_uia(
-        &state,
-        &localpart,
-        &headers,
-        request.auth.as_ref(),
-        "deactivate",
-    )? {
+    let auth = request.auth.as_ref();
+    if let Some(challenge) = reauth::uia(&state, &identity, &headers, auth, Operation::Deactivate)?
+    {
         return Ok((StatusCode::UNAUTHORIZED, challenge));
     }
 

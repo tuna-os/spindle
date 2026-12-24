@@ -64,6 +64,7 @@ pub mod import;
 pub mod inbound;
 pub mod keys_routes;
 pub mod livekit;
+mod login_hint;
 pub mod mas;
 pub mod media;
 pub mod media_routes;
@@ -84,6 +85,7 @@ pub mod push_routes;
 pub mod push_rules;
 pub mod pushers;
 pub mod ratelimit;
+pub mod reauth;
 pub mod receipts;
 pub mod recovery;
 pub mod registration_stages;
@@ -159,6 +161,9 @@ pub struct AppState {
     /// Present exactly when upstream identity providers are configured
     /// (#610): sign-in delegated to them, accounts linked here.
     pub upstream: Option<Arc<upstream::Upstream>>,
+    /// The changes waiting for a new sign-in at an upstream provider, when
+    /// passwords are off (#1272).
+    pub reauth: Arc<reauth::Sessions>,
     /// The loaded `[branding]` section; `None` leaves the built-in pages
     /// as they are.
     pub branding: Option<Arc<branding::Branding>>,
@@ -200,6 +205,25 @@ pub struct AppState {
     /// probe, how far each hubbed room's attestations have gone, counters.
     #[cfg(feature = "hub-mode")]
     pub hub: Arc<hub::Hub>,
+}
+
+impl AppState {
+    /// Whether a local password can sign anyone in or change anything:
+    /// `[auth] password_login`.
+    #[must_use]
+    pub fn password_login_enabled(&self) -> bool {
+        self.config.auth.password_login
+    }
+
+    /// The shared refusal of every client API path that takes, sets or
+    /// recovers a password.
+    pub(crate) fn require_password_login(&self) -> Result<(), errors::MatrixError> {
+        if self.password_login_enabled() {
+            Ok(())
+        } else {
+            Err(errors::MatrixError::password_login_disabled())
+        }
+    }
 }
 
 /// Why the application cannot be built. Both are startup-fatal on purpose:
@@ -578,9 +602,7 @@ fn app_state_with(
         .auth
         .builtin_oidc
         .then(|| Arc::new(oidc::BuiltinOidc::new()));
-    let upstream = upstream::Upstream::new(&config.auth.upstream_oidc)
-        .map_err(AppError::Upstream)?
-        .map(Arc::new);
+    let upstream = upstream_for(&config)?;
     let push =
         Arc::new(push::Gateway::new(&config.push.allow_internal).map_err(AppError::PushConfig)?);
     let captcha = captcha_for(&config)?;
@@ -613,6 +635,7 @@ fn app_state_with(
         delegated,
         oidc: oidc_provider,
         upstream,
+        reauth: Arc::default(),
         federation,
         delayed,
         push,
@@ -630,6 +653,13 @@ fn app_state_with(
     };
     probe_resident_rooms(&state);
     Ok(state)
+}
+
+/// The `[[auth.upstream_oidc]]` providers; `None` without any.
+fn upstream_for(config: &Config) -> Result<Option<Arc<upstream::Upstream>>, AppError> {
+    Ok(upstream::Upstream::new(&config.auth.upstream_oidc)
+        .map_err(AppError::Upstream)?
+        .map(Arc::new))
 }
 
 /// The `[branding]` files, read once; `None` leaves the pages as shipped.

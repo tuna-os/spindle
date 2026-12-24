@@ -162,6 +162,13 @@ evidence = ["crates/spindle-server/tests/builtin_oidc.rs"]
 notes = "RFC 8628 in the built-in provider only: device authorization endpoint, a verification page behind the browser session, polling with authorization_pending and slow_down, and device-only dynamic registration. A delegated deployment gets the grant from its MAS instead."
 
 [[msc]]
+number = 4198
+title = "Usage of OIDC login_hint"
+status = "partial"
+evidence = ["crates/spindle-server/tests/builtin_oidc.rs", "crates/spindle-server/tests/upstream_oidc.rs"]
+notes = "The built-in provider reads `login_hint` on the authorization request. An `mxid:` hint for this server fills in the username; a plain account address, which is not in the MSC, goes to the upstream provider. Not built: the hint on the device authorization request and on the account pages, and `org.matrix.login_hint_types_supported` in the metadata."
+
+[[msc]]
 number = 3824
 title = "OAuth 2.0 API aware clients"
 status = "partial"

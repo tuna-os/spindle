@@ -53,7 +53,7 @@ and the diff is the work the release brought.
 
 ## Served beyond the spec at this pin
 
-198 routes the pinned spec does not define: MSC surfaces under
+199 routes the pinned spec does not define: MSC surfaces under
 `unstable/`, the admin and MAS-compatibility APIs, and stable spellings
 newer than the pin. Each MSC route must be accounted for in
 `contrib/msc/ledger.toml`; `scripts/msc-ledger.py --check` enforces that.
@@ -87,6 +87,7 @@ newer than the pin. Each MSC route must be accounted for in
 - `/_matrix/client/v1/rendezvous`
 - `/_matrix/client/v1/rendezvous/{}`
 - `/_matrix/client/v1/rendezvous/{}/{}`
+- `/_matrix/client/v3/auth/{}/fallback/web`
 - `/_matrix/client/v3/rooms/{}/is_joined`
 - `/_matrix/client/v3/rooms/{}/state/{}`
 - `/_matrix/client/v3/rtc/livekit/delegate_delayed_leave`

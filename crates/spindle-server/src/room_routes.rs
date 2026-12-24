@@ -1603,18 +1603,22 @@ async fn room_members(
     let chunk: Vec<Value> = events
         .into_iter()
         .filter(|event| {
-            let membership = event["content"]["membership"].as_str().unwrap_or_default();
-            query
-                .membership
-                .as_deref()
-                .is_none_or(|wanted| wanted == membership)
-                && query
-                    .not_membership
-                    .as_deref()
-                    .is_none_or(|unwanted| unwanted != membership)
+            member_matches(
+                event,
+                query.membership.as_deref(),
+                query.not_membership.as_deref(),
+            )
         })
         .collect();
     Ok(Json(json!({ "chunk": chunk })))
+}
+
+/// Whether `/members` lists this member event: its membership is the one
+/// asked for, if one was, and not the one asked to be left out, if one was.
+fn member_matches(event: &Value, wanted: Option<&str>, unwanted: Option<&str>) -> bool {
+    let membership = event["content"]["membership"].as_str().unwrap_or_default();
+    wanted.is_none_or(|wanted| wanted == membership)
+        && unwanted.is_none_or(|unwanted| unwanted != membership)
 }
 
 /// `GET /_matrix/client/v3/rooms/{room_id}/joined_members`
@@ -1790,15 +1794,26 @@ async fn room_summary(
         None => None,
     };
 
-    let open =
-        matches!(summary.join_rule.as_deref(), Some("public" | "knock")) || summary.world_readable;
-    if !open && membership.is_none() {
+    if !open_to_strangers(&summary) && membership.is_none() {
         // The same answer as a room this server does not hold, as Synapse
         // gives it ("Room not found or is not accessible"). A 403 here and
         // a 404 there told anyone, without a token, which room IDs exist.
         return Err(room_error(crate::rooms::RoomError::UnknownRoom(room_id)));
     }
 
+    Ok(Json(summary_body(summary, membership)))
+}
+
+/// Whether a room says it expects to be found by strangers: it is
+/// world-readable, public or knockable. Anyone may be shown the summary of
+/// such a room; any other room is shown only to those already in it.
+fn open_to_strangers(summary: &crate::rooms::RoomSummary) -> bool {
+    summary.world_readable || matches!(summary.join_rule.as_deref(), Some("public" | "knock"))
+}
+
+/// The MSC3266 answer for a room this server holds. Unlike [`chunk_of`], it
+/// also carries the room's `encryption` and the viewer's own `membership`.
+fn summary_body(summary: crate::rooms::RoomSummary, membership: Option<String>) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("room_id".to_owned(), json!(summary.room_id));
     body.insert(
@@ -1824,7 +1839,7 @@ async fn room_summary(
             body.insert(field.to_owned(), json!(value));
         }
     }
-    Ok(Json(Value::Object(body)))
+    Value::Object(body)
 }
 
 /// Resolve an alias this server's directory does not hold by asking the
@@ -1858,6 +1873,13 @@ async fn resolve_remote_alias(
         tracing::debug!("remote alias resolution failed: {error}");
         not_found()
     })?;
+    add_candidates(servers, &answer, domain);
+    answered_room_id(&answer).ok_or_else(not_found)
+}
+
+/// Add the servers a directory answer names to the candidates, each once,
+/// and then `domain`, the server that gave the answer.
+fn add_candidates(servers: &mut Vec<String>, answer: &Value, domain: &str) {
     for named in answer["servers"].as_array().into_iter().flatten() {
         if let Some(named) = named.as_str()
             && !servers.iter().any(|server| server == named)
@@ -1869,11 +1891,14 @@ async fn resolve_remote_alias(
     if !servers.iter().any(|server| server == domain) {
         servers.push(domain.to_owned());
     }
+}
+
+/// The room a directory answer names, if what it names is a room ID.
+fn answered_room_id(answer: &Value) -> Option<String> {
     answer["room_id"]
         .as_str()
         .filter(|id| id.starts_with('!'))
         .map(str::to_owned)
-        .ok_or_else(not_found)
 }
 
 /// The MSC3266 summary of a room this server does not hold, from the `room`
@@ -1994,7 +2019,7 @@ async fn set_room_state(
     {
         return Ok(Json(json!({ "event_id": event_id })));
     }
-    // A new `m.room.hub` in a room that has a hub is a handoff (#22).
+    // A new `org.spindle.msc3995.hub` in a room that has a hub is a handoff (#22).
     #[cfg(feature = "hub-mode")]
     if query.sticky.is_none()
         && event_type == crate::rooms::HUB_EVENT_TYPE
@@ -2070,7 +2095,13 @@ fn unchanged_state(
         .rooms
         .state_event_full(room_id, event_type, state_key)
         .ok()?;
-    (current["sender"] == identity.user_id.as_str() && current["content"] == *content)
+    restated_event(&current, &identity.user_id, content)
+}
+
+/// The ID of `current` if `sender` sent it with this same `content`, so
+/// that writing it again would say nothing new.
+fn restated_event(current: &Value, sender: &str, content: &Value) -> Option<String> {
+    (current["sender"] == sender && current["content"] == *content)
         .then(|| current["event_id"].as_str().map(str::to_owned))
         .flatten()
 }
@@ -2148,6 +2179,19 @@ const HIERARCHY_PAGE_MAX: usize = 100;
 
 const HIERARCHY_DEPTH_MAX: usize = 8;
 
+/// How many rooms a page holds when the client asks for `asked`. Never none:
+/// an empty page would carry a token for the same place.
+fn hierarchy_limit(asked: Option<usize>) -> usize {
+    asked.unwrap_or(HIERARCHY_PAGE).clamp(1, HIERARCHY_PAGE_MAX)
+}
+
+/// How deep the walk goes when the client asks for `asked`.
+fn hierarchy_depth(asked: Option<usize>) -> usize {
+    asked
+        .unwrap_or(HIERARCHY_DEPTH_MAX)
+        .min(HIERARCHY_DEPTH_MAX)
+}
+
 /// May `user` see this room in a hierarchy at all?
 ///
 /// The same shape as the directory's rule and for the same reason: a
@@ -2169,9 +2213,7 @@ fn hierarchy_visible(
     if state.rooms.is_joined(user, room_id).unwrap_or(false) {
         return Some(summary);
     }
-    let open =
-        summary.world_readable || matches!(summary.join_rule.as_deref(), Some("public" | "knock"));
-    open.then_some(summary)
+    open_to_strangers(&summary).then_some(summary)
 }
 
 /// The state a room upgrade carries across.
@@ -2200,6 +2242,49 @@ const UPGRADE_CARRIES: &[&str] = &[
     "m.room.server_acl",
     "m.space.parent",
 ];
+
+/// The initial state of an upgraded room: what [`UPGRADE_CARRIES`] lists of
+/// the old room's state, as type, state key and content.
+fn carried_state(old_state: &[Value]) -> Vec<(String, String, Value)> {
+    old_state
+        .iter()
+        .filter_map(|event| {
+            let event_type = event["type"].as_str()?;
+            if !UPGRADE_CARRIES.contains(&event_type) {
+                return None;
+            }
+            Some((
+                event_type.to_owned(),
+                event["state_key"].as_str().unwrap_or_default().to_owned(),
+                event["content"].clone(),
+            ))
+        })
+        .collect()
+}
+
+/// The old room's power levels, if it had any. They are not part of
+/// [`carried_state`], because they are applied after it.
+fn old_power_levels(old_state: &[Value]) -> Option<Value> {
+    old_state
+        .iter()
+        .find(|event| event["type"] == "m.room.power_levels")
+        .map(|event| event["content"].clone())
+}
+
+/// The creation content of the room that replaces `room_id`.
+fn succeeding(room_id: &str) -> serde_json::Map<String, Value> {
+    let mut content = serde_json::Map::new();
+    content.insert("predecessor".to_owned(), json!({ "room_id": room_id }));
+    content
+}
+
+/// The tombstone content that sends a room's members to `replacement`.
+fn tombstone_content(replacement: &str) -> Value {
+    json!({
+        "body": "this room has been replaced",
+        "replacement_room": replacement,
+    })
+}
 
 #[derive(Debug, Deserialize)]
 struct UpgradeRequest {
@@ -2249,36 +2334,16 @@ async fn upgrade_room(
     // anything is built. The tombstone is a real state event and faces the
     // real power-level check when it is sent; asking first means a refusal
     // does not leave an orphaned replacement room behind.
-    let carried: Vec<(String, String, Value)> = old_state
-        .iter()
-        .filter_map(|event| {
-            let event_type = event["type"].as_str()?;
-            if !UPGRADE_CARRIES.contains(&event_type) {
-                return None;
-            }
-            Some((
-                event_type.to_owned(),
-                event["state_key"].as_str().unwrap_or_default().to_owned(),
-                event["content"].clone(),
-            ))
-        })
-        .collect();
+    let carried = carried_state(&old_state);
 
     // The old room's power levels come across too, but only after the
     // creator has been able to write the rest: a copied ruleset that
     // already forbids the creator from sending would freeze the new room
     // half-built. So it is applied as the last state write, not carried in
     // the initial state.
-    let power_levels = old_state
-        .iter()
-        .find(|event| event["type"] == "m.room.power_levels")
-        .map(|event| event["content"].clone());
+    let power_levels = old_power_levels(&old_state);
 
-    let mut creation_content = serde_json::Map::new();
-    creation_content.insert(
-        "predecessor".to_owned(),
-        json!({ "room_id": room_id.clone() }),
-    );
+    let creation_content = succeeding(&room_id);
     let replacement = state
         .rooms
         .create(
@@ -2329,10 +2394,7 @@ async fn upgrade_room(
             state.key.pair(),
             "m.room.tombstone",
             "",
-            &json!({
-                "body": "this room has been replaced",
-                "replacement_room": replacement.clone(),
-            }),
+            &tombstone_content(&replacement),
         )
         .await
         .map_err(room_error)?;
@@ -2352,14 +2414,8 @@ async fn room_hierarchy(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<HierarchyQuery>,
 ) -> Result<Json<Value>, MatrixError> {
-    let limit = query
-        .limit
-        .unwrap_or(HIERARCHY_PAGE)
-        .clamp(1, HIERARCHY_PAGE_MAX);
-    let max_depth = query
-        .max_depth
-        .unwrap_or(HIERARCHY_DEPTH_MAX)
-        .min(HIERARCHY_DEPTH_MAX);
+    let limit = hierarchy_limit(query.limit);
+    let max_depth = hierarchy_depth(query.max_depth);
     let (snapshot_id, offset) = match query.from.as_deref() {
         Some(token) => crate::remote_space::parse_token(token).ok_or_else(|| {
             MatrixError::bad_json("from is not a hierarchy token this server issued")
@@ -2407,6 +2463,23 @@ async fn room_hierarchy(
         (ordered, id)
     };
 
+    Ok(Json(hierarchy_page(
+        ordered,
+        offset,
+        limit,
+        snapshot_id.as_deref(),
+    )))
+}
+
+/// The page of at most `limit` rooms that starts at `offset`. `next_batch`
+/// is there only when rooms remain after it, and names the kept list the
+/// pages are cut from, if there is one.
+fn hierarchy_page(
+    ordered: Vec<HierarchyEntry>,
+    offset: usize,
+    limit: usize,
+    snapshot_id: Option<&str>,
+) -> Value {
     let total = ordered.len();
     let mut rooms = Vec::new();
     for (mut entry, children) in ordered.into_iter().skip(offset).take(limit) {
@@ -2419,13 +2492,10 @@ async fn room_hierarchy(
     if offset + limit < total {
         body.insert(
             "next_batch".to_owned(),
-            json!(crate::remote_space::token(
-                snapshot_id.as_deref(),
-                offset + limit
-            )),
+            json!(crate::remote_space::token(snapshot_id, offset + limit)),
         );
     }
-    Ok(Json(Value::Object(body)))
+    Value::Object(body)
 }
 
 /// A visible room's summary chunk and its `children_state`.
@@ -2568,4 +2638,356 @@ async fn mutual_rooms(
         })
         .collect();
     Ok(Json(json!({ "joined": joined, "count": joined.len() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rooms::RoomSummary;
+
+    const ROOM: &str = "!room:example.org";
+
+    /// A room that has set nothing.
+    fn bare() -> RoomSummary {
+        RoomSummary {
+            room_id: ROOM.to_owned(),
+            name: None,
+            topic: None,
+            avatar_url: None,
+            canonical_alias: None,
+            num_joined_members: 0,
+            world_readable: false,
+            guest_can_join: false,
+            join_rule: None,
+            room_type: None,
+            encryption: None,
+        }
+    }
+
+    fn ruled(join_rule: &str) -> RoomSummary {
+        RoomSummary {
+            join_rule: Some(join_rule.to_owned()),
+            ..bare()
+        }
+    }
+
+    #[test]
+    fn a_summary_carries_every_field_the_room_set() {
+        let summary = RoomSummary {
+            room_id: ROOM.to_owned(),
+            name: Some("Name".to_owned()),
+            topic: Some(String::new()),
+            avatar_url: Some("mxc://example.org/a".to_owned()),
+            canonical_alias: Some("#room:example.org".to_owned()),
+            num_joined_members: 3,
+            world_readable: true,
+            guest_can_join: true,
+            join_rule: Some("public".to_owned()),
+            room_type: Some("m.space".to_owned()),
+            encryption: Some("m.megolm.v1.aes-sha2".to_owned()),
+        };
+        assert_eq!(
+            summary_body(summary, Some("join".to_owned())),
+            json!({
+                "room_id": ROOM,
+                "name": "Name",
+                // Set and empty is not the same as unset.
+                "topic": "",
+                "avatar_url": "mxc://example.org/a",
+                "canonical_alias": "#room:example.org",
+                "num_joined_members": 3,
+                "world_readable": true,
+                "guest_can_join": true,
+                "join_rule": "public",
+                "room_type": "m.space",
+                "encryption": "m.megolm.v1.aes-sha2",
+                "membership": "join",
+            })
+        );
+    }
+
+    #[test]
+    fn a_summary_leaves_out_what_the_room_never_set() {
+        // Equality also refuses a key that is present and null.
+        assert_eq!(
+            summary_body(bare(), None),
+            json!({
+                "room_id": ROOM,
+                "num_joined_members": 0,
+                "world_readable": false,
+                "guest_can_join": false,
+            })
+        );
+    }
+
+    #[test]
+    fn public_knockable_and_world_readable_rooms_are_open() {
+        assert!(open_to_strangers(&ruled("public")));
+        assert!(open_to_strangers(&ruled("knock")));
+        assert!(open_to_strangers(&RoomSummary {
+            world_readable: true,
+            ..ruled("invite")
+        }));
+        assert!(open_to_strangers(&RoomSummary {
+            world_readable: true,
+            ..bare()
+        }));
+    }
+
+    #[test]
+    fn other_join_rules_and_none_are_not_open() {
+        assert!(!open_to_strangers(&ruled("invite")));
+        assert!(!open_to_strangers(&ruled("restricted")));
+        assert!(!open_to_strangers(&bare()));
+    }
+
+    #[test]
+    fn a_directory_answer_adds_each_server_once_and_its_own_last() {
+        let mut servers = vec!["asked.example".to_owned()];
+        let answer = json!({
+            "servers": ["one.example", "asked.example", 7, "one.example", "two.example"],
+        });
+        add_candidates(&mut servers, &answer, "alias.example");
+        assert_eq!(
+            servers,
+            [
+                "asked.example",
+                "one.example",
+                "two.example",
+                "alias.example"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_answering_server_is_a_candidate_once() {
+        let mut servers = Vec::new();
+        add_candidates(&mut servers, &json!({}), "alias.example");
+        assert_eq!(servers, ["alias.example"]);
+
+        let answer = json!({ "servers": ["alias.example", "one.example"] });
+        let mut servers = Vec::new();
+        add_candidates(&mut servers, &answer, "alias.example");
+        assert_eq!(servers, ["alias.example", "one.example"]);
+    }
+
+    #[test]
+    fn a_directory_answer_must_name_a_room_id() {
+        assert_eq!(
+            answered_room_id(&json!({ "room_id": ROOM })).as_deref(),
+            Some(ROOM)
+        );
+        for answer in [
+            json!({ "room_id": "room:example.org" }),
+            json!({ "room_id": "#room:example.org" }),
+            json!({ "room_id": 7 }),
+            json!({}),
+        ] {
+            assert_eq!(answered_room_id(&answer), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn members_are_filtered_by_either_parameter_or_both() {
+        let event = |membership: &str| json!({ "content": { "membership": membership } });
+        let listed = |wanted, unwanted| -> Vec<&str> {
+            ["join", "leave", "invite"]
+                .into_iter()
+                .filter(|membership| member_matches(&event(membership), wanted, unwanted))
+                .collect()
+        };
+        assert_eq!(listed(None, None), ["join", "leave", "invite"]);
+        assert_eq!(listed(Some("join"), None), ["join"]);
+        assert_eq!(listed(None, Some("leave")), ["join", "invite"]);
+        assert_eq!(listed(Some("join"), Some("leave")), ["join"]);
+        assert!(listed(Some("join"), Some("join")).is_empty());
+    }
+
+    #[test]
+    fn an_event_without_a_membership_matches_no_wanted_one() {
+        let event = json!({ "content": {} });
+        assert!(member_matches(&event, None, None));
+        assert!(!member_matches(&event, Some("join"), None));
+        assert!(member_matches(&event, None, Some("join")));
+    }
+
+    #[test]
+    fn only_the_same_sender_and_content_restate_an_event() {
+        let current = json!({
+            "event_id": "$event",
+            "sender": "@alice:example.org",
+            "content": { "name": "Name" },
+        });
+        let same = json!({ "name": "Name" });
+        assert_eq!(
+            restated_event(&current, "@alice:example.org", &same).as_deref(),
+            Some("$event")
+        );
+        assert_eq!(restated_event(&current, "@bob:example.org", &same), None);
+        assert_eq!(
+            restated_event(&current, "@alice:example.org", &json!({ "name": "Other" })),
+            None
+        );
+    }
+
+    #[test]
+    fn a_hierarchy_page_size_is_kept_in_bounds() {
+        assert_eq!(hierarchy_limit(None), 50);
+        assert_eq!(hierarchy_limit(Some(0)), 1);
+        assert_eq!(hierarchy_limit(Some(7)), 7);
+        assert_eq!(hierarchy_limit(Some(100)), 100);
+        assert_eq!(hierarchy_limit(Some(101)), 100);
+    }
+
+    #[test]
+    fn a_hierarchy_depth_is_capped_and_may_be_zero() {
+        assert_eq!(hierarchy_depth(None), 8);
+        assert_eq!(hierarchy_depth(Some(0)), 0);
+        assert_eq!(hierarchy_depth(Some(3)), 3);
+        assert_eq!(hierarchy_depth(Some(9)), 8);
+    }
+
+    /// Five rooms, `!0` to `!4`, each with one child event.
+    fn walked() -> Vec<HierarchyEntry> {
+        (0..5)
+            .map(|n| {
+                let mut chunk = serde_json::Map::new();
+                chunk.insert("room_id".to_owned(), json!(format!("!{n}")));
+                (chunk, vec![json!({ "state_key": format!("!child{n}") })])
+            })
+            .collect()
+    }
+
+    fn page_rooms(page: &Value) -> Vec<&str> {
+        page["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|room| room["room_id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn hierarchy_pages_continue_until_the_last() {
+        let first = hierarchy_page(walked(), 0, 2, None);
+        assert_eq!(
+            first,
+            json!({
+                "rooms": [
+                    { "room_id": "!0", "children_state": [{ "state_key": "!child0" }] },
+                    { "room_id": "!1", "children_state": [{ "state_key": "!child1" }] },
+                ],
+                "next_batch": "2",
+            })
+        );
+
+        let middle = hierarchy_page(walked(), 2, 2, None);
+        assert_eq!(page_rooms(&middle), ["!2", "!3"]);
+        assert_eq!(middle["next_batch"], "4");
+
+        let last = hierarchy_page(walked(), 4, 2, None);
+        assert_eq!(page_rooms(&last), ["!4"]);
+        assert!(last.get("next_batch").is_none());
+    }
+
+    #[test]
+    fn a_page_that_ends_with_the_list_has_no_next() {
+        let page = hierarchy_page(walked(), 3, 2, Some("kept"));
+        assert_eq!(page_rooms(&page), ["!3", "!4"]);
+        assert!(page.get("next_batch").is_none());
+    }
+
+    #[test]
+    fn a_hierarchy_page_past_the_end_is_empty() {
+        assert_eq!(hierarchy_page(walked(), 9, 2, None), json!({ "rooms": [] }));
+    }
+
+    #[test]
+    fn a_hierarchy_token_names_the_kept_list() {
+        let page = hierarchy_page(walked(), 0, 2, Some("kept"));
+        assert_eq!(page["next_batch"], "kept.2");
+    }
+
+    #[test]
+    fn an_upgrade_carries_the_listed_settings_only() {
+        let event = |event_type: &str, state_key: &str| {
+            json!({
+                "type": event_type,
+                "state_key": state_key,
+                "sender": "@alice:example.org",
+                "content": { "of": event_type },
+            })
+        };
+        let mut old_state = vec![
+            event("m.room.create", ""),
+            event("m.room.member", "@alice:example.org"),
+            event("m.room.power_levels", ""),
+            event("m.room.tombstone", ""),
+            event("org.example.unknown", ""),
+            json!({ "content": {} }),
+        ];
+        assert!(carried_state(&old_state).is_empty());
+
+        old_state.insert(1, event("m.room.name", ""));
+        old_state.push(event("m.space.parent", "!space:example.org"));
+        assert_eq!(
+            carried_state(&old_state),
+            [
+                (
+                    "m.room.name".to_owned(),
+                    String::new(),
+                    json!({ "of": "m.room.name" })
+                ),
+                (
+                    "m.space.parent".to_owned(),
+                    "!space:example.org".to_owned(),
+                    json!({ "of": "m.space.parent" })
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_listed_setting_is_carried() {
+        for event_type in [
+            "m.room.name",
+            "m.room.topic",
+            "m.room.avatar",
+            "m.room.join_rules",
+            "m.room.guest_access",
+            "m.room.history_visibility",
+            "m.room.encryption",
+            "m.room.server_acl",
+            "m.space.parent",
+        ] {
+            let old_state = [json!({ "type": event_type, "state_key": "", "content": {} })];
+            assert_eq!(carried_state(&old_state).len(), 1, "{event_type}");
+        }
+    }
+
+    #[test]
+    fn the_old_power_levels_are_read_apart() {
+        let name = json!({ "type": "m.room.name", "content": { "name": "Name" } });
+        let levels = json!({ "type": "m.room.power_levels", "content": { "ban": 60 } });
+        assert_eq!(
+            old_power_levels(&[name.clone(), levels]),
+            Some(json!({ "ban": 60 }))
+        );
+        assert_eq!(old_power_levels(&[name]), None);
+    }
+
+    #[test]
+    fn an_upgrade_links_the_two_rooms_to_each_other() {
+        assert_eq!(
+            Value::Object(succeeding(ROOM)),
+            json!({ "predecessor": { "room_id": ROOM } })
+        );
+        assert_eq!(
+            tombstone_content("!new:example.org"),
+            json!({
+                "body": "this room has been replaced",
+                "replacement_room": "!new:example.org",
+            })
+        );
+    }
 }

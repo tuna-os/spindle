@@ -24,10 +24,11 @@ use serde_json::{Value, json};
 use spindle_core::keys::Keyspace;
 use spindle_core::{ChainHash, EventId};
 
-use super::epoch::{Designation, designation};
+use super::epoch::{Designation, designation, designation_explained, epoch_chain};
 use super::metrics::Counter;
 use super::{ATTESTATION_EDU, UNSTABLE_PREFIX, is_capable, lock};
 use crate::AppState;
+use crate::admin::AdminActor;
 use crate::errors::MatrixError;
 use crate::federation::PeerKeys;
 use crate::metrics::EduResult;
@@ -151,7 +152,7 @@ pub(crate) fn spawn_attestations(state: &AppState, room_id: &str) {
 /// One pass of the hub's attestation stream for a room: everything
 /// sequenced since the last pass, in this epoch, to every hub-mode server.
 ///
-/// An epoch's stream starts at its own `m.room.hub` event: what came
+/// An epoch's stream starts at its own `org.spindle.msc3995.hub` event: what came
 /// before was ordered by the outgoing hub, and this one does not vouch for
 /// that order. Positions are claimed under a lock before signing, so two
 /// passes racing never sign the same range twice, though they may queue
@@ -192,7 +193,7 @@ pub(crate) async fn send_attestations(state: &AppState, room_id: &str) {
             else {
                 return;
             };
-            // The epoch ends where the next `m.room.hub` was appended: read
+            // The epoch ends where the next `org.spindle.msc3995.hub` was appended: read
             // after the entries, so one appended before them is seen here
             // and one appended after them is not among them.
             if let Ok(Some(now)) = state.rooms.hub_event(room_id)
@@ -262,7 +263,8 @@ async fn apply_edu(state: &AppState, origin: &str, content: &Value) -> EduResult
     let Some(room_id) = content["room_id"].as_str() else {
         return EduResult::Malformed;
     };
-    let Some(current) = designation(state, room_id).await else {
+    // Proven or not: a hub's later statements are evidence too.
+    let Ok(current) = epoch_chain(state, room_id).await else {
         return EduResult::Ignored;
     };
     if !current.history.iter().any(|hub| hub == origin) {
@@ -413,8 +415,15 @@ fn write_row(
 
 /// Record a proof, once per position: two signed statements by `hub` that
 /// cannot both be true.
+///
+/// It replaces a truncation proof at the position. That one is against the
+/// server that claimed the next epoch, so to keep it instead would hide
+/// that this hub lied, and this server would go on following it.
 fn prove(state: &AppState, room_id: &str, epoch: u64, li: i64, reason: &str, pair: [&Value; 2]) {
-    if read_row(state, Keyspace::HubEquivocation, room_id, epoch, li).is_some() {
+    let _proving = lock(&state.hub.proving);
+    if read_row(state, Keyspace::HubEquivocation, room_id, epoch, li)
+        .is_some_and(|held| held["kind"] == PROOF_KIND)
+    {
         return;
     }
     let hub = pair[0]["hub"].clone();
@@ -444,7 +453,8 @@ fn prove(state: &AppState, room_id: &str, epoch: u64, li: i64, reason: &str, pai
 
 /// Record that the epoch opened by `claim` drops an entry `outgoing`'s hub
 /// attested: the claim, signed by its sender's server, and the attestation
-/// it contradicts, signed by the outgoing hub. Kept once per position.
+/// it contradicts, signed by the outgoing hub. Kept once per position, and
+/// never over an equivocation proof: see [`prove`].
 pub(crate) fn prove_truncation(
     state: &AppState,
     room_id: &str,
@@ -455,6 +465,7 @@ pub(crate) fn prove_truncation(
     let Some(held) = Parsed::read(attestation) else {
         return;
     };
+    let _proving = lock(&state.hub.proving);
     if read_row(
         state,
         Keyspace::HubEquivocation,
@@ -710,7 +721,9 @@ pub(crate) async fn attested(
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
     crate::inbound::federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
-    let Some(current) = designation(&state, &room_id).await else {
+    // Proven or not: the next hub must start from everything this one
+    // attested, and this server may be the only one that heard it.
+    let Ok(current) = epoch_chain(&state, &room_id).await else {
         return Ok(Json(json!({ "attestation": null })));
     };
     let Some(server) = current.hub_of(query.epoch) else {
@@ -785,10 +798,64 @@ pub fn checkpoints(store: &spindle_store::FjallStore, room_id: &str) -> Vec<Valu
     scan(store, Keyspace::HubCheckpoint, room_id)
 }
 
-/// Every proof this server holds against a hub of `room_id`.
+/// Every proof this server holds in `room_id`, by epoch then position:
+/// equivocation proofs against a hub, and truncation proofs against a
+/// server that claimed to be the next one.
 #[must_use]
 pub fn proofs(store: &spindle_store::FjallStore, room_id: &str) -> Vec<Value> {
     scan(store, Keyspace::HubEquivocation, room_id)
+}
+
+/// The first epoch, from `since` on, in which this server holds an
+/// equivocation proof against `hub`.
+///
+/// Read from the store every time, so a restart changes nothing. A
+/// truncation proof does not count: it names the outgoing hub, but it is
+/// evidence against the claimant.
+///
+/// # Errors
+///
+/// The proofs cannot be read, so there may be one.
+pub(crate) fn equivocated_since(
+    state: &AppState,
+    room_id: &str,
+    hub: &str,
+    since: u64,
+) -> Result<Option<u64>, String> {
+    let prefix = spindle_core::keys::room_prefix(Keyspace::HubEquivocation, room_id);
+    let rows = spindle_store::ReadView::scan_prefix(state.store.as_ref(), &prefix)
+        .map_err(|error| error.to_string())?;
+    for (_, row) in rows {
+        let proof: Value = serde_json::from_slice(&row).map_err(|error| error.to_string())?;
+        if proof["kind"] == PROOF_KIND
+            && proof["hub"] == hub
+            && let Some(epoch) = proof["epoch"].as_u64()
+            && epoch >= since
+        {
+            return Ok(Some(epoch));
+        }
+    }
+    Ok(None)
+}
+
+/// `GET /_spindle/admin/v1/rooms/{roomId}/hub_proofs`: the proofs this
+/// server holds in the room, and the hub it trusts there now, or why it
+/// trusts none.
+pub(crate) async fn hub_proofs(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+    axum::extract::Path(room_id): axum::extract::Path<String>,
+) -> Json<Value> {
+    let (hub, reason) = match designation_explained(&state, &room_id).await {
+        Ok(current) => (Some(current.server), None),
+        Err(reason) => (None, Some(reason)),
+    };
+    Json(json!({
+        "room_id": room_id,
+        "proofs": proofs(state.store.as_ref(), &room_id),
+        "hub": hub,
+        "reason": reason,
+    }))
 }
 
 #[cfg(test)]

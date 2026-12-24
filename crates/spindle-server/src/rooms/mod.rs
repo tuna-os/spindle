@@ -181,7 +181,7 @@ mod synapse_positions;
 mod unread;
 
 pub use admin::AdminTimelineEntry;
-pub use class::RoomClass;
+pub use class::{HUB_EVENT_TYPE, RoomClass};
 pub use departure::{DepartedWindow, Departure};
 pub use federation::{JOIN_GAP_CAUSE, JOIN_HISTORY_EVENTS, PartialJoinState};
 pub use read::{ReadScope, RoomReader};
@@ -194,7 +194,7 @@ use unread::{ScoreTally, UnreadIndex};
 
 pub use gaps::{GapChunk, GapChunkOutcome, GapProgress};
 #[cfg(feature = "hub-mode")]
-pub use hub::{ChainEntry, HUB_EVENT_TYPE, Sequenced};
+pub use hub::{ChainEntry, Sequenced};
 pub use partial::PartialState;
 
 /// What a search tests each event with, and what the word index may use to
@@ -1159,6 +1159,39 @@ impl Rooms {
         }
         spindle_store::Store::sync(self.store.as_ref(), self.store.durability())?;
         Ok(applied)
+    }
+
+    /// Where an imported event stands in its room's log, and the state after
+    /// it as the store holds it. `None` for an event outside the timeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the room or its state cannot be read.
+    #[cfg(feature = "synapse-import")]
+    pub(crate) fn imported_state_after(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<Option<(i64, crate::import::StateMap)>, RoomError> {
+        let held = self.with_room_read(room_id, |_, log| {
+            Ok(log
+                .get(&EventId::new(event_id))
+                .map(|entry| (entry.li.get(), entry.state_root)))
+        })?;
+        let Some((li, root)) = held else {
+            return Ok(None);
+        };
+        let mut state = crate::import::StateMap::new();
+        self.snapshot_at(root)?.for_each(|key, id| {
+            state.insert(
+                (
+                    key.event_type().as_str().to_owned(),
+                    key.state_key().to_owned(),
+                ),
+                id.to_owned(),
+            );
+        });
+        Ok(Some((li, state)))
     }
 
     /// Drop a room's in-memory log after an import has written it.
@@ -3374,6 +3407,18 @@ impl Rooms {
         room_id: &str,
         root: spindle_core::StateRoot,
     ) -> Result<Vec<Value>, RoomError> {
+        let snapshot = self.snapshot_at(root)?;
+        let mut ids = Vec::with_capacity(snapshot.len());
+        snapshot.for_each(|_, event_id| ids.push(event_id.to_owned()));
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.event(room_id, &id)?);
+        }
+        Ok(out)
+    }
+
+    /// The state a content address names, as `(type, state_key)` to event ID.
+    fn snapshot_at(&self, root: spindle_core::StateRoot) -> Result<StateSnapshot, RoomError> {
         let mut load = |address: &spindle_core::StateRoot| {
             spindle_store::ReadView::get(
                 self.store.as_ref(),
@@ -3385,20 +3430,12 @@ impl Rooms {
             .ok()
             .flatten()
         };
-        let snapshot = spindle_core::StateSnapshot::rehydrate(
+        spindle_core::StateSnapshot::rehydrate(
             root,
             &mut load,
             spindle_store::ReadView::key_table(self.store.as_ref()),
         )
-        .map_err(|error| RoomError::Build(format!("cannot rebuild state: {error:?}")))?;
-
-        let mut ids = Vec::with_capacity(snapshot.len());
-        snapshot.for_each(|_, event_id| ids.push(event_id.to_owned()));
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(self.event(room_id, &id)?);
-        }
-        Ok(out)
+        .map_err(|error| RoomError::Build(format!("cannot rebuild state: {error:?}")))
     }
 
     /// Resolve a [`StateAtAnchor`] to the log entry it names — shared by
@@ -9440,6 +9477,19 @@ fn read_stream_checkpoint(
     )
 }
 
+/// The first stream id nothing on disk holds, for an offline command that
+/// writes one row with the server stopped. The server then resumes above it
+/// only if [`highest_stream_id`] reads the keyspace the row goes to.
+///
+/// # Errors
+///
+/// A read that fails, as [`highest_stream_id`].
+pub(crate) fn next_offline_stream_id(
+    store: &dyn spindle_store::ReadView,
+) -> Result<u64, spindle_store::StoreError> {
+    Ok(highest_stream_id(store, highest_stream_row(store)?)? + 1)
+}
+
 /// The highest stream id already on disk, or 0 for a fresh store.
 ///
 /// `from_stream` is [`highest_stream_row`], passed in because the caller has
@@ -9520,7 +9570,19 @@ fn highest_stream_id(
         &[KEY_SCHEMA_VERSION, Keyspace::AppserviceCursor as u8],
         |_, value| value_u64(value),
     )?;
+    // Audit records are keyed by a position and have no stream row. A counter
+    // resumed below the newest would overwrite it, and an offline command
+    // (`link-identity`) leaves records no other drawer accounts for. The key
+    // ends in the sequence, so the last key is the highest: one seek.
+    let from_audit = spindle_store::ReadView::last_before(
+        store,
+        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8],
+        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8 + 1],
+    )?
+    .and_then(|(key, _)| trailing_u64(&key))
+    .unwrap_or(0);
     Ok(from_stream
+        .max(from_audit)
         .max(read_stream_checkpoint(store)?)
         .max(from_appservices)
         .max(from_push_cursor)
@@ -9759,6 +9821,12 @@ mod stream_index_tests {
         key.extend_from_slice(b"@u:example.org");
         store.put(&key, &900_u64.to_be_bytes()).unwrap();
         assert_eq!(highest_stream_id(&store, 0).unwrap(), 900);
+
+        // An audit record, key ends in it.
+        store
+            .put(&spindle_core::keys::audit_entry(950), b"{}")
+            .unwrap();
+        assert_eq!(highest_stream_id(&store, 0).unwrap(), 950);
 
         // The stream's own high-water mark outranks them when it is higher.
         assert_eq!(highest_stream_id(&store, 1_000).unwrap(), 1_000);

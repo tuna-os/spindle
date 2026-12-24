@@ -304,3 +304,60 @@ async fn msc4437_sends_one_member_event_per_room_when_both_fields_change() {
     assert_eq!(status, 200);
     assert_eq!(joins(room_a).await, a0 + 1);
 }
+
+/// A literal PUT that takes the profile over the cap answers as the generic
+/// field PUT does, stores nothing and sends no member event.
+async fn literal_put_is_held_to_the_size_cap(key: &str) {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let id = format!("@alice:{}", server.name);
+    // The value alone is under the cap, and so is the member event it would
+    // make: only the check on the whole profile can refuse it.
+    let before = json!({ key: "mxc://example/old", "org.example.big": "x".repeat(40 * 1024) });
+    let (status, body) = server.put_profile(&alice, &id, &before).await;
+    assert_eq!(status, 200, "{body}");
+    let room = server.create_room(&alice).await;
+    let joins = server.member_events(&alice, &room, &id).await.len();
+    let path = format!("/_matrix/client/v3/profile/{id}/{key}");
+
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &path,
+            Some(&alice),
+            Some(&json!({ key: "y".repeat(30 * 1024) })),
+        )
+        .await;
+    assert_eq!(
+        (status, body["errcode"].as_str()),
+        (400, Some("M_PROFILE_TOO_LARGE"))
+    );
+    assert_eq!(server.profile(&id).await, before);
+    assert_eq!(server.member_events(&alice, &room, &id).await.len(), joins);
+
+    // A value that fits is stored and reaches the room.
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &path,
+            Some(&alice),
+            Some(&json!({ key: "mxc://example/new" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.profile(&id).await[key], "mxc://example/new");
+    assert_eq!(
+        server.member_events(&alice, &room, &id).await.len(),
+        joins + 1
+    );
+}
+
+#[tokio::test]
+async fn a_literal_displayname_put_over_the_size_cap_is_refused() {
+    literal_put_is_held_to_the_size_cap("displayname").await;
+}
+
+#[tokio::test]
+async fn a_literal_avatar_url_put_over_the_size_cap_is_refused() {
+    literal_put_is_held_to_the_size_cap("avatar_url").await;
+}

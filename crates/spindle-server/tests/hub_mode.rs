@@ -1,8 +1,9 @@
 //! MSC3995 linearized hub mode between Spindles: the first slice (#22).
 //!
 //! Built only with `--features hub-mode`; `hub_mode_disabled.rs` is its
-//! counterpart for the default build. Every test here runs real servers on
-//! loopback, each behind a proxy that can cut it off (`support/hub_rig.rs`).
+//! counterpart for the setting off, with and without the feature. Every
+//! test here runs real servers on loopback, each behind a proxy that can cut
+//! it off (`support/hub_rig.rs`).
 //!
 //! What is under test, from SPEC section 12.6:
 //!
@@ -22,6 +23,10 @@
 //!   starting from the highest entry anyone in the room holds an
 //!   attestation for -- and a claim that drops an attested entry is refused
 //!   with a proof;
+//! - a server that holds an equivocation proof against the hub stops
+//!   following it, also after a restart, until a different hub takes over;
+//! - an admin can list the proofs, and a server without hub mode hears
+//!   nothing about them;
 //! - a participant with no history anchors on a signed checkpoint;
 //! - the counters reach `/metrics`.
 
@@ -32,6 +37,7 @@ mod hub_rig;
 
 use hub_rig::{Node, eventually};
 use serde_json::{Value, json};
+use spindle_server::rooms::RoomClass;
 
 /// A room hubbed by `hub`, with `alice` (on `hub`) and one user per other
 /// node joined: `(room, alice's token, the joiners' tokens)`.
@@ -39,7 +45,7 @@ async fn hub_room(hub: &Node, others: &[&Node]) -> (String, String, Vec<String>)
     hub_room_with(hub, others, &json!({})).await
 }
 
-/// [`hub_room`], with the first `m.room.hub`'s content given.
+/// [`hub_room`], with the first `org.spindle.msc3995.hub`'s content given.
 async fn hub_room_with(
     hub: &Node,
     others: &[&Node],
@@ -136,6 +142,51 @@ async fn the_hub_surface_exists_only_with_the_switch_on() {
         )
         .await;
     assert_eq!(status, 404, "{body}");
+}
+
+/// MSC3995 defines `m.room.hub` only inside its own room version, so in an
+/// ordinary room it names no hub. The overlay's own type does.
+#[tokio::test]
+async fn only_the_namespaced_event_makes_a_room_a_hub_room() {
+    let hub = Node::start(true).await;
+    let other = Node::start(true).await;
+    let (alice, _) = hub.register("alice").await;
+    let room = hub.create_room(&alice).await;
+    let (bob, _) = other.register("bob").await;
+    other.join(&bob, &room, &hub).await;
+    assert!(
+        eventually(10, async || {
+            hub.state.rooms.room_class_at(&room, i64::MAX).unwrap() == RoomClass::Remote
+        })
+        .await,
+        "the join reaches the creator's server"
+    );
+
+    let set = async |event_type: &str| {
+        let path = format!("/_matrix/client/v3/rooms/{room}/state/{event_type}");
+        let (status, body) = hub
+            .request(reqwest::Method::PUT, &path, Some(&alice), Some(&json!({})))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    };
+
+    set("m.room.hub").await;
+    assert_eq!(hub_of(&hub, &room).await, None);
+    assert_eq!(
+        hub.state.rooms.room_class_at(&room, i64::MAX).unwrap(),
+        RoomClass::Remote
+    );
+    let report = hub.state.rooms.truncate_room_log(&room, 0).unwrap();
+    assert_eq!(report.refused, None, "retention sees an ordinary room");
+
+    set("org.spindle.msc3995.hub").await;
+    assert_eq!(hub_of(&hub, &room).await, Some(hub.name.clone()));
+    assert_eq!(
+        hub.state.rooms.room_class_at(&room, i64::MAX).unwrap(),
+        RoomClass::Hub
+    );
+    let report = hub.state.rooms.truncate_room_log(&room, 0).unwrap();
+    assert!(report.refused.is_some(), "a hub room keeps its log");
 }
 
 #[tokio::test]
@@ -429,23 +480,9 @@ async fn a_participant_cut_off_from_its_hub_keeps_sending_and_the_room_heals() {
     );
 }
 
-#[tokio::test]
-async fn a_hub_that_signs_two_entries_for_one_position_is_caught_with_a_portable_proof() {
-    let hub = Node::start(true).await;
-    let participant = Node::start(true).await;
-    let (room, _alice, tokens) = hub_room(&hub, &[&participant]).await;
-    let bob = &tokens[0];
-    let event = participant.say(bob, &room, "attested").await;
-
-    let held = spindle_server::hub::attestations(&participant.store, &room);
-    let honest = held
-        .iter()
-        .find(|attestation| attestation["event_id"] == json!(event))
-        .cloned()
-        .expect("the hub's answer carried an attestation");
-
-    // The hub now claims a different event at the same position, signed
-    // with its real key.
+/// Have `hub` claim a different event at the position of `honest`, signed
+/// with its real key, and send the claim to `to`.
+async fn lie_about(hub: &Node, to: &Node, room: &str, honest: &Value) {
     let mut lie = honest.clone();
     lie.as_object_mut().unwrap().remove("signatures");
     lie["event_id"] = json!("$not-what-the-hub-said-before");
@@ -466,8 +503,38 @@ async fn a_hub_that_signs_two_entries_for_one_position_is_caught_with_a_portable
             "content": { "room_id": room, "attestations": [lie] },
         }],
     });
-    let (status, answer) = hub.federation_put(&participant, uri, &body).await;
+    let (status, answer) = hub.federation_put(to, uri, &body).await;
     assert_eq!(status, 200, "{answer}");
+}
+
+/// Send as `token` on `participant` through `hub`, then have `hub` sign a
+/// second entry for that event's position: `participant` holds the proof.
+async fn caught_lying(hub: &Node, participant: &Node, token: &str, room: &str) {
+    let event = participant.say(token, room, "attested").await;
+    let honest = spindle_server::hub::attestations(&participant.store, room)
+        .into_iter()
+        .find(|attestation| attestation["event_id"] == json!(event))
+        .expect("the hub's answer carried an attestation");
+    lie_about(hub, participant, room, &honest).await;
+    assert_eq!(counts(participant).equivocations, 1);
+}
+
+#[tokio::test]
+async fn a_hub_that_signs_two_entries_for_one_position_is_caught_with_a_portable_proof() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let (room, _alice, tokens) = hub_room(&hub, &[&participant]).await;
+    let bob = &tokens[0];
+    let event = participant.say(bob, &room, "attested").await;
+
+    let held = spindle_server::hub::attestations(&participant.store, &room);
+    let honest = held
+        .iter()
+        .find(|attestation| attestation["event_id"] == json!(event))
+        .cloned()
+        .expect("the hub's answer carried an attestation");
+
+    lie_about(&hub, &participant, &room, &honest).await;
 
     let proofs = spindle_server::hub::proofs(&participant.store, &room);
     assert_eq!(proofs.len(), 1, "{proofs:?}");
@@ -851,4 +918,292 @@ async fn a_participant_that_joins_late_anchors_on_a_signed_checkpoint() {
         }
     }
     assert!(anchored >= 1, "{checkpoints:?}");
+}
+
+/// Hub EDUs `node` was sent: with hub mode off they count as `Other`.
+fn unknown_edus(node: &Node) -> u64 {
+    spindle_server::metrics::EduResult::ALL
+        .iter()
+        .map(|result| {
+            node.state
+                .metrics
+                .edu_received_count(spindle_server::metrics::EduType::Other, *result)
+        })
+        .sum()
+}
+
+/// Why `node` trusts no hub in `room`.
+async fn distrust(node: &Node, room: &str) -> String {
+    spindle_server::hub::designation_explained(&node.state, room)
+        .await
+        .expect_err("no hub is trusted here")
+}
+
+#[tokio::test]
+async fn a_server_that_holds_an_equivocation_proof_sends_the_ordinary_way() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let ordinary = Node::start(false).await;
+    let (room, alice, tokens) = hub_room(&hub, &[&participant, &ordinary]).await;
+    let (bob, carol) = (&tokens[0], &tokens[1]);
+    caught_lying(&hub, &participant, bob, &room).await;
+
+    assert_eq!(hub_of(&participant, &room).await, None);
+    let why = distrust(&participant, &room).await;
+    assert!(
+        why.contains("equivocation") && why.contains(&hub.name),
+        "{why}"
+    );
+
+    // The next send never goes to the hub for a position, and still
+    // reaches it, and everyone else, as an ordinary event.
+    let before = counts(&participant);
+    let submissions = hub.received().submits;
+    let sent = participant.say(bob, &room, "no hub").await;
+    let topic = participant.set_topic(bob, &room, "no hub either").await;
+    for node in [&hub, &ordinary] {
+        assert!(
+            eventually(20, async || node.holds(&room, &sent)
+                && node.holds(&room, &topic))
+            .await,
+            "the ordinary sends reach {}",
+            node.name
+        );
+    }
+    let after = counts(&participant);
+    assert_eq!(after.submitted, before.submitted, "{after:?}");
+    assert_eq!(after.fallbacks, before.fallbacks, "{after:?}");
+    assert_eq!(hub.received().submits, submissions);
+
+    // The server without hub mode was told nothing: no hub EDU, and no
+    // event names hub mode but the designation and the power level the
+    // room was created with for it.
+    let last = hub.say(&alice, &room, "after the proof").await;
+    assert!(eventually(20, async || ordinary.holds(&room, &last)).await);
+    assert_eq!(unknown_edus(&ordinary), 0);
+    let (status, page) = ordinary
+        .request(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/rooms/{room}/messages?dir=b&limit=500"),
+            Some(carol),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    let timeline = page["chunk"].as_array().unwrap();
+    assert!(
+        timeline
+            .iter()
+            .any(|event| event["event_id"] == json!(last))
+    );
+    for event in timeline {
+        assert!(
+            event["type"] == "org.spindle.msc3995.hub"
+                || event["type"] == "m.room.power_levels"
+                || !event.to_string().contains("org.spindle.msc3995"),
+            "{event}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_equivocation_proof_still_counts_after_a_restart() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let (room, _alice, tokens) = hub_room(&hub, &[&participant]).await;
+    let restarted = || {
+        let (_, state) = spindle_server::app_with_state(
+            (*participant.state.config).clone(),
+            participant.store.clone(),
+            std::sync::Arc::new(spindle_server::metrics::Metrics::new()),
+        )
+        .expect("the app builds over the same store");
+        state
+    };
+    // A new process over this store reads the hub, so what it says after
+    // the proof is because of the proof.
+    let before = spindle_server::hub::designation(&restarted(), &room).await;
+    assert_eq!(before.map(|current| current.server), Some(hub.name.clone()));
+
+    caught_lying(&hub, &participant, &tokens[0], &room).await;
+    let why = spindle_server::hub::designation_explained(&restarted(), &room)
+        .await
+        .expect_err("the proof is in the store");
+    assert!(why.contains("equivocation"), "{why}");
+}
+
+#[tokio::test]
+async fn only_a_different_hub_clears_an_equivocation_proof() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let third = Node::start(true).await;
+    let (room, alice, tokens) = hub_room(&hub, &[&participant, &third]).await;
+    let (bob, carol) = (&tokens[0], &tokens[1]);
+    caught_lying(&hub, &participant, bob, &room).await;
+
+    // The hub hands over to itself: a valid new epoch, the same server.
+    // (With other content than before: unchanged state sends no event.)
+    let renewed = hub
+        .designate_hub_with(
+            &alice,
+            &room,
+            &json!({ "org.spindle.backups": [third.name] }),
+        )
+        .await;
+    assert!(eventually(20, async || participant.holds(&room, &renewed)).await);
+    assert_eq!(
+        participant.pdu(&room, &renewed)["content"]["org.spindle.epoch"],
+        json!(1)
+    );
+    let why = distrust(&participant, &room).await;
+    assert!(why.contains("equivocation"), "{why}");
+    // The other participant was told no lie and still follows the hub.
+    assert!(
+        eventually(20, async || {
+            spindle_server::hub::designation(&third.state, &room)
+                .await
+                .is_some_and(|current| current.epoch == 1 && current.server == hub.name)
+        })
+        .await
+    );
+
+    // A different server takes over: trusted again, proof and all.
+    third.designate_hub(carol, &room).await;
+    assert!(
+        eventually(20, async || hub_of(&participant, &room).await
+            == Some(third.name.clone()))
+        .await,
+        "{:?}",
+        spindle_server::hub::designation_explained(&participant.state, &room).await
+    );
+    assert_eq!(
+        spindle_server::hub::proofs(&participant.store, &room).len(),
+        1
+    );
+    let placed = counts(&participant).submitted;
+    let submissions = third.received().submits;
+    participant.say(bob, &room, "through the new hub").await;
+    assert_eq!(counts(&participant).submitted, placed + 1);
+    assert!(third.received().submits > submissions);
+}
+
+/// The way out must work from the server that holds the proof: its user's
+/// `org.spindle.msc3995.hub` still opens a valid next epoch.
+#[tokio::test]
+async fn a_server_that_holds_the_proof_can_take_the_hub_over() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let (room, _alice, tokens) = hub_room(&hub, &[&participant]).await;
+    let bob = &tokens[0];
+    caught_lying(&hub, &participant, bob, &room).await;
+
+    participant.designate_hub(bob, &room).await;
+    for node in [&participant, &hub] {
+        assert!(
+            eventually(20, async || hub_of(node, &room).await
+                == Some(participant.name.clone()))
+            .await,
+            "{:?}",
+            spindle_server::hub::designation_explained(&node.state, &room).await
+        );
+    }
+}
+
+/// A truncation proof is filed under the outgoing hub's epoch, but it is
+/// evidence against the server that claimed the next one.
+#[tokio::test]
+async fn a_truncation_proof_neither_convicts_the_outgoing_hub_nor_hides_its_lie() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let (room, _alice, tokens) = hub_room(&hub, &[&participant]).await;
+    let bob = &tokens[0];
+    let event = participant.say(bob, &room, "attested").await;
+    let honest = spindle_server::hub::attestations(&participant.store, &room)
+        .into_iter()
+        .find(|attestation| attestation["event_id"] == json!(event))
+        .expect("the hub's answer carried an attestation");
+    let truncation = json!({
+        "kind": "org.spindle.msc3995.truncation",
+        "room_id": room,
+        "hub": hub.name,
+        "epoch": 0,
+        "li": honest["li"],
+        "claim": {},
+        "attestation": honest,
+    });
+    spindle_store::Store::put(
+        participant.store.as_ref(),
+        &spindle_core::keys::hub_row(
+            spindle_core::keys::Keyspace::HubEquivocation,
+            &room,
+            0,
+            honest["li"].as_i64().unwrap(),
+        ),
+        truncation.to_string().as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        hub_of(&participant, &room).await,
+        Some(hub.name.clone()),
+        "a truncation proof is not against the outgoing hub"
+    );
+
+    lie_about(&hub, &participant, &room, &honest).await;
+    let proofs = spindle_server::hub::proofs(&participant.store, &room);
+    assert_eq!(proofs.len(), 1, "{proofs:?}");
+    assert_eq!(proofs[0]["kind"], "org.spindle.msc3995.equivocation");
+    assert_eq!(hub_of(&participant, &room).await, None);
+}
+
+#[tokio::test]
+async fn an_admin_can_list_the_proofs_of_a_room() {
+    let hub = Node::start(true).await;
+    let participant = Node::start(true).await;
+    let (room, _alice, tokens) = hub_room(&hub, &[&participant]).await;
+    let bob = &tokens[0];
+    let (admin, _) = participant.register("root").await;
+    spindle_server::accounts::Accounts::new(participant.store.as_ref(), &participant.name)
+        .set_admin("root", true)
+        .unwrap();
+    let path = format!("/_spindle/admin/v1/rooms/{room}/hub_proofs");
+    let list = async |node: &Node, token: Option<&str>| {
+        node.request(reqwest::Method::GET, &path, token, None).await
+    };
+
+    let (status, body) = list(&participant, Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({ "room_id": room, "proofs": [], "hub": hub.name, "reason": null })
+    );
+
+    caught_lying(&hub, &participant, bob, &room).await;
+    let (status, body) = list(&participant, Some(&admin)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["room_id"], json!(room));
+    assert_eq!(
+        body["proofs"],
+        json!(spindle_server::hub::proofs(&participant.store, &room))
+    );
+    assert_eq!(body["proofs"].as_array().unwrap().len(), 1);
+    assert_eq!(body["hub"], Value::Null, "{body}");
+    assert!(
+        body["reason"].as_str().unwrap().contains("equivocation"),
+        "{body}"
+    );
+
+    let (status, body) = list(&participant, Some(bob)).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = list(&participant, None).await;
+    assert_eq!(status, 401, "{body}");
+
+    // Switch off: the path is one the server does not speak.
+    let off = Node::start(false).await;
+    let (admin, _) = off.register("root").await;
+    spindle_server::accounts::Accounts::new(off.store.as_ref(), &off.name)
+        .set_admin("root", true)
+        .unwrap();
+    let (status, body) = list(&off, Some(&admin)).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["errcode"], "M_UNRECOGNIZED", "{body}");
 }

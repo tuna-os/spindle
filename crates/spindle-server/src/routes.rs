@@ -90,6 +90,7 @@ pub const MOUNTED: &[&str] = &[
     "/_matrix/client/v3/account/password/email/requestToken",
     "/_matrix/client/v3/account/whoami",
     "/_matrix/client/v3/admin/whois/{user_id}",
+    "/_matrix/client/v3/auth/{auth_type}/fallback/web",
     "/_matrix/client/v3/capabilities",
     "/_matrix/client/v3/createRoom",
     "/_matrix/client/v3/delete_devices",
@@ -413,6 +414,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::email::routes())
         .merge(crate::threepid::routes())
         .merge(crate::upstream::routes())
+        .merge(crate::reauth::routes())
         .merge(crate::recovery::routes())
         .merge(crate::openid::routes())
         .merge(crate::rendezvous::routes())
@@ -1884,6 +1886,13 @@ impl RoomRuleContext {
     }
 }
 
+/// The two callers no user-interactive stage applies to: see
+/// [`password_uia`].
+pub(crate) fn uia_exempt(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    state.delegated.is_some()
+        || appservice_of(state, headers).is_some_and(|registration| registration.device_management)
+}
+
 /// Re-prove the password before a change a stolen access token must not be
 /// enough to make.
 ///
@@ -1893,6 +1902,16 @@ impl RoomRuleContext {
 /// acting for the user by a stronger credential than their password, and a
 /// server delegating auth (MSC3861) has no password to check -- the identity
 /// provider owns that stage.
+///
+/// With `password_login = false` this function has no stage to offer: the
+/// change is refused, never waved through. [`crate::reauth::uia`] comes
+/// first for the changes that a new sign-in at the upstream provider can
+/// confirm, and falls back to this one. The callers that still come here
+/// directly are refused on purpose.
+///
+/// # Errors
+///
+/// A wrong password, a spent budget, or passwords turned off.
 pub(crate) fn password_uia(
     state: &AppState,
     localpart: &str,
@@ -1900,11 +1919,10 @@ pub(crate) fn password_uia(
     auth: Option<&Value>,
     session: &'static str,
 ) -> Result<Option<Json<Value>>, MatrixError> {
-    let manages =
-        appservice_of(state, headers).is_some_and(|registration| registration.device_management);
-    if manages || state.delegated.is_some() {
+    if uia_exempt(state, headers) {
         return Ok(None);
     }
+    state.require_password_login()?;
     // `session` is optional in the Matrix UIA auth dict for a single-stage
     // flow (and clients such as matrix-rust-sdk omit it when answering a
     // password challenge directly).

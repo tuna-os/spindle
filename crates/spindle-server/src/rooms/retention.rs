@@ -32,6 +32,7 @@ use spindle_store::{Durability, ReadView, Store};
 
 use crate::config::RetentionConfig;
 
+use super::class::HUB_EVENT_TYPE;
 use super::{INVITE_STR, JOIN_STR, RoomError, Rooms, current_state, event_body_key};
 
 /// Keys deleted per store call.
@@ -164,7 +165,7 @@ impl Rooms {
             if hub
                 || current_state(log)
                     .iter()
-                    .any(|(key, _)| key.event_type().as_str() == "m.room.hub")
+                    .any(|(key, _)| key.event_type().as_str() == HUB_EVENT_TYPE)
             {
                 return Ok(TruncationReport::refused("the room is in hub mode"));
             }

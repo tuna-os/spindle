@@ -1,6 +1,6 @@
 # ADR 0011: Direction for linearized Matrix (hub) mode
 
-**Status:** Proposed. No code changes with this record. The work it chooses is in [Child issues](#child-issues). A maintainer does the [security review](#security-review), in private.
+**Status:** Accepted. No code changes with this record. The work it chooses is in [Child issues](#child-issues). A maintainer does the [security review](#security-review), in private.
 
 ## Context
 
@@ -187,22 +187,20 @@ The review is complete when:
 
 ## Child issues
 
-Each section below is the text of one issue: the heading without its number
-is the title. The links are absolute, so that the text can be copied into an
-issue as it is. They resolve when this record is on `main`. The issues are
-**not filed yet**. When they are filed, put a link to each issue in this
-table. Issue #1271 stays open until each row has one.
+The issues are filed, and this table links them. Each section below records
+the text of its issue as filed: the heading without its number is the title.
+The links in the sections are absolute, so that they also work in the issues.
 
 | | Title | Issue | Depends on | Who |
 |---|---|---|---|---|
-| 1 | Count what hub mode saves and costs | Not filed | — | Anyone, after the usual approval |
-| 2 | Stop following a hub when there is a proof against it | Not filed | — | A person approves it first, because it changes which server is trusted |
-| 3 | Move the hub event to our own namespace | Not filed | — | Anyone, after the usual approval |
-| 4 | Decide on release builds with hub mode | Not filed | 1 to 3, and the security review | The maintainer |
+| 1 | Count what hub mode saves and costs | [#1278](https://github.com/tuna-os/spindle/issues/1278) | — | Anyone, after the usual approval |
+| 2 | Stop following a hub when there is a proof against it | [#1279](https://github.com/tuna-os/spindle/issues/1279) | — | A person approves it first, because it changes which server is trusted |
+| 3 | Move the hub event to our own namespace | [#1280](https://github.com/tuna-os/spindle/issues/1280) | — | Anyone, after the usual approval |
+| 4 | Decide on release builds with hub mode | [#1281](https://github.com/tuna-os/spindle/issues/1281) | 1 to 3, and the security review | The maintainer |
 
-The [security review](#security-review) is not in this table. It has no
-public issue, and neither has a fix that comes from it. The maintainer does
-that work in private advisories.
+The [security review](#security-review) is not in this table. No public
+issue, pull request or commit message holds a detail or a finding of the
+review. The maintainer does that work in private advisories.
 
 ### 1. Count what hub mode saves and costs
 

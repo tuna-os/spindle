@@ -45,7 +45,7 @@ Built (§12.6). The rule is conservative so that a spec can state it:
    in the room for the highest attestation of the outgoing epoch that it
    holds (`GET .../attested/{roomId}?epoch=N`). It verifies each answer
    against the outgoing hub's key and takes the highest. It fetches that
-   entry if it does not have it. Then it sends `m.room.hub` with
+   entry if it does not have it. Then it sends `org.spindle.msc3995.hub` with
    `failover: true` and that entry as `prev_epoch_final`. The claim is an
    ordinary state event from one of the backup's users, so the room's power
    levels decide whether it can be sent at all.
@@ -56,7 +56,7 @@ Built (§12.6). The rule is conservative so that a spec can state it:
    different entry at the same position, the server refuses the epoch. It
    also stores the claim and the attestation together as a proof:
    `{"kind": "org.spindle.msc3995.truncation", "room_id", "hub", "epoch",
-   "li", "claim": <the m.room.hub event>, "attestation": <the outgoing hub's
+   "li", "claim": <the org.spindle.msc3995.hub event>, "attestation": <the outgoing hub's
    signed attestation>}`. The proof is portable. The claim carries its
    sender server's signature, the attestation carries the outgoing hub's
    signature, and the two positions show the drop. For that server the room
@@ -66,7 +66,7 @@ The events in a dropped tail are not lost. They are ordinary events in the
 DAG, and they merge like any fork. What failover must not do is take back
 an order that a hub has already attested.
 
-The MSC's auth rule requires the current hub to sign `m.room.hub`, and a hub
+The MSC's auth rule requires the current hub to sign a hub change, and a hub
 that is down cannot. Failover therefore relaxes that rule, only between Spindle
 peers and only after the timeout (§12.5). A room with a non-Spindle LM peer has
 no failover: it waits for its hub, which is the MSC's own behaviour.
@@ -82,8 +82,22 @@ Built (§12.6): a participant stores such a pair as
 `{"kind": "org.spindle.msc3995.equivocation", "reason":
 "conflicting_entries" | "broken_chain", "room_id", "hub", "li",
 "attestations": [a, b]}`. Anybody with the hub's public key can verify it.
-The proof is not published to the room (§12.7). Acting on it is planned and
-not built.
+
+A server that holds such a proof against the room's current hub stops
+following that hub: the room is ordinary on that server, and its sends go
+out in the ordinary way. The server reads the proofs from its store, so a
+restart does not change this. The proof counts for the epoch it was found
+in and for each later epoch that the same server hubs without a break, so a
+hub cannot clear a proof by a handoff to itself. A valid epoch from a
+different hub restores hub mode. A truncation proof (§13.2) does not count
+against the outgoing hub, because it is evidence against the server that
+made the claim. If both kinds occur at one position, the server keeps the
+equivocation proof.
+
+The action is local. The server does not publish the proof to the room
+(§12.7) and sends it to no other server. Its administrator can read it:
+`GET /_spindle/admin/v1/rooms/{roomId}/hub_proofs`
+([operations guide](../docs/operations.md#check-a-proof-against-a-hub)).
 
 Spindle additionally signs periodic checkpoints carrying `chain[li]` and the
 `StateRoot` after it (built, §12.6; sent in the attestation EDU, not as
@@ -459,7 +473,7 @@ forward extremities.
 | **M1 — Client API, local only** | Login/register, createRoom, send, `/sync` v3, `/messages`, `/state`, receipts, account data, push rules | Element Web fully usable against a class-L-only server |
 | **M2 — E2EE + modern sync** | Device/key APIs, to-device, cross-signing, key backup, Simplified Sliding Sync, authenticated media, threads, spaces | Element X fully usable; Complement E2EE and sync suites green |
 | **M3 — Federation** | Full S2S API, class D, §9 fork handling, backfill, faster joins, EDUs | Complement federation suites green; interoperates with Synapse in a live room |
-| **M4 — Linearized mode** | `m.room.hub`, proposal endpoint, epochs, failover, chain attestations, checkpoints | Two Spindle servers run a class-H room; hub failover under induced partition |
+| **M4 — Linearized mode** | `org.spindle.msc3995.hub`, proposal endpoint, epochs, failover, chain attestations, checkpoints | Two Spindle servers run a class-H room; hub failover under induced partition |
 | **M5 — Production** | Import from Synapse, admin API, observability, benchmark harness with published results, appservices | A real deployment migrated with §20.1 step 4 passing |
 | **M6 — MLS track** | MSC4244/MSC4256 behind feature flags, MSC4038 key backup | Interop with a reference MLS implementation |
 

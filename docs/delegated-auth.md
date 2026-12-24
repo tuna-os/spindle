@@ -241,6 +241,36 @@ machinery, no signing keys to rotate, and nothing new to back up.
 Password login and registration stay on: the provider is a second door
 into the same accounts, not a second set of accounts.
 
+### Login hints (MSC4198)
+
+A client can put `login_hint` in the authorization request to say who is
+about to sign in. Spindle reads two forms:
+
+| Hint | On the sign-in page | To the upstream provider |
+|---|---|---|
+| `mxid:@alice:example.org`, a user of this server | Fills in the username `alice`. | Not sent. |
+| `mxid:` and a user of a different server | Nothing. | Not sent. |
+| `alice@example.org`, an account address | Nothing. | Sent as `login_hint`. |
+
+- An address goes to the provider when Spindle goes directly to the only
+  provider, and when the person uses a "Sign in with …" button.
+- A Matrix ID does not go to the provider. The provider did not give out
+  that name, and the localpart can be the name of a different person there.
+- Spindle ignores a hint that is not one of these forms or that is longer
+  than 255 bytes (without `mxid:`). The sign-in continues as if there was
+  no hint.
+- A Matrix ID must obey the current user ID grammar of the Matrix
+  specification. Thus, a localpart with an uppercase letter is not valid.
+- An address must be `name@domain` in ASCII, without quotes, and the domain
+  must be a hostname.
+- A hint does not select, link or authenticate an account. A browser that
+  is signed in is offered its own account. Spindle does not look up the
+  account in the hint, so the page is the same if the account does not
+  exist.
+
+Spindle does not read the hint in a device authorization request or in a
+link to the account pages.
+
 ### Account management (#607)
 
 An OIDC-native client has no account settings of its own, so the provider
@@ -528,6 +558,143 @@ with `insecure_http = true` for a test rig.
 
 The metric `spindle_auth_logins_total{method="upstream"}` counts each
 callback by result.
+
+#### Adding a provider to a server with accounts
+
+An account that is older than the provider has no link. If a first sign-in
+asks for the name of such an account, Spindle refuses it: "An account with
+your username already exists here and is not linked to this sign-in". An
+equal name does not prove that it is the same person. Link the account in
+one of these ways:
+
+- **From the command line, with the server stopped:**
+
+  ```
+  spindle link-identity <config> <localpart> <provider> <subject>
+  spindle list-identities <config> <localpart>
+  spindle unlink-identity <config> <localpart> <provider> <subject>
+  ```
+
+- **On a live server, with an admin token:** send `PUT
+  /_synapse/admin/v2/users/{user_id}` with `{"external_ids":
+  [{"auth_provider": "<provider>", "external_id": "<subject>"}]}`. The list
+  replaces all the links of the account.
+- **By email address:** set `link_existing_by_email = true` on the
+  provider. This works only for an account that already has the address
+  that the provider verified. Use it only if you trust the provider to
+  verify addresses.
+
+`<provider>` is the `id` in `[[auth.upstream_oidc]]`. `<subject>` is the
+`sub` that the provider gives to the user. It is frequently an opaque ID
+and not the username. Some providers give each client a different `sub`
+for the same user. Use the one for the client of Spindle.
+
+Get the `sub` from the administration pages of the provider or from the
+server log. When Spindle refuses a sign-in because an account with that
+name exists, the `upstream sign-in refused` warning has the `provider` and
+the `sub` (in the field `subject`). The log shows the value in quotation
+marks, with a backslash before special characters. The page that the user
+sees does not show the `sub`, and no other refusal logs it.
+
+**A `sub` in the log shows only who signed in at the provider.** It does
+not show that this person owns the local account. Before you link the
+account, ask its owner, through a channel that you trust, if they made
+that sign-in.
+
+The `sub` is a personal identifier. Control the access to the server log
+and the time that you keep it accordingly.
+
+**A wrong link gives one person the account of another person.** Make sure
+that the `sub` is correct before you link it, and check the result with
+`list-identities`.
+
+The commands make the same checks as the admin API. They refuse a provider
+that is not in the configuration, an empty subject, and an identity that
+is linked to another account. They also refuse an account that does not
+exist. `<localpart>` can be a full user ID of this server. Each link and
+each unlink writes a record in the audit log with the actor `cli`. Read
+the log at `GET /_spindle/admin/v1/audit`.
+
+An unlink does not sign out the devices of the account. After an unlink,
+the next sign-in with that identity is a first sign-in again. If
+`link_existing_by_email` is on, it can link to the same account again.
+
+#### Upstream sign-in only (#1272)
+
+`password_login = false` in `[auth]` makes the upstream providers the only
+way to sign in. Spindle continues to issue the Matrix tokens. The default
+is `true`. The server does not start with `false` unless
+`builtin_oidc = true` and there is one `[[auth.upstream_oidc]]` or more.
+
+Link the existing accounts **before** you change the option. A first
+sign-in does not take over an account that has the same name, so a person
+without a link cannot get to their account. There are three ways:
+
+- `spindle link-identity` links an account while the server is stopped. See
+  the section above.
+- `link_existing_by_email = true` on the provider links an account by its
+  confirmed address. Read the condition above first.
+- The admin API sets `external_ids` on an account
+  (`PUT /_synapse/admin/v2/users/{user_id}`).
+
+With the option set to `false`:
+
+- `GET /login` does not show `m.login.password`. Password login and
+  registration get 403 `M_FORBIDDEN`. Application services register as
+  before.
+- The sign-in pages show only the provider buttons. If there is one
+  provider, `/oauth2/authorize` goes directly to it. `/account/login` does
+  not, because sign-out ends there.
+- Sign-up, recovery codes and reset links are refused. This includes the
+  links that `spindle issue-reset-link` and the admin API make.
+- Access tokens, refresh tokens and browser sessions from before the
+  change continue to work. To end them, sign the devices out.
+
+These client API calls ask for the password when passwords are on. With
+the option set to `false`, they ask for a new sign-in at the provider:
+
+- `DELETE /devices/{deviceId}` and `POST /delete_devices`;
+- `POST /account/deactivate`;
+- `POST /account/3pid/add`.
+
+The answer is 401 with the stage `m.login.sso` and a session. The client
+opens `/_matrix/client/v3/auth/m.login.sso/fallback/web?session=...` in a
+browser. The page names the change, and a button goes to the provider.
+After the sign-in, the client sends the request again with the session.
+
+- A session is for one account, one device, one operation and one target.
+  It works once and stops after ten minutes. The server keeps sessions in
+  memory, so a restart closes them. An account can have ten open sessions.
+- The sign-in must be by an identity that is linked to the same account.
+  It does not make an account, a link or a browser session.
+- **The provider must support `max_age` and put `auth_time` in the ID
+  token.** Spindle sends `prompt=login` and `max_age=0`, and refuses an ID
+  token that has no `auth_time` or an old one. No option turns this check
+  off. OpenID Connect requires `auth_time` when the request has `max_age`,
+  but not all providers obey. Test this before you set the option.
+- An account with no link gets 403 `M_FORBIDDEN`, as for a password.
+
+These actions stay refused:
+
+- `POST /login/get_token`, which signs in a second device from the first.
+  The new device signs in at the provider instead.
+- A password change. No password can sign in, so there is nothing to
+  change.
+- Deactivation and a new email address on the account pages. A browser
+  session alone is not sufficient for them, and those forms ask for a
+  password. Use a client. An administrator can also deactivate an account.
+
+The account page can end a device session, and needs no password for it.
+A reset of the cross-signing keys works: the user approves it on the
+account page.
+
+**If the provider is down**, nobody can start a new session. On the host,
+set `password_login = true` and restart the server. The option does not
+change the stored password hashes, so the old passwords work again. An
+account that a first sign-in made has no password that anyone knows. Thus,
+keep an administrator account with a known password, or set one on the host
+with `spindle set-password-hash <config> <localpart>` while the server is
+stopped.
 
 The proof it works — Element Web completing the whole OIDC-native flow
 against a lone Spindle process, with nothing else running — is

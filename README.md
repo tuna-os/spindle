@@ -126,14 +126,19 @@ In the container, set `bind = "0.0.0.0:8008"` and `[storage] path =
 "/var/lib/spindle"`. [docs/releasing.md](docs/releasing.md) tells how to
 verify the provenance of an image or a tarball.
 
-**Other commands:** `promote-admin` (mints the first admin offline),
+**Other commands:** `spindle help` lists them all, and `spindle <command>
+--help` gives the usage of one. They include
+`promote-admin` (mints the first admin offline),
 `set-password-hash` (imports Argon2 or bcrypt hashes),
 `issue-reset-link` (a password-reset link that needs no mail),
+`link-identity` (links an account to an upstream OIDC identity),
 `backup` / `restore` / `verify-media`, `migrate`, `gc` (frees unused state).
 `import-mas` moves MAS accounts to the built-in provider. The release
 builds have it; from source, build with `--features mas-import`.
 `import-synapse` reads a Synapse PostgreSQL database. The release builds
 have it too; from source, build with `--features synapse-import`.
+`recover-synapse-rooms plan` records what the recovery of departed rooms needs
+([docs/synapse-room-recovery.md](docs/synapse-room-recovery.md)).
 See [docs/lifecycle.md](docs/lifecycle.md) and
 [docs/migration-workspace.md](docs/migration-workspace.md).
 
@@ -175,9 +180,10 @@ CI proves this against Synapse in both directions, and the benchmark rig
 federates with Tuwunel.
 
 MSC3995 hub mode is an opt-in optimisation layered on top, negotiated per room
-via `m.room.hub`. Where every peer supports it, forks become structurally
-impossible and the exception path is dead code. It is behind the `hub-mode`
-cargo feature, which is off by default and is not in the release builds.
+via `org.spindle.msc3995.hub`. Where every peer supports it, forks become
+structurally impossible and the exception path is dead code. It is behind the
+`hub-mode` cargo feature, which is off by default and is not in the release
+builds.
 
 ---
 
@@ -194,7 +200,7 @@ cargo feature, which is off by default and is not in the release builds.
 | **M6** Differentiators | In progress | Hub mode is built behind the off-by-default `hub-mode` feature and tested between Spindle peers. MLS is a recorded no-go ([docs/mls.md](docs/mls.md)) |
 | **M7** MatrixRTC | Server side served | **MSC4140 delayed events** — the dead-man's switch that stops calls accumulating ghost participants, which no other Rust homeserver served when Spindle added it — plus MSC4354 sticky events, MSC4143 transport discovery, a built-in LiveKit JWT service or the OpenID round trip for an external one, ringing and decline. Element Call's own Playwright suite runs with Spindle in Synapse's seat: thirteen specs pass, among them a two-party call with video through LiveKit and MatrixRTC 2.0 sticky-event membership with a rejoin after an improper leave. Spindle's own specs in the same rig add ringing, churn, a restart mid-call and a federated call |
 
-**359 routes** and a **410-test Complement ratchet** in CI, over a workspace of
+**360 routes** and a **410-test Complement ratchet** in CI, over a workspace of
 100+ test suites. The first two are gated — the [dashboard](docs/dashboard.md)
 is parsed from the router and CI fails on drift, and the ratchet is a file every
 entry of which must pass — so what they say matches `main` rather than matching
@@ -296,6 +302,7 @@ The risks that would invalidate the headline claim are enumerated in
 | [docs/lifecycle.md](docs/lifecycle.md) | Backup, restore, migrations |
 | [docs/migration-workspace.md](docs/migration-workspace.md) | Synapse cutover gates, evidence, authority, and recovery |
 | [docs/synapse-kubernetes-cutover.md](docs/synapse-kubernetes-cutover.md) | Reversible ESS/Kubernetes quiesce and the production cutover gates |
+| [docs/synapse-room-recovery.md](docs/synapse-room-recovery.md) | Plan the recovery of the rooms every local user left before the cutover |
 | [docs/ess-kubernetes-driver.md](docs/ess-kubernetes-driver.md) | Discover, fence, switch, and recover an ESS deployment without two writers |
 | [docs/rate-limits.md](docs/rate-limits.md) | Every rate and cap, and the growth nothing bounds yet |
 | [docs/matrix-rtc.md](docs/matrix-rtc.md) | Calls end to end: the SFU, the JWT service built in or beside, and what a token cannot promise |
