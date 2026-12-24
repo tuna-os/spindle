@@ -6294,9 +6294,15 @@ impl Rooms {
         &self,
         room_id: &str,
     ) -> Result<(RoomLog, spindle_store::RestoreProfile, std::time::Duration), RoomError> {
-        let (restored, profile) = RoomStore::new(self.store.as_ref(), room_id)
-            .load_runtime_profiled()?
-            .ok_or_else(|| RoomError::UnknownRoom(room_id.to_owned()))?;
+        let window = self.log_window.load(std::sync::atomic::Ordering::Relaxed);
+        let rooms = RoomStore::new(self.store.as_ref(), room_id);
+        let restored = if window > 0 {
+            rooms.load_runtime_windowed(self.store.log_reader(room_id), window)?
+        } else {
+            rooms.load_runtime_profiled()?
+        };
+        let (restored, profile) =
+            restored.ok_or_else(|| RoomError::UnknownRoom(room_id.to_owned()))?;
         let mut log = restored.log;
         let started = std::time::Instant::now();
         if !log.current_is_settled() {
