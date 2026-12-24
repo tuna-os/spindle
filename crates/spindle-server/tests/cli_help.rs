@@ -20,6 +20,7 @@ const COMMANDS: &[(&str, bool)] = &[
     ("migrate", true),
     ("promote-admin", true),
     ("prune-snapshots", false),
+    ("recover-synapse-rooms", false),
     ("reindex-search", true),
     ("restore", true),
     ("set-password-hash", true),

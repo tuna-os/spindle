@@ -1,0 +1,798 @@
+//! `spindle recover-synapse-rooms plan` (#1306), driven through the binary.
+//!
+//! `cargo test -p spindle-server --features synapse-import --test
+//! synapse_room_recovery`
+//!
+//! The planning tests need a `PostgreSQL` in `SPINDLE_SYNAPSE_TEST_POSTGRES`
+//! (`just import-pg`) and skip without one. Each makes a schema of its own.
+//! The schema has the tables a room is read from and **no others**: there is
+//! no `users`, `devices`, `account_data` or key table, so a planner that
+//! reached for one would fail here rather than quietly read nothing.
+
+#![cfg(feature = "synapse-import")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use postgres::{Client, NoTls};
+use ruma::signatures::Ed25519KeyPair;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const SERVER: &str = "fixture.example";
+const ALICE: &str = "@alice:fixture.example";
+const CAROL: &str = "@carol:fixture.example";
+const BOB: &str = "@bob:remote.example";
+
+const SCHEMA: &str = "
+    CREATE TABLE rooms (room_id text, room_version text);
+    CREATE TABLE events (event_id text, type text, room_id text, state_key text, depth bigint,
+        stream_ordering bigint, outlier boolean, rejection_reason text);
+    CREATE TABLE event_json (event_id text, room_id text, json text);
+    CREATE TABLE event_edges (event_id text, prev_event_id text, is_state boolean);
+    CREATE TABLE event_auth (event_id text, auth_id text, room_id text);
+    CREATE TABLE event_forward_extremities (event_id text, room_id text);
+    CREATE TABLE current_state_events (event_id text, room_id text, type text, state_key text);
+    CREATE TABLE room_memberships (event_id text, user_id text, sender text, room_id text,
+        membership text, forgotten integer);
+    CREATE TABLE local_current_membership (room_id text, user_id text, event_id text,
+        membership text);
+    CREATE TABLE event_to_state_groups (event_id text, state_group bigint);
+    CREATE TABLE state_groups_state (state_group bigint, room_id text, type text,
+        state_key text, event_id text);
+    CREATE TABLE state_group_edges (state_group bigint, prev_state_group bigint);
+    CREATE TABLE redactions (event_id text, redacts text);
+    CREATE TABLE rejections (event_id text, reason text);
+    CREATE TABLE server_keys_json (server_name text, ts_valid_until_ms bigint, key_json bytea);";
+
+/// A synthetic frozen source, and the files a plan is asked for with.
+struct Source {
+    client: Client,
+    connection: String,
+    schema: String,
+    stream: i64,
+    key: Ed25519KeyPair,
+    work: TempDir,
+}
+
+/// How an event stands in Synapse.
+#[derive(Clone, Copy, PartialEq)]
+enum Standing {
+    Accepted,
+    Outlier,
+    Rejected,
+}
+
+type State = Vec<(String, String, String)>;
+
+/// One room being written, with the state after its newest event.
+struct Room {
+    id: String,
+    state: State,
+    last: Option<String>,
+    count: usize,
+}
+
+impl Source {
+    /// `None` without a fixture database.
+    fn new() -> Option<Self> {
+        let Ok(base) = std::env::var("SPINDLE_SYNAPSE_TEST_POSTGRES") else {
+            eprintln!("skipped: set SPINDLE_SYNAPSE_TEST_POSTGRES");
+            return None;
+        };
+        let schema = format!("recovery_{:032x}", rand::random::<u128>());
+        let mut client = Client::connect(&base, NoTls).expect("the test database connects");
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; SET search_path = {schema}; {SCHEMA}"
+            ))
+            .unwrap();
+        let document = Ed25519KeyPair::generate();
+        let key = Ed25519KeyPair::from_der(&document, "a_test".to_owned()).unwrap();
+        let public =
+            ruma::serde::Base64::<ruma::serde::base64::Standard, _>::new(key.public_key().to_vec())
+                .encode();
+        for server in [SERVER, "remote.example"] {
+            let keys = json!({
+                "server_name": server,
+                "verify_keys": {"ed25519:a_test": {"key": public}},
+            });
+            client
+                .execute(
+                    "INSERT INTO server_keys_json VALUES ($1, $2, $3)",
+                    &[
+                        &server,
+                        &4_000_000_000_000_i64,
+                        &keys.to_string().as_bytes(),
+                    ],
+                )
+                .unwrap();
+        }
+        Some(Self {
+            connection: format!("{base} options='-c search_path={schema}'"),
+            client,
+            schema,
+            stream: 0,
+            key,
+            work: TempDir::new().unwrap(),
+        })
+    }
+
+    fn room(&mut self, id: &str) -> Room {
+        let id = format!("!{id}:fixture.example");
+        self.client
+            .execute("INSERT INTO rooms VALUES ($1, '10')", &[&id])
+            .unwrap();
+        Room {
+            id,
+            state: Vec::new(),
+            last: None,
+            count: 0,
+        }
+    }
+
+    /// Write one event the way Synapse stores it, signed, and return its ID.
+    #[allow(clippy::too_many_lines, reason = "one insert for each Synapse table")]
+    fn send(
+        &mut self,
+        room: &mut Room,
+        standing: Standing,
+        (event_type, state_key): (&str, Option<&str>),
+        sender: &str,
+        content: &Value,
+    ) -> String {
+        self.stream += 1;
+        room.count += 1;
+        let id = format!("$event{}_{}", self.stream, &room.id[1..5]);
+        let prev: Vec<String> = room.last.iter().cloned().collect();
+        let auth: Vec<String> = room
+            .state
+            .iter()
+            .filter(|(kind, key, _)| {
+                matches!(
+                    kind.as_str(),
+                    "m.room.create" | "m.room.power_levels" | "m.room.join_rules"
+                ) || (kind == "m.room.member" && (key == sender || Some(key.as_str()) == state_key))
+            })
+            .map(|(_, _, id)| id.clone())
+            .collect();
+        let depth = i64::try_from(room.count).unwrap();
+        let mut body = json!({
+            "room_id": room.id, "type": event_type, "sender": sender, "content": content,
+            "origin_server_ts": 1_700_000_000_000_i64 + self.stream,
+            "prev_events": prev, "auth_events": auth, "depth": depth,
+        });
+        if let Some(state_key) = state_key {
+            body["state_key"] = json!(state_key);
+        }
+        let mut object: ruma::CanonicalJsonObject = serde_json::from_value(body).unwrap();
+        let rules = ruma::RoomVersionId::V10.rules().unwrap();
+        let server = sender.split_once(':').unwrap().1;
+        ruma::signatures::hash_and_sign_event(server, &self.key, &mut object, &rules.redaction)
+            .unwrap();
+        let text = serde_json::to_string(&object).unwrap();
+
+        let outlier = standing == Standing::Outlier;
+        let reason = (standing == Standing::Rejected).then_some("auth_error");
+        self.client
+            .execute(
+                "INSERT INTO events VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &id,
+                    &event_type,
+                    &room.id,
+                    &state_key,
+                    &depth,
+                    &self.stream,
+                    &outlier,
+                    &reason,
+                ],
+            )
+            .unwrap();
+        self.client
+            .execute(
+                "INSERT INTO event_json VALUES ($1, $2, $3)",
+                &[&id, &room.id, &text],
+            )
+            .unwrap();
+        for parent in &prev {
+            self.client
+                .execute(
+                    "INSERT INTO event_edges VALUES ($1, $2, FALSE)",
+                    &[&id, parent],
+                )
+                .unwrap();
+        }
+        for parent in &auth {
+            self.client
+                .execute(
+                    "INSERT INTO event_auth VALUES ($1, $2, $3)",
+                    &[&id, parent, &room.id],
+                )
+                .unwrap();
+        }
+        if standing == Standing::Rejected {
+            self.client
+                .execute("INSERT INTO rejections VALUES ($1, 'auth_error')", &[&id])
+                .unwrap();
+        }
+        if event_type == "m.room.member" {
+            let user = state_key.unwrap();
+            let membership = content["membership"].as_str().unwrap();
+            self.client
+                .execute(
+                    "INSERT INTO room_memberships VALUES ($1, $2, $3, $4, $5, 0)",
+                    &[&id, &user, &sender, &room.id, &membership],
+                )
+                .unwrap();
+            if user.ends_with(":fixture.example") && standing != Standing::Rejected {
+                self.client
+                    .execute(
+                        "DELETE FROM local_current_membership WHERE room_id = $1 AND user_id = $2",
+                        &[&room.id, &user],
+                    )
+                    .unwrap();
+                self.client
+                    .execute(
+                        "INSERT INTO local_current_membership VALUES ($1, $2, $3, $4)",
+                        &[&room.id, &user, &id, &membership],
+                    )
+                    .unwrap();
+            }
+        }
+        if standing == Standing::Accepted {
+            if let Some(key) = state_key {
+                room.state
+                    .retain(|slot| (slot.0.as_str(), slot.1.as_str()) != (event_type, key));
+                room.state
+                    .push((event_type.to_owned(), key.to_owned(), id.clone()));
+            }
+            self.client
+                .execute(
+                    "INSERT INTO event_to_state_groups VALUES ($1, $2)",
+                    &[&id, &self.stream],
+                )
+                .unwrap();
+            for (kind, key, event) in &room.state {
+                self.client
+                    .execute(
+                        "INSERT INTO state_groups_state VALUES ($1, $2, $3, $4, $5)",
+                        &[&self.stream, &room.id, kind, key, event],
+                    )
+                    .unwrap();
+            }
+            room.last = Some(id.clone());
+        }
+        id
+    }
+
+    fn state(&mut self, room: &mut Room, kind: &str, sender: &str, content: &Value) -> String {
+        self.send(room, Standing::Accepted, (kind, Some("")), sender, content)
+    }
+
+    fn member(&mut self, room: &mut Room, user: &str, membership: &str) -> String {
+        self.send(
+            room,
+            Standing::Accepted,
+            ("m.room.member", Some(user)),
+            user,
+            &json!({"membership": membership}),
+        )
+    }
+
+    fn message(&mut self, room: &mut Room, sender: &str) -> String {
+        self.send(
+            room,
+            Standing::Accepted,
+            ("m.room.message", None),
+            sender,
+            &json!({"msgtype": "m.text", "body": "a private sentence"}),
+        )
+    }
+
+    /// A public room `ALICE` made and `BOB`, who is remote, joined.
+    fn conversation(&mut self, name: &str) -> Room {
+        let mut room = self.room(name);
+        self.state(
+            &mut room,
+            "m.room.create",
+            ALICE,
+            &json!({"creator": ALICE, "room_version": "10"}),
+        );
+        self.member(&mut room, ALICE, "join");
+        self.state(
+            &mut room,
+            "m.room.power_levels",
+            ALICE,
+            &json!({"users": {ALICE: 100, BOB: 100}}),
+        );
+        self.state(
+            &mut room,
+            "m.room.join_rules",
+            ALICE,
+            &json!({"join_rule": "public"}),
+        );
+        self.member(&mut room, BOB, "join");
+        self.message(&mut room, ALICE);
+        room
+    }
+
+    fn extremity(&mut self, room: &Room, event_id: &str) {
+        self.client
+            .execute(
+                "INSERT INTO event_forward_extremities VALUES ($1, $2)",
+                &[&event_id, &room.id],
+            )
+            .unwrap();
+    }
+
+    /// Leave the room as Synapse does when its last local user goes: a
+    /// forward extremity, and no `current_state_events`.
+    fn close(&mut self, room: &Room) {
+        let last = room.last.clone().unwrap();
+        self.extremity(room, &last);
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.work.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn manifest(&mut self, max_stream_ordering: i64) -> PathBuf {
+        let identifier: String = self
+            .client
+            .query_one(
+                "SELECT system_identifier::text FROM pg_control_system()",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let manifest = json!({
+            "format_version": 1,
+            "server_name": SERVER,
+            "postgres": self.connection,
+            "system_identifier": identifier,
+            "max_stream_ordering": max_stream_ordering,
+        });
+        self.write("manifest.json", &manifest.to_string())
+    }
+
+    /// Run `plan` for `rooms`. The output directory holds only the bundle.
+    fn plan(&mut self, rooms: &[&str]) -> (Output, PathBuf) {
+        let manifest = self.manifest(self.stream);
+        let rooms = self.write("rooms", &format!("# selected\n{}\n", rooms.join("\n")));
+        let directory = self
+            .work
+            .path()
+            .join(format!("out{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&directory).unwrap();
+        let bundle = directory.join("bundle.json");
+        let output = run(&manifest, &rooms, &bundle);
+        assert_private(&output);
+        let left: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| *path != bundle)
+            .collect();
+        assert!(left.is_empty(), "the plan left {left:?} behind");
+        (output, bundle)
+    }
+
+    /// The bundle of a plan that must succeed for every room.
+    fn planned(&mut self, rooms: &[&str]) -> Value {
+        let (output, bundle) = self.plan(rooms);
+        assert!(output.status.success(), "{output:?}");
+        read(&bundle)
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = self
+            .client
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema));
+    }
+}
+
+fn run(manifest: &Path, rooms: &Path, output: &Path) -> Output {
+    let bin = std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")));
+    Command::new(bin)
+        .args(["recover-synapse-rooms", "plan"])
+        .arg(manifest)
+        .arg("--rooms")
+        .arg(rooms)
+        .arg("--output")
+        .arg(output)
+        .env_remove("SPINDLE_SYNAPSE_PASSWORD")
+        .env_remove("SPINDLE_SYNAPSE_SIGNING_KEY_FILE")
+        .output()
+        .expect("the spindle binary runs")
+}
+
+/// No line of output names a room, a user, an event or what was said.
+fn assert_private(output: &Output) {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    for secret in ["!", "$event", "@", SERVER, "remote.example", "sentence"] {
+        assert!(!text.contains(secret), "{secret:?} in the output: {text}");
+    }
+}
+
+fn read(bundle: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(bundle).unwrap()).unwrap()
+}
+
+/// The replay wrote rows, and none of them is account, device or key data.
+fn assert_only_room_rows(room: &Value) {
+    let rows = room["replay"]["store_rows"].as_object().unwrap();
+    assert!(rows["Log"].as_u64().unwrap() > 0, "{rows:?}");
+    for global in [
+        "Account",
+        "Device",
+        "AccessToken",
+        "RefreshToken",
+        "ServerKey",
+        "AccountData",
+        "AccountDataStream",
+        "Receipt",
+        "Alias",
+        "PublishedRoom",
+        "Media",
+        "DeviceKeys",
+        "OneTimeKeys",
+        "FallbackKeys",
+        "ToDevice",
+        "KeyBackup",
+        "KeyBackupData",
+        "CrossSigning",
+        "Profile",
+        "Pusher",
+        "DeviceListChange",
+        "FederationOutbox",
+        "ImportNotificationFence",
+    ] {
+        assert!(!rows.contains_key(global), "{global} in {rows:?}");
+    }
+}
+
+#[test]
+fn an_archived_room_is_replayed_and_checked_against_the_state_groups() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("archived");
+    let create = room.state[0].2.clone();
+    let refused = source.send(
+        &mut room,
+        Standing::Rejected,
+        ("m.room.topic", Some("")),
+        "@mallory:remote.example",
+        &json!({"topic": "no"}),
+    );
+    let left = source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+
+    let bundle = source.planned(&[&room.id]);
+    assert_eq!(bundle["source"]["server_name"], SERVER);
+    assert_eq!(bundle["source"]["max_stream_ordering"], source.stream);
+    let planned = &bundle["rooms"][0];
+    assert_eq!(planned["class"], "archived");
+    assert_eq!(planned["room_version"], "10");
+    assert_eq!(planned["create_event"], create);
+    assert_eq!(planned["events"]["accepted"]["count"], 7);
+    assert_eq!(planned["events"]["rejected"]["count"], 1);
+    assert_eq!(planned["events"]["outliers"]["count"], 0);
+    assert_eq!(
+        planned["rejections"],
+        json!([{"event_id": refused, "reason": "auth_error"}])
+    );
+    let replay = &planned["replay"];
+    assert_eq!(replay["report"]["imported_events"], 7);
+    assert_eq!(replay["report"]["preserved_rejections"], 1);
+    assert_eq!(replay["report"]["signatures"], json!({"verified": 7}));
+    // Synapse deleted the current state when alice left.
+    assert_eq!(replay["head_source"], "forward_extremities");
+    assert_eq!(replay["forward_extremities"], json!([left]));
+    let member = &planned["local_members"][0];
+    assert_eq!(member["user_id"], ALICE);
+    assert_eq!(member["forgotten"], false);
+    assert_eq!(member["archive_head"]["event_id"], left);
+    assert_eq!(member["archive_head"]["state"], replay["head_state"]);
+    assert_eq!(member["archive_head"]["merged_into_room_head"], false);
+    // The remote user is not in the local ledger.
+    assert_eq!(planned["local_members"].as_array().unwrap().len(), 1);
+    assert_only_room_rows(planned);
+
+    // The same source gives the same evidence.
+    assert_eq!(bundle, source.planned(&[&room.id]));
+}
+
+#[test]
+fn a_forgotten_room_keeps_its_forgotten_flags() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("forgotten");
+    source.member(&mut room, CAROL, "join");
+    source.member(&mut room, CAROL, "leave");
+    source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+    source
+        .client
+        .execute(
+            "UPDATE room_memberships SET forgotten = 1 WHERE user_id = $1",
+            &[&ALICE],
+        )
+        .unwrap();
+
+    let bundle = source.planned(&[&room.id]);
+    let planned = &bundle["rooms"][0];
+    assert_eq!(planned["class"], "archived");
+    let (alice, carol) = (&planned["local_members"][0], &planned["local_members"][1]);
+    assert_eq!(alice["forgotten"], true);
+    assert_eq!(alice["history"][0]["membership"], "join");
+    assert_eq!(alice["history"][1]["membership"], "leave");
+    assert_eq!(alice["history"][1]["forgotten"], true);
+    assert_eq!(carol["forgotten"], false);
+    assert_only_room_rows(planned);
+}
+
+#[test]
+fn each_local_departure_has_the_state_of_its_own_moment() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("several");
+    source.member(&mut room, CAROL, "join");
+    let first = source.member(&mut room, ALICE, "leave");
+    source.state(&mut room, "m.room.topic", BOB, &json!({"topic": "later"}));
+    source.message(&mut room, CAROL);
+    let second = source.member(&mut room, CAROL, "leave");
+    source.close(&room);
+
+    let bundle = source.planned(&[&room.id]);
+    let planned = &bundle["rooms"][0];
+    assert_eq!(planned["class"], "archived");
+    let heads: Vec<&Value> = planned["local_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| &member["archive_head"])
+        .collect();
+    assert_eq!(heads[0]["event_id"], first);
+    assert_eq!(heads[1]["event_id"], second);
+    assert!(heads[0]["position"].as_i64() < heads[1]["position"].as_i64());
+    // Create, power levels, join rules and three members; then the topic
+    // alice never saw.
+    assert_eq!(heads[0]["state"]["slots"], 6);
+    assert_eq!(heads[1]["state"]["slots"], 7);
+    assert_eq!(heads[1]["state"], planned["replay"]["head_state"]);
+    assert_only_room_rows(planned);
+}
+
+/// Two forward extremities: the reference state is their resolution, and the
+/// departure still gets the state of its own branch.
+#[test]
+fn a_departure_beside_a_fork_is_resolved_like_the_room_version_says() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("forked");
+    let (fork, state) = (room.last.clone(), room.state.clone());
+    let topic = source.state(&mut room, "m.room.topic", BOB, &json!({"topic": "beside"}));
+    source.extremity(&room, &topic);
+    (room.last, room.state) = (fork, state);
+    let left = source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+
+    let bundle = source.planned(&[&room.id]);
+    let planned = &bundle["rooms"][0];
+    assert_eq!(planned["class"], "archived", "{planned}");
+    assert_eq!(planned["replay"]["head_source"], "forward_extremities");
+    assert_eq!(planned["replay"]["head_state"]["slots"], 6);
+    let head = &planned["local_members"][0]["archive_head"];
+    assert_eq!(head["event_id"], left);
+    assert_eq!(head["state"]["slots"], 5);
+    assert_eq!(head["merged_into_room_head"], true);
+}
+
+#[test]
+fn a_stale_invite_and_an_outlier_only_room_stay_custody_evidence() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut invited = source.room("invited");
+    let invite = source.send(
+        &mut invited,
+        Standing::Outlier,
+        ("m.room.member", Some(ALICE)),
+        BOB,
+        &json!({"membership": "invite"}),
+    );
+    // An invite carol refused: her leave is an outlier too.
+    let mut outliers = source.room("outliers");
+    for (sender, membership) in [(BOB, "invite"), (CAROL, "leave")] {
+        source.send(
+            &mut outliers,
+            Standing::Outlier,
+            ("m.room.member", Some(CAROL)),
+            sender,
+            &json!({"membership": membership}),
+        );
+    }
+    let stored: String = source
+        .client
+        .query_one(
+            "SELECT json FROM event_json WHERE event_id = $1",
+            &[&invite],
+        )
+        .unwrap()
+        .get(0);
+
+    let bundle = source.planned(&[&invited.id, &outliers.id]);
+    let rooms = bundle["rooms"].as_array().unwrap();
+    assert_eq!(rooms[0]["class"], "pending_invite");
+    assert_eq!(rooms[1]["class"], "custody_only");
+    for (room, count) in rooms.iter().zip([1, 2]) {
+        assert_eq!(room["events"]["accepted"]["count"], 0);
+        assert_eq!(room["events"]["outliers"]["count"], count);
+        assert_eq!(room["custody"].as_array().unwrap().len(), count);
+        // No timeline and no leave position.
+        assert!(room.get("replay").is_none());
+        assert!(room["local_members"][0].get("archive_head").is_none());
+    }
+    // Word for word.
+    assert_eq!(rooms[0]["custody"][0]["json"], stored);
+    assert_eq!(
+        rooms[0]["local_members"][0]["current"]["membership"],
+        "invite"
+    );
+    assert_eq!(
+        rooms[1]["local_members"][0]["current"]["membership"],
+        "leave"
+    );
+}
+
+#[test]
+fn a_room_that_cannot_be_planned_is_kept_for_review_beside_one_that_can() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let joined = source.conversation("joined");
+    source.close(&joined);
+    let mut old = source.conversation("oldversion");
+    source.member(&mut old, ALICE, "leave");
+    source.close(&old);
+    source
+        .client
+        .execute(
+            "UPDATE rooms SET room_version = '99' WHERE room_id = $1",
+            &[&old.id],
+        )
+        .unwrap();
+    // The replay itself fails here, part way, with an error that names IDs.
+    let mut bodiless = source.conversation("bodiless");
+    let lost = source.message(&mut bodiless, ALICE);
+    source.member(&mut bodiless, ALICE, "leave");
+    source.close(&bodiless);
+    source
+        .client
+        .execute("DELETE FROM event_json WHERE event_id = $1", &[&lost])
+        .unwrap();
+    let mut good = source.conversation("zgood");
+    source.member(&mut good, ALICE, "leave");
+    source.close(&good);
+
+    let (output, bundle) = source.plan(&[&joined.id, &old.id, &bodiless.id, &good.id]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let bundle = read(&bundle);
+    for room in bundle["rooms"].as_array().unwrap() {
+        if room["room_id"] == good.id {
+            assert_eq!(room["class"], "archived");
+            assert_only_room_rows(room);
+        } else {
+            assert_eq!(room["class"], "needs_review");
+            assert!(room["review_reason"].is_string());
+            assert!(room.get("replay").is_none());
+        }
+    }
+}
+
+#[test]
+fn the_source_must_be_the_frozen_one_and_hold_every_selected_room() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("source");
+    source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+
+    let (output, bundle) = source.plan(&[&room.id, "!absent:fixture.example"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!bundle.exists());
+
+    // A source that moved on after the manifest was made.
+    let manifest = source.manifest(source.stream - 1);
+    let rooms = source.write("rooms", &room.id);
+    let output = run(&manifest, &rooms, &bundle);
+    assert_private(&output);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(error.contains("frozen source"), "{error}");
+    assert!(!bundle.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_bundle_is_for_its_owner_and_is_never_replaced() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let mut room = source.conversation("private");
+    source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+    let (output, bundle) = source.plan(&[&room.id]);
+    assert!(output.status.success(), "{output:?}");
+    let mode = std::fs::metadata(&bundle).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let before = std::fs::read(&bundle).unwrap();
+    let manifest = source.manifest(source.stream);
+    let rooms = source.write("rooms", &room.id);
+    let again = run(&manifest, &rooms, &bundle);
+    assert_private(&again);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), before);
+}
+
+/// Needs no database: input that is wrong is refused by line, not by value.
+#[test]
+fn a_refused_input_is_not_repeated_in_the_error() {
+    let work = TempDir::new().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = work.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let output = work.path().join("bundle.json");
+    let manifest = file(
+        "manifest.json",
+        r#"{"format_version": 1, "server_name": "fixture.example", "postgres": "host=127.0.0.1 port=1",
+            "system_identifier": "1", "max_stream_ordering": 1}"#,
+    );
+    let rooms = file("rooms", "!room:fixture.example\n");
+    for (manifest, rooms, expected) in [
+        (
+            file("bad.json", r#"{"!room:fixture.example": 1}"#),
+            rooms.clone(),
+            "source manifest is not valid at line 1",
+        ),
+        (
+            manifest.clone(),
+            file("two", "\n!room:fixture.example @alice:fixture.example\n"),
+            "line 2 of the room selection",
+        ),
+        (
+            manifest.clone(),
+            file("none", "# nobody\n"),
+            "names no room",
+        ),
+        // A room ID where the file belongs.
+        (
+            manifest.clone(),
+            PathBuf::from("!room:fixture.example"),
+            "cannot read the room selection",
+        ),
+        (manifest, rooms, "cannot connect to the source"),
+    ] {
+        let result = run(&manifest, &rooms, &output);
+        assert_private(&result);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let error = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert!(!output.exists());
+    }
+}

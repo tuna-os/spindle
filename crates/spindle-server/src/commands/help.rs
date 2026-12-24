@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{admin, backup, import, maintenance, sfu};
+use super::{admin, backup, import, maintenance, recover, sfu};
 
 /// One command as the help shows it.
 pub(super) struct Command {
@@ -113,6 +113,15 @@ const COMMANDS: &[Command] = &[
             "prune-snapshots",
             "Remove old copies of the store that upgrades left",
             maintenance::PRUNE_USAGE,
+        )
+    },
+    Command {
+        needs_server_stopped: false,
+        missing_feature: NO_SYNAPSE,
+        ..offline(
+            "recover-synapse-rooms",
+            "Plan the recovery of Synapse rooms every local user has left",
+            recover::USAGE,
         )
     },
     offline(

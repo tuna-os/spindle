@@ -295,6 +295,7 @@ spec:
                 set -euxo pipefail
                 cargo test --workspace --all-features
                 cargo test -p spindle-server --all-features --lib import::synapse::full
+                cargo test -p spindle-server --all-features --test synapse_room_recovery
                 # The drill fills a filesystem small enough to fill; a pod's
                 # /dev/shm is 64 MiB, so no tmpfs (and no sudo) is needed.
                 SPINDLE_DISK_FULL_DIR=/dev/shm/disk-full scripts/disk-full-drill.sh

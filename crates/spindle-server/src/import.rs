@@ -618,6 +618,12 @@ pub trait SourceState {
     /// A description of why the source has no state for the event.
     fn state_after(&mut self, event_id: &str) -> Result<StateMap, String>;
 
+    /// Whether the replay may print room and event IDs. The recovery of
+    /// departed rooms answers no: its output is private evidence.
+    fn may_log_ids(&self) -> bool {
+        true
+    }
+
     /// The source's state after `event_id` on the named slots only.
     ///
     /// # Errors
@@ -911,19 +917,23 @@ pub fn replay_resolving(
     let mut passes = 0;
     loop {
         passes += 1;
-        eprintln!(
-            "replay-pass start: room={} pass={passes} head_from_source={head_from_source} retained_marks={}",
-            room.room_id,
-            marks.len()
-        );
+        if source.may_log_ids() {
+            eprintln!(
+                "replay-pass start: room={} pass={passes} head_from_source={head_from_source} retained_marks={}",
+                room.room_id,
+                marks.len()
+            );
+        }
         let (mut result, new_marks) = replay_pass(room, &plan, source, &marks)?;
-        eprintln!(
-            "replay-pass end: room={} pass={passes} head_from_source={head_from_source} new_marks={} retained_marks={} divergence={}",
-            room.room_id,
-            new_marks.len(),
-            marks.len(),
-            result.outcome.divergence.len()
-        );
+        if source.may_log_ids() {
+            eprintln!(
+                "replay-pass end: room={} pass={passes} head_from_source={head_from_source} new_marks={} retained_marks={} divergence={}",
+                room.room_id,
+                new_marks.len(),
+                marks.len(),
+                result.outcome.divergence.len()
+            );
+        }
         // A fold that disagreed downstream of a fold that was already wrong
         // may be a knock-on effect, so a pass is repeated with every mark so
         // far until no new one appears.
@@ -1107,8 +1117,9 @@ fn replay_pass(
                         return Err(no_state(event_id, format!("resolver: {why}")));
                     }
                     Some(Ok(resolution)) => {
-                        if std::env::var("SPINDLE_IMPORT_DEBUG_EVENT")
-                            .is_ok_and(|id| id == event_id)
+                        if source.may_log_ids()
+                            && std::env::var("SPINDLE_IMPORT_DEBUG_EVENT")
+                                .is_ok_and(|id| id == event_id)
                         {
                             debug_fork(source, step, &parents, &resolution);
                         }
