@@ -1,0 +1,31 @@
+# TEMPORARY: lives only on the deploy branch. Builds the arm64 release image
+# for a hotfix on top of a released tag.
+name: Hotfix image
+
+on:
+  push:
+    branches: [deploy/v0.1.12-fixes]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:v0.1.12-fixes"
+          docker build --build-arg SPINDLE_VERSION=v0.1.12+fixes -t "$image" .
+          docker push "$image"
