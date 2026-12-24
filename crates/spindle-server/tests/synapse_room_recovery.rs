@@ -25,7 +25,8 @@ use spindle_core::keys::{self, Keyspace};
 use spindle_server::import::synapse::postgres::Reader;
 use spindle_server::import::synapse::recover;
 use spindle_server::import::synapse::recover::apply::{Apply, Report, Stage, parse_bundle};
-use spindle_store::{FjallStore, ReadView as _, Store as _};
+use spindle_server::rooms::recovered::Row;
+use spindle_store::{Fault, FjallStore, ReadView as _, Store as _};
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
@@ -1111,22 +1112,8 @@ impl Target {
     /// Apply two events at a time, until `stop` says that the process dies.
     fn cut_short(&self, source: &mut Source, bundle: &Path, stop: impl Fn(&Stage<'_>) -> bool) {
         let manifest = source.manifest(source.stream);
-        let manifest =
-            recover::parse_manifest(&std::fs::read_to_string(manifest).unwrap()).unwrap();
-        let bundle = parse_bundle(&std::fs::read_to_string(bundle).unwrap()).unwrap();
-        let mut reader = Reader::connect_no_tls(&manifest.postgres, None).unwrap();
         let mut stopped = false;
-        let result = Apply {
-            bundle: &bundle,
-            manifest: &manifest,
-            server_name: SERVER,
-            signing_key: None,
-            snapshot: &mut reader.snapshot().unwrap(),
-            store: &self.store(),
-            work_parent: self.work.path(),
-            batch: Some(2),
-        }
-        .run(&mut |stage| {
+        let result = self.run(&manifest, bundle, &self.store(), &mut |stage| {
             stopped = stop(&stage);
             if stopped {
                 // Any error does: the run ends where it is.
@@ -1135,6 +1122,52 @@ impl Target {
             Ok(())
         });
         assert!(stopped && result.is_err(), "the run was not cut short");
+    }
+
+    /// Apply through the library, two events at a time.
+    fn run(
+        &self,
+        manifest: &Path,
+        bundle: &Path,
+        store: &Arc<FjallStore>,
+        observe: &mut dyn FnMut(Stage<'_>) -> Result<(), recover::Error>,
+    ) -> Result<Report, recover::Error> {
+        let manifest =
+            recover::parse_manifest(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+        let bundle = parse_bundle(&std::fs::read_to_string(bundle).unwrap()).unwrap();
+        let mut reader = Reader::connect_no_tls(&manifest.postgres, None).unwrap();
+        Apply {
+            bundle: &bundle,
+            manifest: &manifest,
+            server_name: SERVER,
+            signing_key: None,
+            snapshot: &mut reader.snapshot().unwrap(),
+            store,
+            work_parent: self.work.path(),
+            batch: Some(2),
+        }
+        .run(observe)
+    }
+
+    /// The rows, without those that hold positions of the global stream.
+    fn settled(&self) -> Rows {
+        let mut rows = self.rows();
+        rows.retain(|key, _| {
+            !matches!(
+                Keyspace::from_tag(key[1]),
+                Some(Keyspace::Stream | Keyspace::RoomStream | Keyspace::RecoveredRoom)
+            )
+        });
+        rows
+    }
+
+    /// What a pusher or a bridge that starts from nothing would deliver.
+    fn news(&self) -> Vec<(String, Value)> {
+        let rooms = spindle_server::rooms::Rooms::new(self.store(), SERVER);
+        let (news, _) = rooms
+            .stream_events(0, rooms.stream_position(), 1_000)
+            .unwrap();
+        news
     }
 }
 
@@ -1192,10 +1225,7 @@ fn event_ids(events: &Value) -> Vec<&str> {
 /// None of a room's history is news to a pusher or a bridge, which walk the
 /// global stream from a cursor. What else is in the store still is.
 fn assert_old_news(target: &Target, room: &Room) {
-    let rooms = spindle_server::rooms::Rooms::new(target.store(), SERVER);
-    let (news, _) = rooms
-        .stream_events(0, rooms.stream_position(), 1_000)
-        .unwrap();
+    let news = target.news();
     assert!(!news.is_empty(), "the room made here is news");
     assert!(news.iter().all(|(id, _)| *id != room.id), "{news:?}");
 }
@@ -1328,18 +1358,6 @@ fn an_apply_that_was_cut_short_resumes() {
         )
         .unwrap();
     let (_, bundle) = source.plan(&[&first.id, &second.id]);
-    // The rows of a run nobody stopped, without those that hold positions of
-    // the global stream.
-    let settled = |target: &Target| {
-        let mut rows = target.rows();
-        rows.retain(|key, _| {
-            !matches!(
-                Keyspace::from_tag(key[1]),
-                Some(Keyspace::Stream | Keyspace::RoomStream | Keyspace::RecoveredRoom)
-            )
-        });
-        rows
-    };
     let whole = Target::new();
     assert!(whole.apply(&mut source, &bundle).status.success());
 
@@ -1373,15 +1391,154 @@ fn an_apply_that_was_cut_short_resumes() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(target.outcome(&first.id).0, "already_applied");
     assert_eq!(target.outcome(&second.id).0, "installed");
-    let mut rows = settled(&target);
+    let mut rows = target.settled();
     assert_eq!(rows.remove(&note).as_deref(), Some(&b"changed"[..]));
-    assert_eq!(rows, settled(&whole));
+    assert_eq!(rows, whole.settled());
     for room in [&first, &second] {
         let forgotten = keys::user_room(Keyspace::Forgotten, ALICE, &room.id);
         assert!(rows.contains_key(&forgotten));
     }
 }
 
+/// A room whose history only members may read, where Alice was twice. Returns
+/// the room, what Bob said while she was out, and her first departure.
+///
+/// The state Synapse has from the last message on names two memberships that
+/// are not in the timeline, so the import takes that state from the source.
+fn two_stints(source: &mut Source, name: &str) -> (Room, String, String) {
+    let mut room = source.conversation(name);
+    source.state(
+        &mut room,
+        "m.room.history_visibility",
+        ALICE,
+        &json!({"history_visibility": "joined"}),
+    );
+    let left = source.member(&mut room, ALICE, "leave");
+    let unseen = source.message(&mut room, BOB);
+    source.member(&mut room, ALICE, "join");
+    for user in ["@dave:remote.example", "@erin:remote.example"] {
+        let hidden = source.outlier(&mut room, user, user, "join");
+        room.state
+            .push(("m.room.member".to_owned(), user.to_owned(), hidden));
+    }
+    source.message(&mut room, BOB);
+    source.member(&mut room, ALICE, "leave");
+    source.close(&room);
+    (room, unseen, left)
+}
+
+/// The process can die between any two writes, and not only between batches.
+#[test]
+fn a_run_killed_at_any_write_resumes_to_the_same_room() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, ..) = two_stints(&mut source, "killed");
+    source
+        .client
+        .execute(
+            "UPDATE room_memberships SET forgotten = 1 WHERE user_id = $1",
+            &[&ALICE],
+        )
+        .unwrap();
+    let (_, bundle) = source.plan(&[&room.id]);
+    let manifest = source.manifest(source.stream);
+    let whole = Target::new();
+    assert!(whole.apply(&mut source, &bundle).status.success());
+    let whole = whole.settled();
+    // The memberships outside the timeline are there, by the seeded state.
+    for user in ["@dave:remote.example", "@erin:remote.example"] {
+        assert!(whole.contains_key(&keys::user_room(Keyspace::Membership, user, &room.id)));
+    }
+
+    // Whether the run ended before it was killed.
+    let kill_after = |writes: u64| {
+        let target = Target::new();
+        let store = target.store();
+        let killed = target.run(&manifest, &bundle, &store, &mut |stage| {
+            if matches!(stage, Stage::Checked(_)) {
+                store.inject_fault(Fault::AfterWrites(writes));
+            }
+            Ok(())
+        });
+        drop(store);
+        assert!(target.news().is_empty(), "{writes}: history is news");
+        if killed.is_ok() {
+            return true;
+        }
+        let report = target.run(&manifest, &bundle, &target.store(), &mut |_| Ok(()));
+        let outcome = report.unwrap().rooms[&room.id].outcome;
+        let row = Row::read(target.store().as_ref(), &room.id)
+            .unwrap()
+            .unwrap();
+        // Killed by the last sync, the run had written all there is.
+        assert!(matches!(
+            json!(outcome).as_str(),
+            Some("installed" | "already_applied")
+        ));
+        assert!(row.complete, "{writes}");
+        assert!(target.news().is_empty(), "{writes}: history is news");
+        let rows = target.settled();
+        for (key, value) in &whole {
+            let keyspace = Keyspace::from_tag(key[1]);
+            assert_eq!(rows.get(key), Some(value), "{writes}: {keyspace:?} {key:?}");
+        }
+        assert_eq!(rows.len(), whole.len(), "{writes}: rows too many");
+        false
+    };
+    let kill_after = &kill_after;
+    // Four at a time, until a run is not killed any more.
+    let ended = (0..100_u64).any(|step| {
+        std::thread::scope(|scope| {
+            let runs = [0, 1, 2, 3].map(|lane| scope.spawn(move || kill_after(step * 4 + lane)));
+            runs.map(|run| run.join().unwrap()).contains(&true)
+        })
+    });
+    assert!(ended, "no run got to its end");
+}
+
+/// The membership rows follow their event in commits of their own. Without
+/// the row of a departure, the stint it ended reads as one that went on.
+#[test]
+fn a_lost_history_row_does_not_open_what_was_said_while_the_user_was_out() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, unseen, left) = two_stints(&mut source, "stints");
+    let (_, bundle) = source.plan(&[&room.id]);
+    let target = Target::new();
+    let alice = target.register("alice");
+    let position = || {
+        let raw = target
+            .store()
+            .get(&keys::event_position(&room.id, &left))
+            .unwrap();
+        raw.map(|raw| i64::from_be_bytes(raw.try_into().unwrap()))
+    };
+    // Create, join, power levels, join rules, bob, message, visibility, leave.
+    let batches = std::cell::Cell::new(0);
+    target.cut_short(&mut source, &bundle, |stage| {
+        batches.set(batches.get() + usize::from(matches!(stage, Stage::Batch)));
+        batches.get() == 4
+    });
+    let row = keys::member_history(ALICE, &room.id, position().unwrap());
+    let store = target.store();
+    assert!(store.get(&row).unwrap().is_some());
+    store.delete(&row).unwrap();
+    drop(store);
+
+    let output = target.apply(&mut source, &bundle);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(target.outcome(&room.id).0, "installed");
+    assert_eq!(
+        target.rows().get(&row).map(Vec::as_slice),
+        Some(&b"leave"[..])
+    );
+    let (status, body) = target.get(&alice, &format!("rooms/{}/event/{unseen}", room.id));
+    assert_eq!(status, 404, "{body}");
+}
+
+/// Whoever used the room or decided about it in between is not overruled.
 #[test]
 fn an_unfinished_room_that_changed_is_not_resumed() {
     let Some(mut source) = Source::new() else {
@@ -1389,30 +1546,97 @@ fn an_unfinished_room_that_changed_is_not_resumed() {
     };
     let (room, ..) = two_departures(&mut source, "changed");
     let (_, bundle) = source.plan(&[&room.id]);
-    for invited in [true, false] {
+    let id = room.id.as_str();
+    let stranger = "@stranger:fixture.example";
+    let cut = Target::new();
+    cut.cut_short(&mut source, &bundle, |stage| matches!(stage, Stage::Batch));
+    let log = keys::room_prefix(Keyspace::Log, id);
+    for (key, value) in [
+        (keys::user_room(Keyspace::PendingInvite, ALICE, id), "{}"),
+        (keys::user_room(Keyspace::PendingKnock, stranger, id), "{}"),
+        // Neither user is in the room, or forgot it, by the source.
+        (keys::user_room(Keyspace::Membership, stranger, id), "leave"),
+        (keys::user_room(Keyspace::Forgotten, ALICE, id), ""),
+        (keys::room_block(id), "{}"),
+        (keys::purge_watermark(id), "\0\0\0\0\0\0\0\x01"),
+        (keys::partial_state_room(id), "{}"),
+        (keys::owed_event(id, "$owed"), "{}"),
+        (keys::federation_gap(id, "$gap"), "{}"),
+        (keys::pending_redaction(id, "$target"), "{}"),
+        // Stands for the whole log: somebody removed it.
+        (log.clone(), ""),
+    ] {
+        let target = Target::new();
+        let store = target.store();
+        for (row, value) in cut.rows() {
+            if key != log || !row.starts_with(&log) {
+                store.put(&row, &value).unwrap();
+            }
+        }
+        if key == log {
+            store
+                .delete(&keys::room_prefix(Keyspace::RoomMeta, id))
+                .unwrap();
+        } else {
+            store.put(&key, value.as_bytes()).unwrap();
+        }
+        drop(store);
+        let keyspace = Keyspace::from_tag(key[1]);
+        let before = target.rows();
+        let output = target.apply(&mut source, &bundle);
+        assert_eq!(output.status.code(), Some(2), "{keyspace:?} {output:?}");
+        let (outcome, reason) = target.outcome(id);
+        assert_eq!(outcome, "conflict", "{keyspace:?}");
+        assert!(reason.contains("interrupted"), "{reason}");
+        assert_eq!(target.rows(), before, "{keyspace:?}");
+    }
+}
+
+/// Somebody started the server on an unfinished room. If nobody touched the
+/// room, the recovery goes on. If Alice, who has not left yet in the part that
+/// is there, says something, it does not, and the room works like any other.
+#[test]
+fn an_unfinished_room_that_was_served_still_delivers_what_is_new() {
+    let Some(mut source) = Source::new() else {
+        return;
+    };
+    let (room, ..) = two_departures(&mut source, "served");
+    let (_, bundle) = source.plan(&[&room.id]);
+    for used in [false, true] {
         let target = Target::new();
         let alice = target.register("alice");
         target.cut_short(&mut source, &bundle, |stage| matches!(stage, Stage::Batch));
-        if invited {
-            target.put(
-                &keys::user_room(Keyspace::PendingInvite, ALICE, &room.id),
-                b"{}",
-            );
-        } else {
-            // Somebody started the server, and Alice, who has not left yet in
-            // the part that is there, says something.
-            let path = format!("rooms/{}/send/m.room.message/1", room.id);
+        let (status, sync) = target.get(&alice, "sync");
+        assert_eq!(status, 200, "{sync}");
+        let send = |transaction: &str| {
+            let path = format!("rooms/{}/send/m.room.message/{transaction}", room.id);
             let body = json!({"msgtype": "m.text", "body": "still here"});
             let (status, body) = target.serve(&[("PUT", path, &alice, body)]).remove(0);
             assert_eq!(status, 200, "{body}");
+            body["event_id"].clone()
+        };
+        let mut said = Vec::new();
+        if used {
+            said.push(send("1"));
         }
-        let before = target.rows();
         let output = target.apply(&mut source, &bundle);
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        let (outcome, reason) = target.outcome(&room.id);
-        assert_eq!(outcome, "conflict");
-        assert!(reason.contains("interrupted"), "{reason}");
-        assert_eq!(target.rows(), before);
+        let (outcome, _) = target.outcome(&room.id);
+        if used {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(outcome, "conflict");
+            said.push(send("2"));
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(outcome, "installed");
+        }
+        // What was said since is delivered, and none of the history is.
+        let news: Vec<Value> = target
+            .news()
+            .into_iter()
+            .filter(|(id, _)| *id == room.id)
+            .map(|(_, event)| event["event_id"].clone())
+            .collect();
+        assert_eq!(news, said);
     }
 }
 

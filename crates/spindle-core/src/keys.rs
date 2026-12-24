@@ -742,7 +742,7 @@ pub enum Keyspace {
     /// any position is the newest row at or below it.
     RoomClassTransition = 0x74,
     /// `room_id` -> how far `spindle recover-synapse-rooms apply` got with the
-    /// room, and the stream positions its events took.
+    /// room, and the stream positions its events took so far.
     ///
     /// Two readers. A repeated `apply` resumes the room or leaves it alone,
     /// and the delivery walks of the global stream pass over the positions:

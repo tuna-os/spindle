@@ -88,6 +88,18 @@ const OWN_KEYSPACES: [Keyspace; 29] = [
     Keyspace::FederationGapSpan,
 ];
 
+/// The part of [`OWN_KEYSPACES`] that a server derives from a log it holds.
+/// A row here says that a server ran, and not that anybody did something.
+const DERIVED_KEYSPACES: [Keyspace; 7] = [
+    Keyspace::EventPosition,
+    Keyspace::PositionMarker,
+    Keyspace::CurrentState,
+    Keyspace::ChainCheckpoint,
+    Keyspace::SearchPosting,
+    Keyspace::SearchVocab,
+    Keyspace::SearchMarker,
+];
+
 /// What became of one room of the bundle.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -355,6 +367,58 @@ fn recorded_rooms(
     Ok(found)
 }
 
+/// Whether an unfinished room holds anything its recovery did not put there.
+///
+/// A server that ran in between can have let somebody use the room, and an
+/// administrator block, purge or delete it. `held` is the log as it is now;
+/// `footprint` and `plan` say what the finished room has.
+fn changed(
+    store: &FjallStore,
+    plan: &RoomPlan,
+    row: &Row,
+    footprint: &Footprint,
+    held: &[String],
+) -> Result<bool, Error> {
+    // An event moves the row in its own batch, so a row that moved beside an
+    // empty log is a log that somebody removed.
+    if !footprint.order.starts_with(held) || (held.is_empty() && row.through > row.after) {
+        return Ok(true);
+    }
+    let room_id = plan.room_id.as_str();
+    let replayed = plan.replay.as_ref().map(|replay| &replay.store_rows);
+    for keyspace in OWN_KEYSPACES {
+        let ours = DERIVED_KEYSPACES.contains(&keyspace)
+            || replayed.is_some_and(|rows| rows.contains_key(&format!("{keyspace:?}")));
+        if !ours && any_row(store, keyspace, room_id)? {
+            return Ok(true);
+        }
+    }
+    let mut foreign = false;
+    for keyspace in MEMBER_KEYSPACES {
+        store
+            .visit_prefix(&keyspace_prefix(keyspace), &mut |key, _| {
+                if keys::room_of_any_user(key) == Some(room_id) {
+                    // The user is the first framed part, where a room key has
+                    // its room.
+                    let user = keys::room_from_prefixed(key).unwrap_or_default();
+                    foreign |= !match keyspace {
+                        Keyspace::Membership | Keyspace::MemberHistory => {
+                            footprint.members.contains(user)
+                        }
+                        Keyspace::Forgotten => plan
+                            .local_members
+                            .iter()
+                            .any(|member| member.forgotten && member.user_id == user),
+                        _ => false,
+                    };
+                }
+                Ok(())
+            })
+            .map_err(unreadable)?;
+    }
+    Ok(foreign)
+}
+
 /// A room the first pass cleared for writing.
 struct Cleared<'a> {
     plan: &'a RoomPlan,
@@ -412,7 +476,6 @@ impl Apply<'_, '_> {
             .map(|room| room.room_id.as_str())
             .collect();
         let recorded = recorded_rooms(self.store, &MEMBER_KEYSPACES, &wanted)?;
-        let invited = recorded_rooms(self.store, &MEMBER_KEYSPACES[2..4], &wanted)?;
         let mut report = Report {
             kind: REPORT_KIND.to_owned(),
             format_version: FORMAT_VERSION,
@@ -424,9 +487,9 @@ impl Apply<'_, '_> {
         for (index, plan) in bundle.rooms.iter().enumerate() {
             let row = Row::read(self.store.as_ref(), &plan.room_id).map_err(unreadable)?;
             let evidence = evidence(plan)?;
-            let refusal = run.check(plan, row.as_ref(), &evidence, &recorded, &invited)?;
+            let refusal = run.check(plan, row.as_ref(), &evidence, &recorded)?;
             let mut outcome = run.describe(plan)?;
-            outcome.resumed = row.as_ref().is_some_and(|row| row.through.is_none());
+            outcome.resumed = row.as_ref().is_some_and(|row| !row.complete);
             if let Some((what, reason)) = refusal {
                 outcome.outcome = what;
                 outcome.reason = reason.map(str::to_owned);
@@ -490,14 +553,13 @@ impl Run<'_, '_> {
         row: Option<&Row>,
         evidence: &str,
         recorded: &BTreeSet<String>,
-        invited: &BTreeSet<String>,
     ) -> Result<Option<Refusal>, Error> {
         let conflict = |reason| Ok(Some((Outcome::Conflict, Some(reason))));
         if let Some(row) = row {
             if row.evidence_sha256 != evidence {
                 return conflict("an earlier recovery of the room used other evidence");
             }
-            if row.through.is_some() {
+            if row.complete {
                 return Ok(Some((Outcome::AlreadyApplied, None)));
             }
         }
@@ -545,15 +607,13 @@ impl Run<'_, '_> {
                 return conflict("the target holds an event of the room under another room");
             }
         }
-        if row.is_some() {
-            // Only what this recovery wrote may be there. A server that ran in
-            // between can have let somebody use the unfinished room.
+        if let Some(row) = row {
             let rooms = self.rooms()?;
             let held = rooms
                 .imported_log_order(&plan.room_id)
                 .map_err(room_unreadable)?;
             rooms.release_imported_room(&plan.room_id);
-            if !footprint.order.starts_with(&held) || invited.contains(&plan.room_id) {
+            if changed(self.store, &again, row, &footprint, &held)? {
                 return conflict("the room changed after its recovery was interrupted");
             }
         }
@@ -594,17 +654,6 @@ impl Run<'_, '_> {
         })
     }
 
-    fn journal(&self, room_id: &str, row: &Row) -> Result<(), Error> {
-        let value = serde_json::to_vec(row)
-            .map_err(|_| Error::new("the journal of a room cannot be written as JSON"))?;
-        Store::commit(
-            self.store.as_ref(),
-            &[(keys::recovered_room(room_id), value)],
-            Durability::Strict,
-        )
-        .map_err(unwritable)
-    }
-
     /// Write one room that passed [`Self::check`], and prove it.
     fn install(
         &mut self,
@@ -612,13 +661,15 @@ impl Run<'_, '_> {
         observe: &mut dyn FnMut(Stage<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let room_id = room.plan.room_id.as_str();
-        let after = self.rooms()?.stream_position();
+        let rooms = self.rooms()?;
+        let after = rooms.stream_position();
         let row = room.row.unwrap_or(Row {
             evidence_sha256: room.evidence,
             after,
-            through: None,
+            through: after,
+            complete: false,
         });
-        self.journal(room_id, &row)?;
+        rooms.begin_recovery(room_id, row).map_err(unwritable)?;
 
         let version = room.plan.room_version.as_deref().unwrap_or("1");
         let stopped = |stop| match stop {
@@ -680,13 +731,17 @@ impl Run<'_, '_> {
         }
         .sync()
         .map_err(import_error)?;
-        self.journal(
-            room_id,
-            &Row {
-                through: Some(rooms.stream_position()),
-                ..row
-            },
-        )
+        // As the events moved it.
+        let row = Row::read(self.store.as_ref(), room_id)
+            .map_err(unreadable)?
+            .ok_or_else(|| Error::new("the journal of a room is gone"))?;
+        let record = Row {
+            complete: true,
+            ..row
+        }
+        .record(room_id)
+        .map_err(unwritable)?;
+        Store::commit(self.store.as_ref(), &[record], Durability::Strict).map_err(unwritable)
     }
 }
 

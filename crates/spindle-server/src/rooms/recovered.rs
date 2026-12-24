@@ -9,10 +9,12 @@
 //! the recovery also says where the history is, and the walks pass over it.
 
 use std::collections::HashMap;
+#[cfg(feature = "synapse-import")]
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use spindle_core::keys::{self, Keyspace};
-use spindle_store::{ReadView, StoreError};
+use spindle_store::{ReadView, Record, StoreError};
 
 /// How far the recovery of one room got.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,9 +24,12 @@ pub struct Row {
     pub evidence_sha256: String,
     /// The stream position before the first event of the room.
     pub after: u64,
-    /// The stream position of the last write. `None` while the room is not
-    /// complete.
-    pub through: Option<u64>,
+    /// The stream position of the last event the recovery wrote, moved in
+    /// that event's own batch. Not left open while the room is unfinished: an
+    /// unfinished room can stay so, and what is said in it later is news.
+    pub through: u64,
+    /// The room is whole and passed its last check.
+    pub complete: bool,
 }
 
 impl Row {
@@ -46,12 +51,36 @@ impl Row {
         serde_json::from_slice(raw)
             .map_err(|_| StoreError::Backend("a recovered-room row does not parse".to_owned()))
     }
+
+    /// The row once the event at `stream_id` is written.
+    pub(super) fn reaching(&self, stream_id: u64) -> Self {
+        Self {
+            through: stream_id,
+            ..self.clone()
+        }
+    }
+
+    /// The row as the store holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if it cannot be encoded.
+    pub fn record(&self, room_id: &str) -> Result<Record, StoreError> {
+        let value = serde_json::to_vec(self)
+            .map_err(|_| StoreError::Backend("a recovered-room row does not encode".to_owned()))?;
+        Ok((keys::recovered_room(room_id), value))
+    }
 }
 
-/// Every recovered room's stream range, read once when the store is opened:
-/// only an offline command writes the rows.
-#[derive(Default)]
-pub(super) struct Recovered(HashMap<String, (u64, u64)>);
+/// The recovered rooms, as the store had them when it was opened, and the
+/// room this process recovers.
+pub(super) struct Recovered {
+    /// Every room's stream range. Read once: only an offline command writes
+    /// the rows.
+    ranges: HashMap<String, (u64, u64)>,
+    #[cfg(feature = "synapse-import")]
+    writing: Mutex<Option<(String, Row)>>,
+}
 
 impl Recovered {
     pub(super) fn load(store: &dyn ReadView) -> Result<Self, StoreError> {
@@ -59,26 +88,44 @@ impl Recovered {
         for (key, value) in store.scan_prefix(&keys::keyspace_prefix(Keyspace::RecoveredRoom))? {
             let row = Row::decode(&value)?;
             if let Some(room_id) = keys::room_from_prefixed(&key) {
-                // A room not complete has no end yet, and none of it is news.
-                ranges.insert(
-                    room_id.to_owned(),
-                    (row.after, row.through.unwrap_or(u64::MAX)),
-                );
+                ranges.insert(room_id.to_owned(), (row.after, row.through));
             }
         }
-        Ok(Self(ranges))
+        Ok(Self {
+            ranges,
+            #[cfg(feature = "synapse-import")]
+            writing: Mutex::default(),
+        })
+    }
+
+    /// From now on the import writes `room_id` for the recovery of `row`.
+    #[cfg(feature = "synapse-import")]
+    pub(super) fn write(&self, room_id: &str, row: Row) {
+        *self.writing.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((room_id.to_owned(), row));
+    }
+
+    /// The row of the recovery that writes `room_id`, if one does.
+    #[cfg(feature = "synapse-import")]
+    pub(super) fn writing(&self, room_id: &str) -> Option<Row> {
+        self.writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(room, _)| room == room_id)
+            .map(|(_, row)| row.clone())
     }
 
     /// Whether `room_id`'s event at `stream_id` is recovered history.
     pub(super) fn holds(&self, room_id: &str, stream_id: u64) -> bool {
-        self.0
+        self.ranges
             .get(room_id)
             .is_some_and(|(after, through)| (after + 1..=*through).contains(&stream_id))
     }
 
     /// Whether any of `room_id`'s recovered history is in `(since, until]`.
     pub(super) fn overlaps(&self, room_id: &str, since: u64, until: u64) -> bool {
-        self.0
+        self.ranges
             .get(room_id)
             .is_some_and(|(after, through)| since < *through && *after < until)
     }

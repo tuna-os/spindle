@@ -668,6 +668,8 @@ struct Footprint {
     event_ids: Vec<String>,
     /// The events of the timeline, in log order.
     order: Vec<String>,
+    /// Every user the room has a membership of.
+    members: BTreeSet<String>,
     /// A local user would be in the room, invited to it or knocking on it.
     live_member: bool,
 }
@@ -694,7 +696,9 @@ impl Footprint {
             &mut |key, membership| {
                 // The user is the first framed part, where a room key has its
                 // room.
-                let local = room_from_prefixed(key)
+                let user = room_from_prefixed(key);
+                found.members.extend(user.map(str::to_owned));
+                let local = user
                     .and_then(|user| user.split_once(':'))
                     .is_none_or(|(_, server)| server == server_name);
                 found.live_member |= local && !matches!(membership, b"leave" | b"ban");

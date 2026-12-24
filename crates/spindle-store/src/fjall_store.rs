@@ -28,11 +28,15 @@ pub enum Fault {
     /// that sync stay journalled: the send whose batch landed and whose
     /// sync then failed.
     AtNextSync,
+    /// Everything after this many more writes, a batch being one write. The
+    /// process that was killed between two of them.
+    AfterWrites(u64),
 }
 
 const NO_FAULT: u8 = 0;
 const FAULT_AT_SYNC: u8 = 1;
 const FAULT_REFUSING: u8 = 2;
+const FAULT_AFTER_WRITES: u8 = 3;
 
 /// A Fjall-backed store.
 pub struct FjallStore {
@@ -93,9 +97,11 @@ pub struct FjallStore {
     /// to ask, short of attempting a write, so the store remembers, and the
     /// server's readiness probe reads it (#21's disk-full drill).
     write_refused: AtomicBool,
-    /// What [`Self::inject_fault`] armed: [`NO_FAULT`], [`FAULT_AT_SYNC`]
-    /// or [`FAULT_REFUSING`].
+    /// What [`Self::inject_fault`] armed: [`NO_FAULT`], [`FAULT_AT_SYNC`],
+    /// [`FAULT_AFTER_WRITES`] or [`FAULT_REFUSING`].
     fault: AtomicU8,
+    /// The writes [`FAULT_AFTER_WRITES`] still lets through.
+    fault_after: AtomicU64,
     /// The intern table every snapshot in this process shares (#79).
     ///
     /// Loaded whole from [`Keyspace::StateKeyIntern`] at open: a room's
@@ -440,7 +446,7 @@ impl FjallStore {
         result
     }
 
-    /// Refuse writes from now on, or from the next sync, as a full disk does
+    /// Refuse writes from now on, or from a later point, as a full disk does
     /// once fjall is poisoned. For tests only.
     ///
     /// From the trigger on, every write and every sync fails and latches
@@ -452,6 +458,10 @@ impl FjallStore {
         let state = match fault {
             Fault::Now => FAULT_REFUSING,
             Fault::AtNextSync => FAULT_AT_SYNC,
+            Fault::AfterWrites(writes) => {
+                self.fault_after.store(writes, Ordering::Release);
+                FAULT_AFTER_WRITES
+            }
         };
         self.fault.store(state, Ordering::Release);
     }
@@ -474,6 +484,19 @@ impl FjallStore {
                         Ordering::Acquire,
                     )
                     .map_or_else(|now| now == FAULT_REFUSING, |_| true)
+            }
+            FAULT_AFTER_WRITES => {
+                let spent = !sync
+                    && self
+                        .fault_after
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_err();
+                if spent {
+                    self.fault.store(FAULT_REFUSING, Ordering::Release);
+                }
+                spent
             }
             _ => true,
         };
@@ -576,6 +599,7 @@ impl FjallStore {
             periodic_seen: AtomicU64::new(0),
             write_refused: AtomicBool::new(false),
             fault: AtomicU8::new(NO_FAULT),
+            fault_after: AtomicU64::new(0),
             db,
             partition,
             state_table,

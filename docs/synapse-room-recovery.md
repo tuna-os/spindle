@@ -114,8 +114,16 @@ there. The second pass installs the rooms one at a time.
 
 If the second pass is interrupted, a room can be unfinished. **Do not start
 the server.** Its users would see a part of the room, as members. Run the
-same command again, and it continues. If the unfinished room changed in the
-meantime, it becomes a `conflict`.
+same command again, and it continues. It also writes the rows of an event
+that the interruption cut off, such as a membership in the history of a user.
+
+If a server ran in the meantime, the run continues only if nobody changed the
+unfinished room. The room becomes a `conflict` if it has an event, an invite,
+a knock, a membership or a forgotten mark that the source does not have, or if
+an administrator blocked, purged or deleted it. No command finishes or removes
+such a room. It stays in the store as it is, and new events in it are
+delivered as in any other room. To recover the room in full, restore the
+backup and apply the bundle again.
 
 ### Where the history comes from
 
@@ -162,8 +170,9 @@ These are the reasons for a `conflict`:
 - The target has an event of the room under another room.
 - A local user would be joined, invited or knocking after the recovery, for
   example because the timeline has an invite after the departure.
-- An earlier recovery of the room used other evidence, or the unfinished
-  room changed.
+- An earlier recovery of the room used other evidence.
+- The room is unfinished, and somebody changed, blocked, purged or deleted it
+  after the interruption.
 
 The exit status is 0 if every archived room is in the target, 2 if the run is
 complete but an archived room was not installed, and 1 if the run stopped.
@@ -178,10 +187,11 @@ pushers, receipts or directory entries. The report lists the local users of
 each room that have no account or a deactivated account.
 
 Each room also has one journal row in the store. It has the digest of the
-evidence and the stream positions of the history. A repeated run uses it to
-continue or to do nothing. The server uses it too: push notifications and
-application services pass over these positions, because the history is not
-new. A client that was up to date gets the departure in the `leave` section
+evidence and the stream positions of the history. The end of that range moves
+with each event, in the same write, so it never covers a later event. A
+repeated run uses the row to continue or to do nothing. The server uses it
+too: push notifications and application services pass over these positions,
+because the history is not new. A client that was up to date gets the departure in the `leave` section
 of its next sync, and reads the history with `/messages`.
 
 `report.json` has mode 0600. The command replaces an earlier report, but not
