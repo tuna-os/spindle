@@ -2,14 +2,16 @@
 //! receipts, relations, threads and redaction.
 
 use crate::AppState;
+use crate::account_data::IgnoredUsers;
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::ratelimit::{Budget, limit_write};
-use crate::rooms::ClientTransaction;
+use crate::rooms::{ClientTransaction, Direction, SynapseGap, TimelineEvent};
 use crate::routes::{
     DelayQuery, TimestampToEventQuery, as_seen_by, delay_error, may_read_room, optional_body,
     room_error, timestamp_lookup, with_transaction_id,
 };
+use crate::tokens::Pagination;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -202,16 +204,37 @@ async fn redact_event(
 }
 
 /// Which way a page walks: `dir`, or backward, the newest first.
-fn page_direction(dir: Option<&str>) -> Result<crate::rooms::Direction, MatrixError> {
+fn page_direction(dir: Option<&str>) -> Result<Direction, MatrixError> {
     match dir {
-        Some("f") => Ok(crate::rooms::Direction::Forward),
-        Some("b") | None => Ok(crate::rooms::Direction::Backward),
+        Some("f") => Ok(Direction::Forward),
+        Some("b") | None => Ok(Direction::Backward),
         Some(other) => Err(MatrixError::new(
             StatusCode::BAD_REQUEST,
             "M_INVALID_PARAM",
             format!("dir must be 'f' or 'b', not {other:?}"),
         )),
     }
+}
+
+/// How many events a page holds: what was asked for, or `default`, and
+/// always from 1 to 100.
+fn page_limit(asked: Option<usize>, default: usize) -> usize {
+    asked.unwrap_or(default).clamp(1, 100)
+}
+
+/// The body `/relations` and `/threads` answer with.
+fn batch_body(chunk: Vec<Value>, next: Option<i64>, prev: Option<i64>) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("chunk".to_owned(), Value::Array(chunk));
+    // Absent when there is nothing more, which is how a client stops.
+    if let Some(next) = next {
+        body.insert("next_batch".to_owned(), json!(Pagination(next).to_string()));
+    }
+    // Where this page began, for a client that wants to walk back from it.
+    if let Some(prev) = prev {
+        body.insert("prev_batch".to_owned(), json!(Pagination(prev).to_string()));
+    }
+    Value::Object(body)
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,7 +330,7 @@ fn relations(
         Some(token) => room_page_token(state, room_id, token)?,
         None => None,
     };
-    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let limit = page_limit(query.limit, 20);
     let direction = page_direction(query.dir.as_deref())?;
 
     let crate::rooms::RelationsPage { chunk, next, first } = state
@@ -330,23 +353,7 @@ fn relations(
         .rooms
         .mark_sticky_events(room_id, &mut chunk)
         .map_err(room_error)?;
-    let mut body = serde_json::Map::new();
-    body.insert("chunk".to_owned(), Value::Array(chunk));
-    // Absent when there is nothing more, which is how a client stops.
-    if let Some(next) = next {
-        body.insert(
-            "next_batch".to_owned(),
-            json!(crate::tokens::Pagination(next).to_string()),
-        );
-    }
-    // Where this page began, for a client that wants to walk back from it.
-    if let Some(first) = first {
-        body.insert(
-            "prev_batch".to_owned(),
-            json!(crate::tokens::Pagination(first).to_string()),
-        );
-    }
-    Ok(Json(Value::Object(body)))
+    Ok(Json(batch_body(chunk, next, first)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -378,16 +385,37 @@ async fn room_timestamp_to_event(
     timestamp_lookup(&state, &room_id, &query)
 }
 
-/// `GET /_matrix/client/v1/rooms/{room_id}/threads`
-///
-/// The chunk is thread *roots*, each carrying the `m.thread` aggregate in
-/// `unsigned.m.relations` — so a client renders the list, with each thread's
-/// reply count and latest reply, from this one response.
+/// Whether `include` asks for only the threads the caller took part in.
 ///
 /// `include` is `all` or `participated`; anything else is a 400 rather than a
 /// silent fallback to `all`, because the two answers differ and a client that
 /// misspells the value would otherwise be shown other people's threads and
 /// never learn why.
+fn participated_only(include: Option<&str>) -> Result<bool, MatrixError> {
+    match include {
+        None | Some("all") => Ok(false),
+        Some("participated") => Ok(true),
+        Some(other) => Err(MatrixError::bad_json(format!(
+            "include must be 'all' or 'participated', not {other:?}"
+        ))),
+    }
+}
+
+/// Whether `token` is one of Synapse's `/threads` tokens, which are
+/// `{depth}_{stream}`.
+fn is_synapse_threads_token(token: &str) -> bool {
+    token.split_once('_').is_some_and(|(depth, stream)| {
+        [depth, stream]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// `GET /_matrix/client/v1/rooms/{room_id}/threads`
+///
+/// The chunk is thread *roots*, each carrying the `m.thread` aggregate in
+/// `unsigned.m.relations` — so a client renders the list, with each thread's
+/// reply count and latest reply, from this one response.
 async fn room_threads(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
@@ -401,32 +429,17 @@ async fn room_threads(
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
-    let participated_only = match query.include.as_deref() {
-        None | Some("all") => false,
-        Some("participated") => true,
-        Some(other) => {
-            return Err(MatrixError::bad_json(format!(
-                "include must be 'all' or 'participated', not {other:?}"
-            )));
-        }
-    };
+    let participated_only = participated_only(query.include.as_deref())?;
     // The same `t`-tagged token the rest of the room's pagination uses: this
-    // is a position in the same linear index. Synapse's `/threads` tokens
-    // are `{depth}_{stream}`; one kept across the migration starts the
-    // list again from the newest thread rather than failing (#568).
-    let synapse_threads_token = |token: &str| {
-        token.split_once('_').is_some_and(|(depth, stream)| {
-            [depth, stream]
-                .iter()
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        })
-    };
+    // is a position in the same linear index. A Synapse `/threads`
+    // token kept across the migration starts the list again from the newest
+    // thread rather than failing (#568).
     let from = match query.from.as_deref() {
-        Some(token) if synapse_threads_token(token) => None,
+        Some(token) if is_synapse_threads_token(token) => None,
         Some(token) => room_page_token(&state, &room_id, token)?,
         None => None,
     };
-    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let limit = page_limit(query.limit, 20);
 
     let (roots, next) = state
         .rooms
@@ -449,15 +462,7 @@ async fn room_threads(
         .map(|root| as_seen_by(&state, &room_id, &identity, root))
         .collect();
 
-    let mut body = serde_json::Map::new();
-    body.insert("chunk".to_owned(), Value::Array(chunk));
-    if let Some(next) = next {
-        body.insert(
-            "next_batch".to_owned(),
-            json!(crate::tokens::Pagination(next).to_string()),
-        );
-    }
-    Ok(Json(Value::Object(body)))
+    Ok(Json(batch_body(chunk, next, None)))
 }
 
 /// `GET /_matrix/client/v3/rooms/{room_id}/event/{event_id}`
@@ -480,6 +485,20 @@ struct ContextQuery {
     limit: Option<usize>,
 }
 
+/// How many events `/context` shows before and after the one asked for.
+///
+/// The spec's limit is the total window. It is split the way Synapse
+/// splits it -- the floor before, the rest after -- because that is the
+/// split clients have learned: matrix-rust-sdk's permalink timeline asks
+/// for one context event and lays out a window of two, and an extra
+/// neighbour on the earlier side shifted every item it then indexed.
+/// Zero is a real ask, the event alone with tokens to page out from.
+fn context_window(asked: Option<usize>) -> (usize, usize) {
+    let limit = asked.unwrap_or(10).min(100);
+    let before = limit / 2;
+    (before, limit - before)
+}
+
 /// `GET /_matrix/client/v3/rooms/{room_id}/context/{event_id}`
 ///
 /// What a permalink resolves to: the event, a symmetric window either side of
@@ -490,15 +509,7 @@ async fn room_context(
     axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<ContextQuery>,
 ) -> Result<Json<Value>, MatrixError> {
-    // The spec's limit is the total window. It is split the way Synapse
-    // splits it -- the floor before, the rest after -- because that is the
-    // split clients have learned: matrix-rust-sdk's permalink timeline asks
-    // for one context event and lays out a window of two, and an extra
-    // neighbour on the earlier side shifted every item it then indexed.
-    // Zero is a real ask, the event alone with tokens to page out from.
-    let limit = query.limit.unwrap_or(10).min(100);
-    let before = limit / 2;
-    let after = limit - before;
+    let (before, after) = context_window(query.limit);
 
     let mut context = state
         .rooms
@@ -527,8 +538,8 @@ async fn room_context(
         // The same `t`-tagged tokens `/messages` pages with, because they are
         // positions in the same index -- so a client can carry on paginating
         // outwards from either edge of the window.
-        "start": crate::tokens::Pagination(context.start).to_string(),
-        "end": crate::tokens::Pagination(context.end).to_string(),
+        "start": Pagination(context.start).to_string(),
+        "end": Pagination(context.end).to_string(),
     })))
 }
 
@@ -631,6 +642,17 @@ pub(crate) fn spend_send(
     limit_write(state, Budget::Message, &identity.user_id)
 }
 
+/// What a redaction sent through `/send` redacts, and why (MSC4169): the
+/// target is in `content.redacts`, whatever the room version.
+fn redaction_target(content: &Value) -> Result<(&str, Option<&str>), MatrixError> {
+    let target = content
+        .get("redacts")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MatrixError::missing_param("content.redacts must be an event ID"))?;
+    let reason = content.get("reason").and_then(Value::as_str);
+    Ok((target, reason))
+}
+
 async fn send_event(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
@@ -706,11 +728,7 @@ async fn send_event(
     // the redaction; appending the raw content would store an event that
     // redacts nothing in a v1-v10 room.
     if event_type == "m.room.redaction" && sticky.is_none() {
-        let target = content
-            .get("redacts")
-            .and_then(Value::as_str)
-            .ok_or_else(|| MatrixError::missing_param("content.redacts must be an event ID"))?;
-        let reason = content.get("reason").and_then(Value::as_str);
+        let (target, reason) = redaction_target(&content)?;
         return with_transaction(&state, &transaction, || async {
             state
                 .rooms
@@ -748,15 +766,11 @@ async fn send_event(
     Ok(response)
 }
 
-/// A page's events as its reader is shown them: less what an ignored user
-/// sent, with the event ID and the reader's own transaction ID.
-fn shown_events(
-    state: &AppState,
-    identity: &crate::accounts::Identity,
-    room_id: &str,
-    events: &[crate::rooms::TimelineEvent],
-) -> Vec<Value> {
-    let ignored = state.account_data.ignored_users(&identity.user_id);
+/// The events of a page that `ignored` does not hide, each with its event ID.
+fn unhidden_events<'a>(
+    ignored: &'a IgnoredUsers,
+    events: &'a [TimelineEvent],
+) -> impl Iterator<Item = Value> + 'a {
     events
         .iter()
         .filter(|event| !ignored.hides(&event.json))
@@ -765,14 +779,79 @@ fn shown_events(
             if let Some(object) = json.as_object_mut() {
                 object.insert("event_id".to_owned(), json!(event.event_id));
             }
-            as_seen_by(state, room_id, identity, json)
+            json
         })
+}
+
+/// A page's events as its reader is shown them: less what an ignored user
+/// sent, with the event ID and the reader's own transaction ID.
+fn shown_events(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    room_id: &str,
+    events: &[TimelineEvent],
+) -> Vec<Value> {
+    let ignored = state.account_data.ignored_users(&identity.user_id);
+    unhidden_events(&ignored, events)
+        .map(|event| as_seen_by(state, room_id, identity, event))
         .collect()
+}
+
+/// The gap a page began at, from its events in the order they were read.
+///
+/// Backward that is one past the newest event, and forward it is the oldest
+/// event's own position. An empty page began at the room's beginning.
+fn page_start(events: &[TimelineEvent], direction: Direction) -> i64 {
+    events.first().map_or(0, |event| match direction {
+        Direction::Backward => event.li.saturating_add(1),
+        Direction::Forward => event.li,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct InitialSyncQuery {
     limit: Option<usize>,
+}
+
+/// The `messages` member of an `initialSync` answer. `start` is absent when
+/// there is nothing earlier.
+fn initial_sync_messages(chunk: &[Value], end: i64, earlier: Option<i64>) -> Value {
+    let mut messages = json!({
+        "chunk": chunk,
+        "end": Pagination(end).to_string(),
+    });
+    if let Some(earlier) = earlier {
+        messages["start"] = json!(Pagination(earlier).to_string());
+    }
+    messages
+}
+
+/// The `initialSync` answer to `user_id`, whose membership is read out of
+/// the room state it carries.
+fn initial_sync_body(
+    room_id: &str,
+    user_id: &str,
+    messages: &Value,
+    current: &[Value],
+    published: bool,
+    account_data: &[Value],
+) -> Value {
+    let membership = current
+        .iter()
+        .find(|event| event["type"] == "m.room.member" && event["state_key"] == user_id)
+        .map(|event| event["content"]["membership"].clone());
+    let mut body = json!({
+        "room_id": room_id,
+        "messages": messages,
+        "state": current,
+        "visibility": if published { "public" } else { "private" },
+        "account_data": account_data,
+    });
+    // Absent for a stranger who peeks: they have none.
+    if let Some(membership) = membership {
+        body["membership"] = membership;
+    }
+    body
 }
 
 /// `GET /_matrix/client/v3/rooms/{room_id}/initialSync`
@@ -796,27 +875,21 @@ async fn room_initial_sync(
             crate::rooms::Page {
                 from: None,
                 to: None,
-                direction: crate::rooms::Direction::Backward,
+                direction: Direction::Backward,
             },
-            query.limit.unwrap_or(10).clamp(1, 100),
+            page_limit(query.limit, 10),
         )
         .map_err(room_error)?;
-    let end = events.first().map_or(0, |event| event.li.saturating_add(1));
+    let end = page_start(&events, Direction::Backward);
     // The page is newest first. This answer reads in the room's order.
     events.reverse();
-    let mut messages = json!({
-        "chunk": shown_events(&state, &identity, &room_id, &events),
-        "end": crate::tokens::Pagination(end).to_string(),
-    });
-    if let Some(earlier) = earlier {
-        messages["start"] = json!(crate::tokens::Pagination(earlier).to_string());
-    }
+    let messages = initial_sync_messages(
+        &shown_events(&state, &identity, &room_id, &events),
+        end,
+        earlier,
+    );
 
     let current = reader.state().map_err(room_error)?;
-    let membership = current
-        .iter()
-        .find(|event| event["type"] == "m.room.member" && event["state_key"] == identity.user_id)
-        .map(|event| event["content"]["membership"].clone());
     let published = state
         .directory
         .is_published(&room_id)
@@ -825,18 +898,14 @@ async fn room_initial_sync(
         .account_data
         .all(&identity.user_id, &room_id)
         .map_err(|error| crate::routes::account_data_error(&error))?;
-    let mut body = json!({
-        "room_id": room_id,
-        "messages": messages,
-        "state": current,
-        "visibility": if published { "public" } else { "private" },
-        "account_data": account_data,
-    });
-    // Absent for a stranger who peeks: they have none.
-    if let Some(membership) = membership {
-        body["membership"] = membership;
-    }
-    Ok(Json(body))
+    Ok(Json(initial_sync_body(
+        &room_id,
+        &identity.user_id,
+        &messages,
+        &current,
+        published,
+        &account_data,
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -845,6 +914,16 @@ struct MessagesQuery {
     to: Option<String>,
     dir: Option<String>,
     limit: Option<usize>,
+}
+
+/// The position a recorded Synapse gap pages from: `i64::MIN` for a token
+/// older than everything imported, because nothing lies below it.
+fn synapse_gap_position(gap: Option<SynapseGap>) -> Option<i64> {
+    match gap {
+        Some(SynapseGap::At(gap)) => Some(gap),
+        Some(SynapseGap::BeforeAll) => Some(i64::MIN),
+        None => None,
+    }
 }
 
 /// What a room-pagination token names, as a gap in `room_id`'s linear
@@ -861,9 +940,7 @@ fn room_page_token(
     room_id: &str,
     token: &str,
 ) -> Result<Option<i64>, MatrixError> {
-    match crate::tokens::Pagination::resume(token)
-        .map_err(|error| MatrixError::bad_json(error.to_string()))?
-    {
+    match Pagination::resume(token).map_err(|error| MatrixError::bad_json(error.to_string()))? {
         crate::tokens::PageFrom::Ours(position) => Ok(Some(position)),
         // MSC4492: a `/sync` token names a position in the global stream;
         // the room's own stream rows say where that is in its index.
@@ -872,18 +949,50 @@ fn room_page_token(
             .stream_gap(room_id, position)
             .map(Some)
             .map_err(room_error),
-        crate::tokens::PageFrom::Synapse(position) => {
-            match state
-                .rooms
-                .synapse_gap(room_id, position)
-                .map_err(room_error)?
-            {
-                Some(crate::rooms::SynapseGap::At(gap)) => Ok(Some(gap)),
-                Some(crate::rooms::SynapseGap::BeforeAll) => Ok(Some(i64::MIN)),
-                None => Ok(None),
-            }
-        }
+        crate::tokens::PageFrom::Synapse(position) => state
+            .rooms
+            .synapse_gap(room_id, position)
+            .map(synapse_gap_position)
+            .map_err(room_error),
     }
+}
+
+/// Where `/messages` pages from when `from` is a Synapse token this room has
+/// no recorded position for.
+///
+/// Going back, page from the head: the client is handed events it may
+/// already hold, drops them, and carries on with our `end` from there -- a
+/// longer scroll, never a lost one. Going forward, there is no telling where
+/// it was, so the page is empty and says it has reached the live end, which
+/// a forward walk then follows from `/sync`.
+fn unplaced_from(direction: Direction) -> Option<i64> {
+    match direction {
+        Direction::Backward => None,
+        Direction::Forward => Some(i64::MAX),
+    }
+}
+
+/// Where a `/messages` chunk began, as its `start` token.
+///
+/// Without a `from` that is the room's head, which is one past the newest
+/// event -- not the literal string "end", which is what this sent before and
+/// which no client could page from. Forward, it is the room's beginning.
+/// With a `from`, it is that token as the client sent it, which the spec
+/// asks for and which keeps a Synapse token the client's own.
+fn start_token(from: Option<String>, events: &[TimelineEvent], direction: Direction) -> String {
+    from.unwrap_or_else(|| Pagination(page_start(events, direction)).to_string())
+}
+
+/// The body `/messages` answers with.
+fn messages_body(chunk: Vec<Value>, start: String, next: Option<i64>) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("chunk".to_owned(), Value::Array(chunk));
+    body.insert("start".to_owned(), Value::String(start));
+    // Absent when there is nothing more, which is how a client knows to stop.
+    if let Some(next) = next {
+        body.insert("end".to_owned(), json!(Pagination(next).to_string()));
+    }
+    Value::Object(body)
 }
 
 /// `GET /_matrix/client/v3/rooms/{room_id}/messages`
@@ -912,20 +1021,9 @@ async fn room_messages(
     // backward, which is what every caller that left it out meant.
     let direction = page_direction(query.dir.as_deref())?;
     let from = match query.from.as_deref() {
-        Some(token) => match room_page_token(&state, &room_id, token)? {
-            Some(position) => Some(position),
-            // A Synapse token with no recorded position. Going back, page
-            // from the head: the client is handed events it may already
-            // hold, drops them, and carries on with our `end` from there
-            // -- a longer scroll, never a lost one. Going forward, there
-            // is no telling where it was, so the page is empty and says
-            // it has reached the live end, which a forward walk then
-            // follows from `/sync`.
-            None => match direction {
-                crate::rooms::Direction::Backward => None,
-                crate::rooms::Direction::Forward => Some(i64::MAX),
-            },
-        },
+        Some(token) => {
+            room_page_token(&state, &room_id, token)?.or_else(|| unplaced_from(direction))
+        }
         None => None,
     };
     // `to` bounds the page; one this room cannot place bounds nothing.
@@ -933,11 +1031,11 @@ async fn room_messages(
         Some(token) => room_page_token(&state, &room_id, token)?,
         None => None,
     };
-    let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    let limit = page_limit(query.limit, 10);
     // Paging back into a room whose history has a gap still being filled:
     // put that room first in the backfill loop's queue (#619). The page
     // itself is served from what is held now; it does not wait.
-    if matches!(direction, crate::rooms::Direction::Backward)
+    if matches!(direction, Direction::Backward)
         && state.rooms.has_open_gap(&room_id).unwrap_or(false)
     {
         state.backfill.poke(&room_id);
@@ -956,31 +1054,311 @@ async fn room_messages(
 
     let chunk = shown_events(&state, &identity, &room_id, &events);
 
-    let mut body = serde_json::Map::new();
-    body.insert("chunk".to_owned(), Value::Array(chunk));
-    // Where this chunk began. Without a `from` that is the room's head, which
-    // is one past the newest event -- not the literal string "end", which is
-    // what this sent before and which no client could page from. Forward,
-    // it is the room's beginning. With a `from`, it is that token as the
-    // client sent it, which the spec asks for and which keeps a Synapse
-    // token the client's own.
-    let start = match query.from {
-        Some(token) => token,
-        None => crate::tokens::Pagination(match direction {
-            crate::rooms::Direction::Backward => {
-                events.first().map_or(0, |event| event.li.saturating_add(1))
-            }
-            crate::rooms::Direction::Forward => events.first().map_or(0, |event| event.li),
-        })
-        .to_string(),
-    };
-    body.insert("start".to_owned(), json!(start));
-    // Absent when there is nothing more, which is how a client knows to stop.
-    if let Some(next) = next {
-        body.insert(
-            "end".to_owned(),
-            json!(crate::tokens::Pagination(next).to_string()),
+    let start = start_token(query.from, &events, direction);
+    Ok(Json(messages_body(chunk, start, next)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_data::{AccountData, IGNORED_USER_LIST};
+    use spindle_store::FjallStore;
+    use std::sync::Arc;
+
+    const ALICE: &str = "@alice:example.org";
+    const BOB: &str = "@bob:example.org";
+
+    #[track_caller]
+    fn assert_refused<T>(result: Result<T, MatrixError>, errcode: &str, message: &str) {
+        let Err(error) = result else {
+            panic!("accepted, and should be refused with {message:?}");
+        };
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode, errcode);
+        assert_eq!(error.error, message);
+    }
+
+    fn event(li: i64, json: Value) -> TimelineEvent {
+        TimelineEvent {
+            event_id: format!("${li}"),
+            li,
+            json,
+        }
+    }
+
+    fn page(positions: &[i64]) -> Vec<TimelineEvent> {
+        positions.iter().map(|&li| event(li, json!({}))).collect()
+    }
+
+    /// The list as Alice's account data gives it.
+    fn ignoring(users: &[&str]) -> IgnoredUsers {
+        let dir = tempfile::tempdir().unwrap();
+        let account_data = AccountData::new(Arc::new(FjallStore::open(dir.path()).unwrap()));
+        let users: serde_json::Map<String, Value> = users
+            .iter()
+            .map(|&user| (user.to_owned(), json!({})))
+            .collect();
+        account_data
+            .put(
+                ALICE,
+                "",
+                IGNORED_USER_LIST,
+                &json!({ "ignored_users": users }),
+                1,
+            )
+            .unwrap();
+        account_data.ignored_users(ALICE)
+    }
+
+    #[test]
+    fn dir_is_forward_or_backward_and_backward_when_absent() {
+        assert!(matches!(page_direction(Some("f")), Ok(Direction::Forward)));
+        assert!(matches!(page_direction(Some("b")), Ok(Direction::Backward)));
+        assert!(matches!(page_direction(None), Ok(Direction::Backward)));
+        assert_refused(
+            page_direction(Some("F")),
+            "M_INVALID_PARAM",
+            "dir must be 'f' or 'b', not \"F\"",
+        );
+        assert_refused(
+            page_direction(Some("")),
+            "M_INVALID_PARAM",
+            "dir must be 'f' or 'b', not \"\"",
         );
     }
-    Ok(Json(Value::Object(body)))
+
+    #[test]
+    fn a_page_limit_is_from_one_to_a_hundred() {
+        assert_eq!(page_limit(None, 20), 20);
+        assert_eq!(page_limit(None, 10), 10);
+        for (asked, given) in [(0, 1), (1, 1), (2, 2), (99, 99), (100, 100), (101, 100)] {
+            assert_eq!(page_limit(Some(asked), 20), given, "limit={asked}");
+        }
+        assert_eq!(page_limit(Some(usize::MAX), 10), 100);
+    }
+
+    #[test]
+    fn a_context_window_puts_the_odd_event_after() {
+        assert_eq!(context_window(None), (5, 5));
+        assert_eq!(context_window(Some(0)), (0, 0));
+        assert_eq!(context_window(Some(1)), (0, 1));
+        assert_eq!(context_window(Some(2)), (1, 1));
+        assert_eq!(context_window(Some(7)), (3, 4));
+        assert_eq!(context_window(Some(99)), (49, 50));
+        assert_eq!(context_window(Some(100)), (50, 50));
+        assert_eq!(context_window(Some(101)), (50, 50));
+    }
+
+    #[test]
+    fn include_is_all_or_participated() {
+        assert!(!participated_only(None).unwrap());
+        assert!(!participated_only(Some("all")).unwrap());
+        assert!(participated_only(Some("participated")).unwrap());
+        for (include, message) in [
+            (
+                "Participated",
+                "include must be 'all' or 'participated', not \"Participated\"",
+            ),
+            ("", "include must be 'all' or 'participated', not \"\""),
+        ] {
+            assert_refused(participated_only(Some(include)), "M_BAD_JSON", message);
+        }
+    }
+
+    #[test]
+    fn a_synapse_threads_token_is_two_numbers() {
+        for token in ["12_345", "0_0"] {
+            assert!(is_synapse_threads_token(token), "{token}");
+        }
+        for token in [
+            "", "_", "12", "12_", "_345", "t12", "t12-345", "s12_345", "12_345_6", "-1_2", "12_3a",
+        ] {
+            assert!(!is_synapse_threads_token(token), "{token}");
+        }
+    }
+
+    #[test]
+    fn a_synapse_gap_maps_to_a_position() {
+        assert_eq!(synapse_gap_position(Some(SynapseGap::At(7))), Some(7));
+        assert_eq!(
+            synapse_gap_position(Some(SynapseGap::BeforeAll)),
+            Some(i64::MIN)
+        );
+        assert_eq!(synapse_gap_position(None), None);
+    }
+
+    #[test]
+    fn an_unplaced_token_pages_back_from_the_head_or_forward_from_the_end() {
+        assert_eq!(unplaced_from(Direction::Backward), None);
+        assert_eq!(unplaced_from(Direction::Forward), Some(i64::MAX));
+    }
+
+    #[test]
+    fn a_page_starts_above_its_newest_event_or_at_its_oldest() {
+        assert_eq!(page_start(&page(&[9, 8, 7]), Direction::Backward), 10);
+        assert_eq!(page_start(&page(&[7, 8, 9]), Direction::Forward), 7);
+        assert_eq!(page_start(&page(&[-3]), Direction::Backward), -2);
+        assert_eq!(
+            page_start(&page(&[i64::MAX]), Direction::Backward),
+            i64::MAX
+        );
+        assert_eq!(page_start(&[], Direction::Backward), 0);
+        assert_eq!(page_start(&[], Direction::Forward), 0);
+    }
+
+    #[test]
+    fn start_is_the_clients_own_token_or_the_pages() {
+        let events = page(&[9, 8]);
+        for token in ["t4", "s12_3_4", "t12-345_6"] {
+            for direction in [Direction::Backward, Direction::Forward] {
+                assert_eq!(
+                    start_token(Some(token.to_owned()), &events, direction),
+                    token
+                );
+            }
+        }
+        assert_eq!(start_token(None, &events, Direction::Backward), "t10");
+        assert_eq!(start_token(None, &events, Direction::Forward), "t9");
+        assert_eq!(start_token(None, &[], Direction::Backward), "t0");
+        assert_eq!(start_token(None, &[], Direction::Forward), "t0");
+    }
+
+    #[test]
+    fn a_batch_body_leaves_out_the_tokens_it_has_not() {
+        assert_eq!(batch_body(vec![], None, None), json!({"chunk": []}));
+        assert_eq!(
+            batch_body(vec![json!({"a": 1})], Some(3), None),
+            json!({"chunk": [{"a": 1}], "next_batch": "t3"})
+        );
+        assert_eq!(
+            batch_body(vec![], None, Some(9)),
+            json!({"chunk": [], "prev_batch": "t9"})
+        );
+        assert_eq!(
+            batch_body(vec![], Some(3), Some(9)),
+            json!({"chunk": [], "next_batch": "t3", "prev_batch": "t9"})
+        );
+    }
+
+    #[test]
+    fn a_messages_body_has_an_end_only_when_there_is_more() {
+        assert_eq!(
+            messages_body(vec![], "t0".to_owned(), None),
+            json!({"chunk": [], "start": "t0"})
+        );
+        assert_eq!(
+            messages_body(vec![json!({"a": 1})], "t10".to_owned(), Some(8)),
+            json!({"chunk": [{"a": 1}], "start": "t10", "end": "t8"})
+        );
+    }
+
+    #[test]
+    fn initial_sync_messages_have_a_start_only_when_there_is_earlier() {
+        assert_eq!(
+            initial_sync_messages(&[], 0, None),
+            json!({"chunk": [], "end": "t0"})
+        );
+        assert_eq!(
+            initial_sync_messages(&[json!({"a": 1})], 10, Some(8)),
+            json!({"chunk": [{"a": 1}], "end": "t10", "start": "t8"})
+        );
+    }
+
+    #[test]
+    fn an_initial_sync_names_the_callers_own_membership() {
+        let state = vec![
+            json!({"type": "org.example.note", "state_key": ALICE,
+                "content": {"membership": "ban"}}),
+            json!({"type": "m.room.member", "state_key": BOB,
+                "content": {"membership": "join"}}),
+            json!({"type": "m.room.member", "state_key": ALICE,
+                "content": {"membership": "leave"}}),
+        ];
+        let messages = json!({"chunk": [], "end": "t0"});
+        let account_data = vec![json!({"type": "m.tag", "content": {}})];
+        assert_eq!(
+            initial_sync_body(
+                "!r:example.org",
+                ALICE,
+                &messages,
+                &state,
+                true,
+                &account_data,
+            ),
+            json!({
+                "room_id": "!r:example.org",
+                "messages": messages,
+                "state": state,
+                "visibility": "public",
+                "account_data": account_data,
+                "membership": "leave",
+            })
+        );
+        // A stranger's answer has no `membership`, which is not a null one.
+        assert_eq!(
+            initial_sync_body(
+                "!r:example.org",
+                "@carol:example.org",
+                &messages,
+                &state,
+                false,
+                &[],
+            ),
+            json!({
+                "room_id": "!r:example.org",
+                "messages": messages,
+                "state": state,
+                "visibility": "private",
+                "account_data": [],
+            })
+        );
+    }
+
+    #[test]
+    fn a_sent_redaction_names_its_target_and_maybe_a_reason() {
+        assert_eq!(
+            redaction_target(&json!({"redacts": "$e", "reason": "spam"})).unwrap(),
+            ("$e", Some("spam"))
+        );
+        for content in [
+            json!({"redacts": "$e"}),
+            json!({"redacts": "$e", "reason": 5}),
+        ] {
+            assert_eq!(redaction_target(&content).unwrap(), ("$e", None));
+        }
+        for content in [
+            json!({}),
+            json!({"reason": "spam"}),
+            json!({"redacts": 5}),
+            json!({"redacts": null}),
+            json!("$e"),
+        ] {
+            assert_refused(
+                redaction_target(&content),
+                "M_MISSING_PARAM",
+                "content.redacts must be an event ID",
+            );
+        }
+    }
+
+    #[test]
+    fn an_ignored_users_messages_are_dropped_and_their_state_is_shown() {
+        let events = [
+            event(3, json!({"sender": BOB, "type": "m.room.message"})),
+            event(
+                2,
+                json!({"sender": BOB, "type": "m.room.name", "state_key": ""}),
+            ),
+            event(1, json!({"sender": ALICE, "type": "m.room.message"})),
+        ];
+        let name = json!({"sender": BOB, "type": "m.room.name", "state_key": "", "event_id": "$2"});
+        let own = json!({"sender": ALICE, "type": "m.room.message", "event_id": "$1"});
+
+        let shown: Vec<Value> = unhidden_events(&ignoring(&[BOB]), &events).collect();
+        assert_eq!(shown, [name.clone(), own.clone()]);
+
+        let shown: Vec<Value> = unhidden_events(&IgnoredUsers::default(), &events).collect();
+        let theirs = json!({"sender": BOB, "type": "m.room.message", "event_id": "$3"});
+        assert_eq!(shown, [theirs, name, own]);
+    }
 }
