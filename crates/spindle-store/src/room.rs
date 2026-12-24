@@ -7,8 +7,8 @@ use crate::codec::{
 use crate::error::StoreError;
 use crate::interface::{Durability, ReadView, Record, Store};
 use spindle_core::{
-    ChainCheckpoint, EventId, LogRestore, PeriodicChainCheckpoint, RestoreError, RestoredEntry,
-    RestoredLog, RoomLog, RuntimeRestoredLog, StateRoot,
+    ChainCheckpoint, EventId, LogReader, LogRestore, PeriodicChainCheckpoint, RestoreError,
+    RestoredEntry, RestoredLog, RoomLog, RuntimeRestoredLog, StateRoot,
     keys::{Keyspace, content_addressed, room_li, room_prefix},
 };
 use std::sync::Arc;
@@ -878,6 +878,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
     fn stream_records(
         &self,
         fast_forward: bool,
+        window: Option<(Arc<dyn LogReader>, usize)>,
     ) -> Result<Option<(LogRestore, RestoreProfile)>, StoreError> {
         let started = std::time::Instant::now();
         let snapshot = self.store.snapshot();
@@ -910,6 +911,13 @@ impl<'a, S: Store> RoomStore<'a, S> {
         };
         if fast_forward && let Some(point) = Self::periodic_checkpoint_in(view, &self.room_id)? {
             restore = restore.with_periodic_checkpoint(point);
+        }
+        // Only where the position index is complete: the reader answers
+        // for what the window lets go.
+        if let Some((reader, window)) = window
+            && crate::position_index::marker(view, &self.room_id)?.is_some()
+        {
+            restore = restore.with_window(reader, window);
         }
         let mut profile = RestoreProfile::default();
         let prefix = room_prefix(Keyspace::Log, &self.room_id);
@@ -972,7 +980,34 @@ impl<'a, S: Store> RoomStore<'a, S> {
     pub fn load_runtime_profiled(
         &self,
     ) -> Result<Option<(RuntimeRestoredLog, RestoreProfile)>, StoreError> {
-        let Some((mut restore, mut profile)) = self.stream_records(true)? else {
+        self.restore_runtime(None)
+    }
+
+    /// [`Self::load_runtime_profiled`], holding no more than a `window` of
+    /// entries while it reads, with `reader` answering for the rest. A
+    /// room without a complete position index, or a `window` of 0, is
+    /// restored whole.
+    ///
+    /// # Errors
+    /// As [`Self::load_runtime`].
+    pub fn load_runtime_windowed(
+        &self,
+        reader: Arc<dyn LogReader>,
+        window: usize,
+    ) -> Result<Option<(RuntimeRestoredLog, RestoreProfile)>, StoreError> {
+        match self.restore_runtime(Some((reader, window))) {
+            // The window is an optimisation: whatever stopped it, the whole
+            // restore is the authority on whether the room is readable.
+            Err(_) => self.restore_runtime(None),
+            restored => restored,
+        }
+    }
+
+    fn restore_runtime(
+        &self,
+        window: Option<(Arc<dyn LogReader>, usize)>,
+    ) -> Result<Option<(RuntimeRestoredLog, RestoreProfile)>, StoreError> {
+        let Some((mut restore, mut profile)) = self.stream_records(true, window)? else {
             return Ok(None);
         };
         self.stream_outside_records(&mut restore, &mut profile)?;
@@ -992,7 +1027,7 @@ impl<'a, S: Store> RoomStore<'a, S> {
     /// # Errors
     /// Returns an error for unreadable records, chain, tips or any state root.
     pub fn load_exhaustive(&self) -> Result<Option<RestoredLog>, StoreError> {
-        let Some((mut restore, mut profile)) = self.stream_records(false)? else {
+        let Some((mut restore, mut profile)) = self.stream_records(false, None)? else {
             return Ok(None);
         };
         self.stream_outside_records(&mut restore, &mut profile)?;
