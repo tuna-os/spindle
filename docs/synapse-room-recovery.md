@@ -4,9 +4,11 @@
 it. Rooms that all local users left stay behind in the Synapse database.
 `spindle recover-synapse-rooms plan` reads those rooms from the frozen
 source and records the evidence that a recovery needs.
+`spindle recover-synapse-rooms apply` installs the archived rooms of that
+plan in a Spindle store that does not have them.
 
-`plan` is the only step that exists. No command applies a bundle to a
-Spindle store yet.
+`apply` does not merge a room with one that the target already has, and it
+does not restore an invite.
 
 ## Run a plan
 
@@ -93,13 +95,107 @@ the bundle as separate evidence.
 The plan does not make a timeline, a leave position or an invite for a room
 that has only outliers.
 
+## Apply a bundle
+
+Make a backup first (`spindle backup`). An applied room cannot be removed.
+Then stop the server and run:
+
+```sh
+spindle recover-synapse-rooms apply spindle.toml bundle.json \
+  --source source.json --checkpoint report.json
+```
+
+`apply` opens the store that `spindle.toml` names. One process at a time can
+hold a store, so the command refuses to run beside a server.
+
+The run has two passes. The first pass checks every room and writes nothing
+to the target. If the source or the bundle does not match, the run stops
+there. The second pass installs the rooms one at a time.
+
+If the second pass is interrupted, a room can be unfinished. **Do not start
+the server.** Its users would see a part of the room, as members. Run the
+same command again, and it continues. If the unfinished room changed in the
+meantime, it becomes a `conflict`.
+
+### Where the history comes from
+
+The bundle has evidence and digests, and not the history of an archived
+room. `apply` reads the restored source again. The alternative was to put
+the history in the bundle. That would make a second private copy of every
+message, as large as the rooms, and `apply` would still need the state
+groups of the source to replay it.
+
+So `apply` needs the source, and `--source` names it. It can be a different
+restore from the one that was planned. A restore of a `pg_dump` archive into
+a new cluster has a new system identifier, so write a manifest for it with
+its own value. `apply` recognises the source in this way:
+
+- The database has the identifier and the largest stream ordering that its
+  own manifest names.
+- The server name and the largest stream ordering are those of the bundle.
+- For each room that is not yet applied, the event counts and digests are
+  those of the bundle.
+- Each room to install is planned again, and all of its evidence is the
+  same: members, rejections, custody events, log order and archive heads.
+
+The room is then replayed into the target through the importer. The target
+allocates its own stream positions. No row is copied from a temporary store.
+At the end, `apply` reads each archive head back from the target and compares
+it with the bundle.
+
+### What happens to each room
+
+| Outcome | Meaning |
+|---|---|
+| `installed` | This run completed the room |
+| `already_applied` | An earlier run completed it. A later change on the target stays |
+| `needs_coalescing` | The target already has the room. It is unchanged |
+| `conflict` | The room is not installed, for the reason in the report |
+| `not_archived` | The bundle has another class for the room |
+| `pending` | The run stopped before this room was complete |
+
+These are the reasons for a `conflict`:
+
+- The target has an invite, a knock, a membership or a forgotten mark for
+  the room, from any user.
+- The target has other rows of the room, such as a block or a purge.
+- The target has an event of the room under another room.
+- A local user would be joined, invited or knocking after the recovery, for
+  example because the timeline has an invite after the departure.
+- An earlier recovery of the room used other evidence, or the unfinished
+  room changed.
+
+The exit status is 0 if every archived room is in the target, 2 if the run is
+complete but an archived room was not installed, and 1 if the run stopped.
+
+### What it writes
+
+`apply` writes only the rows of a room, and the forgotten marks that Synapse
+had. The replay of each room is checked against the list `ROOM_KEYSPACES`
+in `import/synapse/recover.rs` before the target is written. The command
+does not create or change accounts, devices, keys, backups, account data,
+pushers, receipts or directory entries. The report lists the local users of
+each room that have no account or a deactivated account.
+
+Each room also has one journal row in the store. It has the digest of the
+evidence and the stream positions of the history. A repeated run uses it to
+continue or to do nothing. The server uses it too: push notifications and
+application services pass over these positions, because the history is not
+new. A client that was up to date gets the departure in the `leave` section
+of its next sync, and reads the history with `/messages`.
+
+`report.json` has mode 0600. The command replaces an earlier report, but not
+any other file. The report is for you to read. `apply` does not use it to
+decide what to do.
+
 ## Privacy
 
-The bundle names rooms, users and events, and it contains the JSON of
-custody events. Keep it private. The output of the command has only counts
-and fixed text.
+The bundle and the report name rooms and users. The bundle also names events,
+and it contains the JSON of custody events. Keep both files private. The
+output of the commands has only counts and fixed text.
 
-The temporary store is in a directory with mode 0700 beside the output. Its
-name starts with `.spindle-recovery-`. The command removes it at the end.
+The temporary store is in a directory with mode 0700 beside the output
+of `plan`, or beside the report of `apply`. Its name starts with
+`.spindle-recovery-`. The command removes it at the end.
 If the process is killed, remove the directory yourself. The disk needs
 space for the largest selected room.

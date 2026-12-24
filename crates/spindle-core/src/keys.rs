@@ -741,12 +741,19 @@ pub enum Keyspace {
     /// wire: a room that never leaves class L has no row, and the class at
     /// any position is the newest row at or below it.
     RoomClassTransition = 0x74,
+    /// `room_id` -> how far `spindle recover-synapse-rooms apply` got with the
+    /// room, and the stream positions its events took.
+    ///
+    /// Two readers. A repeated `apply` resumes the room or leaves it alone,
+    /// and the delivery walks of the global stream pass over the positions:
+    /// what they hold is years old, and is nobody's news.
+    RecoveredRoom = 0x75,
 }
 
 impl Keyspace {
     /// Every keyspace, in declaration order. `spindle stats` walks it to name
     /// the rows it counts; a test holds it to the enum above.
-    pub const ALL: [Self; 108] = [
+    pub const ALL: [Self; 109] = [
         Self::Log,
         Self::EventIndex,
         Self::StateNode,
@@ -855,6 +862,7 @@ impl Keyspace {
         Self::EventPosition,
         Self::PositionMarker,
         Self::RoomClassTransition,
+        Self::RecoveredRoom,
     ];
 
     /// The keyspace a key tag byte names, or `None` for a tag no version of
@@ -1080,6 +1088,12 @@ pub fn published_room(room_id: &str) -> Vec<u8> {
 #[must_use]
 pub fn published_rooms_prefix() -> Vec<u8> {
     vec![KEY_SCHEMA_VERSION, Keyspace::PublishedRoom as u8]
+}
+
+/// A room's recovery row ([`Keyspace::RecoveredRoom`]).
+#[must_use]
+pub fn recovered_room(room_id: &str) -> Vec<u8> {
+    room_prefix(Keyspace::RecoveredRoom, room_id)
 }
 
 /// The first `u16::MAX` bytes of `value`, and how many that is.
@@ -1461,6 +1475,17 @@ pub fn room_from_user_room(user_id: &str, key: &[u8]) -> Option<String> {
     let prefix = user_prefix(Keyspace::Membership, user_id);
     let room = key.strip_prefix(prefix.as_slice())?;
     String::from_utf8(room.to_vec()).ok()
+}
+
+/// The room a [`user_room`] or [`member_history`] key names, whoever the user
+/// is, for a scan of a whole keyspace. `None` for a key of neither shape.
+#[must_use]
+pub fn room_of_any_user(key: &[u8]) -> Option<&str> {
+    let (_, rest) = take_framed(key.get(2..)?)?;
+    if *key.get(1)? == Keyspace::MemberHistory as u8 {
+        return take_framed(rest).map(|(room, _)| room);
+    }
+    std::str::from_utf8(rest).ok()
 }
 
 /// `(user_id, room_id, event_type)` key for [`Keyspace::AccountData`].
@@ -2345,7 +2370,7 @@ pub fn presence_stream_parts(key: &[u8]) -> Option<(u64, String)> {
 
 #[cfg(test)]
 mod keyspace_all_tests {
-    use super::Keyspace;
+    use super::{Keyspace, member_history, room_of_any_user, store_marker, user_room};
 
     /// `ALL` is a hand-kept list, so a variant added to the enum and left
     /// out of it would be counted under no name by `spindle stats`. The
@@ -2372,5 +2397,20 @@ mod keyspace_all_tests {
         for keyspace in Keyspace::ALL {
             assert_eq!(Keyspace::from_tag(keyspace as u8), Some(keyspace));
         }
+    }
+
+    #[test]
+    fn the_room_is_read_from_the_key_of_any_user() {
+        for (user, room) in [("@a:b", "!room:c"), ("@longer:b", "!r")] {
+            assert_eq!(
+                room_of_any_user(&user_room(Keyspace::Forgotten, user, room)),
+                Some(room)
+            );
+            assert_eq!(
+                room_of_any_user(&member_history(user, room, -7)),
+                Some(room)
+            );
+        }
+        assert_eq!(room_of_any_user(&store_marker()), None);
     }
 }

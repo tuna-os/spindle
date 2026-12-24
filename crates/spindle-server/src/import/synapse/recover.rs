@@ -1,10 +1,12 @@
-//! `spindle recover-synapse-rooms plan` (#1306): what it takes to bring back
+//! `spindle recover-synapse-rooms`: `plan` (#1306), and [`apply`] (#1310).
+//!
+//! `plan` records what it takes to bring back
 //! the rooms the joined-only cutover left out.
 //!
 //! The full import keeps a room only while a local user is joined to it. This
 //! module takes rooms every local user has left, from the same frozen source,
 //! replays each into a disposable store of its own, and records what it found
-//! in a bundle a later `apply` can be held to. It writes nothing else: no
+//! in a bundle that `apply` is held to. It writes nothing else: no
 //! target store is named on the command line, so none can be opened.
 //!
 //! **What is invented: nothing.** A room Synapse holds only outliers for (an
@@ -25,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use spindle_core::MemStateKeyTable;
-use spindle_core::keys::Keyspace;
-use spindle_store::FjallStore;
+use spindle_core::keys::{Keyspace, keyspace_prefix, room_from_prefixed};
+use spindle_store::{FjallStore, ReadView as _};
 
 use super::ReadError;
 use super::full::{self, RoomReport};
@@ -41,6 +43,8 @@ use super::signatures::KeyRing;
 use crate::import::{SourceRoom, StateMap, apply_slots, plan_resolving, snapshot_from};
 use crate::rooms::Rooms;
 
+pub mod apply;
+
 /// The version of the source manifest and of the bundle.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -48,7 +52,10 @@ pub const FORMAT_VERSION: u32 = 1;
 /// means the room path reached account, device or key data, and the room is
 /// not planned as recoverable. An allow-list, so a keyspace added later is refused until somebody
 /// decides that it belongs to a room.
-const ROOM_KEYSPACES: [Keyspace; 32] = [
+///
+/// `apply` writes only what a replay wrote, so this is its list too. It holds
+/// no `PendingInvite` or `PendingKnock`: neither is ever recovered.
+const ROOM_KEYSPACES: [Keyspace; 30] = [
     Keyspace::Log,
     Keyspace::EventIndex,
     Keyspace::StateNode,
@@ -78,8 +85,6 @@ const ROOM_KEYSPACES: [Keyspace; 32] = [
     Keyspace::Sticky,
     Keyspace::Sidelined,
     Keyspace::PendingRedaction,
-    Keyspace::PendingInvite,
-    Keyspace::PendingKnock,
     Keyspace::Forgotten,
 ];
 
@@ -533,18 +538,7 @@ pub fn plan(
     work_parent: &Path,
 ) -> Result<Bundle, Error> {
     let source = identify(manifest, snapshot)?;
-    let own = signing_key
-        .map(|text| {
-            crate::signing::ServerKey::parse_synapse(text)
-                .map(|key| (key.key_id(), key.public_key_base64()))
-                .map_err(|_| Error::new("the Synapse signing key cannot be read"))
-        })
-        .transpose()?;
-    let keys = KeyRing::load(
-        snapshot,
-        own.as_ref()
-            .map(|(id, key)| (manifest.server_name.as_str(), id.as_str(), key.as_str())),
-    )?;
+    let keys = key_ring(manifest, signing_key, snapshot)?;
     let mut facts: BTreeMap<String, RoomFacts> =
         discover(snapshot, &manifest.server_name, Some(rooms))
             .map_err(import_error)?
@@ -557,6 +551,7 @@ pub fn plan(
         server_name: &manifest.server_name,
         keys: &keys,
         work: &work.path,
+        footprint: None,
     };
     let mut plans = Vec::with_capacity(rooms.len());
     for (index, room_id) in rooms.iter().enumerate() {
@@ -569,6 +564,26 @@ pub fn plan(
         source,
         rooms: plans,
     })
+}
+
+/// Every server key the source holds, and the public half of `signing_key`.
+fn key_ring(
+    manifest: &SourceManifest,
+    signing_key: Option<&str>,
+    snapshot: &mut Snapshot<'_>,
+) -> Result<KeyRing, Error> {
+    let own = signing_key
+        .map(|text| {
+            crate::signing::ServerKey::parse_synapse(text)
+                .map(|key| (key.key_id(), key.public_key_base64()))
+                .map_err(|_| Error::new("the Synapse signing key cannot be read"))
+        })
+        .transpose()?;
+    Ok(KeyRing::load(
+        snapshot,
+        own.as_ref()
+            .map(|(id, key)| (manifest.server_name.as_str(), id.as_str(), key.as_str())),
+    )?)
 }
 
 /// An importer error that ends the plan, without the IDs in its message.
@@ -641,6 +656,53 @@ struct Planner<'a, 'snapshot> {
     server_name: &'a str,
     keys: &'a KeyRing,
     work: &'a Path,
+    /// Filled by a replay when a caller put one here.
+    footprint: Option<Footprint>,
+}
+
+/// What a replay left in its temporary store, which is what the same room
+/// would leave in another.
+#[derive(Default)]
+struct Footprint {
+    /// Every event the room stores, in the timeline or outside it.
+    event_ids: Vec<String>,
+    /// The events of the timeline, in log order.
+    order: Vec<String>,
+    /// A local user would be in the room, invited to it or knocking on it.
+    live_member: bool,
+}
+
+impl Footprint {
+    fn read(
+        store: &FjallStore,
+        server_name: &str,
+        order: Vec<String>,
+    ) -> Result<Self, spindle_store::StoreError> {
+        let mut found = Self {
+            order,
+            ..Self::default()
+        };
+        let prefix = keyspace_prefix(Keyspace::EventRoom);
+        store.visit_prefix(&prefix, &mut |key, _| {
+            found
+                .event_ids
+                .push(String::from_utf8_lossy(&key[prefix.len()..]).into_owned());
+            Ok(())
+        })?;
+        store.visit_prefix(
+            &keyspace_prefix(Keyspace::Membership),
+            &mut |key, membership| {
+                // The user is the first framed part, where a room key has its
+                // room.
+                let local = room_from_prefixed(key)
+                    .and_then(|user| user.split_once(':'))
+                    .is_none_or(|(_, server)| server == server_name);
+                found.live_member |= local && !matches!(membership, b"leave" | b"ban");
+                Ok(())
+            },
+        )?;
+        Ok(found)
+    }
 }
 
 /// One event row, without its body.
@@ -979,6 +1041,17 @@ impl Planner<'_, '_> {
         Ok("forward_extremities")
     }
 
+    /// A room as the replay takes it, and where its head came from.
+    fn source_room(
+        &mut self,
+        room_id: &str,
+        version: &str,
+    ) -> Result<(SourceRoom, &'static str), Stop> {
+        let mut source = self.snapshot.read_room(room_id)?;
+        let head_source = self.restore_head(&mut source, version)?;
+        Ok((source, head_source))
+    }
+
     /// Replay an archived room into a store of its own, and find where each
     /// local departure stands in it.
     fn replay(
@@ -990,8 +1063,7 @@ impl Planner<'_, '_> {
         if let Some(reason) = version_refusal(version) {
             return Err(Stop::Review(reason));
         }
-        let mut source = self.snapshot.read_room(room_id)?;
-        let head_source = self.restore_head(&mut source, version)?;
+        let (source, head_source) = self.source_room(room_id, version)?;
 
         // One store for each room, so that a room that fails part way leaves
         // nothing in the evidence of the next one.
@@ -1013,6 +1085,8 @@ impl Planner<'_, '_> {
             cache_directory: None,
             dry_run: false,
             log_ids: false,
+            batch: CHUNK,
+            after_batch: &mut || Ok(()),
         }
         .run(&source, version, &mut |_| false, &|_| {})?;
         let report = match replayed {
@@ -1023,14 +1097,15 @@ impl Planner<'_, '_> {
             }
         };
 
-        let mut order = Fields::default();
-        let mut last = String::new();
-        for step in plan_resolving(&source)
+        let order: Vec<String> = plan_resolving(&source)
             .map_err(|error| Stop::Review(error.to_string()))?
             .steps
-        {
-            order.add(step.input.event_id.as_str());
-            step.input.event_id.as_str().clone_into(&mut last);
+            .iter()
+            .map(|step| step.input.event_id.as_str().to_owned())
+            .collect();
+        let mut order_digest = Fields::default();
+        for event_id in &order {
+            order_digest.add(event_id);
         }
         let unreadable =
             |error: crate::rooms::RoomError| Stop::Review(format!("reading the replay: {error}"));
@@ -1048,7 +1123,9 @@ impl Planner<'_, '_> {
             // left earlier is entitled to an earlier one.
             let entitled = self.snapshot.state_after_event(room_id, &event_id)?;
             let merged_into_room_head = state != entitled;
-            if merged_into_room_head && !(event_id == last && state == source.current_state) {
+            if merged_into_room_head
+                && !(order.last() == Some(&event_id) && state == source.current_state)
+            {
                 return Err(Stop::Review(
                     "the state at a local departure is not the state Synapse holds there"
                         .to_owned(),
@@ -1062,12 +1139,18 @@ impl Planner<'_, '_> {
             });
         }
 
+        if self.footprint.is_some() {
+            self.footprint = Some(
+                Footprint::read(&store, self.server_name, order)
+                    .map_err(|_| Stop::Fatal(Error::new("cannot read the temporary store")))?,
+            );
+        }
         Ok(ReplayEvidence {
             report,
             head_source: head_source.to_owned(),
             head_state: digest_state(&source.current_state),
             forward_extremities: source.forward_extremities,
-            log_order_sha256: order.finish(),
+            log_order_sha256: order_digest.finish(),
             store_rows: room_rows(store.as_ref())?,
         })
     }
@@ -1111,11 +1194,22 @@ fn room_rows(store: &FjallStore) -> Result<BTreeMap<String, u64>, Stop> {
 ///
 /// Returns [`Error`] if the file exists or cannot be written.
 pub fn write_bundle(path: &Path, bundle: &Bundle) -> Result<(), Error> {
+    write_private(path, bundle, "the bundle", || refuse_existing(path))
+}
+
+/// Write `value` as JSON to a file for its owner only, whole or not at all.
+/// `allowed` is asked before the write and again before the rename.
+fn write_private(
+    path: &Path,
+    value: &impl Serialize,
+    what: &str,
+    allowed: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
     use std::io::Write as _;
-    let failed = |error: std::io::Error| Error::io("cannot write the bundle", &error);
-    refuse_existing(path)?;
-    let bytes = serde_json::to_vec_pretty(bundle)
-        .map_err(|_| Error::new("the bundle cannot be written as JSON"))?;
+    let failed = |error: std::io::Error| Error::io(&format!("cannot write {what}"), &error);
+    allowed()?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|_| Error(format!("{what} cannot be written as JSON")))?;
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{:032x}.tmp", rand::random::<u128>()));
     let temporary = PathBuf::from(temporary);
@@ -1133,7 +1227,7 @@ pub fn write_bundle(path: &Path, bundle: &Bundle) -> Result<(), Error> {
             file.sync_all()
         })
         .map_err(failed)
-        .and_then(|()| refuse_existing(path))
+        .and_then(|()| allowed())
         .and_then(|()| std::fs::rename(&temporary, path).map_err(failed));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);

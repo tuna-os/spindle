@@ -323,6 +323,11 @@ pub(super) struct RoomImport<'a, 'snapshot> {
     pub dry_run: bool,
     /// Whether progress lines, which name rooms and events, may be printed.
     pub log_ids: bool,
+    /// How many events are written together, [`CHUNK`] outside a test.
+    pub batch: usize,
+    /// Called after each written batch. An error stops the room there, and a
+    /// later run of the same room continues from it.
+    pub after_batch: &'a mut dyn FnMut() -> Result<(), Error>,
 }
 
 impl RoomImport<'_, '_> {
@@ -571,7 +576,7 @@ impl RoomImport<'_, '_> {
                 .collect();
             let mut redactions = Vec::new();
             let mut written = 0_usize;
-            for (index, chunk) in plan.steps.chunks(CHUNK).enumerate() {
+            for (index, chunk) in plan.steps.chunks(self.batch).enumerate() {
                 let mut wanted: Vec<String> = chunk
                     .iter()
                     .map(|step| step.input.event_id.as_str().to_owned())
@@ -646,10 +651,11 @@ impl RoomImport<'_, '_> {
                     )
                     .map_err(write_error)?;
                 written += appended;
+                (self.after_batch)()?;
                 if plan.steps.len() > CHUNK * 5 && (index + 1) % 25 == 0 {
                     progress(&format!(
                         "{room_id} events={}/{} bytes={}",
-                        (index + 1) * CHUNK,
+                        (index + 1) * self.batch,
                         plan.steps.len(),
                         room_report.body_bytes
                     ));

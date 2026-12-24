@@ -173,6 +173,7 @@ mod hub;
 mod partial;
 mod policy;
 mod read;
+pub mod recovered;
 mod retention;
 mod server_visibility;
 mod state_delta;
@@ -390,6 +391,9 @@ pub struct Rooms {
     /// Rooms joined with `members_omitted` and still resyncing their full
     /// state (`partial`, MSC3706).
     partial: partial::PartialRooms,
+    /// Where the stream holds the history of rooms an offline recovery put
+    /// back, which is not news to anyone (`recovered`, #1310).
+    recovered: recovered::Recovered,
 }
 
 /// The events around one event, and the state there.
@@ -701,6 +705,7 @@ impl Rooms {
             stream: crate::stream::Stream::resuming_at(resume_at),
             appended: tokio::sync::Notify::new(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
+            recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
         })
     }
 
@@ -1192,6 +1197,25 @@ impl Rooms {
             );
         });
         Ok(Some((li, state)))
+    }
+
+    /// The events of a room's log in log order, or none for a room this
+    /// store does not have.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the room cannot be read.
+    #[cfg(feature = "synapse-import")]
+    pub(crate) fn imported_log_order(&self, room_id: &str) -> Result<Vec<String>, RoomError> {
+        match self.with_room_read(room_id, |_, log| {
+            Ok(log
+                .entries()
+                .map(|entry| entry.event_id.as_str().to_owned())
+                .collect())
+        }) {
+            Err(RoomError::UnknownRoom(_)) => Ok(Vec::new()),
+            read => read,
+        }
     }
 
     /// Drop a room's in-memory log after an import has written it.
@@ -4536,7 +4560,10 @@ impl Rooms {
                     if slice.is_empty() {
                         continue;
                     }
-                    Some(slice)
+                    // A recovered room is new to this client, not busy: it is
+                    // told of the departure, as on an initial sync, and not
+                    // sent the whole history as one window.
+                    (!self.recovered.overlaps(&room_id, since, until)).then_some(slice)
                 }
             };
             if self.is_forgotten(user_id, &room_id)? {
@@ -5272,6 +5299,11 @@ impl Rooms {
             let Some(record) = StreamRecord::decode(&raw) else {
                 continue;
             };
+            // The history of a room `recover-synapse-rooms apply` put back:
+            // an invite from years ago must not ring a phone today.
+            if self.recovered.holds(&record.room_id, stream_id) {
+                continue;
+            }
             let event_id = self.with_room(&record.room_id, |_, log| {
                 Ok(log
                     .entries()

@@ -1961,6 +1961,8 @@ impl Run<'_, '_> {
             cache_directory: Some(&cache_directory),
             dry_run: options.dry_run,
             log_ids: true,
+            batch: CHUNK,
+            after_batch: &mut || Ok(()),
         }
         .run(
             &source,

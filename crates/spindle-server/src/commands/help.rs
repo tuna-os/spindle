@@ -120,7 +120,7 @@ const COMMANDS: &[Command] = &[
         missing_feature: NO_SYNAPSE,
         ..offline(
             "recover-synapse-rooms",
-            "Plan the recovery of Synapse rooms every local user has left",
+            "Plan, or with the server stopped apply, the recovery of Synapse rooms every local user has left",
             recover::USAGE,
         )
     },
