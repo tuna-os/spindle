@@ -26,6 +26,6 @@ jobs:
         run: echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Build and push
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:v0.1.12-fixes"
-          docker build --build-arg SPINDLE_VERSION=v0.1.12+fixes -t "$image" .
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:v0.1.12-fixes2"
+          docker build --build-arg SPINDLE_VERSION=v0.1.12+fixes2 -t "$image" .
           docker push "$image"
