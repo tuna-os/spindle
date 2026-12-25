@@ -3475,9 +3475,10 @@ struct Delivered {
 
 /// Drain the outbound queue, forever.
 ///
-/// A polling loop rather than a wakeup protocol: the scan of an empty
-/// keyspace is a bounded prefix read, and the poll interval doubles as the
-/// floor of the retry backoff. Rows are deleted only after the destination
+/// A polling loop that an enqueue also wakes. The poll stays for retries
+/// that fall due and for rows the index was not told about: the scan of an
+/// empty keyspace is a bounded prefix read, and the poll interval doubles as
+/// the floor of the retry backoff. Rows are deleted only after the destination
 /// acknowledged the transaction carrying them — a crash between send and
 /// delete re-sends, and the transaction ID being derived from the rows it
 /// carries lets the peer's replay table absorb the duplicate.
@@ -3525,12 +3526,7 @@ pub async fn drain_outbox(
         .min(Duration::from_millis(500))
         .max(Duration::from_millis(25));
     loop {
-        // Wake on the poll interval, or as soon as a delivery ends so its
-        // destination's next transaction need not wait for the tick.
-        let finished = tokio::select! {
-            () = tokio::time::sleep(poll) => None,
-            done = in_flight.join_next_with_id(), if !in_flight.is_empty() => done,
-        };
+        let finished = next_pass(&outbox, poll, &mut in_flight).await;
         let mut outcomes: Vec<Delivered> = Vec::new();
         let mut collect = |done: Result<(tokio::task::Id, Delivered), tokio::task::JoinError>,
                            busy: &mut HashMap<tokio::task::Id, String>| {
@@ -3604,6 +3600,25 @@ pub async fn drain_outbox(
             let handle = in_flight.spawn(send_transaction(transaction, Arc::clone(&metrics)));
             busy.insert(handle.id(), name);
         }
+    }
+}
+
+/// Wait for the next pass of [`drain_outbox`], and return the delivery that
+/// ended the wait, if one did.
+///
+/// Waits for the poll interval, or less: a delivery that ends frees its
+/// destination's next transaction without waiting for the tick, and a newly
+/// queued event is planned at once. Waking early only brings the pass
+/// forward: a destination that is busy or backing off still waits.
+async fn next_pass(
+    outbox: &outbox::OutboxIndex,
+    poll: Duration,
+    in_flight: &mut tokio::task::JoinSet<Delivered>,
+) -> Option<Result<(tokio::task::Id, Delivered), tokio::task::JoinError>> {
+    tokio::select! {
+        () = tokio::time::sleep(poll) => None,
+        () = outbox.enqueued() => None,
+        done = in_flight.join_next_with_id(), if !in_flight.is_empty() => done,
     }
 }
 
@@ -4791,6 +4806,45 @@ mod untouchable_origin_tests {
             federation.delegations.lock().unwrap().len() <= DELEGATIONS_MAX,
             "the cache grew past its cap"
         );
+    }
+}
+
+#[cfg(test)]
+mod outbox_wake_tests {
+    use super::*;
+
+    /// A newly queued event must not wait for the poll (#1314). The clock
+    /// is paused, so it moves only when the wait sleeps to its timer.
+    #[tokio::test(start_paused = true)]
+    async fn an_enqueue_ends_the_wait_without_waiting_for_the_poll() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = FjallStore::open(directory.path()).unwrap();
+        let metrics = crate::metrics::Metrics::default();
+        let index = outbox::OutboxIndex::load(&store);
+        let poll = Duration::from_millis(500);
+        let mut in_flight = tokio::task::JoinSet::new();
+
+        // Queued before the wait began, as while the loop is planning.
+        index
+            .enqueue(&store, &metrics, &[("a.example", 1)], b"{}")
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(next_pass(&index, poll, &mut in_flight).await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // Queued while the loop waits.
+        let start = tokio::time::Instant::now();
+        let (finished, queued) = tokio::join!(next_pass(&index, poll, &mut in_flight), async {
+            index.enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+        });
+        queued.unwrap();
+        assert!(finished.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // With nothing new queued, the poll still ends the wait.
+        let start = tokio::time::Instant::now();
+        assert!(next_pass(&index, poll, &mut in_flight).await.is_none());
+        assert_eq!(start.elapsed(), poll);
     }
 }
 

@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use spindle_core::keys;
 use spindle_store::{BatchOp, Durability, FjallStore, ReadView, Store, StoreError};
+use tokio::sync::Notify;
 
 use super::OutboxRow;
 use crate::metrics::Metrics;
@@ -84,6 +85,9 @@ struct State {
 pub struct OutboxIndex {
     state: Mutex<State>,
     cap: usize,
+    /// Signalled by each enqueue, so the delivery loop need not wait for
+    /// its poll to find the rows.
+    wake: Notify,
 }
 
 /// Stops a [`ReadView::visit_prefix`] once a page is read.
@@ -221,6 +225,7 @@ impl OutboxIndex {
         let index = Self {
             state: Mutex::new(State::default()),
             cap,
+            wake: Notify::new(),
         };
         index.rescan(store);
         index
@@ -259,6 +264,13 @@ impl OutboxIndex {
                 queue.generation += 1;
             }
         }
+    }
+
+    /// Wait until rows are queued. An enqueue that happened while nobody
+    /// was waiting is remembered, so one that lands while the delivery loop
+    /// is planning ends its next wait.
+    pub(super) async fn enqueued(&self) {
+        self.wake.notified().await;
     }
 
     /// Whether no destination has rows.
@@ -323,6 +335,9 @@ impl OutboxIndex {
         for (destination, excess) in excess {
             self.shed(store, metrics, destination, excess);
         }
+        // `notify_one` and not `notify_waiters`: it keeps a permit when the
+        // loop is not waiting.
+        self.wake.notify_one();
         Ok(())
     }
 
