@@ -2377,17 +2377,29 @@ async fn upgrade_room(
             ),
         ));
     }
-    let old_state = state
+    let reader = state
         .rooms
         .reader(&identity.user_id, &room_id)
-        .map_err(room_error)?
-        .state()
         .map_err(room_error)?;
+    let old_state = reader.state().map_err(room_error)?;
 
     // Whether this user may end the room, asked of the old room before
     // anything is built. The tombstone is a real state event and faces the
     // real power-level check when it is sent; asking first means a refusal
-    // does not leave an orphaned replacement room behind.
+    // does not leave an orphaned replacement room behind. The replacement
+    // has no ID yet, and no authorization rule reads it.
+    state
+        .rooms
+        .check_state(
+            &room_id,
+            &identity.user_id,
+            state.key.pair(),
+            "m.room.tombstone",
+            "",
+            &tombstone_content(""),
+        )
+        .map_err(room_error)?;
+
     let carried = carried_state(&old_state);
 
     // The old room's power levels come across too, but only after the

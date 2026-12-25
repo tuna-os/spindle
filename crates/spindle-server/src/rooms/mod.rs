@@ -2798,6 +2798,37 @@ impl Rooms {
         Ok(roster)
     }
 
+    /// Whether the rules would let `sender` set this state event now. The
+    /// event is built and authorized, and never appended.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] if the room is unknown or the rules refuse it.
+    pub fn check_state(
+        &self,
+        room_id: &str,
+        sender: &str,
+        key: &Ed25519KeyPair,
+        event_type: &str,
+        state_key: &str,
+        content: &Value,
+    ) -> Result<(), RoomError> {
+        self.with_room(room_id, |rooms, log| {
+            rooms
+                .build_event(
+                    log,
+                    room_id,
+                    sender,
+                    key,
+                    event_type,
+                    Some(state_key),
+                    content,
+                    None,
+                )
+                .map(drop)
+        })
+    }
+
     /// Set a state event.
     ///
     /// # Errors
