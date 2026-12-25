@@ -1719,7 +1719,7 @@ pub struct FederationConfig {
 ///
 /// Off by default. With it off -- or in a build without the `hub-mode`
 /// feature -- the server mounts no hub route, sends no hub EDU, and treats
-/// an `m.room.hub` event as the ordinary state event it is to every other
+/// an `org.spindle.msc3995.hub` event as the ordinary state event it is to every other
 /// server.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

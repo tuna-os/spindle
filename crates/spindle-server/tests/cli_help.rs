@@ -16,10 +16,13 @@ const COMMANDS: &[(&str, &str)] = &[
     #[cfg(unix)]
     ("issue-admin-token", "running"),
     ("issue-reset-link", "stopped"),
+    ("link-identity", "stopped"),
+    ("list-identities", "stopped"),
     ("maintain", "stopped"),
     ("migrate", "stopped"),
     ("promote-admin", "stopped"),
     ("prune-snapshots", "any"),
+    ("recover-synapse-rooms", "any"),
     ("reindex-search", "stopped"),
     ("restore", "stopped"),
     #[cfg(unix)]
@@ -27,6 +30,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("set-password-hash", "stopped"),
     ("sfu", "stopped"),
     ("stats", "stopped"),
+    ("unlink-identity", "stopped"),
     ("verify", "stopped"),
     ("verify-media", "stopped"),
 ];

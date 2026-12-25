@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 #[cfg(unix)]
 use super::admin_token;
-use super::{admin, backup, import, maintenance, sfu};
+use super::{admin, backup, import, maintenance, recover, sfu};
 
 /// The state a command needs the server in.
 #[derive(Clone, Copy)]
@@ -104,6 +104,16 @@ const COMMANDS: &[Command] = &[
         admin::RESET_LINK_USAGE,
     ),
     offline(
+        "link-identity",
+        "Link an account to an upstream OIDC identity",
+        admin::LINK_IDENTITY_USAGE,
+    ),
+    offline(
+        "list-identities",
+        "List the upstream OIDC identities of an account",
+        admin::LIST_IDENTITIES_USAGE,
+    ),
+    offline(
         "maintain",
         "Run gc, then compact the store so the freed bytes return",
         maintenance::MAINTAIN_USAGE,
@@ -124,6 +134,15 @@ const COMMANDS: &[Command] = &[
             "prune-snapshots",
             "Remove old copies of the store that upgrades left",
             maintenance::PRUNE_USAGE,
+        )
+    },
+    Command {
+        server: Server::Any,
+        missing_feature: NO_SYNAPSE,
+        ..offline(
+            "recover-synapse-rooms",
+            "Plan, or with the server stopped apply, the recovery of Synapse rooms every local user has left",
+            recover::USAGE,
         )
     },
     offline(
@@ -159,6 +178,11 @@ const COMMANDS: &[Command] = &[
         "stats",
         "Show the rows and bytes of each keyspace",
         maintenance::STATS_USAGE,
+    ),
+    offline(
+        "unlink-identity",
+        "Remove the link of an account to an upstream OIDC identity",
+        admin::UNLINK_IDENTITY_USAGE,
     ),
     offline(
         "verify",

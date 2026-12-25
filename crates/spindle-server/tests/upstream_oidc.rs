@@ -22,6 +22,8 @@ use axum::{Json, Router};
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, RsaKeyPair};
 use serde_json::{Value, json};
 use sha2::Digest;
+use spindle_server::email::MemoryMailer;
+use spindle_server::profiles::{MAX_PROFILE_BYTES, Profiles};
 use spindle_store::FjallStore;
 use tempfile::TempDir;
 
@@ -331,6 +333,8 @@ struct Instance {
     idp: Arc<Idp>,
     store: Arc<FjallStore>,
     config: spindle_server::Config,
+    /// What a restarted server mailed.
+    mailer: Arc<MemoryMailer>,
 }
 
 impl Instance {
@@ -340,10 +344,14 @@ impl Instance {
 
     /// `extra` is appended to the configuration: more providers.
     async fn start_with(rate_limited: bool, extra: &str) -> Instance {
+        Self::start_in(TempDir::new().unwrap(), rate_limited, extra).await
+    }
+
+    /// The same over a store that may already hold accounts.
+    async fn start_in(dir: TempDir, rate_limited: bool, extra: &str) -> Instance {
         let idp = start_idp().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\npublic_base_url = \"http://{name}\"\n\
@@ -373,6 +381,7 @@ impl Instance {
             idp,
             store,
             config,
+            mailer: Arc::default(),
         }
     }
 
@@ -394,8 +403,13 @@ impl Instance {
             self.name, self.address,
         ))
         .unwrap();
-        let app = spindle_server::app(self.config.clone(), Arc::clone(&self.store))
-            .expect("the app builds");
+        let app = spindle_server::app_with_mailer(
+            self.config.clone(),
+            Arc::clone(&self.store),
+            Arc::default(),
+            Arc::clone(&self.mailer) as Arc<dyn spindle_server::email::Mailer>,
+        )
+        .expect("the app builds");
         self.serving = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -536,7 +550,17 @@ async fn sign_in(
 ) -> (String, Page) {
     let page = browser.get(server, &server.url(start)).await;
     assert_eq!(page.status, 303, "{start}: {}", page.body);
-    let authorize = page.location;
+    answer_upstream(server, browser, &page.location, answer).await
+}
+
+/// The upstream's half of [`sign_in`], from the URL Spindle sent the
+/// browser to.
+async fn answer_upstream(
+    server: &Instance,
+    browser: &mut Browser,
+    authorize: &str,
+    answer: impl FnOnce(&Instance, &str) -> Answer,
+) -> (String, Page) {
     assert!(
         authorize.starts_with(&format!("{}/authorize?", server.idp.issuer)),
         "{authorize}"
@@ -628,6 +652,37 @@ async fn first_sign_in_makes_the_account_and_the_next_finds_it_by_its_link() {
     let home = browser.get(&server, &server.url("/account/")).await;
     assert!(home.body.contains(&server.user("ursula")), "{}", home.body);
     assert!(server.available("renamed").await);
+}
+
+/// The provider's name is left out when the profile has no room for it, and
+/// the sign-in still goes through.
+#[tokio::test]
+async fn a_first_sign_in_succeeds_when_the_name_does_not_fit_the_profile() {
+    let server = Instance::start().await;
+    let user = server.user("ursula");
+    let filler = json!("x".repeat(MAX_PROFILE_BYTES - 30));
+    let profiles = Profiles::new(Arc::clone(&server.store));
+    profiles
+        .set_field(&user, "org.example.big", Some(filler.clone()))
+        .unwrap()
+        .expect("the filler alone fits");
+
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("subject-1", "ursula")),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert!(browser.signed_in());
+    let home = browser.get(&server, &server.url("/account/")).await;
+    assert!(home.body.contains(&user), "{}", home.body);
+
+    let profile = profiles.get(&user).unwrap();
+    assert_eq!(profile.displayname, None);
+    assert!(profile.extra["org.example.big"] == filler);
 }
 
 #[tokio::test]
@@ -937,6 +992,116 @@ async fn a_taken_name_is_not_handed_over_and_linking_by_email_is_opt_in() {
     let home = browser.get(&server, &server.url("/account/")).await;
     assert!(home.body.contains(&server.user("carol")), "{}", home.body);
     assert!(server.available("someone-else").await);
+}
+
+/// Everything the log layer writes.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// #1270: an operator needs the `sub` to link the account whose name a
+/// sign-in asked for, and that is the only refusal whose log line has it.
+#[tokio::test]
+async fn only_a_taken_name_logs_the_subject_and_the_page_never_shows_it() {
+    // Global, so that no other test's thread can cache the callsite as
+    // disabled. The other tests here then write to this log too, so each
+    // assertion looks for names and subjects that only this test uses.
+    let captured = Captured::default();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish(),
+    )
+    .expect("no other test installs a global subscriber");
+    let server =
+        Instance::start_with(false, "[server_notices]\nlocalpart = \"log-notices\"\n").await;
+    register_with_password(&server, "log-taken").await;
+    let refusal = |reason: &str| {
+        let log = captured.text();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("upstream sign-in refused") && line.contains(reason))
+            .collect();
+        assert_eq!(lines.len(), 1, "one refusal for {reason}: {log}");
+        lines[0].to_owned()
+    };
+
+    // Long, to show that it is not cut.
+    let subject = format!("log-sub-taken|{}", "0123456789abcdef".repeat(15));
+    let (_, page) = sign_in(
+        &server,
+        &mut Browser::default(),
+        "/upstream/authorize/mock",
+        plain(person(&subject, "log-taken")),
+    )
+    .await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    assert!(!page.body.contains("log-sub-taken"), "{}", page.body);
+    let line = refusal("log-taken");
+    assert!(line.contains(r#"provider=Some("mock")"#), "{line}");
+    assert!(line.contains(&format!("subject={subject:?}")), "{line}");
+    assert!(!line.contains("log-taken Example"), "{line}");
+
+    // A newline in the subject does not start a line of its own.
+    let (_, page) = sign_in(
+        &server,
+        &mut Browser::default(),
+        "/upstream/authorize/trusting",
+        plain(person("log-sub-split\nforged", "log-taken")),
+    )
+    .await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    let line = refusal("log-sub-split");
+    assert!(
+        line.contains(r#"subject="log-sub-split\nforged""#),
+        "{line}"
+    );
+
+    // Linking is the remedy for neither of these: a name reserved for the
+    // server, and one that cannot be a Matrix username.
+    for (subject, username, status) in [
+        ("log-sub-reserved", "log-notices", 409),
+        ("log-sub-invalid", "log invalid", 403),
+    ] {
+        let (_, page) = sign_in(
+            &server,
+            &mut Browser::default(),
+            "/upstream/authorize/mock",
+            plain(person(subject, username)),
+        )
+        .await;
+        assert_eq!(page.status, status, "{username}: {}", page.body);
+        assert!(!page.body.contains(subject), "{}", page.body);
+        let line = refusal(username);
+        assert!(!line.contains("subject"), "{line}");
+        let log = captured.text();
+        assert!(!log.contains(subject), "{username}: {log}");
+    }
 }
 
 /// Authelia's default: the ID token says who, userinfo says the rest. And
@@ -1390,6 +1555,224 @@ async fn an_administrator_links_an_existing_account_through_external_ids() {
     assert_eq!(status, 404);
 }
 
+/// Nextest sets `NEXTEST_BIN_EXE_spindle` to the extracted binary when running
+/// from an archive, where the compile-time `CARGO_BIN_EXE_spindle` is absent.
+fn spindle_bin() -> std::ffi::OsString {
+    std::env::var_os("NEXTEST_BIN_EXE_spindle")
+        .unwrap_or_else(|| std::ffi::OsString::from(env!("CARGO_BIN_EXE_spindle")))
+}
+
+/// A stopped server for the offline commands: a store with accounts that
+/// predate its provider `mock`, and the config that names both.
+struct Stopped {
+    dir: TempDir,
+    config: tempfile::NamedTempFile,
+}
+
+impl Stopped {
+    fn with_accounts(localparts: &[&str]) -> Stopped {
+        let dir = TempDir::new().unwrap();
+        {
+            let store = FjallStore::open(dir.path()).unwrap();
+            let accounts = spindle_server::accounts::Accounts::new(&store, "example.org");
+            for localpart in localparts {
+                accounts.register(localpart, "hunter2hunter2").unwrap();
+            }
+        }
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            format!(
+                "[server]\nname = \"example.org\"\n[storage]\npath = \"{}\"\n\
+                 [auth]\nbuiltin_oidc = true\n[[auth.upstream_oidc]]\nid = \"mock\"\n\
+                 issuer = \"https://sso.example.org\"\nclient_id = \"{CLIENT_ID}\"\n\
+                 client_secret = \"{CLIENT_SECRET}\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        Stopped { dir, config }
+    }
+
+    /// Run `spindle <command> <config> <arguments>`: whether it succeeded,
+    /// its stdout and its stderr.
+    fn run(&self, command: &str, arguments: &[&str]) -> (bool, String, String) {
+        let output = std::process::Command::new(spindle_bin())
+            .arg(command)
+            .arg(self.config.path())
+            .args(arguments)
+            .output()
+            .expect("the spindle binary runs");
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    /// Run a command that must refuse, saying `why`.
+    fn refuses(&self, command: &str, arguments: &[&str], why: &str) {
+        let (ok, _, stderr) = self.run(command, arguments);
+        assert!(!ok, "{command} {arguments:?} was accepted");
+        assert!(stderr.contains(why), "{command} {arguments:?}: {stderr}");
+    }
+
+    /// Run a command that must succeed; its stdout.
+    fn accepts(&self, command: &str, arguments: &[&str]) -> String {
+        let (ok, stdout, stderr) = self.run(command, arguments);
+        assert!(ok, "{command} {arguments:?}: {stderr}");
+        stdout
+    }
+
+    /// Every audit record in the store, oldest first.
+    fn audit(&self) -> Vec<Value> {
+        audit_records(&FjallStore::open(self.dir.path()).unwrap())
+    }
+}
+
+fn audit_records(store: &FjallStore) -> Vec<Value> {
+    let prefix = [
+        spindle_core::keys::KEY_SCHEMA_VERSION,
+        spindle_core::keys::Keyspace::AuditLog as u8,
+    ];
+    spindle_store::ReadView::scan_prefix(store, &prefix)
+        .unwrap()
+        .iter()
+        .map(|(_, raw)| serde_json::from_slice(raw).unwrap())
+        .collect()
+}
+
+/// #1270: the command line refuses what the admin API refuses, and a
+/// refusal leaves neither a link nor an audit record.
+#[test]
+fn the_link_commands_refuse_a_wrong_link_and_write_nothing() {
+    let server = Stopped::with_accounts(&["erin", "mallory"]);
+    server.accepts("link-identity", &["erin", "mock", "erin-at-idp"]);
+    let before = server.audit();
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    server.refuses("link-identity", &["erin", "mock"], "usage: spindle link-id");
+    server.refuses("link-identity", &["erin", "nowhere", "x"], "nowhere");
+    server.refuses("link-identity", &["erin", "mock", ""], "empty");
+    server.refuses("link-identity", &["nobody", "mock", "x"], "no account");
+    server.refuses(
+        "link-identity",
+        &["@erin:elsewhere.org", "mock", "x"],
+        "not a user of this server",
+    );
+    server.refuses(
+        "link-identity",
+        &["mallory", "mock", "erin-at-idp"],
+        "linked to another account",
+    );
+    server.refuses(
+        "unlink-identity",
+        &["mallory", "mock", "erin-at-idp"],
+        "linked to another account",
+    );
+    server.refuses("unlink-identity", &["erin", "mock", "x"], "not linked");
+    server.refuses("list-identities", &["nobody"], "no account");
+
+    // The link it already has is no change, so there is nothing to audit.
+    server.accepts("link-identity", &["erin", "mock", "erin-at-idp"]);
+
+    assert_eq!(server.audit(), before);
+    assert_eq!(
+        server.accepts("list-identities", &["@erin:example.org"]),
+        "mock\terin-at-idp\n"
+    );
+    assert_eq!(server.accepts("list-identities", &["mallory"]), "");
+}
+
+/// #1270: an account that predates the provider is linked from the command
+/// line with the server stopped. The server started over that store signs
+/// the identity in to it, and does not sign in one that was unlinked. Each
+/// change is audited, and the records survive the server's own: it numbers
+/// its records above the ones written while it was down.
+#[tokio::test]
+async fn an_identity_linked_offline_signs_in_to_the_existing_account() {
+    let stopped = Stopped::with_accounts(&["erin", "root"]);
+    stopped.accepts("link-identity", &["erin", "mock", "erin-at-idp"]);
+    stopped.accepts("link-identity", &["erin", "mock", "erin-old"]);
+    stopped.accepts("unlink-identity", &["erin", "mock", "erin-old"]);
+    let offline = stopped.audit();
+    let summary: Vec<_> = offline
+        .iter()
+        .map(|record| {
+            (
+                record["actor"].as_str().unwrap(),
+                record["action"].as_str().unwrap(),
+                record["target"].as_str().unwrap(),
+                record["detail"]["auth_provider"].as_str().unwrap(),
+                record["detail"]["external_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let erin = "@erin:example.org";
+    assert_eq!(
+        summary,
+        [
+            ("cli", "link_identity", erin, "mock", "erin-at-idp"),
+            ("cli", "link_identity", erin, "mock", "erin-old"),
+            ("cli", "unlink_identity", erin, "mock", "erin-old"),
+        ]
+    );
+
+    let server = Instance::start_in(stopped.dir, false, "").await;
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("erin-at-idp", "erin")),
+    )
+    .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    let home = browser.get(&server, &server.url("/account/")).await;
+    assert!(home.body.contains(&server.user("erin")), "{}", home.body);
+
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        "/upstream/authorize/mock",
+        plain(person("erin-old", "erin")),
+    )
+    .await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    assert!(!browser.signed_in());
+
+    // One audited change for each offline record it could have overwritten.
+    let accounts = spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name);
+    accounts.set_admin("root", true).unwrap();
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/login",
+            Some(
+                json!({ "type": "m.login.password", "password": "hunter2hunter2",
+                         "identifier": { "type": "m.id.user", "user": "root" } }),
+            ),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let token = body["access_token"].as_str().unwrap();
+    for name in ["one", "two", "three", "four"] {
+        let (status, body) = admin_call(
+            &server,
+            token,
+            reqwest::Method::PUT,
+            format!("/_synapse/admin/v2/users/{}", server.user("erin")),
+            Some(json!({ "displayname": name })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let records = audit_records(&server.store);
+    assert_eq!(records.len(), offline.len() + 4, "{records:?}");
+    assert_eq!(records[..offline.len()], offline[..]);
+}
+
 // ---- `[auth] password_login = false` (#1272) --------------------------
 
 const PASSWORD: &str = "hunter2hunter2";
@@ -1473,10 +1856,16 @@ fn assert_only_buttons(page: &Page, providers: &[&str], what: &str) {
 
 /// Sign in through the client API's SSO; the access token.
 async fn sso_token(server: &Instance, sub: &str, username: &str) -> String {
+    sso_token_from(server, sub, username, "mock").await
+}
+
+/// The same through one provider of several.
+async fn sso_token_from(server: &Instance, sub: &str, username: &str, provider: &str) -> String {
+    let start = SSO_REDIRECT.replace('?', &format!("/{provider}?"));
     let (_, page) = sign_in(
         server,
         &mut Browser::default(),
-        SSO_REDIRECT,
+        &start,
         plain(person(sub, username)),
     )
     .await;
@@ -1836,6 +2225,135 @@ async fn with_password_login_off_one_provider_is_gone_to_directly() {
     assert_eq!(page.location, "/oauth2/device?user_code=ABCD-EFGH");
 }
 
+/// Every `login_hint` in the query of `url`, decoded.
+fn login_hints(url: &str) -> Vec<String> {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == "login_hint")
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
+/// MSC4198: an address goes to the provider; a Matrix ID, which means
+/// nothing there, and a hint that is neither do not.
+#[tokio::test]
+async fn a_login_hint_address_goes_to_the_only_provider() {
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock"], "").await;
+    let request = authorization_request(&server).await;
+    let authorize = |hint: &str| {
+        let mut fields = request.clone();
+        fields.push(("login_hint", hint.to_owned()));
+        format!("/oauth2/authorize?{}", query_of(&fields))
+    };
+
+    let hint = "al+ice&prompt=none@example.org";
+    let page = Browser::default()
+        .get(&server, &server.url(&authorize(hint)))
+        .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert_eq!(login_hints(&page.location), [hint], "{}", page.location);
+    assert!(
+        page.location
+            .contains("login_hint=al%2Bice%26prompt%3Dnone%40example.org"),
+        "{}",
+        page.location
+    );
+
+    for hint in ["Alice.O'Brien@mail-1.example.org", "alice@localhost"] {
+        let page = Browser::default()
+            .get(&server, &server.url(&authorize(hint)))
+            .await;
+        assert_eq!(login_hints(&page.location), [hint], "{}", page.location);
+    }
+
+    for hint in [
+        format!("mxid:{}", server.user("alice")),
+        "mxid:@alice:elsewhere.example".to_owned(),
+        "mxid:@<script>:example.org".to_owned(),
+        "not an address".to_owned(),
+        "alice@example.org/path?a=b&c".to_owned(),
+        format!("{}@example.org", "a".repeat(300)),
+    ] {
+        let page = Browser::default()
+            .get(&server, &server.url(&authorize(&hint)))
+            .await;
+        assert_eq!(page.status, 303, "{hint}: {}", page.body);
+        assert!(
+            !page.location.contains("login_hint"),
+            "{hint}: {}",
+            page.location
+        );
+    }
+
+    // The provider says who signed in. The hint does not, and it is gone
+    // from the request the browser comes back to.
+    let mut browser = Browser::default();
+    let (_, page) = sign_in(
+        &server,
+        &mut browser,
+        &authorize("alice@example.org"),
+        plain(person("v-1", "victor")),
+    )
+    .await;
+    assert!(
+        page.location.starts_with("/oauth2/authorize?") && login_hints(&page.location).is_empty(),
+        "{}",
+        page.location
+    );
+    // Nor does one name another account than the browser session's.
+    let consent = browser
+        .get(
+            &server,
+            &server.url(&authorize(&format!("mxid:{}", server.user("alice")))),
+        )
+        .await;
+    assert!(
+        consent
+            .body
+            .contains(&format!("Continue as {}", server.user("victor"))),
+        "{}",
+        consent.body
+    );
+}
+
+/// MSC4198: the same through the button of the sign-in page.
+#[tokio::test]
+async fn a_login_hint_address_goes_through_the_provider_button() {
+    let server = Instance::start().await;
+    let mut request = authorization_request(&server).await;
+    request.push(("login_hint", "al+ice@example.org".to_owned()));
+    let mut browser = Browser::default();
+    let page = browser
+        .get(
+            &server,
+            &server.url(&format!("/oauth2/authorize?{}", query_of(&request))),
+        )
+        .await;
+    let start = page
+        .body
+        .split("href=\"")
+        .find(|rest| rest.starts_with("/upstream/authorize/mock?"))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .replace("&amp;", "&");
+    let upstream = browser.get(&server, &server.url(&start)).await;
+    assert_eq!(upstream.status, 303, "{}", upstream.body);
+    assert_eq!(login_hints(&upstream.location), ["al+ice@example.org"]);
+
+    // The button's address is one a stranger can write too.
+    for hint in ["not+an+address", "mxid%3A%40alice%3Aexample.org"] {
+        let page = browser
+            .get(
+                &server,
+                &server.url(&format!("/upstream/authorize/mock?login_hint={hint}")),
+            )
+            .await;
+        assert_eq!(page.status, 303, "{}", page.body);
+        assert!(!page.location.contains("login_hint"), "{}", page.location);
+    }
+}
+
 #[tokio::test]
 async fn with_password_login_off_the_account_page_stands_in_for_the_password() {
     use reqwest::Method;
@@ -1847,7 +2365,8 @@ async fn with_password_login_off_the_account_page_stands_in_for_the_password() {
     let (_, body) = server.api_as(Some(&other), Method::GET, whoami, None).await;
     let device = body["device_id"].as_str().unwrap().to_owned();
 
-    // The client API cannot remove a device: nothing here re-authenticates.
+    // The client API asks for a new sign-in at the provider, whatever
+    // password comes with the request.
     let path = format!("/_matrix/client/v3/devices/{device}");
     for auth in [
         json!({}),
@@ -1856,7 +2375,7 @@ async fn with_password_login_off_the_account_page_stands_in_for_the_password() {
         let answer = server
             .api_as(Some(&token), Method::DELETE, &path, Some(auth))
             .await;
-        assert_refused(&answer, "DELETE device");
+        challenge(&answer, "DELETE device");
     }
     let (status, _) = server.api_as(Some(&other), Method::GET, whoami, None).await;
     assert_eq!(status, 200, "the device survives");
@@ -2018,5 +2537,444 @@ async fn with_password_login_off_an_appservice_still_registers_and_manages_devic
             .api_as(Some("as_token"), method, &device, Some(json!({})))
             .await;
         assert_eq!(status, expected, "{body}");
+    }
+}
+
+// ---- Re-authentication through the provider (#1272) --------------------
+
+/// The session of a challenge that offers the provider and nothing else.
+fn challenge(answer: &(u16, Value), what: &str) -> String {
+    assert_eq!(answer.0, 401, "{what}: {}", answer.1);
+    assert_eq!(
+        answer.1["flows"],
+        json!([{ "stages": ["m.login.sso"] }]),
+        "{what}"
+    );
+    assert_eq!(answer.1["params"], json!({}), "{what}");
+    let session = answer.1["session"].as_str().unwrap();
+    assert_eq!(session.len(), 64, "{what}: a random session");
+    session.to_owned()
+}
+
+fn fallback(session: &str) -> String {
+    format!("/_matrix/client/v3/auth/m.login.sso/fallback/web?session={session}")
+}
+
+/// A person whose provider says when they signed in, or does not.
+fn signed_in_at(sub: &str, username: &str, auth_time: Option<u64>) -> Value {
+    let mut claims = person(sub, username);
+    if let Some(at) = auth_time {
+        claims["auth_time"] = json!(at);
+    }
+    claims
+}
+
+/// Follow the fallback page of `session` to the provider, which answers
+/// with `claims`: the page the person ends on. No browser session and no
+/// login token may come of it, whatever the outcome.
+async fn reauthenticate(server: &Instance, session: &str, claims: Value) -> Page {
+    let mut browser = Browser::default();
+    let path = fallback(session);
+    let page = browser.get(server, &server.url(&path)).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.location.is_empty(), "GET starts nothing");
+    let csrf = field(&page.body, "csrf");
+    let page = browser
+        .post(server, &path, &[("csrf", &csrf), ("provider", "mock")])
+        .await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert!(page.location.contains("prompt=login"), "{}", page.location);
+    assert!(page.location.contains("max_age=0"), "{}", page.location);
+    let (_, page) = answer_upstream(server, &mut browser, &page.location, plain(claims)).await;
+    assert!(!browser.signed_in(), "no browser session");
+    assert!(!page.body.contains("loginToken"), "{}", page.body);
+    assert!(page.location.is_empty(), "{}", page.location);
+    page
+}
+
+async fn confirm(server: &Instance, session: &str, sub: &str, username: &str) {
+    let page = reauthenticate(server, session, signed_in_at(sub, username, Some(now()))).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+}
+
+/// The answer to a spec fallback retry: the session, and no `type`.
+fn with_session(mut body: Value, session: &str) -> Value {
+    body["auth"] = json!({ "session": session });
+    body
+}
+
+async fn device_of(server: &Instance, token: &str) -> String {
+    let whoami = "/_matrix/client/v3/account/whoami";
+    let (status, body) = server
+        .api_as(Some(token), reqwest::Method::GET, whoami, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    body["device_id"].as_str().unwrap().to_owned()
+}
+
+async fn device_exists(server: &Instance, token: &str, device: &str) -> bool {
+    let path = format!("/_matrix/client/v3/devices/{device}");
+    let (status, _) = server
+        .api_as(Some(token), reqwest::Method::GET, &path, None)
+        .await;
+    status == 200
+}
+
+async fn upstream_only() -> Instance {
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock"], "").await;
+    server
+}
+
+#[tokio::test]
+async fn a_new_sign_in_at_the_provider_deletes_devices_once() {
+    use reqwest::Method;
+    let server = upstream_only().await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let mut devices = Vec::new();
+    for _ in 0..3 {
+        let other = sso_token(&server, "v-1", "victor").await;
+        devices.push(device_of(&server, &other).await);
+    }
+
+    // One device. The type may come with the session, as well as not.
+    let path = format!("/_matrix/client/v3/devices/{}", devices[0]);
+    let delete = |auth: Option<Value>| server.api_as(Some(&token), Method::DELETE, &path, auth);
+    let session = challenge(&delete(Some(json!({}))).await, "DELETE");
+    let mut browser = Browser::default();
+    let page = browser.get(&server, &server.url(&fallback(&session))).await;
+    assert!(page.body.contains(&devices[0]), "{}", page.body);
+    assert!(page.body.contains(&server.user("victor")), "{}", page.body);
+    confirm(&server, &session, "v-1", "victor").await;
+    let auth = json!({ "type": "m.login.sso", "session": session });
+    let (status, body) = delete(Some(json!({ "auth": auth }))).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!device_exists(&server, &token, &devices[0]).await);
+
+    // Several, however the client orders or repeats them.
+    let bulk = "/_matrix/client/v3/delete_devices";
+    let post = |body: Option<Value>| server.api_as(Some(&token), Method::POST, bulk, body);
+    let one = json!({ "devices": [devices[1], devices[2]] });
+    let same = json!({ "devices": [devices[2], devices[1], devices[2]] });
+    let session = challenge(&post(Some(one.clone())).await, "delete_devices");
+    confirm(&server, &session, "v-1", "victor").await;
+    let (status, body) = post(Some(with_session(same.clone(), &session))).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!device_exists(&server, &token, &devices[1]).await);
+    assert!(!device_exists(&server, &token, &devices[2]).await);
+
+    // The session is spent: the same request is challenged again.
+    let next = challenge(
+        &post(Some(with_session(same, &session))).await,
+        "a spent session",
+    );
+    assert_ne!(next, session);
+    let page = browser.get(&server, &server.url(&fallback(&session))).await;
+    assert_eq!(page.status, 404, "{}", page.body);
+}
+
+#[tokio::test]
+async fn a_new_sign_in_at_the_provider_deactivates_the_account() {
+    use reqwest::Method;
+    let server = upstream_only().await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let path = "/_matrix/client/v3/account/deactivate";
+    let post = |body: Option<Value>| server.api_as(Some(&token), Method::POST, path, body);
+    let session = challenge(&post(Some(json!({}))).await, "deactivate");
+    confirm(&server, &session, "v-1", "victor").await;
+    let (status, body) = post(Some(with_session(json!({}), &session))).await;
+    assert_eq!(status, 200, "{body}");
+    let accounts = spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name);
+    assert!(accounts.account("victor").unwrap().unwrap().deactivated);
+}
+
+#[tokio::test]
+async fn a_new_sign_in_at_the_provider_lets_an_address_be_added() {
+    use reqwest::Method;
+    let server = upstream_only().await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let (status, body) = server
+        .api_as(
+            Some(&token),
+            Method::POST,
+            "/_matrix/client/v3/account/3pid/email/requestToken",
+            Some(json!({ "client_secret": "c", "email": "v@example.org", "send_attempt": 1 })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let add = json!({ "client_secret": "c", "sid": body["sid"] });
+    let path = "/_matrix/client/v3/account/3pid/add";
+    let post = |body: Option<Value>| server.api_as(Some(&token), Method::POST, path, body);
+
+    let session = challenge(&post(Some(add.clone())).await, "3pid add");
+    let page = Browser::default()
+        .get(&server, &server.url(&fallback(&session)))
+        .await;
+    assert!(page.body.contains("v@example.org"), "{}", page.body);
+    confirm(&server, &session, "v-1", "victor").await;
+
+    // For another validation session it is worth nothing.
+    let other = json!({ "client_secret": "c", "sid": "another" });
+    challenge(
+        &post(Some(with_session(other, &session))).await,
+        "another sid",
+    );
+    let mut waited = 0;
+    while server.mailer.sent().is_empty() {
+        waited += 1;
+        assert!(waited < 500, "no mail came");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mail = server.mailer.sent().remove(0).body;
+    let link = mail.split("token=").nth(1).unwrap();
+    let link = link.split_whitespace().next().unwrap();
+    let page = Browser::default()
+        .post(&server, "/account/3pid/validate", &[("token", link)])
+        .await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    let (status, body) = post(Some(with_session(add, &session))).await;
+    assert_eq!(status, 200, "{body}");
+    let list = "/_matrix/client/v3/account/3pid";
+    let (_, body) = server.api_as(Some(&token), Method::GET, list, None).await;
+    assert_eq!(body["threepids"][0]["address"], "v@example.org", "{body}");
+}
+
+/// A session counts once it is completed, and only for the request, the
+/// device and the user it was opened for.
+#[tokio::test]
+async fn a_reauthentication_is_bound_to_its_request() {
+    use reqwest::Method;
+    let server = upstream_only().await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let second = sso_token(&server, "v-1", "victor").await;
+    let device = device_of(&server, &second).await;
+    let wanda = sso_token(&server, "w-1", "wanda").await;
+    let own = device_of(&server, &token).await;
+    let path = format!("/_matrix/client/v3/devices/{device}");
+    let try_with = |token: &str, method: Method, path: &str, body: Value, session: &str| {
+        let (server, token, path) = (&server, token.to_owned(), path.to_owned());
+        let body = Some(with_session(body, session));
+        async move { server.api_as(Some(&token), method, &path, body).await }
+    };
+
+    let answer = server
+        .api_as(Some(&token), Method::DELETE, &path, None)
+        .await;
+    let session = challenge(&answer, "no body");
+    // Not completed: the client that asks early keeps its session.
+    let answer = try_with(&token, Method::DELETE, &path, json!({}), &session).await;
+    assert_eq!(challenge(&answer, "not completed"), session);
+
+    confirm(&server, &session, "v-1", "victor").await;
+    let bulk = "/_matrix/client/v3/delete_devices";
+    let deactivate = "/_matrix/client/v3/account/deactivate";
+    let own_path = format!("/_matrix/client/v3/devices/{own}");
+    for (what, token, method, path, body) in [
+        (
+            "another device id",
+            &token,
+            Method::DELETE,
+            own_path.as_str(),
+            json!({}),
+        ),
+        (
+            "the bulk form",
+            &token,
+            Method::POST,
+            bulk,
+            json!({ "devices": [device] }),
+        ),
+        (
+            "another operation",
+            &token,
+            Method::POST,
+            deactivate,
+            json!({}),
+        ),
+        ("another user", &wanda, Method::POST, deactivate, json!({})),
+        (
+            "another requesting device",
+            &second,
+            Method::DELETE,
+            path.as_str(),
+            json!({}),
+        ),
+    ] {
+        let answer = try_with(token, method, path, body, &session).await;
+        assert_ne!(challenge(&answer, what), session, "{what}");
+    }
+    let password = json!({ "auth": {
+        "type": "m.login.password", "password": PASSWORD, "session": session,
+    } });
+    let answer = server
+        .api_as(Some(&token), Method::DELETE, &path, Some(password))
+        .await;
+    challenge(&answer, "a password");
+    assert!(device_exists(&server, &token, &device).await);
+
+    // None of that spent it.
+    let (status, body) = try_with(&token, Method::DELETE, &path, json!({}), &session).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn a_stale_or_foreign_sign_in_confirms_nothing() {
+    use reqwest::Method;
+    let server = upstream_only().await;
+    let token = sso_token(&server, "v-1", "victor").await;
+    let other = sso_token(&server, "v-1", "victor").await;
+    let device = device_of(&server, &other).await;
+    sso_token(&server, "w-1", "wanda").await;
+    let path = format!("/_matrix/client/v3/devices/{device}");
+    let delete = |body: Option<Value>| server.api_as(Some(&token), Method::DELETE, &path, body);
+
+    let session = challenge(&delete(None).await, "DELETE");
+    let fresh = Some(now());
+    let mut text = signed_in_at("v-1", "victor", None);
+    text["auth_time"] = json!(now().to_string());
+    for (what, claims, why) in [
+        (
+            "no auth_time",
+            signed_in_at("v-1", "victor", None),
+            "fresh sign-in",
+        ),
+        ("auth_time as text", text, "fresh sign-in"),
+        (
+            "stale",
+            signed_in_at("v-1", "victor", Some(now() - 120)),
+            "fresh sign-in",
+        ),
+        (
+            "in the future",
+            signed_in_at("v-1", "victor", Some(now() + 600)),
+            "fresh sign-in",
+        ),
+        (
+            "another account",
+            signed_in_at("w-1", "wanda", fresh),
+            "another account",
+        ),
+        (
+            "not linked",
+            signed_in_at("n-1", "newcomer", fresh),
+            "not linked",
+        ),
+        (
+            "not linked, same name",
+            signed_in_at("n-2", "victor", fresh),
+            "not linked",
+        ),
+    ] {
+        let page = reauthenticate(&server, &session, claims).await;
+        assert_eq!(page.status, 403, "{what}: {}", page.body);
+        assert!(page.body.contains(why), "{what}: {}", page.body);
+        let answer = delete(Some(with_session(json!({}), &session))).await;
+        assert_eq!(challenge(&answer, what), session, "{what}");
+    }
+    assert!(server.available("newcomer").await, "no account was made");
+    assert!(device_exists(&server, &token, &device).await);
+
+    // An account that cannot sign in cannot confirm either.
+    let accounts = spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name);
+    accounts.set_locked("victor", true).unwrap();
+    let page = reauthenticate(&server, &session, signed_in_at("v-1", "victor", fresh)).await;
+    assert_eq!(page.status, 403, "{}", page.body);
+    accounts.set_locked("victor", false).unwrap();
+    let answer = delete(Some(with_session(json!({}), &session))).await;
+    assert_eq!(challenge(&answer, "locked"), session);
+}
+
+#[tokio::test]
+async fn the_fallback_page_starts_a_flow_only_from_its_own_form() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    server.restart(false, &["mock", "second"], "").await;
+    let token = sso_token_from(&server, "v-1", "victor", "mock").await;
+    let answer = server
+        .api_as(
+            Some(&token),
+            Method::POST,
+            "/_matrix/client/v3/delete_devices",
+            Some(json!({ "devices": ["<b>D</b>"] })),
+        )
+        .await;
+    let session = challenge(&answer, "delete_devices");
+    let path = fallback(&session);
+
+    let mut browser = Browser::default();
+    let page = browser.get(&server, &server.url(&path)).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("&lt;b&gt;D&lt;/b&gt;"), "{}", page.body);
+    assert!(!page.body.contains("<b>D</b>"), "{}", page.body);
+    assert!(page.body.contains("only if you started"), "{}", page.body);
+    assert!(page.body.contains("Mock mock"), "{}", page.body);
+    assert!(!page.body.contains("Mock second"), "not linked there");
+    let csrf = field(&page.body, "csrf");
+
+    for (what, form) in [
+        ("no token", vec![("provider", "mock")]),
+        ("a wrong token", vec![("provider", "mock"), ("csrf", "0")]),
+        ("not linked", vec![("provider", "second"), ("csrf", &csrf)]),
+        ("no provider", vec![("csrf", &csrf)]),
+    ] {
+        let page = browser.post(&server, &path, &form).await;
+        assert_eq!(page.status, 403, "{what}: {}", page.body);
+        assert!(!browser.jar.contains_key("spindle_upstream"), "{what}");
+    }
+
+    for path in [
+        path.replace("m.login.sso", "m.login.password"),
+        fallback("unknown"),
+        fallback(""),
+    ] {
+        let page = browser.get(&server, &server.url(&path)).await;
+        assert_eq!(page.status, 404, "{path}: {}", page.body);
+        assert!(page.body.starts_with("<!doctype html>"), "{}", page.body);
+        let form = [("csrf", csrf.as_str()), ("provider", "mock")];
+        let page = browser.post(&server, &path, &form).await;
+        assert_eq!(page.status, 404, "{path}: {}", page.body);
+    }
+}
+
+#[tokio::test]
+async fn who_is_offered_the_provider_stage() {
+    use reqwest::Method;
+    let mut server = Instance::start().await;
+    let unlinked = register_with_password(&server, "alice").await;
+    let linked = sso_token(&server, "v-1", "victor").await;
+    let request = |token: &str, path: &str| {
+        let (server, token, path) = (&server, token.to_owned(), format!("/_matrix/client/{path}"));
+        async move {
+            server
+                .api_as(Some(&token), Method::POST, &path, Some(json!({})))
+                .await
+        }
+    };
+    // With passwords on, the password and nothing else.
+    for path in [
+        "v3/account/deactivate",
+        "v3/delete_devices",
+        "v1/login/get_token",
+    ] {
+        let (status, body) = request(&linked, path).await;
+        assert_eq!(status, 401, "{path}: {body}");
+        assert_eq!(body["flows"], json!([{ "stages": ["m.login.password"] }]));
+    }
+
+    server.restart(false, &["mock"], "").await;
+    let request = |token: &str, path: &str| {
+        let (server, token, path) = (&server, token.to_owned(), format!("/_matrix/client/{path}"));
+        async move {
+            server
+                .api_as(Some(&token), Method::POST, &path, Some(json!({})))
+                .await
+        }
+    };
+    for path in ["v3/account/deactivate", "v3/delete_devices"] {
+        assert_refused(&request(&unlinked, path).await, path);
+        challenge(&request(&linked, path).await, path);
+    }
+    for path in ["v1/login/get_token", "v3/account/password"] {
+        assert_refused(&request(&linked, path).await, path);
     }
 }

@@ -42,6 +42,7 @@ use crate::accounts::{Account, Accounts, unguessable_password};
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::routes::ClientAddr;
+use crate::upstream::LinkRefusal;
 
 #[allow(clippy::too_many_lines, reason = "one row per route")]
 pub fn routes() -> Router<AppState> {
@@ -289,6 +290,13 @@ async fn shared_secret_register(
         .map_err(|_| MatrixError::forbidden("the registration MAC is not valid"))?;
 
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let user_id = accounts.user_id(&request.username);
+    // Before the account exists: a refusal after it would keep the name.
+    state
+        .profiles
+        .check(&user_id, request.displayname.clone().map(Some), None)
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
     accounts
         .register(&request.username, &request.password)
         .map_err(|error| match error {
@@ -301,12 +309,12 @@ async fn shared_secret_register(
             .set_admin(&request.username, true)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
-    let user_id = accounts.user_id(&request.username);
     if let Some(displayname) = request.displayname {
         state
             .profiles
             .set(&user_id, Some(Some(displayname)), None)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .map_err(crate::profile_routes::field_refusal)?;
     }
     let session = accounts
         .create_session(&request.username, None, None, false)
@@ -586,6 +594,22 @@ pub(crate) fn audit(
     target: &str,
     detail: &Value,
 ) -> Result<(), MatrixError> {
+    let stream_write = state.rooms.reserve_stream_id();
+    let (key, record) = audit_row(stream_write.id(), actor, action, target, detail);
+    Store::put(state.store.as_ref(), &key, &record)
+        .map_err(|error| MatrixError::internal(&error.to_string()))
+}
+
+/// One audit record as the store holds it. Apart from [`audit`] for the
+/// offline commands, which have no [`AppState`] and write the record in one
+/// batch with the change it describes.
+pub(crate) fn audit_row(
+    seq: u64,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: &Value,
+) -> spindle_store::Record {
     let record = json!({
         "actor": actor,
         "action": action,
@@ -593,16 +617,7 @@ pub(crate) fn audit(
         "detail": detail,
         "ts_ms": now_ms(),
     });
-    let stream_write = state.rooms.reserve_stream_id();
-    let seq = stream_write.id();
-    Store::put(
-        state.store.as_ref(),
-        &keys::audit_entry(seq),
-        serde_json::to_vec(&record)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?
-            .as_slice(),
-    )
-    .map_err(|error| MatrixError::internal(&error.to_string()))
+    (keys::audit_entry(seq), record.to_string().into_bytes())
 }
 
 /// File one event report and return its id.
@@ -933,10 +948,12 @@ struct PutUser {
     /// Synapse signs the user out everywhere when an administrator sets
     /// their password, unless told not to.
     logout_devices: Option<bool>,
-    /// Verified third-party IDs, in Synapse's spelling. Each address is
-    /// bound as verified: an administrator says it belongs to the account,
-    /// so no confirmation mail is involved. Addresses already on another
-    /// account are refused, and an omitted field changes nothing.
+    /// The account's verified third-party IDs, replacing the ones it has,
+    /// as Synapse's `threepids`. Each address is bound as verified: an
+    /// administrator says it belongs to the account, so no confirmation
+    /// mail is involved. Addresses already on another account are refused,
+    /// an empty list removes every address, and an omitted field changes
+    /// nothing.
     threepids: Option<Vec<Threepid>>,
     /// The account's upstream identities, replacing the ones it has, as
     /// Synapse's `external_ids`: how an existing account is tied to an
@@ -976,12 +993,17 @@ fn verified_threepids(
     Ok(addresses)
 }
 
-/// Bind the addresses [`verified_threepids`] passed.
-fn bind_threepids(
+/// Make the addresses [`verified_threepids`] passed the account's only ones.
+fn set_threepids(
     state: &AppState,
     localpart: &str,
     addresses: &[String],
 ) -> Result<(), MatrixError> {
+    for (held, _) in crate::email::addresses_of(state, localpart)? {
+        if !addresses.contains(&held) {
+            crate::email::unbind(state, localpart, &held)?;
+        }
+    }
     for address in addresses {
         // Re-binding an address the account already holds would only move
         // its `added_at`, so leave it as it is.
@@ -1027,39 +1049,31 @@ fn check_external_ids(
     wanted: &[ExternalId],
 ) -> Result<(), MatrixError> {
     for id in wanted {
-        if !state
-            .config
-            .auth
-            .upstream_oidc
-            .iter()
-            .any(|provider| provider.id == id.auth_provider)
-        {
-            return Err(MatrixError::new(
+        crate::upstream::check_link(
+            state.store.as_ref(),
+            &state.config.auth.upstream_oidc,
+            &id.auth_provider,
+            &id.external_id,
+            localpart,
+        )
+        .map_err(|refusal| match refusal {
+            LinkRefusal::UnknownProvider(_) => MatrixError::new(
                 StatusCode::BAD_REQUEST,
                 "M_INVALID_PARAM",
-                format!("no upstream provider {:?} is configured", id.auth_provider),
-            ));
-        }
-        if id.external_id.is_empty() {
-            return Err(MatrixError::new(
+                refusal.to_string(),
+            ),
+            LinkRefusal::EmptySubject => MatrixError::new(
                 StatusCode::BAD_REQUEST,
                 "M_INVALID_PARAM",
                 "external_id is empty",
-            ));
-        }
-        let owner = crate::upstream::linked_account(
-            state.store.as_ref(),
-            &id.auth_provider,
-            &id.external_id,
-        )
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        if owner.is_some_and(|owner| owner != localpart) {
-            return Err(MatrixError::new(
+            ),
+            LinkRefusal::Taken => MatrixError::new(
                 StatusCode::CONFLICT,
                 "M_UNKNOWN",
                 "External id is already in use.",
-            ));
-        }
+            ),
+            LinkRefusal::Storage(error) => MatrixError::internal(&error.to_string()),
+        })?;
     }
     Ok(())
 }
@@ -1120,6 +1134,37 @@ async fn user_by_external_id(
     Ok(Json(json!({ "user_id": accounts.user_id(&localpart) })))
 }
 
+/// Refuse a display name or avatar that the profile cannot hold.
+fn check_names(state: &AppState, user_id: &str, request: &PutUser) -> Result<(), MatrixError> {
+    state
+        .profiles
+        .check(
+            user_id,
+            request.displayname.clone().map(Some),
+            request.avatar_url.clone().map(Some),
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
+    Ok(())
+}
+
+/// Store the display name and avatar the request carries, if any.
+fn set_names(state: &AppState, user_id: &str, request: &PutUser) -> Result<(), MatrixError> {
+    if request.displayname.is_none() && request.avatar_url.is_none() {
+        return Ok(());
+    }
+    state
+        .profiles
+        .set(
+            user_id,
+            request.displayname.clone().map(Some),
+            request.avatar_url.clone().map(Some),
+        )
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
+    Ok(())
+}
+
 /// `PUT /users/{userId}` — create or modify.
 async fn put_user(
     State(state): State<AppState>,
@@ -1145,6 +1190,9 @@ async fn put_user(
         .as_deref()
         .map(|threepids| verified_threepids(&state, &localpart, threepids))
         .transpose()?;
+    // The profile too: its size is known before anything is written.
+    let profile_id = accounts.user_id(&localpart);
+    check_names(&state, &profile_id, &request)?;
     let existed = accounts
         .account(&localpart)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
@@ -1182,17 +1230,10 @@ async fn put_user(
             .set_locked(&localpart, locked)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
-    if request.displayname.is_some() || request.avatar_url.is_some() {
-        state
-            .profiles
-            .set(
-                &accounts.user_id(&localpart),
-                request.displayname.clone().map(Some),
-                request.avatar_url.clone().map(Some),
-            )
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    set_names(&state, &profile_id, &request)?;
+    if let Some(addresses) = &threepids {
+        set_threepids(&state, &localpart, addresses)?;
     }
-    bind_threepids(&state, &localpart, threepids.as_deref().unwrap_or_default())?;
     if let Some(wanted) = &request.external_ids {
         set_external_ids(&state, &localpart, wanted)?;
     }

@@ -566,6 +566,7 @@ impl Rooms {
                         current: previous_current.as_ref(),
                         tips: &previous_tips,
                     }),
+                    recovery: None,
                 },
             )?;
             // Two extremities now, ours and the peer's: their resolution is
@@ -1843,6 +1844,7 @@ impl Rooms {
                 json: &join_body,
                 transaction: None,
                 before: None,
+                recovery: None,
             },
         )?;
 

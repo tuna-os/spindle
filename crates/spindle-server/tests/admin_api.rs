@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use spindle_core::keys;
 use spindle_server::accounts::Accounts;
-use spindle_store::FjallStore;
+use spindle_store::{FjallStore, ReadView};
 use tempfile::TempDir;
 
 struct Instance {
@@ -85,6 +86,29 @@ impl Instance {
             .await;
         assert_eq!(status, 200, "{body}");
         body["access_token"].as_str().unwrap().to_owned()
+    }
+
+    /// Wait until the push loop has read past the newest audit record. The
+    /// loop commits its cursor in a batch of its own up to a tick after any
+    /// stream position is taken, so a test that counts batches must know
+    /// that commit is behind it.
+    async fn push_loop_passes_newest_audit(&self) {
+        let (audit, _) = self
+            .store
+            .scan_prefix(&keys::keyspace_prefix(keys::Keyspace::AuditLog))
+            .unwrap()
+            .pop()
+            .expect("something was audited");
+        let audited = u64::from_be_bytes(*audit.last_chunk().unwrap());
+        for _ in 0..1200 {
+            let cursor = self.store.get(&keys::push_cursor()).unwrap();
+            if cursor.is_some_and(|raw| u64::from_be_bytes(*raw.first_chunk().unwrap()) >= audited)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the push loop never read past position {audited}");
     }
 
     /// The offline promotion path, as the CLI subcommand does it.
@@ -1221,16 +1245,25 @@ async fn purge_resolves_time_and_refuses_ambiguity() {
     let newest_ts = body["chunk"][0]["event"]["origin_server_ts"]
         .as_u64()
         .unwrap();
+    // A purge of nothing is still audited, so once the push loop is past that
+    // record the fixture's events cannot move the count below.
+    let (status, body) = purge(&ops, json!({ "before_li": 0 })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["events_purged"], 0, "{body}");
+    server.push_loop_passes_newest_audit().await;
     let (batches, barriers) = (server.store.journalled(), server.store.barriers());
     let (status, body) = purge(&ops, json!({ "before_ts": newest_ts })).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["events_purged"], 3, "all three messages: {body}");
     // The three body deletes are one atomic batch, not three tombstones that
     // a crash can separate (#810). The watermark and the audit row are puts.
+    // The audit row takes a stream position, and the push loop's cursor
+    // passing it is the second batch.
+    server.push_loop_passes_newest_audit().await;
     assert_eq!(
         server.store.journalled() - batches,
-        1,
-        "the body deletes are a single journalled batch"
+        2,
+        "the body deletes are a single journalled batch, beside the push cursor's"
     );
     assert!(
         server.store.barriers() > barriers,
@@ -3351,4 +3384,110 @@ async fn admin_put_binds_threepids_as_verified_email_addresses() {
         audit["entries"][0]["detail"]["threepids"][0]["address"], "alice@example.org",
         "{audit}"
     );
+}
+
+/// Synapse replaces the list, so an address left out of it is removed.
+#[tokio::test]
+async fn admin_put_replaces_the_threepids_it_is_given() {
+    let server = Instance::start().await;
+    let admin_token = server.register("root").await;
+    server.promote("root");
+    server.register("alice").await;
+    server.register("bob").await;
+    let alice = server.user("alice");
+    let bob = server.user("bob");
+    let put = async |user: &str, body: Value| {
+        server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_synapse/admin/v2/users/{user}"),
+                Some(&admin_token),
+                Some(&body),
+            )
+            .await
+    };
+    let email = |address: &str| json!({ "medium": "email", "address": address });
+    let addresses = |body: &Value| -> Vec<String> {
+        body["threepids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|threepid| threepid["address"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let (status, first) = put(
+        &alice,
+        json!({ "threepids": [email("kept@example.org"), email("old@example.org")] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(addresses(&first), ["kept@example.org", "old@example.org"]);
+
+    // A call without the field leaves the addresses alone.
+    let (status, body) = put(&alice, json!({ "displayname": "Alice" })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["threepids"], first["threepids"], "{body}");
+
+    // A refused list removes nothing.
+    let (status, body) = put(
+        &alice,
+        json!({ "threepids": [email("new@example.org"), email("not-an-email")] }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    let (_, body) = put(&alice, json!({})).await;
+    assert_eq!(body["threepids"], first["threepids"], "{body}");
+
+    let (status, body) = put(
+        &alice,
+        json!({ "threepids": [email("kept@example.org"), email("new@example.org")] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(addresses(&body), ["kept@example.org", "new@example.org"]);
+    assert_eq!(
+        body["threepids"][0], first["threepids"][0],
+        "an address that stays keeps its dates: {body}"
+    );
+
+    // The removed address is free for another account.
+    let (status, body) = put(&bob, json!({ "threepids": [email("old@example.org")] })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(addresses(&body), ["old@example.org"]);
+
+    let (status, body) = put(&alice, json!({ "threepids": [] })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["threepids"], json!([]), "{body}");
+}
+
+/// A profile over the cap refuses the call before its first change: no new
+/// account, and no other field of the request applied to an old one.
+#[tokio::test]
+async fn an_admin_put_over_the_profile_cap_changes_nothing() {
+    let server = Instance::start().await;
+    let admin = server.register("root").await;
+    server.promote("root");
+    server.register("alice").await;
+    let big = "x".repeat(70 * 1024);
+
+    for (localpart, field) in [("alice", "displayname"), ("fresh", "avatar_url")] {
+        let path = format!("/_synapse/admin/v2/users/{}", server.user(localpart));
+        let (status, body) = server
+            .request(
+                reqwest::Method::PUT,
+                &path,
+                Some(&admin),
+                Some(&json!({ "admin": true, field: big })),
+            )
+            .await;
+        assert_eq!(
+            (status, body["errcode"].as_str()),
+            (400, Some("M_PROFILE_TOO_LARGE")),
+            "{field}"
+        );
+    }
+    let accounts = Accounts::new(server.store.as_ref(), &server.name);
+    assert!(!accounts.account("alice").unwrap().unwrap().admin);
+    assert!(accounts.account("fresh").unwrap().is_none());
 }

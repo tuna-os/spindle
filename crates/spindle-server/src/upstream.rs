@@ -25,6 +25,10 @@
 //!    creates an account from the configured localpart claim, refusing a
 //!    taken name rather than handing someone else's account over.
 //!
+//! The same flow also proves a person again, for a change that asks for it
+//! while passwords are off (`reauth.rs`, #1272). Then the provider must state
+//! a fresh `auth_time`, step 3 only reads the link, and no session starts.
+//!
 //! Discovery and the JWKS are fetched on first use and cached, not at
 //! startup: a server that cannot boot because an identity provider was
 //! briefly down is an outage nobody asked for. Nothing here logs a token,
@@ -45,12 +49,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
 use spindle_core::keys;
-use spindle_store::{ReadView, Store};
+use spindle_store::{BatchOp, Durability, ReadView, Store};
 
 use crate::AppState;
 use crate::accounts::{AccountError, Accounts};
 use crate::config::{UpstreamClientAuth, UpstreamOidcConfig};
 use crate::errors::MatrixError;
+use crate::login_hint::LoginHint;
 use crate::metrics::{LoginMethod, LoginResult};
 use crate::ratelimit::FAILED_LOGIN_PER_SOURCE;
 use crate::routes::ClientAddr;
@@ -156,6 +161,10 @@ enum Target {
     Page { next: String },
     /// The client API's SSO: a login token, handed to this client URL.
     Sso { redirect_url: String },
+    /// A person who is signed in already proves it again for one change
+    /// (#1272): this user-interactive session (`reauth.rs`) is completed,
+    /// and nobody is signed in.
+    Reauth { session: String },
 }
 
 /// One flow, as sealed into its binding cookie.
@@ -166,6 +175,7 @@ struct Flow {
     nonce: String,
     verifier: String,
     target: Target,
+    started_ms: u64,
     expires_ms: u64,
 }
 
@@ -183,6 +193,10 @@ struct Failure {
     status: StatusCode,
     shown: &'static str,
     logged: String,
+    /// The upstream `sub`, for the log only. It identifies a person, so it
+    /// is set only where an operator needs it: to link the existing account
+    /// whose name the sign-in asked for.
+    subject: Option<String>,
 }
 
 impl Failure {
@@ -192,6 +206,7 @@ impl Failure {
             shown: "The identity provider could not be reached, or its answer could not be \
                     verified. Try again later.",
             logged: logged.into(),
+            subject: None,
         }
     }
 
@@ -200,6 +215,7 @@ impl Failure {
             status,
             shown,
             logged: logged.into(),
+            subject: None,
         }
     }
 
@@ -449,23 +465,30 @@ pub(crate) fn identity_providers(state: &AppState) -> Option<Value> {
     ))
 }
 
-fn label(config: &UpstreamOidcConfig) -> &str {
+pub(crate) fn label(config: &UpstreamOidcConfig) -> &str {
     config.name.as_deref().unwrap_or(&config.id)
 }
 
 /// The "Sign in with …" buttons for a sign-in page whose sign-in should
-/// end at `next`; empty without providers.
-pub(crate) fn buttons(state: &AppState, next: &str) -> String {
+/// end at `next`; empty without providers. The hint is beside `next` and not
+/// in it, because it is for the provider and not for the page after it.
+pub(crate) fn buttons(state: &AppState, next: &str, hint: Option<&LoginHint>) -> String {
     let Some(upstream) = &state.upstream else {
         return String::new();
     };
+    let hint = hint
+        .and_then(LoginHint::address)
+        .map_or(String::new(), |address| {
+            format!("&login_hint={}", urlencode(address))
+        });
     let mut html = String::new();
     for provider in &upstream.providers {
         let _ = write!(
             html,
-            "<p><a class=\"btn secondary\" href=\"/upstream/authorize/{id}?next={next}\">Sign in with {name}</a></p>",
+            "<p><a class=\"btn secondary\" href=\"/upstream/authorize/{id}?next={next}{hint}\">Sign in with {name}</a></p>",
             id = escape(&urlencode(&provider.config.id)),
             next = escape(&urlencode(next)),
+            hint = escape(&hint),
             name = escape(label(&provider.config)),
         );
     }
@@ -486,9 +509,20 @@ pub(crate) async fn begin_page(
     state: &AppState,
     id: &str,
     next: &str,
+    hint: Option<&LoginHint>,
 ) -> Result<Response, MatrixError> {
     let next = safe_next(Some(next));
-    begin(state, id, Target::Page { next }, false).await
+    begin(state, id, Target::Page { next }, false, hint).await
+}
+
+/// Send the browser to `id` to sign in again, for the user-interactive
+/// session `session`.
+pub(crate) async fn begin_reauth(
+    state: &AppState,
+    id: &str,
+    session: String,
+) -> Result<Response, MatrixError> {
+    begin(state, id, Target::Reauth { session }, false, None).await
 }
 
 /// Where a page sign-in may end: an authorization request or the device
@@ -512,7 +546,7 @@ fn safe_next(next: Option<&str>) -> String {
 
 /// A page of this module: a message, and no link to pages that may not
 /// exist (the client API's SSO works without the built-in provider).
-fn notice(state: &AppState, status: StatusCode, title: &str, text: &str) -> Response {
+pub(crate) fn notice(state: &AppState, status: StatusCode, title: &str, text: &str) -> Response {
     web::html(
         status,
         FormTargets::SelfOnly,
@@ -527,6 +561,8 @@ fn notice(state: &AppState, status: StatusCode, title: &str, text: &str) -> Resp
 #[derive(Deserialize)]
 struct NextQuery {
     next: Option<String>,
+    #[serde(default, deserialize_with = "LoginHint::lenient")]
+    login_hint: Option<LoginHint>,
 }
 
 /// `GET /upstream/authorize/{id}` — a sign-in page's button.
@@ -536,7 +572,13 @@ async fn authorize(
     Query(query): Query<NextQuery>,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
-    begin_page(&state, &id, query.next.as_deref().unwrap_or_default()).await
+    begin_page(
+        &state,
+        &id,
+        query.next.as_deref().unwrap_or_default(),
+        query.login_hint.as_ref(),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -614,6 +656,7 @@ async fn sso_redirect(
             &only.config.id,
             Target::Sso { redirect_url },
             registering,
+            None,
         )
         .await;
     }
@@ -655,7 +698,14 @@ async fn sso_redirect_to(
     }
     let registering = query.registering();
     let redirect_url = check_redirect_url(query.redirect_url)?;
-    begin(&state, &idp_id, Target::Sso { redirect_url }, registering).await
+    begin(
+        &state,
+        &idp_id,
+        Target::Sso { redirect_url },
+        registering,
+        None,
+    )
+    .await
 }
 
 /// Open a flow and send the browser upstream. Nothing is stored: the flow
@@ -666,6 +716,7 @@ async fn begin(
     id: &str,
     target: Target,
     registering: bool,
+    hint: Option<&LoginHint>,
 ) -> Result<Response, MatrixError> {
     let upstream = state.upstream.clone().ok_or_else(not_configured)?;
     let Some(provider) = upstream.provider(id) else {
@@ -689,13 +740,16 @@ async fn begin(
     };
     let verifier = web::random_secret();
     let challenge = crate::oidc::base64url_unpadded(&sha2::Sha256::digest(verifier.as_bytes()));
+    let reauth = matches!(target, Target::Reauth { .. });
+    let started_ms = web::now_ms();
     let flow = Flow {
         provider: id.to_owned(),
         state: web::random_secret(),
         nonce: web::random_secret(),
         verifier,
         target,
-        expires_ms: web::now_ms()
+        started_ms,
+        expires_ms: started_ms
             .saturating_add(u64::try_from(FLOW_LIFETIME.as_millis()).unwrap_or(u64::MAX)),
     };
     let Some(cookie) = upstream.seal(&flow) else {
@@ -711,6 +765,9 @@ async fn begin(
         .append_pair("nonce", &flow.nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
+    if let Some(address) = hint.and_then(LoginHint::address) {
+        query.append_pair("login_hint", address);
+    }
     // MSC3824: OIDC's `prompt=create` opens the provider's sign-up page.
     // Sent only when discovery lists it: a provider that does not know the
     // value may refuse the whole request.
@@ -721,6 +778,14 @@ async fn begin(
             .any(|value| value == "create")
     {
         query.append_pair("prompt", "create");
+    }
+    // The provider's own session must not answer for the person. `max_age`
+    // also obliges it to state `auth_time`, which `confirm_again` checks: a
+    // request parameter alone proves nothing, as the browser can edit it.
+    if reauth {
+        query
+            .append_pair("prompt", "login")
+            .append_pair("max_age", "0");
     }
     let separator = if metadata.authorization_endpoint.contains('?') {
         '&'
@@ -789,7 +854,13 @@ async fn callback(
             let provider = upstream
                 .provider(&id)
                 .map(|provider| provider.config.id.as_str());
-            tracing::warn!(provider = ?provider, reason = ?failure.logged, "upstream sign-in refused");
+            // A `None` subject leaves the field out of the line.
+            tracing::warn!(
+                provider = ?provider,
+                reason = ?failure.logged,
+                subject = failure.subject.as_deref().map(tracing::field::debug),
+                "upstream sign-in refused"
+            );
             return Ok(notice(
                 &state,
                 failure.status,
@@ -835,6 +906,8 @@ async fn callback(
                 .map_err(|error| crate::routes::internal(&error))?;
             sso_confirmation(&state, &redirect_url, &token, &accounts.user_id(&localpart))
         }
+        // `finish` completed the session. No sign-in comes of it.
+        Target::Reauth { .. } => crate::reauth::confirmed(&state),
     };
     Ok(web::with_cookie(response, &clear))
 }
@@ -932,6 +1005,11 @@ async fn finish(
     };
     let mut claims = verified
         .map_err(|error| Failure::upstream(format!("the ID token was refused: {error:?}")))?;
+    if let Target::Reauth { session } = &flow.target {
+        // Before userinfo is merged in: only the signed token counts here.
+        let localpart = confirm_again(state, id, &claims, flow.started_ms / 1000, session)?;
+        return Ok((flow.target, localpart));
+    }
     if provider.config.fetch_userinfo {
         merge_userinfo(
             upstream,
@@ -943,6 +1021,78 @@ async fn finish(
     }
     let localpart = resolve_account(state, &provider.config, &claims)?;
     Ok((flow.target, localpart))
+}
+
+/// Whether the provider says that the person signed in after the flow
+/// began at `started`, both ends within the clock leeway.
+fn is_fresh_sign_in(claims: &Map<String, Value>, started: u64, now: u64) -> bool {
+    claims
+        .get("auth_time")
+        .and_then(Value::as_u64)
+        .is_some_and(|at| {
+            at.saturating_add(CLOCK_LEEWAY_SECS) >= started
+                && at <= now.saturating_add(CLOCK_LEEWAY_SECS)
+        })
+}
+
+/// Complete a user-interactive session with a verified ID token: the
+/// sign-in is fresh, and it is by the identity the session's account is
+/// linked to. Never `resolve_account`: this must not make, link or rename
+/// an account.
+fn confirm_again(
+    state: &AppState,
+    provider: &str,
+    claims: &Map<String, Value>,
+    started: u64,
+    session: &str,
+) -> Result<String, Failure> {
+    if !is_fresh_sign_in(claims, started, web::now_ms() / 1000) {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "The identity provider did not confirm a fresh sign-in, so nothing was changed. If \
+             this happens each time, tell an administrator.",
+            "re-authentication: auth_time is missing from the ID token, or not of this sign-in",
+        ));
+    }
+    let storage = |error: &dyn std::fmt::Display| {
+        Failure::internal(&MatrixError::internal(&error.to_string()))
+    };
+    let subject = claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(localpart) =
+        linked_account(state.store.as_ref(), provider, subject).map_err(|error| storage(&error))?
+    else {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "This identity is not linked to an account here. Sign in with the one that your \
+             account uses.",
+            "re-authentication: the identity has no link",
+        ));
+    };
+    let usable = Accounts::new(state.store.as_ref(), &state.config.server.name)
+        .account(&localpart)
+        .map_err(|error| storage(&error))?
+        .is_some_and(|account| {
+            !account.deactivated && !account.locked && !account.pending_approval
+        });
+    if !usable {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "The account this sign-in belongs to is deactivated, locked or awaiting approval.",
+            "re-authentication: the linked account cannot sign in",
+        ));
+    }
+    if !crate::reauth::complete(state, session, &localpart) {
+        return Err(Failure::refused(
+            StatusCode::FORBIDDEN,
+            "The request that you confirm is for another account, or it has expired. Go back to \
+             your application and start again.",
+            "re-authentication: the session is another account's, or lapsed",
+        ));
+    }
+    Ok(localpart)
 }
 
 #[derive(Deserialize)]
@@ -1088,7 +1238,7 @@ fn resolve_account(
         }
     }
 
-    let localpart = provision(state, config, claims)?;
+    let localpart = provision(state, config, subject, claims)?;
     write_link(state, &config.id, subject, &localpart)?;
     let user_id = accounts.user_id(&localpart);
     if let Some(name) = claims
@@ -1098,10 +1248,16 @@ fn resolve_account(
         .filter(|name| !name.is_empty())
     {
         let name: String = name.chars().take(256).collect();
-        state
+        // The account is made and linked by now, so a name that does not fit
+        // must not fail the sign-in.
+        if state
             .profiles
             .set(&user_id, Some(Some(name)), None)
-            .map_err(|error| storage(&error))?;
+            .map_err(|error| storage(&error))?
+            .is_err()
+        {
+            tracing::warn!(%user_id, "upstream display name is over the profile size cap; not set");
+        }
     }
     // The upstream vouched for the address; an address another account
     // already holds stays where it is.
@@ -1119,6 +1275,7 @@ fn resolve_account(
 fn provision(
     state: &AppState,
     config: &UpstreamOidcConfig,
+    subject: &str,
     claims: &Map<String, Value>,
 ) -> Result<String, Failure> {
     let Some(wanted) = claims
@@ -1160,7 +1317,11 @@ fn provision(
     };
     match created {
         Ok(_) => Ok(wanted),
-        Err(AccountError::UserInUse) => Err(taken()),
+        // Not for the reserved names above: a link is not their remedy.
+        Err(AccountError::UserInUse) => Err(Failure {
+            subject: Some(subject.to_owned()),
+            ..taken()
+        }),
         Err(AccountError::InvalidUsername) => Err(Failure::refused(
             StatusCode::FORBIDDEN,
             "Your username at the identity provider cannot be used as a Matrix username here.",
@@ -1211,12 +1372,192 @@ pub(crate) fn store_link(
     subject: &str,
     localpart: &str,
 ) -> Result<(), spindle_store::StoreError> {
+    let (key, row) = link_row(provider, subject, localpart)?;
+    Store::put(store, &key, &row)
+}
+
+fn link_row(
+    provider: &str,
+    subject: &str,
+    localpart: &str,
+) -> Result<spindle_store::Record, spindle_store::StoreError> {
     let row = serde_json::to_vec(&Link {
         localpart: localpart.to_owned(),
         linked_ms: web::now_ms(),
     })
     .map_err(|error| spindle_store::StoreError::Backend(error.to_string()))?;
-    Store::put(store, &keys::upstream_link(provider, subject), &row)
+    Ok((keys::upstream_link(provider, subject), row))
+}
+
+/// Why an administrator may not tie an identity to an account.
+#[derive(Debug)]
+pub(crate) enum LinkRefusal {
+    UnknownProvider(String),
+    EmptySubject,
+    /// The identity is another account's.
+    Taken,
+    Storage(spindle_store::StoreError),
+}
+
+impl std::fmt::Display for LinkRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownProvider(id) => write!(f, "no upstream provider {id:?} is configured"),
+            Self::EmptySubject => f.write_str("the subject is empty"),
+            Self::Taken => f.write_str("that identity is linked to another account"),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+
+/// Whether `localpart` may hold the identity `(provider, subject)`: the one
+/// judgement for the admin API and the command line, because a wrong link
+/// signs one person in to another's account.
+pub(crate) fn check_link(
+    store: &(impl ReadView + ?Sized),
+    providers: &[UpstreamOidcConfig],
+    provider: &str,
+    subject: &str,
+    localpart: &str,
+) -> Result<(), LinkRefusal> {
+    if !providers.iter().any(|known| known.id == provider) {
+        return Err(LinkRefusal::UnknownProvider(provider.to_owned()));
+    }
+    if subject.is_empty() {
+        return Err(LinkRefusal::EmptySubject);
+    }
+    let owner = linked_account(store, provider, subject).map_err(LinkRefusal::Storage)?;
+    if owner.is_some_and(|owner| owner != localpart) {
+        return Err(LinkRefusal::Taken);
+    }
+    Ok(())
+}
+
+/// The localpart of the existing account an operator named as `alice` or
+/// `@alice:this.server`. The name is taken exactly: folding its case or
+/// dropping another server's name could pick somebody else's account.
+fn named_account(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+) -> Result<String, String> {
+    let localpart = if account.starts_with('@') {
+        crate::user_ids::local_localpart(account, &config.server.name)
+            .ok_or_else(|| format!("{account} is not a user of this server"))?
+    } else {
+        account
+    };
+    Accounts::new(store, &config.server.name)
+        .account(localpart)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("no account named {localpart}"))?;
+    Ok(localpart.to_owned())
+}
+
+/// Link an upstream identity to an existing account with the server stopped
+/// (#1270). `false` when the account already has the link, which then keeps
+/// its time and is not audited again.
+///
+/// # Errors
+///
+/// Why the link is refused, or a storage error.
+pub fn link_offline(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+    provider: &str,
+    subject: &str,
+) -> Result<bool, String> {
+    let localpart = named_account(store, config, account)?;
+    let providers = &config.auth.upstream_oidc;
+    check_link(store, providers, provider, subject, &localpart).map_err(|why| why.to_string())?;
+    if linked_account(store, provider, subject)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let (key, row) = link_row(provider, subject, &localpart).map_err(|error| error.to_string())?;
+    commit_audited(
+        store,
+        config,
+        BatchOp::Put(key, row),
+        "link_identity",
+        &localpart,
+        (provider, subject),
+    )?;
+    Ok(true)
+}
+
+/// Remove an upstream identity's link to `account` with the server stopped
+/// (#1270). The account stays, and so do its sessions.
+///
+/// # Errors
+///
+/// Why it is refused (the account does not have the link), or a storage
+/// error.
+pub fn unlink_offline(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+    provider: &str,
+    subject: &str,
+) -> Result<(), String> {
+    let localpart = named_account(store, config, account)?;
+    let providers = &config.auth.upstream_oidc;
+    check_link(store, providers, provider, subject, &localpart).map_err(|why| why.to_string())?;
+    if linked_account(store, provider, subject)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Err(format!("that identity is not linked to {localpart}"));
+    }
+    commit_audited(
+        store,
+        config,
+        BatchOp::Delete(keys::upstream_link(provider, subject)),
+        "unlink_identity",
+        &localpart,
+        (provider, subject),
+    )
+}
+
+/// The `(provider, subject)` pairs linked to `account`, for the providers
+/// configured now.
+///
+/// # Errors
+///
+/// When the account does not exist, or a storage error.
+pub fn links_offline(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    account: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let localpart = named_account(store, config, account)?;
+    let providers = config.auth.upstream_oidc.iter().map(|p| p.id.as_str());
+    links_of(store, providers, &localpart).map_err(|error| error.to_string())
+}
+
+/// Write a link change and its audit record in one batch, so neither can
+/// exist without the other. The actor is `cli`, which no user ID can be.
+fn commit_audited(
+    store: &spindle_store::FjallStore,
+    config: &crate::Config,
+    change: BatchOp,
+    action: &str,
+    localpart: &str,
+    (provider, subject): (&str, &str),
+) -> Result<(), String> {
+    let seq = crate::rooms::next_offline_stream_id(store).map_err(|error| error.to_string())?;
+    let audit = crate::admin::audit_row(
+        seq,
+        "cli",
+        action,
+        &Accounts::new(store, &config.server.name).user_id(localpart),
+        &json!({ "auth_provider": provider, "external_id": subject }),
+    );
+    Store::commit_ops(store, &[change, audit.into()], Durability::Strict)
+        .map_err(|error| error.to_string())
 }
 
 /// The upstream identities linked to one account, as `(provider, subject)`

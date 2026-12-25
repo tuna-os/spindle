@@ -79,6 +79,7 @@ import-pg-down:
 test-import-pg:
     @test -n "${SPINDLE_SYNAPSE_TEST_POSTGRES:-}" || { echo "SPINDLE_SYNAPSE_TEST_POSTGRES is unset: run 'just import-pg' and export what it prints" >&2; exit 1; }
     cargo test -p spindle-server --lib import::synapse::full
+    cargo test -p spindle-server --features synapse-import --test synapse_room_recovery
 
 # Bring every server up on loopback, cold; `just bench-down` stops them.
 bench-up:

@@ -212,13 +212,56 @@ impl Profiles {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if the store refuses the write.
+    /// Returns [`FieldRefusal::ProfileTooLarge`] in the outer `Ok` when a
+    /// new value leaves the profile over the cap, and [`StoreError`] if the
+    /// store cannot be read or written.
     pub fn set(
         &self,
         user_id: &str,
         displayname: Option<Option<String>>,
         avatar_url: Option<Option<String>>,
-    ) -> Result<Profile, StoreError> {
+    ) -> Result<Result<Profile, FieldRefusal>, StoreError> {
+        let (profile, encoded) = match self.candidate(user_id, displayname, avatar_url)? {
+            Ok(candidate) => candidate,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Store::put(self.store.as_ref(), &keys::profile(user_id), &encoded)?;
+        Ok(Ok(profile))
+    }
+
+    /// Whether [`Profiles::set`] would take these values, without writing.
+    /// A request that also creates or changes the account asks this first,
+    /// so that a refusal leaves nothing half done.
+    ///
+    /// # Errors
+    ///
+    /// As [`Profiles::set`].
+    pub fn check(
+        &self,
+        user_id: &str,
+        displayname: Option<Option<String>>,
+        avatar_url: Option<Option<String>>,
+    ) -> Result<Result<(), FieldRefusal>, StoreError> {
+        Ok(self
+            .candidate(user_id, displayname, avatar_url)?
+            .map(|_| ()))
+    }
+
+    /// The profile [`Profiles::set`] would store, and its stored form.
+    #[allow(
+        clippy::option_option,
+        reason = "the arguments of `set`: leave alone, clear, or set"
+    )]
+    fn candidate(
+        &self,
+        user_id: &str,
+        displayname: Option<Option<String>>,
+        avatar_url: Option<Option<String>>,
+    ) -> Result<Result<(Profile, Vec<u8>), FieldRefusal>, StoreError> {
+        // A clear only shrinks the profile. It is never refused, so a row
+        // stored over the cap before this check existed can still be cleared.
+        let sets_value =
+            matches!(displayname, Some(Some(_))) || matches!(avatar_url, Some(Some(_)));
         let mut profile = self.get(user_id)?;
         if let Some(displayname) = displayname {
             profile.displayname = displayname;
@@ -226,13 +269,11 @@ impl Profiles {
         if let Some(avatar_url) = avatar_url {
             profile.avatar_url = avatar_url;
         }
-        Store::put(
-            self.store.as_ref(),
-            &keys::profile(user_id),
-            serde_json::to_vec(&profile)
-                .map_err(|error| StoreError::Backend(error.to_string()))?
-                .as_slice(),
-        )?;
-        Ok(profile)
+        let encoded =
+            serde_json::to_vec(&profile).map_err(|error| StoreError::Backend(error.to_string()))?;
+        if sets_value && encoded.len() > MAX_PROFILE_BYTES {
+            return Ok(Err(FieldRefusal::ProfileTooLarge));
+        }
+        Ok(Ok((profile, encoded)))
     }
 }
