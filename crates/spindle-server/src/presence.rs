@@ -784,11 +784,9 @@ pub(crate) fn shares_room_with_local(rooms: &Rooms, user_id: &str, server_name: 
         return false;
     };
     joined.iter().any(|room_id| {
-        rooms.joined_member_ids(room_id).is_ok_and(|members| {
-            members
-                .iter()
-                .any(|member| server_of(member) == Some(server_name))
-        })
+        rooms
+            .has_joined_member_of(room_id, server_name)
+            .unwrap_or(false)
     })
 }
 
@@ -909,5 +907,44 @@ mod tests {
         assert_eq!(old.state(), State::Online);
         assert_eq!(old.position, 0);
         assert_eq!(old.status_msg.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn finding_a_shared_room_does_not_read_every_member() {
+        const MEMBERS: u64 = 40;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = std::sync::Arc::new(spindle_store::FjallStore::open(dir.path()).unwrap());
+        let key = crate::signing::ServerKey::load_or_create(store.as_ref()).unwrap();
+        let rooms = Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let alice = "@alice:example.org";
+        let room = rooms
+            .create(
+                alice,
+                key.pair(),
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        for number in 0..MEMBERS {
+            let user = format!("@u{number}:example.org");
+            for (sender, membership) in [(alice, "invite"), (user.as_str(), "join")] {
+                rooms
+                    .set_membership(&room, sender, &user, membership, None, key.pair())
+                    .unwrap();
+            }
+        }
+
+        let before = store.reads();
+        assert!(shares_room_with_local(&rooms, alice, "example.org"));
+        let read = store.reads() - before;
+
+        assert!(read < MEMBERS / 4, "read {read} rows to find one member");
     }
 }
