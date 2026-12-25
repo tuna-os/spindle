@@ -57,12 +57,19 @@ push clock (3) starts inside that handling, at the commit. What the series do
 not cover is also not all network time. It includes:
 
 - **The wait in the caller's outbox**, which no series measures. A new event
-  does not wake the outbox. On an idle server the event waits for the next
-  poll, up to 500 ms at the default `[federation] retry_base_ms`. If a
-  transaction to the callee's server is already in flight, the event waits for
-  it to end, and if that server is backing off, for the retry.
+  wakes the outbox, so an idle server sends it without waiting for the poll.
+  If a transaction to the callee's server is already in flight, the event
+  still waits for it to end, and if that server is backing off, for the
+  retry.
 - The caller's work between accepting the event and queueing it.
 - The path from the gateway through the push provider to the phone.
 
 The callee's work before the commit is server time too. Series 2 gives an
 upper limit for it, over all transactions.
+
+## What is known about the 1.1 s
+
+When the calls were made, a new event did not wake the caller's outbox. Up to
+500 ms of the roughly 1.1 s could have been the wait for the next poll, and up
+to 100 ms the wait for the push loop's tick. This comes from reading the code,
+not from a measurement. The time to fetch one event is still unmeasured.
