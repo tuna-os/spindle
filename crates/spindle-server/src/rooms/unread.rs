@@ -8,11 +8,16 @@
 //! in-memory indexes live here with the methods that are their only users.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 
 use serde_json::Value;
 use spindle_core::EventId;
 
 use super::{RoomError, Rooms, now_ms};
+
+/// The most log entries one [`Rooms::unscored`] call examines, and so the
+/// most event bodies its caller holds at once (#1313).
+const UNSCORED_BATCH: usize = 256;
 
 /// Per-room index answering "how many timeline events after `li`, and how
 /// many of them are mine" without reading a single event body.
@@ -137,16 +142,28 @@ pub struct Scored {
     pub thread: Option<String>,
 }
 
-/// The unread events one reader's tally has not scored yet.
+/// One batch of the unread events a reader's tally has not scored yet.
 pub struct Unscored {
-    /// Already scored after the boundary, oldest first.
+    /// Already scored after the boundary, oldest first. Only the first
+    /// batch of a walk carries these.
     pub scored: Vec<Scored>,
-    /// Bodies after the scored position, oldest first, none the reader's
-    /// own, each with its position; the caller puts these to the reader's
-    /// rules.
+    /// Bodies of this batch, oldest first, none the reader's own, each with
+    /// its position; the caller puts these to the reader's rules.
     pub events: Vec<(i64, Value)>,
     /// The position the tally covers once `events` are scored.
     pub upto: i64,
+    /// Where the next batch starts; `None` when this one ended the walk.
+    pub next: Option<Walk>,
+}
+
+/// The rest of a walk over unread events.
+#[derive(Clone, Copy, Debug)]
+pub struct Walk {
+    /// The last position examined.
+    after: i64,
+    /// The newest position when the walk began. Later events are left to
+    /// the next sync, so a busy room cannot keep the walk going.
+    end: i64,
 }
 
 /// A user's position in a room.
@@ -403,10 +420,8 @@ impl Rooms {
                     .map_or(i64::MAX, UnreadIndex::floor);
                 let mut below = Vec::new();
                 if boundary < floor {
-                    for entry in log.entries_in((
-                        std::ops::Bound::Excluded(boundary),
-                        std::ops::Bound::Included(floor),
-                    )) {
+                    for entry in log.entries_in((Bound::Excluded(boundary), Bound::Included(floor)))
+                    {
                         if entry.state_key.is_some() {
                             continue;
                         }
@@ -436,10 +451,13 @@ impl Rooms {
         })
     }
 
-    /// What `user_id`'s tally in `room_id` has not scored yet: the events
-    /// scored so far after `boundary`, and the bodies after the scored
-    /// position that are not the reader's own. A tally counted from
-    /// another boundary is stale, and the range starts over at `boundary`.
+    /// One batch of what `user_id`'s tally in `room_id` has not scored
+    /// yet. With no `walk` this is the first: the events scored so far
+    /// after `boundary`, and bodies after the scored position that are not
+    /// the reader's own. A tally counted from another boundary is stale,
+    /// and the range starts over at `boundary`. Pass [`Unscored::next`]
+    /// back for the following batch; each examines at most
+    /// [`UNSCORED_BATCH`] log entries.
     ///
     /// Timeline entries only, as the notification count is; a purged body
     /// is nothing to score. The spine is read under the room's read lock and
@@ -455,30 +473,45 @@ impl Rooms {
         room_id: &str,
         user_id: &str,
         boundary: i64,
+        walk: Option<Walk>,
     ) -> Result<Unscored, RoomError> {
-        let key = (room_id.to_owned(), user_id.to_owned());
-        let tally = self
-            .highlights
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-            .filter(|tally| tally.boundary == boundary);
-        let (scored, from) =
-            tally.map_or((Vec::new(), boundary), |tally| (tally.scored, tally.upto));
-        let pending: Vec<(i64, String)> = self.with_room_read(room_id, |_, log| {
-            Ok(log
-                .entries()
-                .rev()
-                .take_while(|entry| entry.li.get() > from)
-                .filter(|entry| entry.state_key.is_none())
-                .map(|entry| (entry.li.get(), entry.event_id.as_str().to_owned()))
-                .collect())
+        let (scored, from, end) = if let Some(walk) = walk {
+            (Vec::new(), walk.after, Some(walk.end))
+        } else {
+            let key = (room_id.to_owned(), user_id.to_owned());
+            let tally = self
+                .highlights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+                .filter(|tally| tally.boundary == boundary);
+            let (scored, from) =
+                tally.map_or((Vec::new(), boundary), |tally| (tally.scored, tally.upto));
+            (scored, from, None)
+        };
+        let mut upto = from;
+        let mut examined = 0;
+        let mut pending: Vec<(i64, String)> = Vec::new();
+        let end = self.with_room_read(room_id, |_, log| {
+            let end = end.unwrap_or_else(|| log.entries().next_back().map_or(from, |e| e.li.get()));
+            for entry in log
+                .entries_in((Bound::Excluded(from), Bound::Unbounded))
+                .take_while(|entry| entry.li.get() <= end)
+                .take(UNSCORED_BATCH)
+            {
+                examined += 1;
+                upto = entry.li.get();
+                if entry.state_key.is_none() {
+                    pending.push((upto, entry.event_id.as_str().to_owned()));
+                }
+            }
+            Ok(end)
         })?;
-        let upto = pending.first().map_or(from, |(li, _)| *li);
+        let next = (examined == UNSCORED_BATCH && upto < end).then_some(Walk { after: upto, end });
         let watermark = self.purge_watermark(room_id)?;
         let mut events = Vec::with_capacity(pending.len());
-        for (li, event_id) in pending.iter().rev() {
+        for (li, event_id) in &pending {
             match self.read_event(room_id, &EventId::new(event_id.as_str())) {
                 Ok(json) => {
                     // A dummy event (#626) is not something to read, so no
@@ -495,6 +528,7 @@ impl Rooms {
             scored,
             events,
             upto,
+            next,
         })
     }
 
