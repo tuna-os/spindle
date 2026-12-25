@@ -905,3 +905,76 @@ async fn queried_devices_are_kept_to_the_configured_count() {
     let held = b.state.devices.all_device_keys(&alice).unwrap();
     assert_eq!(held.len(), 2, "{:?}", held.keys());
 }
+
+/// Cross-signing a device changes its keys, and a peer only has what it was
+/// last sent: without an update it keeps the unsigned keys from login and
+/// treats a verified device as unverified.
+#[tokio::test]
+async fn signing_a_device_announces_its_signed_keys() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    let device = a
+        .request(
+            reqwest::Method::GET,
+            "/_matrix/client/v3/account/whoami",
+            Some(&alice_token),
+            None,
+        )
+        .await["device_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut keys = device_keys(&alice, &device);
+    a.request(
+        reqwest::Method::POST,
+        "/_matrix/client/v3/keys/upload",
+        Some(&alice_token),
+        Some(&json!({ "device_keys": keys })),
+    )
+    .await;
+    assert!(eventually(|| !b.device_list_updates().is_empty()).await);
+
+    keys["signatures"] = json!({ alice.clone(): { "ed25519:selfsigning": "signature" } });
+    let upload = json!({ alice.clone(): { device.clone(): keys } });
+    let sign = async || {
+        let answer = a
+            .request(
+                reqwest::Method::POST,
+                "/_matrix/client/v3/keys/signatures/upload",
+                Some(&alice_token),
+                Some(&upload),
+            )
+            .await;
+        assert_eq!(answer["failures"], json!({}));
+    };
+    sign().await;
+    assert!(
+        eventually(|| b.device_list_updates().len() >= 2).await,
+        "the signature was never announced: {:?}",
+        b.device_list_updates()
+    );
+    let updates = b.device_list_updates();
+    assert_eq!(updates[1]["device_id"], device.as_str());
+    assert_eq!(updates[1]["keys"]["signatures"], keys["signatures"]);
+    assert_eq!(updates[1]["prev_id"], json!([updates[0]["stream_id"]]));
+    assert!(
+        eventually(|| {
+            b.state.devices.all_device_keys(&alice).unwrap()[&device]["signatures"]
+                == keys["signatures"]
+        })
+        .await
+    );
+
+    // The same signature again changes nothing, so the next update on the
+    // chain is the next real change.
+    sign().await;
+    let second = a.new_device("alice", &alice).await;
+    assert!(eventually(|| b.device_list_updates().len() >= 3).await);
+    let updates = b.device_list_updates();
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(updates[2]["device_id"], second.as_str());
+    assert_eq!(a.refetches(), 0);
+}

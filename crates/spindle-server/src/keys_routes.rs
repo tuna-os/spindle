@@ -548,17 +548,34 @@ async fn upload_signatures(
 ) -> Result<Json<Value>, MatrixError> {
     let mut failures = serde_json::Map::new();
     let mut signed_users = std::collections::BTreeSet::new();
+    // The caller's own devices whose stored keys gained or changed a
+    // signature, with the keys as they now read.
+    let mut resigned = Vec::new();
     for (user_id, targets) in &request {
         let Some(targets) = targets.as_object() else {
             continue;
         };
         for (target, signed) in targets {
+            let held = |state: &AppState| {
+                state
+                    .devices
+                    .device_keys(user_id, target)
+                    .map_err(|error| MatrixError::internal(&error.to_string()))
+            };
+            let own = user_id == &identity.user_id;
+            let before = if own { held(&state)? } else { None };
             let added = state
                 .devices
                 .add_signatures(&identity.user_id, user_id, target, signed)
                 .map_err(|error| MatrixError::internal(&error.to_string()))?;
             if added {
                 signed_users.insert(user_id.clone());
+                if let Some(before) = before
+                    && let Some(after) = held(&state)?
+                    && after != before
+                {
+                    resigned.push((target.clone(), after));
+                }
             }
             if !added {
                 // The spec's failure shape: per-target errors, not a failed
@@ -589,6 +606,19 @@ async fn upload_signatures(
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
         if user_id == &identity.user_id {
             crate::e2ee_federation::announce_signing_keys(&state, user_id);
+            // A peer holds the device keys as they were last announced,
+            // usually unsigned from login, and a signing-key update does
+            // not make it fetch them again. Without this it treats a
+            // verified device as unverified and drops what it sends.
+            for (device_id, keys) in &resigned {
+                crate::e2ee_federation::announce_device_change(
+                    &state,
+                    user_id,
+                    device_id,
+                    Some(keys),
+                    seq,
+                );
+            }
         }
     }
     if !signed_users.is_empty() {
