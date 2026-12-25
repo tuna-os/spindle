@@ -134,9 +134,18 @@ async fn login_flows(State(state): State<AppState>) -> Result<Json<Value>, Matri
     if state.delegated.is_some() {
         return Err(delegated_refusal());
     }
+    let flows = flow_list(
+        state.password_login_enabled(),
+        crate::upstream::identity_providers(&state),
+    );
+    Ok(Json(json!({ "flows": flows })))
+}
+
+/// The flows `GET /login` lists.
+fn flow_list(password_login: bool, providers: Option<Value>) -> Vec<Value> {
     // Without passwords `POST /login/get_token` has no stage to offer, so
     // only the SSO callback's tokens are left to redeem.
-    let mut flows = if state.password_login_enabled() {
+    let mut flows = if password_login {
         vec![
             json!({ "type": "m.login.password" }),
             json!({ "type": "m.login.token", "get_login_token": true }),
@@ -144,10 +153,10 @@ async fn login_flows(State(state): State<AppState>) -> Result<Json<Value>, Matri
     } else {
         vec![json!({ "type": "m.login.token" })]
     };
-    if let Some(providers) = crate::upstream::identity_providers(&state) {
+    if let Some(providers) = providers {
         flows.push(json!({ "type": "m.login.sso", "identity_providers": providers }));
     }
-    Ok(Json(json!({ "flows": flows })))
+    flows
 }
 
 /// The `m.login.token` half of `POST /login`: one token, one session.
@@ -231,10 +240,7 @@ async fn login(
     }
     state.require_password_login()?;
 
-    let localpart = match (&request.identifier, &request.user) {
-        (Some(Identifier::User { user }), _) | (None, Some(user)) => localpart_of(user),
-        (None, None) => return Err(MatrixError::bad_json("no user identifier")),
-    };
+    let localpart = login_localpart(request.identifier.as_ref(), request.user.as_deref())?;
     let password = request
         .password
         .as_deref()
@@ -261,12 +267,7 @@ async fn login(
     let verified = accounts
         .verify_password(&localpart, password)
         .map_err(|error| {
-            let result = if matches!(error, AccountError::Busy) {
-                LoginResult::RateLimited
-            } else {
-                LoginResult::Error
-            };
-            record_password_login(&state, result);
+            record_password_login(&state, verify_failure(&error));
             internal(&error)
         })?;
     if !verified {
@@ -288,17 +289,43 @@ async fn login(
         .map_err(|error| {
             // Counted once the session exists, not before: a refused pending
             // login is not a success.
-            let result = if matches!(error, AccountError::AwaitingApproval) {
-                LoginResult::AwaitingApproval
-            } else {
-                LoginResult::Error
-            };
-            record_password_login(&state, result);
+            record_password_login(&state, session_failure(&error));
             internal(&error)
         })?;
     record_password_login(&state, LoginResult::Success);
 
     Ok(Json(session_body(&accounts.user_id(&localpart), &session)))
+}
+
+/// The account `POST /login` names: `identifier` first, then the deprecated
+/// top-level `user`.
+fn login_localpart(
+    identifier: Option<&Identifier>,
+    user: Option<&str>,
+) -> Result<String, MatrixError> {
+    match (identifier, user) {
+        (Some(Identifier::User { user }), _) => Ok(localpart_of(user)),
+        (None, Some(user)) => Ok(localpart_of(user)),
+        (None, None) => Err(MatrixError::bad_json("no user identifier")),
+    }
+}
+
+/// How a login whose password could not be checked is counted.
+fn verify_failure(error: &AccountError) -> LoginResult {
+    if matches!(error, AccountError::Busy) {
+        LoginResult::RateLimited
+    } else {
+        LoginResult::Error
+    }
+}
+
+/// How a correct password that got no session is counted.
+fn session_failure(error: &AccountError) -> LoginResult {
+    if matches!(error, AccountError::AwaitingApproval) {
+        LoginResult::AwaitingApproval
+    } else {
+        LoginResult::Error
+    }
 }
 
 fn record_password_login(state: &AppState, result: LoginResult) {
@@ -373,18 +400,8 @@ type StageOutcome = Result<Option<String>, (StatusCode, Json<Value>)>;
 /// nothing.
 fn registration_stage(state: &AppState, auth: Option<&Value>) -> Result<StageOutcome, MatrixError> {
     let require_token = state.config.registration.requires_token();
-    let uia_stage = if require_token {
-        "m.login.registration_token"
-    } else {
-        "m.login.dummy"
-    };
     let challenge = |error: Option<(&str, &str)>| registration_challenge(state, error);
-    let stage_completed = if require_token {
-        auth.is_some_and(|auth| auth["type"] == uia_stage && auth["token"].is_string())
-    } else {
-        auth.is_some_and(|auth| auth["session"].is_string() || auth["type"] == "m.login.dummy")
-    };
-    if !stage_completed {
+    if !stage_completed(require_token, auth) {
         return Ok(Err(challenge(None)));
     }
     if !require_token {
@@ -407,6 +424,26 @@ fn registration_stage(state: &AppState, auth: Option<&Value>) -> Result<StageOut
     Ok(Ok(Some(token)))
 }
 
+/// The stage registration asks for.
+fn stage_name(require_token: bool) -> &'static str {
+    if require_token {
+        "m.login.registration_token"
+    } else {
+        "m.login.dummy"
+    }
+}
+
+/// Whether `auth` completes that stage. A token's validity is checked apart.
+fn stage_completed(require_token: bool, auth: Option<&Value>) -> bool {
+    if require_token {
+        auth.is_some_and(|auth| {
+            auth["type"] == stage_name(require_token) && auth["token"].is_string()
+        })
+    } else {
+        auth.is_some_and(|auth| auth["session"].is_string() || auth["type"] == "m.login.dummy")
+    }
+}
+
 /// Registration's 401: the one-stage flow the configuration asks for and,
 /// when this server can mail and needs no token, the email stage beside it
 /// (#608) — optional, as Synapse offers it, so a client without an address
@@ -415,27 +452,39 @@ fn registration_challenge(
     state: &AppState,
     error: Option<(&str, &str)>,
 ) -> (StatusCode, Json<Value>) {
-    let uia_stage = if state.config.registration.requires_token() {
-        "m.login.registration_token"
-    } else {
-        "m.login.dummy"
-    };
-    // The policy and CAPTCHA come first in every flow, in that order, so
-    // no stage after them can be reached around them.
     let before: Vec<&'static str> = crate::registration_stages::required(state)
         .into_iter()
         .map(|(_, stage)| stage)
         .collect();
+    let body = challenge_body(
+        &before,
+        stage_name(state.config.registration.requires_token()),
+        crate::threepid::registration_by_email(state),
+        &crate::registration_stages::params(state),
+        error,
+    );
+    (StatusCode::UNAUTHORIZED, Json(body))
+}
+
+/// The body of that 401. `before` are the stages every flow starts with.
+fn challenge_body(
+    before: &[&'static str],
+    uia_stage: &'static str,
+    by_email: bool,
+    params: &Value,
+    error: Option<(&str, &str)>,
+) -> Value {
+    // The policy and CAPTCHA come first in every flow, in that order, so
+    // no stage after them can be reached around them.
     let staged = |stage: &'static str| {
-        let mut stages = before.clone();
+        let mut stages = before.to_vec();
         stages.push(stage);
         json!({ "stages": stages })
     };
     let mut flows = vec![staged(uia_stage)];
-    if crate::threepid::registration_by_email(state) {
+    if by_email {
         flows.push(staged("m.login.email.identity"));
     }
-    let params = crate::registration_stages::params(state);
     let mut body = json!({
         "flows": flows,
         "params": params,
@@ -445,7 +494,7 @@ fn registration_challenge(
         body["errcode"] = json!(errcode);
         body["error"] = json!(message);
     }
-    (StatusCode::UNAUTHORIZED, Json(body))
+    body
 }
 
 /// `GET /_matrix/client/v3/register/available`
@@ -464,11 +513,18 @@ async fn register_available(
     if crate::server_notices::is_reserved_localpart(&state, &username) {
         return Err(reserved_by_service());
     }
-    match accounts.availability(&username) {
-        Ok(()) => Ok(Json(json!({ "available": true }))),
-        Err(AccountError::UserInUse) => Err(MatrixError::user_in_use()),
-        Err(AccountError::InvalidUsername) => Err(MatrixError::invalid_username()),
-        Err(other) => Err(MatrixError::internal(&other.to_string())),
+    accounts
+        .availability(&username)
+        .map_err(availability_error)?;
+    Ok(Json(json!({ "available": true })))
+}
+
+/// The answer for a name [`Accounts::availability`] refuses.
+fn availability_error(error: AccountError) -> MatrixError {
+    match error {
+        AccountError::UserInUse => MatrixError::user_in_use(),
+        AccountError::InvalidUsername => MatrixError::invalid_username(),
+        other => MatrixError::internal(&other.to_string()),
     }
 }
 
@@ -548,14 +604,7 @@ async fn register(
     let username = request.username.as_deref().map(str::to_lowercase);
     if let Some(name) = username.as_deref() {
         let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
-        match accounts.availability(name) {
-            Ok(()) => {}
-            Err(AccountError::UserInUse) => return Err(MatrixError::user_in_use()),
-            Err(AccountError::InvalidUsername) => {
-                return Err(MatrixError::invalid_username());
-            }
-            Err(other) => return Err(MatrixError::internal(&other.to_string())),
-        }
+        accounts.availability(name).map_err(availability_error)?;
     }
 
     // SPEC (appservice §registration): `m.login.application_service` skips
@@ -760,12 +809,7 @@ fn register_appservice_user(
     username: Option<&str>,
     request: &RegisterRequest,
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or_default();
+    let token = bearer_token(headers);
     let registration = state
         .appservices
         .by_token(token)
@@ -836,7 +880,7 @@ async fn logout(
     Ok(Json(json!({})))
 }
 
-/// The bearer token of a request the [`Authenticated`] extractor admitted.
+/// The `Authorization` header's bearer token, empty if there is none.
 fn bearer_token(headers: &axum::http::HeaderMap) -> &str {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -947,17 +991,19 @@ async fn admin_whois(
             "no such user here",
         ));
     }
-    let mut devices = serde_json::Map::new();
-    for device in accounts
+    let devices = accounts
         .devices_of(&localpart)
-        .map_err(|error| internal(&error))?
-    {
-        devices.insert(
-            device.device_id,
-            json!({ "sessions": [{ "connections": [] }] }),
-        );
-    }
+        .map_err(|error| internal(&error))?;
+    let devices = whois_devices(devices.into_iter().map(|device| device.device_id));
     Ok(Json(json!({ "user_id": user_id, "devices": devices })))
+}
+
+/// Each device with one session and no connections.
+fn whois_devices(device_ids: impl IntoIterator<Item = String>) -> serde_json::Map<String, Value> {
+    device_ids
+        .into_iter()
+        .map(|device_id| (device_id, json!({ "sessions": [{ "connections": [] }] })))
+        .collect()
 }
 
 /// The two v1.18 administrative holds share one shape: a flag on the
@@ -994,18 +1040,9 @@ fn admin_hold(
             "no such user here",
         ));
     };
-    // Only a change is refused: reading an administrator's flag is harmless.
-    if set.is_some() && (actor.user_id == user_id || account.admin) {
-        return Err(MatrixError::forbidden(
-            "an administrator cannot hold themselves or another administrator",
-        ));
-    }
+    require_changeable(set, &actor.user_id, user_id, account.admin)?;
     let Some(wanted) = set else {
-        let current = if hold == "locked" {
-            account.locked
-        } else {
-            account.suspended
-        };
+        let current = current_hold(hold, account.locked, account.suspended);
         return Ok(Json(json!({ hold: current })));
     };
     let written = if hold == "locked" {
@@ -1023,6 +1060,26 @@ fn admin_hold(
         &json!({ hold: wanted }),
     )?;
     Ok(Json(json!({ hold: wanted })))
+}
+
+/// Only a change is refused: reading an administrator's flag is harmless.
+fn require_changeable(
+    set: Option<bool>,
+    actor: &str,
+    target: &str,
+    target_is_admin: bool,
+) -> Result<(), MatrixError> {
+    if set.is_some() && (actor == target || target_is_admin) {
+        return Err(MatrixError::forbidden(
+            "an administrator cannot hold themselves or another administrator",
+        ));
+    }
+    Ok(())
+}
+
+/// The flag of the two that `hold` names.
+fn current_hold(hold: &str, locked: bool, suspended: bool) -> bool {
+    if hold == "locked" { locked } else { suspended }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1122,9 +1179,7 @@ async fn change_password(
     let (localpart, by_email) = if let Some(auth) = by_email {
         // Checked before the session is spent, so a malformed request
         // costs a retry rather than the confirmed link.
-        if request.new_password.as_deref().is_none_or(str::is_empty) {
-            return Err(MatrixError::bad_json("no new_password"));
-        }
+        require_new_password(request.new_password.as_deref())?;
         let caller = identity
             .as_ref()
             .map(|identity| localpart_of(&identity.user_id));
@@ -1150,11 +1205,7 @@ async fn change_password(
             None => Err(MatrixError::missing_token()),
         };
     };
-    let new_password = request
-        .new_password
-        .as_deref()
-        .filter(|password| !password.is_empty())
-        .ok_or_else(|| MatrixError::bad_json("no new_password"))?;
+    let new_password = require_new_password(request.new_password.as_deref())?;
 
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     accounts
@@ -1179,6 +1230,13 @@ async fn change_password(
         state.metrics.record_password_reset_completed();
     }
     Ok((StatusCode::OK, Json(json!({}))))
+}
+
+/// An absent password and an empty one are refused alike.
+fn require_new_password(new_password: Option<&str>) -> Result<&str, MatrixError> {
+    new_password
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| MatrixError::bad_json("no new_password"))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1252,4 +1310,230 @@ async fn deactivate_account(
         StatusCode::OK,
         Json(json!({ "id_server_unbind_result": "no-support" })),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADMIN: &str = "@admin:example.org";
+    const ALICE: &str = "@alice:example.org";
+    const TOKEN_STAGE: &str = "m.login.registration_token";
+
+    fn refusal<T: std::fmt::Debug>(
+        result: Result<T, MatrixError>,
+    ) -> (StatusCode, &'static str, String) {
+        let error = result.expect_err("refused");
+        (error.status, error.errcode, error.error)
+    }
+
+    fn bad_json(message: &str) -> (StatusCode, &'static str, String) {
+        (StatusCode::BAD_REQUEST, "M_BAD_JSON", message.to_owned())
+    }
+
+    #[test]
+    fn login_flows_follow_password_login_and_providers() {
+        assert_eq!(
+            flow_list(true, None),
+            vec![
+                json!({ "type": "m.login.password" }),
+                json!({ "type": "m.login.token", "get_login_token": true }),
+            ]
+        );
+        assert_eq!(
+            flow_list(false, None),
+            vec![json!({ "type": "m.login.token" })]
+        );
+        let providers = json!([{ "id": "a", "name": "A" }]);
+        assert_eq!(
+            flow_list(false, Some(providers.clone())),
+            vec![
+                json!({ "type": "m.login.token" }),
+                json!({ "type": "m.login.sso", "identity_providers": providers }),
+            ]
+        );
+    }
+
+    #[test]
+    fn login_names_its_user_by_identifier_before_the_old_field() {
+        let identifier = Identifier::User {
+            user: ALICE.to_owned(),
+        };
+        assert_eq!(
+            login_localpart(Some(&identifier), Some("bob")).unwrap(),
+            "alice"
+        );
+        assert_eq!(login_localpart(Some(&identifier), None).unwrap(), "alice");
+        assert_eq!(login_localpart(None, Some("Bob")).unwrap(), "bob");
+        assert_eq!(
+            refusal(login_localpart(None, None)),
+            bad_json("no user identifier")
+        );
+    }
+
+    #[test]
+    fn account_errors_are_classified_for_each_login_step() {
+        assert_eq!(
+            verify_failure(&AccountError::Busy),
+            LoginResult::RateLimited
+        );
+        assert_eq!(
+            verify_failure(&AccountError::AwaitingApproval),
+            LoginResult::Error
+        );
+        assert_eq!(
+            session_failure(&AccountError::AwaitingApproval),
+            LoginResult::AwaitingApproval
+        );
+        assert_eq!(session_failure(&AccountError::Busy), LoginResult::Error);
+        assert_eq!(
+            session_failure(&AccountError::Deactivated),
+            LoginResult::Error
+        );
+    }
+
+    #[test]
+    fn the_stage_depends_on_whether_a_token_is_required() {
+        assert_eq!(stage_name(true), TOKEN_STAGE);
+        assert_eq!(stage_name(false), "m.login.dummy");
+    }
+
+    #[test]
+    fn auth_completes_the_stage_or_does_not() {
+        let token = json!({ "type": TOKEN_STAGE, "token": "t" });
+        assert!(stage_completed(true, Some(&token)));
+        for auth in [
+            json!({ "type": TOKEN_STAGE }),
+            json!({ "type": TOKEN_STAGE, "token": 1 }),
+            json!({ "type": "m.login.dummy", "token": "t" }),
+            json!({ "session": "register" }),
+        ] {
+            assert!(!stage_completed(true, Some(&auth)), "{auth}");
+        }
+        assert!(!stage_completed(true, None));
+
+        for auth in [
+            json!({ "session": "register" }),
+            json!({ "type": "m.login.dummy" }),
+        ] {
+            assert!(stage_completed(false, Some(&auth)), "{auth}");
+        }
+        assert!(!stage_completed(
+            false,
+            Some(&json!({ "type": TOKEN_STAGE }))
+        ));
+        assert!(!stage_completed(false, None));
+    }
+
+    #[test]
+    fn the_challenge_puts_prerequisites_before_each_flow() {
+        assert_eq!(
+            challenge_body(&[], "m.login.dummy", false, &json!({}), None),
+            json!({
+                "flows": [{ "stages": ["m.login.dummy"] }],
+                "params": {},
+                "session": "register",
+            })
+        );
+        assert_eq!(
+            challenge_body(
+                &["m.login.terms"],
+                TOKEN_STAGE,
+                true,
+                &json!({ "m.login.terms": {} }),
+                Some(("M_UNAUTHORIZED", "no")),
+            ),
+            json!({
+                "flows": [
+                    { "stages": ["m.login.terms", TOKEN_STAGE] },
+                    { "stages": ["m.login.terms", "m.login.email.identity"] },
+                ],
+                "params": { "m.login.terms": {} },
+                "session": "register",
+                "errcode": "M_UNAUTHORIZED",
+                "error": "no",
+            })
+        );
+    }
+
+    #[test]
+    fn availability_errors_keep_their_errcodes() {
+        assert_eq!(
+            availability_error(AccountError::UserInUse).errcode,
+            "M_USER_IN_USE"
+        );
+        assert_eq!(
+            availability_error(AccountError::InvalidUsername).errcode,
+            "M_INVALID_USERNAME"
+        );
+        // Unlike `internal`, a busy server is not a 429 here.
+        let other = availability_error(AccountError::Busy);
+        assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(other.errcode, "M_UNKNOWN");
+    }
+
+    #[test]
+    fn the_bearer_token_is_what_follows_the_scheme() {
+        let headers = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(axum::http::header::AUTHORIZATION, value.parse().unwrap());
+            headers
+        };
+        assert_eq!(bearer_token(&headers("Bearer  as_token ")), "as_token");
+        for refused in ["Basic as_token", "bearer as_token", "Bearer "] {
+            assert_eq!(bearer_token(&headers(refused)), "", "{refused:?}");
+        }
+        assert_eq!(bearer_token(&axum::http::HeaderMap::new()), "");
+    }
+
+    #[test]
+    fn an_admin_cannot_change_their_own_or_another_admins_hold() {
+        assert!(require_changeable(Some(true), ADMIN, ALICE, false).is_ok());
+        assert!(require_changeable(None, ADMIN, ADMIN, true).is_ok());
+        for (set, target, is_admin) in [
+            (true, ADMIN, false),
+            (false, ADMIN, true),
+            (true, ALICE, true),
+        ] {
+            assert_eq!(
+                refusal(require_changeable(Some(set), ADMIN, target, is_admin)),
+                (
+                    StatusCode::FORBIDDEN,
+                    "M_FORBIDDEN",
+                    "an administrator cannot hold themselves or another administrator".to_owned()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_picks_the_hold_it_asks_about() {
+        assert!(current_hold("locked", true, false));
+        assert!(!current_hold("locked", false, true));
+        assert!(current_hold("suspended", false, true));
+        assert!(!current_hold("suspended", true, false));
+    }
+
+    #[test]
+    fn whois_lists_each_device_with_one_empty_session() {
+        assert_eq!(
+            Value::Object(whois_devices(["A".to_owned(), "B".to_owned()])),
+            json!({
+                "A": { "sessions": [{ "connections": [] }] },
+                "B": { "sessions": [{ "connections": [] }] },
+            })
+        );
+        assert!(whois_devices([]).is_empty());
+    }
+
+    #[test]
+    fn a_new_password_must_be_present_and_not_empty() {
+        assert_eq!(require_new_password(Some("secret")).unwrap(), "secret");
+        for missing in [None, Some("")] {
+            assert_eq!(
+                refusal(require_new_password(missing)),
+                bad_json("no new_password")
+            );
+        }
+    }
 }
