@@ -767,6 +767,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.participants" = { none = "follows" }
 "rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
 "rooms/mod.rs Rooms.room_versions" = { none = "follows" }
+"rooms/mod.rs Rooms.server_witnesses" = { none = "follows" }
 "rooms/mod.rs Rooms.state_heads" = { none = "follows" }
 "rooms/mod.rs Rooms.state_render" = { none = "follows" }
 "rooms/mod.rs Rooms.unread_index" = { none = "follows" }
