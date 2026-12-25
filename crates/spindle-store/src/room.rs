@@ -111,6 +111,9 @@ pub struct RestoreProfile {
     /// State-trie nodes read from the store. A count rather than a time,
     /// so a test can say what a load reads without a clock.
     pub node_reads: u64,
+    /// A windowed load ([`RoomStore::load_runtime_windowed`]) failed and the
+    /// room was restored whole, holding every entry while it did.
+    pub window_fallback: bool,
 }
 
 /// A state-node lookup for a restore.
@@ -998,7 +1001,10 @@ impl<'a, S: Store> RoomStore<'a, S> {
         match self.restore_runtime(Some((reader, window))) {
             // The window is an optimisation: whatever stopped it, the whole
             // restore is the authority on whether the room is readable.
-            Err(_) => self.restore_runtime(None),
+            Err(_) => Ok(self.restore_runtime(None)?.map(|(restored, mut profile)| {
+                profile.window_fallback = true;
+                (restored, profile)
+            })),
             restored => restored,
         }
     }

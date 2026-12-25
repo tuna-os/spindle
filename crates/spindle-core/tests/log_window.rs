@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use spindle_core::{
-    EventId, EventInput, LogEntry, LogReader, MemStateKeyTable, RoomLog, StateKey, StateKeyTable,
-    StateRoot,
+    EventId, EventInput, LinearIndex, LogEntry, LogReader, LogRestore, MemStateKeyTable,
+    RestoreError, RestoredEntry, RoomLog, StateKey, StateKeyTable, StateRoot,
 };
 
 /// A room's persisted rows, in memory: what was committed to it, it
@@ -782,4 +782,50 @@ fn a_cold_walk_reads_no_further_than_it_is_taken() {
     }
     front.extend(back.into_iter().rev());
     assert_eq!(front, (1..=5_001).collect::<Vec<_>>());
+}
+
+/// A windowed restore fed `ids` in order, with a `window` it overflows.
+fn windowed_restore(ids: impl Iterator<Item = String>) -> Result<LogRestore, RestoreError> {
+    let table = MemStateKeyTable::shared();
+    let mut restore = LogRestore::new(i64::MAX, i64::MIN, [], 0, table)
+        .with_window(Arc::new(FakeStore::default()), 1);
+    for (li, id) in (1..).zip(ids) {
+        restore.push(RestoredEntry {
+            li: LinearIndex::from_raw(li),
+            event_id: EventId::new(id),
+            prev_events: Vec::new(),
+            depth: 1,
+            state_key: None,
+            expected_state_root: [0; 32],
+            chain: None,
+        })?;
+    }
+    Ok(restore)
+}
+
+/// More entries than a restore holds, whatever window it was asked for.
+const OVERFLOW: usize = spindle_core::DEFAULT_RESIDENT_WINDOW + 8;
+
+/// An exhaustive restoration verifies every root, so one that has let
+/// entries go must say so rather than report the rest as verified.
+#[test]
+fn an_exhaustive_restore_refuses_a_window_that_let_entries_go() {
+    let restore = windowed_restore((0..OVERFLOW).map(|n| format!("$e{n}"))).unwrap();
+    assert_eq!(
+        restore.finish_exhaustive(&mut |_| None).unwrap_err(),
+        RestoreError::WindowTooNarrow
+    );
+}
+
+/// The position of an entry the window let go is forgotten, and a repeat
+/// of that event is still refused.
+#[test]
+fn a_windowed_restore_refuses_an_event_repeated_past_the_window() {
+    let ids = (0..OVERFLOW)
+        .map(|n| format!("$e{n}"))
+        .chain(["$e0".to_owned()]);
+    assert_eq!(
+        windowed_restore(ids).unwrap_err(),
+        RestoreError::DuplicateEvent(EventId::new("$e0"))
+    );
 }

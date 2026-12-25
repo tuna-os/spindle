@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use spindle_core::keys::periodic_chain_checkpoint;
 use spindle_core::{LogEntry, RoomLog, StateKey};
+use spindle_store::codec::PeriodicChainCheckpointRecord;
 use spindle_store::{Durability, FjallStore, ReadView, RoomStore, Store};
 use tempfile::TempDir;
 
@@ -46,6 +48,7 @@ fn restore(store: &Arc<FjallStore>, window: usize) -> RoomLog {
         .unwrap()
         .unwrap();
     assert_eq!(profile.rows, EVENTS);
+    assert!(!profile.window_fallback);
     restored.log
 }
 
@@ -76,6 +79,48 @@ fn a_windowed_restore_holds_a_window_and_answers_as_a_whole_one() {
     let next = windowed.append_local("$next", None).unwrap().clone();
     let expected = whole.append_local("$next", None).unwrap().clone();
     assert_eq!(format!("{next:?}"), format!("{expected:?}"));
+}
+
+/// A periodic chain point the rows disagree with means checking the chain
+/// from the start, which a window that has let entries go cannot do. The
+/// room must still load, whole.
+fn a_stale_chain_point_falls_back_to_a_whole_restore(at: i64) {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    build(&store, true);
+    let stale = PeriodicChainCheckpointRecord { at, chain: [7; 32] };
+    store
+        .put(&periodic_chain_checkpoint(ROOM), &stale.encode())
+        .unwrap();
+
+    let whole = RoomStore::new(store.as_ref(), ROOM)
+        .load_runtime()
+        .unwrap()
+        .unwrap()
+        .log;
+    let (restored, profile) = RoomStore::new(store.as_ref(), ROOM)
+        .load_runtime_windowed(store.log_reader(ROOM), WINDOW)
+        .unwrap()
+        .unwrap();
+
+    assert!(profile.window_fallback);
+    assert_eq!(profile.rows, EVENTS);
+    assert_eq!(restored.log.resident_index_len(), EVENTS);
+    assert_eq!(lines(&restored.log), lines(&whole));
+    assert_eq!(
+        format!("{:?}", restored.log.head_chain()),
+        format!("{:?}", whole.head_chain())
+    );
+}
+
+#[test]
+fn a_chain_point_that_disagrees_past_the_window_still_loads() {
+    a_stale_chain_point_falls_back_to_a_whole_restore(1_500);
+}
+
+#[test]
+fn a_chain_point_past_the_end_of_the_log_still_loads() {
+    a_stale_chain_point_falls_back_to_a_whole_restore(1_000_000);
 }
 
 #[test]

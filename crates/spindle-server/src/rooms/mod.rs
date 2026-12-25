@@ -6398,6 +6398,13 @@ impl Rooms {
         };
         let (restored, profile) =
             restored.ok_or_else(|| RoomError::UnknownRoom(room_id.to_owned()))?;
+        if profile.window_fallback {
+            tracing::warn!(
+                room_id,
+                rows = profile.rows,
+                "windowed room restore failed; restored the whole log in memory"
+            );
+        }
         let mut log = restored.log;
         let started = std::time::Instant::now();
         if !log.current_is_settled() {
