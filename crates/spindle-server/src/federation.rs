@@ -3475,13 +3475,13 @@ struct Delivered {
 
 /// Drain the outbound queue, forever.
 ///
-/// A polling loop that an enqueue also wakes. The poll stays for retries
-/// that fall due and for rows the index was not told about: the scan of an
-/// empty keyspace is a bounded prefix read, and the poll interval doubles as
-/// the floor of the retry backoff. Rows are deleted only after the destination
-/// acknowledged the transaction carrying them — a crash between send and
-/// delete re-sends, and the transaction ID being derived from the rows it
-/// carries lets the peer's replay table absorb the duplicate.
+/// A polling loop that an enqueue of a PDU also wakes. The poll stays for
+/// retries that fall due, for EDUs, and for rows the index was not told
+/// about: the scan of an empty keyspace is a bounded prefix read. Rows are
+/// deleted only after the destination acknowledged the transaction carrying
+/// them — a crash between send and delete re-sends, and the transaction ID
+/// being derived from the rows it carries lets the peer's replay table absorb
+/// the duplicate.
 ///
 /// A destination that fails is backed off, the wait growing with the
 /// outage up to a day and ending early when it sends us a request; one

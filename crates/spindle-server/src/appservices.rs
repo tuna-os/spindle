@@ -1035,8 +1035,8 @@ fn compute_pending(
 
 /// Push transactions to every service with a URL, forever.
 ///
-/// The same polling shape as the federation outbox drain, and for the
-/// same reason: the empty-case scan is a bounded read, and the poll
+/// A polling loop. Unlike the federation outbox drain, nothing wakes it
+/// early. The empty-case scan is a bounded read, and the poll
 /// interval doubles as the floor of the retry backoff. The cursor row
 /// advances only on acknowledgement; a batch nothing in which interested
 /// the service still advances the cursor durably — otherwise a service
