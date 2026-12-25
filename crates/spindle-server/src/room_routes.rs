@@ -190,19 +190,7 @@ async fn create_room(
         .into_iter()
         .map(|event| (event.event_type, event.state_key, event.content))
         .collect();
-    // The spec: with no preset, `visibility` picks one -- `public` is
-    // `public_chat` and anything else `private_chat` -- and Synapse does
-    // the same. Without it a room created with no preset had no history
-    // visibility or guest access of its own (#906).
-    let preset =
-        request
-            .preset
-            .as_deref()
-            .unwrap_or(if request.visibility.as_deref() == Some("public") {
-                "public_chat"
-            } else {
-                "private_chat"
-            });
+    let preset = preset_for(request.preset.as_deref(), request.visibility.as_deref());
     let room_id = state
         .rooms
         .create(
@@ -259,10 +247,7 @@ async fn create_room(
         // `initial_state`. Claiming an alias later through the directory
         // writes nothing (`aliases.rs`); this is the one place the server
         // speaks for the room, and only because the spec says it does.
-        let client_set_one = initial_state
-            .iter()
-            .any(|(event_type, _, _)| event_type == "m.room.canonical_alias");
-        if !client_set_one {
+        if !sets_canonical_alias(&initial_state) {
             state
                 .rooms
                 .set_state_checked(
@@ -285,6 +270,25 @@ async fn create_room(
     // happens to expire.
     state.rooms.wake_sync_waiters();
     Ok(Json(json!({ "room_id": room_id })))
+}
+
+/// The preset a new room is made with: the one asked for, or else the one
+/// `visibility` picks. The spec has `public` mean `public_chat` and anything
+/// else `private_chat`, and Synapse does the same. Without it a room created
+/// with no preset had no history visibility or guest access of its own (#906).
+fn preset_for<'a>(preset: Option<&'a str>, visibility: Option<&str>) -> &'a str {
+    preset.unwrap_or(if visibility == Some("public") {
+        "public_chat"
+    } else {
+        "private_chat"
+    })
+}
+
+/// Whether the client's `initial_state` already names a canonical alias.
+fn sets_canonical_alias(initial_state: &[(String, String, Value)]) -> bool {
+    initial_state
+        .iter()
+        .any(|(event_type, _, _)| event_type == "m.room.canonical_alias")
 }
 
 /// `GET /_matrix/client/v3/joined_rooms`
@@ -374,10 +378,15 @@ pub(crate) fn judge_state_invite(
 /// Whether `target` is a user of this server who has turned invites off
 /// (MSC4380).
 fn invite_is_blocked(state: &AppState, target: &str) -> bool {
-    target
+    is_on(target, &state.config.server.name) && state.account_data.invites_blocked(target)
+}
+
+/// Whether a user ID is one of `server_name`'s. An ID with no `:` names no
+/// server, so it is nobody's.
+fn is_on(user_id: &str, server_name: &str) -> bool {
+    user_id
         .split_once(':')
-        .is_some_and(|(_, domain)| domain == state.config.server.name)
-        && state.account_data.invites_blocked(target)
+        .is_some_and(|(_, domain)| domain == server_name)
 }
 
 /// Invite one user, wherever their server is.
@@ -438,37 +447,18 @@ async fn invite_user(
         .build_invite_event_checked(room_id, sender, target, reason, is_direct, state.key.pair())
         .await
         .map_err(room_error)?;
-    // The stripped state the invited user renders the invite from — plus
-    // the invite itself, which is not yet state anywhere and is exactly the
-    // line "who asked you in" a client shows first.
-    let mut invite_state = state
+    let stripped = state
         .rooms
         .stripped_state(room_id, target)
         .map_err(room_error)?;
-    invite_state.push(json!({
-        "type": "m.room.member",
-        "state_key": target,
-        "sender": event["sender"],
-        "content": event["content"],
-    }));
-    // MSC4311: over federation the create event goes as the full PDU, so the
-    // invitee's server can check the room ID against it (in v12 the ID is
-    // its hash). The other entries stay stripped; the MSC would have them
-    // all as PDUs, but the create event is the one a check depends on.
     // The room's version, not this build's default: the invitee hashes
     // the event under what this names.
     let version = state.rooms.room_version(room_id).map_err(room_error)?;
-    let mut create = state
+    let create = state
         .rooms
         .state_event_full(room_id, "m.room.create", "")
         .map_err(room_error)?;
-    // The read stamps an `event_id` a v3+ PDU does not carry: the ID is
-    // the hash of the rest.
-    if spindle_core::version::names_events_by_hash(&version) {
-        create.as_object_mut().map(|o| o.remove("event_id"));
-    }
-    invite_state.retain(|entry| entry["type"] != "m.room.create");
-    invite_state.insert(0, create);
+    let invite_state = invite_room_state(stripped, target, &event, create, &version);
     let body = json!({
         "event": event,
         "invite_room_state": invite_state,
@@ -486,23 +476,8 @@ async fn invite_user(
             )
         })?;
 
-    // What comes back must be the same event, co-signature aside — and the
-    // reference hash proves it, because signatures are outside the hash.
-    // (A v1/v2 ID is not the hash, so the hash is compared to the hash of
-    // what was sent, and the ID to the ID.)
     let mut cosigned = response["event"].clone();
-    let object = |value: &Value| match ruma::CanonicalJsonValue::try_from(value.clone()) {
-        Ok(ruma::CanonicalJsonValue::Object(object)) => Some(object),
-        _ => None,
-    };
-    let same = match (object(&cosigned), object(&event)) {
-        (Some(theirs), Some(ours)) => {
-            spindle_core::version::same_event(&theirs, &ours, &version)
-                && spindle_core::version::event_id(&ours, &version).is_ok_and(|id| id == event_id)
-        }
-        _ => false,
-    };
-    if !same {
+    if !same_invite(&cosigned, &event, &event_id, &version) {
         return Err(MatrixError::new(
             StatusCode::BAD_GATEWAY,
             "M_UNKNOWN",
@@ -517,6 +492,61 @@ async fn invite_user(
         .map_err(room_error)?;
     state.rooms.wake_sync_waiters();
     Ok(())
+}
+
+/// The `invite_room_state` sent to the invitee's server: the room's stripped
+/// state, which the invited user renders the invite from, then the invite
+/// itself, which is not yet state anywhere and is exactly the line "who asked
+/// you in" a client shows first.
+///
+/// MSC4311: over federation the create event goes first and as the full PDU,
+/// so the invitee's server can check the room ID against it (in v12 the ID is
+/// its hash). The other entries stay stripped; the MSC would have them all as
+/// PDUs, but the create event is the one a check depends on.
+fn invite_room_state(
+    mut stripped: Vec<Value>,
+    target: &str,
+    event: &Value,
+    mut create: Value,
+    version: &ruma::RoomVersionId,
+) -> Vec<Value> {
+    stripped.push(json!({
+        "type": "m.room.member",
+        "state_key": target,
+        "sender": event["sender"],
+        "content": event["content"],
+    }));
+    // The read stamps an `event_id` a v3+ PDU does not carry: the ID is
+    // the hash of the rest.
+    if spindle_core::version::names_events_by_hash(version) {
+        create.as_object_mut().map(|o| o.remove("event_id"));
+    }
+    stripped.retain(|entry| entry["type"] != "m.room.create");
+    stripped.insert(0, create);
+    stripped
+}
+
+/// Whether what the invitee's server returned is the event it was sent,
+/// co-signature aside. The reference hash proves it, because signatures are
+/// outside the hash. (A v1/v2 ID is not the hash, so the hash is compared to
+/// the hash of what was sent, and the ID to the ID.)
+fn same_invite(
+    cosigned: &Value,
+    sent: &Value,
+    event_id: &str,
+    version: &ruma::RoomVersionId,
+) -> bool {
+    let object = |value: &Value| match ruma::CanonicalJsonValue::try_from(value.clone()) {
+        Ok(ruma::CanonicalJsonValue::Object(object)) => Some(object),
+        _ => None,
+    };
+    match (object(cosigned), object(sent)) {
+        (Some(theirs), Some(ours)) => {
+            spindle_core::version::same_event(&theirs, &ours, version)
+                && spindle_core::version::event_id(&ours, version).is_ok_and(|id| id == event_id)
+        }
+        _ => false,
+    }
 }
 
 /// `POST /_matrix/client/v3/rooms/{room_id}/kick`
@@ -886,13 +916,7 @@ async fn resolve_room_target(
             .await
         && let Some(room_id) = answer["room_id"].as_str()
     {
-        for named in answer["servers"].as_array().into_iter().flatten() {
-            if let Some(named) = named.as_str()
-                && !servers.iter().any(|server| server == named)
-            {
-                servers.push(named.to_owned());
-            }
-        }
+        add_named_servers(servers, &answer);
         return Ok(room_id.to_owned());
     }
     Err(MatrixError::new(
@@ -900,6 +924,17 @@ async fn resolve_room_target(
         "M_NOT_FOUND",
         format!("no room is called {room_id_or_alias}"),
     ))
+}
+
+/// Add the servers a directory answer names to the candidates, each once.
+fn add_named_servers(servers: &mut Vec<String>, answer: &Value) {
+    for named in answer["servers"].as_array().into_iter().flatten() {
+        if let Some(named) = named.as_str()
+            && !servers.iter().any(|server| server == named)
+        {
+            servers.push(named.to_owned());
+        }
+    }
 }
 
 /// `POST /_matrix/client/v3/join/{room_id_or_alias}`
@@ -938,13 +973,7 @@ async fn join_room_by_id_or_alias(
                     .await
                 {
                     Ok(answer) => {
-                        for named in answer["servers"].as_array().into_iter().flatten() {
-                            if let Some(named) = named.as_str()
-                                && !servers.iter().any(|server| server == named)
-                            {
-                                servers.push(named.to_owned());
-                            }
-                        }
+                        add_named_servers(&mut servers, &answer);
                         answer["room_id"].as_str().map(str::to_owned)
                     }
                     Err(error) => {
@@ -989,12 +1018,7 @@ async fn join(
     let resident = state
         .rooms
         .joined_member_ids(room_id)
-        .map(|ids| {
-            ids.iter().any(|id| {
-                id.split_once(':').map(|(_, domain)| domain)
-                    == Some(state.config.server.name.as_str())
-            })
-        })
+        .map(|ids| ids.iter().any(|id| is_on(id, &state.config.server.name)))
         .unwrap_or(false);
     // Either record counts: the pending index feeds `/sync`, while the
     // room's own member event is what authorization reads, and the two
@@ -1024,7 +1048,7 @@ async fn join(
         .room_block(room_id)
         .map(|record| record.is_some())
         .unwrap_or(false);
-    if !resident && !invited && !blocked {
+    if join_goes_remote(resident, invited, blocked) {
         limit_write(state, Budget::JoinRemote, user_id)?;
         return join_remote(state, user_id, room_id, servers).await;
     }
@@ -1051,6 +1075,13 @@ async fn join(
         }
         Err(error) => Err(room_error(error)),
     }
+}
+
+/// Whether a join is asked of another server rather than written here: this
+/// server has no joined member in the room, the user holds no invite to it,
+/// and this server has not blocked it.
+fn join_goes_remote(resident: bool, invited: bool, blocked: bool) -> bool {
+    !resident && !invited && !blocked
 }
 
 /// The server a pending invite for `user_id` to `room_id` came from, if
@@ -1414,7 +1445,7 @@ async fn leave_room(
         .is_joined(&identity.user_id, &room_id)
         .unwrap_or(true);
     let only_an_out_of_band_invite =
-        has_pending_invite && !invited_by_room_state && !already_joined;
+        only_an_out_of_band_invite(has_pending_invite, invited_by_room_state, already_joined);
     match state
         .rooms
         .set_membership_checked(
@@ -1494,6 +1525,16 @@ async fn leave_room(
         }
         Err(error) => Err(room_error(error)),
     }
+}
+
+/// Whether all that stands for a user is an out-of-band invite: a pending
+/// record, with no invite in the room's own state and no join.
+fn only_an_out_of_band_invite(
+    has_pending_invite: bool,
+    invited_by_room_state: bool,
+    already_joined: bool,
+) -> bool {
+    has_pending_invite && !invited_by_room_state && !already_joined
 }
 
 /// Walk `make_leave`/`send_leave` against whoever holds the room, `origin`
@@ -1681,25 +1722,10 @@ async fn set_typing(
     axum::extract::Path((room_id, user_id)): axum::extract::Path<(String, String)>,
     Json(request): Json<TypingRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    // Only about yourself. The path carries a user ID because the endpoint's
-    // shape allows an application service to type as a user it owns; for
-    // anyone else it can only ever be their own.
-    if identity.user_id != user_id {
-        return Err(MatrixError::forbidden(
-            "you can only say that you are typing",
-        ));
-    }
+    typing_about_self(&identity.user_id, &user_id)?;
     let joined = state.rooms.joined(&identity.user_id).map_err(room_error)?;
-    if !joined.iter().any(|room| room == &room_id) {
-        return Err(MatrixError::forbidden(format!(
-            "{user_id} is not in {room_id}"
-        )));
-    }
-    let timeout = request
-        .timeout
-        .map_or(crate::typing::DEFAULT_TIMEOUT, |ms| {
-            std::time::Duration::from_millis(ms)
-        });
+    typing_in_joined_room(&joined, &room_id, &user_id)?;
+    let timeout = typing_timeout(request.timeout);
     state
         .typing
         .set(&room_id, &user_id, request.typing, timeout);
@@ -1725,6 +1751,40 @@ async fn set_typing(
         }
     }
     Ok(Json(json!({})))
+}
+
+/// Only about yourself. The path carries a user ID because the endpoint's
+/// shape allows an application service to type as a user it owns; for anyone
+/// else it can only ever be their own.
+fn typing_about_self(caller: &str, user_id: &str) -> Result<(), MatrixError> {
+    if caller != user_id {
+        return Err(MatrixError::forbidden(
+            "you can only say that you are typing",
+        ));
+    }
+    Ok(())
+}
+
+/// Typing is said only in a room the user has joined.
+fn typing_in_joined_room(
+    joined: &[String],
+    room_id: &str,
+    user_id: &str,
+) -> Result<(), MatrixError> {
+    if !joined.iter().any(|room| room == room_id) {
+        return Err(MatrixError::forbidden(format!(
+            "{user_id} is not in {room_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// How long the notice stands: the milliseconds asked for, or the default.
+fn typing_timeout(asked: Option<u64>) -> std::time::Duration {
+    asked.map_or(
+        crate::typing::DEFAULT_TIMEOUT,
+        std::time::Duration::from_millis,
+    )
 }
 
 /// `GET /_matrix/client/v1/room_summary/{room_id_or_alias}` (MSC3266)
@@ -1880,13 +1940,7 @@ async fn resolve_remote_alias(
 /// Add the servers a directory answer names to the candidates, each once,
 /// and then `domain`, the server that gave the answer.
 fn add_candidates(servers: &mut Vec<String>, answer: &Value, domain: &str) {
-    for named in answer["servers"].as_array().into_iter().flatten() {
-        if let Some(named) = named.as_str()
-            && !servers.iter().any(|server| server == named)
-        {
-            servers.push(named.to_owned());
-        }
-    }
+    add_named_servers(servers, answer);
     // The alias's own server is a candidate too: it answered for the alias.
     if !servers.iter().any(|server| server == domain) {
         servers.push(domain.to_owned());
@@ -2989,5 +3043,165 @@ mod tests {
                 "replacement_room": "!new:example.org",
             })
         );
+    }
+
+    #[test]
+    fn a_named_preset_wins_and_visibility_picks_one_otherwise() {
+        assert_eq!(
+            preset_for(Some("trusted_private_chat"), Some("public")),
+            "trusted_private_chat"
+        );
+        assert_eq!(preset_for(None, Some("public")), "public_chat");
+        assert_eq!(preset_for(None, Some("private")), "private_chat");
+        assert_eq!(preset_for(None, None), "private_chat");
+    }
+
+    #[test]
+    fn a_canonical_alias_in_initial_state_is_seen() {
+        let set = |event_type: &str| (event_type.to_owned(), String::new(), json!({}));
+        assert!(!sets_canonical_alias(&[set("m.room.name")]));
+        assert!(sets_canonical_alias(&[
+            set("m.room.name"),
+            set("m.room.canonical_alias")
+        ]));
+    }
+
+    #[test]
+    fn a_user_is_on_the_server_after_the_first_colon() {
+        assert!(is_on("@alice:example.org", "example.org"));
+        assert!(is_on("@alice:example.org:8448", "example.org:8448"));
+        assert!(!is_on("@alice:elsewhere.org", "example.org"));
+        assert!(!is_on("@alice:x:example.org", "example.org"));
+        assert!(!is_on("example.org", "example.org"));
+    }
+
+    #[test]
+    fn invite_state_leads_with_the_full_create_and_ends_with_the_invite() {
+        let stripped = vec![
+            json!({ "type": "m.room.name" }),
+            json!({ "type": "m.room.create", "content": {} }),
+        ];
+        let event = json!({
+            "sender": "@alice:example.org",
+            "content": { "membership": "invite" },
+            "depth": 4,
+        });
+        let create = json!({ "type": "m.room.create", "event_id": "$create:example.org" });
+        let invite = json!({
+            "type": "m.room.member",
+            "state_key": "@bob:elsewhere.org",
+            "sender": "@alice:example.org",
+            "content": { "membership": "invite" },
+        });
+        for (version, full_create) in [
+            (ruma::RoomVersionId::V1, create.clone()),
+            (ruma::RoomVersionId::V11, json!({ "type": "m.room.create" })),
+        ] {
+            assert_eq!(
+                invite_room_state(
+                    stripped.clone(),
+                    "@bob:elsewhere.org",
+                    &event,
+                    create.clone(),
+                    &version,
+                ),
+                [
+                    full_create,
+                    json!({ "type": "m.room.name" }),
+                    invite.clone()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_event_that_was_sent_counts_as_co_signed() {
+        let version = ruma::RoomVersionId::V11;
+        let sent = json!({
+            "type": "m.room.member",
+            "room_id": ROOM,
+            "sender": "@alice:example.org",
+            "state_key": "@bob:elsewhere.org",
+            "content": { "membership": "invite" },
+        });
+        let Ok(ruma::CanonicalJsonValue::Object(object)) = sent.clone().try_into() else {
+            panic!("the event is canonical JSON");
+        };
+        let event_id = spindle_core::version::event_id(&object, &version).unwrap();
+
+        let mut signed = sent.clone();
+        signed["signatures"] = json!({ "elsewhere.org": { "ed25519:1": "sig" } });
+        assert!(same_invite(&signed, &sent, &event_id, &version));
+        assert!(!same_invite(&signed, &sent, "$another", &version));
+
+        let mut changed = sent.clone();
+        changed["sender"] = json!("@mallory:example.org");
+        assert!(!same_invite(&changed, &sent, &event_id, &version));
+        assert!(!same_invite(&Value::Null, &sent, &event_id, &version));
+    }
+
+    #[test]
+    fn a_directory_answer_adds_only_the_servers_it_names() {
+        let mut servers = vec!["a.org".to_owned()];
+        add_named_servers(
+            &mut servers,
+            &json!({ "servers": ["b.org", "a.org", 7, "b.org"] }),
+        );
+        assert_eq!(servers, ["a.org", "b.org"]);
+        add_named_servers(&mut servers, &json!({}));
+        assert_eq!(servers, ["a.org", "b.org"]);
+    }
+
+    #[test]
+    fn a_join_goes_remote_only_with_no_local_ground() {
+        assert!(join_goes_remote(false, false, false));
+        assert!(!join_goes_remote(true, false, false));
+        assert!(!join_goes_remote(false, true, false));
+        assert!(!join_goes_remote(false, false, true));
+    }
+
+    #[test]
+    fn an_out_of_band_invite_is_pending_and_nothing_else() {
+        assert!(only_an_out_of_band_invite(true, false, false));
+        assert!(!only_an_out_of_band_invite(false, false, false));
+        assert!(!only_an_out_of_band_invite(true, true, false));
+        assert!(!only_an_out_of_band_invite(true, false, true));
+    }
+
+    #[test]
+    fn a_user_says_only_that_they_are_typing() {
+        assert!(typing_about_self("@alice:example.org", "@alice:example.org").is_ok());
+        let refusal = typing_about_self("@alice:example.org", "@bob:example.org").unwrap_err();
+        assert_eq!(
+            format!("{refusal:?}"),
+            format!(
+                "{:?}",
+                MatrixError::forbidden("you can only say that you are typing")
+            )
+        );
+    }
+
+    #[test]
+    fn typing_needs_the_room_joined() {
+        let joined = [ROOM.to_owned()];
+        assert!(typing_in_joined_room(&joined, ROOM, "@alice:example.org").is_ok());
+        let refusal =
+            typing_in_joined_room(&joined, "!other:example.org", "@alice:example.org").unwrap_err();
+        assert_eq!(
+            format!("{refusal:?}"),
+            format!(
+                "{:?}",
+                MatrixError::forbidden("@alice:example.org is not in !other:example.org")
+            )
+        );
+    }
+
+    #[test]
+    fn typing_lasts_as_asked_or_the_default() {
+        assert_eq!(
+            typing_timeout(Some(1500)),
+            std::time::Duration::from_millis(1500)
+        );
+        assert_eq!(typing_timeout(None), crate::typing::DEFAULT_TIMEOUT);
     }
 }
