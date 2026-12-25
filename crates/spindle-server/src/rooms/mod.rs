@@ -16,6 +16,7 @@
 //! takes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::authorize::StoredEvent;
@@ -39,6 +40,11 @@ pub const MAX_STICKY_MS: u64 = 3_600_000;
 /// The membership index stores the membership verbatim, not a flag. `join` and
 /// `leave` are two of six states, and a boolean would have to be recomputed
 /// from the room the moment invites or knocks matter.
+/// Log entries `/search` examines per hold of the room's read lock: what
+/// the log's first three cold reads (16, 32 and 64 rows) return, so a batch
+/// reads no rows it then drops.
+const SEARCH_BATCH: usize = 112;
+
 const JOIN: &[u8] = b"join";
 
 /// The same word as [`JOIN`], as a `str`, for comparing against event content
@@ -4080,10 +4086,12 @@ impl Rooms {
     /// `needle` that `matches` tests as lowercase containment in
     /// `content.body`, the word index drops the positions that cannot match
     /// first, so only the candidates are read (#830). The candidates are
-    /// taken from the spine under the room's read lock and the bodies read
-    /// outside it, as `messages_visible` does. A purged body below the
-    /// watermark is not a hit (there is nothing to match), where every
-    /// other missing body is the error it is.
+    /// taken from the spine a batch at a time, so memory follows the page
+    /// and not the room's history (#1313). Each batch is taken under the
+    /// room's read lock and its bodies read outside it, as
+    /// `messages_visible` does. A purged body below the watermark is not a
+    /// hit (there is nothing to match), where every other missing body is
+    /// the error it is.
     ///
     /// # Errors
     ///
@@ -4098,62 +4106,94 @@ impl Rooms {
         plan: &SearchPlan<'_>,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
         let SearchPlan { needle, matches } = *plan;
-        let candidates: Vec<(i64, String)> = self.with_room_read(room_id, |_, log| {
-            Ok(log
-                .entries()
-                .rev()
-                .filter(|entry| {
-                    from.is_none_or(|from| entry.li.get() < from)
-                        && visible.admits_entry(log, entry)
-                })
-                .map(|entry| (entry.li.get(), entry.event_id.as_str().to_owned()))
-                .collect())
-        })?;
-        // The index only marks candidates that cannot match. They stay in
-        // the walk, unread: a page that ends on one still says a further
-        // page may follow, exactly as the scan does. Read after the
-        // spine, so every position it covers has its rows already: an
-        // append writes its rows and moves the marker in one batch.
-        let mut skipped = vec![false; candidates.len()];
-        if let Some(needle) = needle.filter(|_| self.search_indexed())
-            && let Some(marked) = crate::search_index::marker(self.store.as_ref(), room_id)?
-            && let Some(narrowed) =
-                crate::search_index::candidates(self.store.as_ref(), room_id, needle)?
-        {
-            skipped = candidates
-                .iter()
-                .map(|(li, _)| *li <= marked && !narrowed.contains(li))
-                .collect();
-        }
-        let watermark = self.purge_watermark(room_id)?;
-        let erased = self.erased_users()?;
+        // Positions below this are still to be walked.
+        let mut upper = from.map_or(Bound::Unbounded, Bound::Excluded);
+        // Read once, after the first batch is taken: every later batch is
+        // below it, and the log only gains positions above.
+        let mut index = None;
+        let mut erased = None;
         let mut hits = Vec::new();
-        for ((li, event_id), skip) in candidates.into_iter().zip(skipped) {
-            if hits.len() == limit {
-                // This candidate is where the next page begins: `from` is
-                // exclusive, so one above it.
-                return Ok((hits, Some(li + 1)));
+        loop {
+            // A batch is bounded by the entries examined, not the ones
+            // admitted, so an unreadable stretch neither holds the lock
+            // long nor grows the batch.
+            let (candidates, lowest) = self.with_room_read(room_id, |_, log| {
+                let mut candidates = Vec::new();
+                let mut lowest = None;
+                for entry in log
+                    .entries_in((Bound::Unbounded, upper))
+                    .rev()
+                    .take(SEARCH_BATCH)
+                {
+                    lowest = Some(entry.li.get());
+                    if visible.admits_entry(log, &entry) {
+                        candidates.push((entry.li.get(), entry.event_id.as_str().to_owned()));
+                    }
+                }
+                Ok((candidates, lowest))
+            })?;
+            let Some(lowest) = lowest else {
+                return Ok((hits, None));
+            };
+            upper = Bound::Excluded(lowest);
+            // The index only marks candidates that cannot match. They stay
+            // in the walk, unread: a page that ends on one still says a
+            // further page may follow, exactly as the scan does. Read after
+            // the spine, so every position it covers has its rows already:
+            // an append writes its rows and moves the marker in one batch.
+            if index.is_none() {
+                index = Some(self.search_narrowing(room_id, needle)?);
+                erased = self.erased_users()?;
             }
-            if skip {
-                continue;
-            }
-            let json = match self.read_event(room_id, &EventId::new(event_id.as_str())) {
-                Ok(json) => json,
-                Err(RoomError::MissingBody(_)) if watermark.is_some_and(|mark| li < mark) => {
+            let narrowing = index.as_ref().and_then(Option::as_ref);
+            let watermark = self.purge_watermark(room_id)?;
+            for (li, event_id) in candidates {
+                if hits.len() == limit {
+                    // This candidate is where the next page begins: `from`
+                    // is exclusive, so one above it.
+                    return Ok((hits, Some(li + 1)));
+                }
+                if narrowing
+                    .is_some_and(|(marked, narrowed)| li <= *marked && !narrowed.contains(&li))
+                {
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-            let json = stamp(json, &event_id);
-            let json = match &erased {
-                Some(erased) => self.prune_erased_with(erased, user_id, room_id, json)?,
-                None => json,
-            };
-            if matches(&json) {
-                hits.push(TimelineEvent { event_id, li, json });
+                let json = match self.read_event(room_id, &EventId::new(event_id.as_str())) {
+                    Ok(json) => json,
+                    Err(RoomError::MissingBody(_)) if watermark.is_some_and(|mark| li < mark) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let json = stamp(json, &event_id);
+                let json = match &erased {
+                    Some(erased) => self.prune_erased_with(erased, user_id, room_id, json)?,
+                    None => json,
+                };
+                if matches(&json) {
+                    hits.push(TimelineEvent { event_id, li, json });
+                }
             }
         }
-        Ok((hits, None))
+    }
+
+    /// The word index's answer for `needle`: the position it has indexed
+    /// through, and the candidates. `None` when it cannot narrow the walk.
+    fn search_narrowing(
+        &self,
+        room_id: &str,
+        needle: Option<&str>,
+    ) -> Result<Option<(i64, BTreeSet<i64>)>, RoomError> {
+        let Some(needle) = needle.filter(|_| self.search_indexed()) else {
+            return Ok(None);
+        };
+        let Some(marked) = crate::search_index::marker(self.store.as_ref(), room_id)? else {
+            return Ok(None);
+        };
+        Ok(
+            crate::search_index::candidates(self.store.as_ref(), room_id, needle)?
+                .map(|narrowed| (marked, narrowed)),
+        )
     }
 
     /// Room IDs a user is joined to.
