@@ -9,7 +9,6 @@
 //! log gives.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
 use spindle_core::{
@@ -58,8 +57,17 @@ impl LogReader for FakeStore {
         self.rows.range(..=li).next_back().map(|(_, e)| e.clone())
     }
 
-    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry> {
-        let entries: Vec<LogEntry> = self.rows.range(range).map(|(_, e)| e.clone()).collect();
+    fn first_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry> {
+        let rows = self.rows.range(start..=end).take(limit);
+        let entries: Vec<LogEntry> = rows.map(|(_, e)| e.clone()).collect();
+        *self.scanned_rows.lock().unwrap() += entries.len();
+        entries
+    }
+
+    fn last_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry> {
+        let rows = self.rows.range(start..=end).rev().take(limit);
+        let mut entries: Vec<LogEntry> = rows.map(|(_, e)| e.clone()).collect();
+        entries.reverse();
         *self.scanned_rows.lock().unwrap() += entries.len();
         entries
     }
@@ -747,4 +755,31 @@ fn truncated_positions_stop_resolving_once_the_store_drops_them() {
             entry.event_id.as_str()
         );
     }
+}
+
+/// A cold walk reads in batches: a page from either end of a long cold
+/// range costs about the page (#1313), and a walk that takes from both
+/// ends across batches still sees every entry once.
+#[test]
+fn a_cold_walk_reads_no_further_than_it_is_taken() {
+    let (mut log, store) = room(5_000, MemStateKeyTable::shared());
+    log.attach_reader(Arc::clone(&store) as Arc<dyn LogReader>, 32);
+
+    assert_eq!(log.entries_in(100..4_000).take(10).count(), 10);
+    assert_eq!(log.entries_in(100..4_000).rev().take(10).count(), 10);
+    assert!(
+        store.scanned_rows() <= 64,
+        "two pages of ten scanned {} rows",
+        store.scanned_rows()
+    );
+
+    let mut walk = log.entries();
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    loop {
+        let Some(entry) = walk.next() else { break };
+        front.push(entry.li.get());
+        back.extend(walk.by_ref().rev().take(3).map(|entry| entry.li.get()));
+    }
+    front.extend(back.into_iter().rev());
+    assert_eq!(front, (1..=5_001).collect::<Vec<_>>());
 }
