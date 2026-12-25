@@ -334,3 +334,30 @@ async fn msc4304_room_version_12_is_offered_and_creatable() {
         "v12 drops the creator field: {create}"
     );
 }
+
+/// A member who may not send the tombstone is refused before the
+/// replacement is built, so no orphaned room is left behind.
+#[tokio::test]
+async fn a_member_without_tombstone_power_creates_no_replacement() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let old = harness.create_room(&alice, &json!({})).await;
+    harness.invite_and_join(&old, &alice, "bob", &bob).await;
+
+    let before = harness.joined_rooms(&bob).await;
+    let (status, body) = harness.upgrade(&old, &bob, "12").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["errcode"], "M_FORBIDDEN");
+
+    assert_eq!(
+        harness.joined_rooms(&bob).await,
+        before,
+        "the refused upgrade still created a replacement room"
+    );
+    let old_state = harness.state(&old, &alice).await;
+    assert!(
+        Harness::find(&old_state, "m.room.tombstone").is_none(),
+        "a refused upgrade still tombstoned the room: {old_state:?}"
+    );
+}
