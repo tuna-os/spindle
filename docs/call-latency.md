@@ -19,25 +19,50 @@ histogram_quantile(0.95, sum by (le) (rate(
 
 The series starts when the server has the request and leaves out DNS, TCP and
 TLS. The other requests sent at the same time took 1.37-1.39 s, which
-suggests the cold connection and not this route, but that is an inference.
+suggests something they share, such as the cold connection, and not this
+route. That is an inference.
 
 ## From the ring to the push
 
-The two homeservers each have a part:
+Three series each cover a part of the path:
 
 1. The caller's server sends the event to the callee's server:
    `spindle_federation_outbound_transaction_duration_seconds{result="success"}`.
-   It times one transaction. It does not include the wait in the outbox, and
-   it is not split by destination or by event.
-2. The callee's server pushes it:
+   It times one transaction, from the start of the request (with the lookup of
+   the other server) to the answer. So it includes the network between the
+   servers and the callee's handling of `/send`. It does not include the wait
+   in the outbox, and it is not split by destination or by event.
+2. The callee's server takes the transaction in:
+   `spindle_http_request_duration_seconds{route="/_matrix/federation/v1/send/{txn_id}"}`.
+   It times the whole transaction, which includes the work before the ring is
+   committed: signature checks, fetches of keys or missing events,
+   authorization and state resolution.
+3. The callee's server pushes the event:
    `spindle_push_dispatch_duration_seconds{kind="ring"}`, from commit to the
-   gateway's answer. An encrypted ring is counted under `kind="other"`.
+   gateway's answer. It includes the wait for the delivery loop's tick (up to
+   100 ms), the network to the gateway and the gateway's own time. An
+   encrypted ring is counted under `kind="other"`, so make the test call in an
+   unencrypted room.
 
 ```promql
 histogram_quantile(0.95, sum by (le) (rate(
   spindle_push_dispatch_duration_seconds_bucket{kind="ring"}[5m])))
 ```
 
-What remains of the 1.1 s is the network between the servers, and the path
-from the gateway through the push provider to the phone. The delivery loop's
-100 ms tick is a known wait inside part 2.
+A quantile covers all the traffic of the series, not the test call alone.
+
+**Do not add these figures and subtract the sum from 1.1 s.** They overlap:
+the transaction time (1) contains the callee's `/send` handling (2), and the
+push clock (3) starts inside that handling, at the commit. What the series do
+not cover is also not all network time. It includes:
+
+- **The wait in the caller's outbox**, which no series measures. A new event
+  does not wake the outbox. On an idle server the event waits for the next
+  poll, up to 500 ms at the default `[federation] retry_base_ms`. If a
+  transaction to the callee's server is already in flight, the event waits for
+  it to end, and if that server is backing off, for the retry.
+- The caller's work between accepting the event and queueing it.
+- The path from the gateway through the push provider to the phone.
+
+The callee's work before the commit is server time too. Series 2 gives an
+upper limit for it, over all transactions.
