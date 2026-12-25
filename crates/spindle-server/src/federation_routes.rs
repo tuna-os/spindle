@@ -5,11 +5,14 @@ use crate::AppState;
 use crate::errors::MatrixError;
 use crate::inbound::{FederationStateQuery, federation_origin};
 use crate::profile_routes::profile_of;
+use crate::rooms::RoomSummary;
 use crate::routes::{
     PublicRoomsQuery, PublicRoomsRequest, TimestampToEventQuery, chunk_of, directory_page,
     room_error, space_children, timestamp_lookup,
 };
+use crate::user_ids;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
+use ruma::signatures::Ed25519KeyPair;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -126,6 +129,13 @@ fn federation_read_routes() -> Router<AppState> {
         )
 }
 
+/// The request target a peer signed: the path and query, or the path alone
+/// for a target without them.
+fn signed_target(uri: &axum::http::Uri) -> String {
+    uri.path_and_query()
+        .map_or_else(|| uri.path().to_owned(), ToString::to_string)
+}
+
 /// `GET /_matrix/federation/v1/version`
 ///
 /// Unauthenticated by spec: it exists so operators can tell what is on the
@@ -148,10 +158,7 @@ async fn federation_query_directory(
     axum::extract::Query(query): axum::extract::Query<FederationDirectoryQuery>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     federation_origin(&state, &headers, "GET", &uri, None).await?;
     let Some(room_id) = state
         .directory
@@ -182,23 +189,23 @@ async fn federation_query_profile(
     axum::extract::Query(query): axum::extract::Query<FederationProfileQuery>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     federation_origin(&state, &headers, "GET", &uri, None).await?;
-    // Local users only: proxying another server's profile through this
-    // endpoint would let any server launder queries through us.
-    if query.user_id.split_once(':').map(|(_, domain)| domain)
-        != Some(state.config.server.name.as_str())
-    {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            format!("{} is not here", query.user_id),
-        ));
-    }
+    require_local_user(&query.user_id, &state.config.server.name)?;
     profile_of(&state, &query.user_id).await.map(Json)
+}
+
+/// Local users only: proxying another server's profile through this
+/// endpoint would let any server launder queries through us.
+fn require_local_user(user_id: &str, server_name: &str) -> Result<(), MatrixError> {
+    if user_ids::is_on(user_id, server_name) {
+        return Ok(());
+    }
+    Err(MatrixError::new(
+        StatusCode::NOT_FOUND,
+        "M_NOT_FOUND",
+        format!("{user_id} is not here"),
+    ))
 }
 
 /// `PUT /_matrix/federation/v1/send/{txnId}`
@@ -387,21 +394,38 @@ async fn federation_invite(
 /// trusting a key we may have had to rotate, and the cost of it being wrong is
 /// borne by whoever has to explain why signatures stopped verifying.
 async fn server_keys(State(state): State<AppState>) -> Json<Value> {
-    Json(own_key_document(&state))
+    Json(current_key_document(&state))
 }
 
-/// This server's signed key document, as `/_matrix/key/v2/server` serves it.
-fn own_key_document(state: &AppState) -> Value {
+/// This server's key document as of now.
+fn current_key_document(state: &AppState) -> Value {
     let valid_until = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_millis().saturating_add(24 * 60 * 60 * 1000))
         .unwrap_or_default();
 
+    own_key_document(
+        &state.config.server.name,
+        &state.key.key_id(),
+        &state.key.public_key_base64(),
+        state.key.pair(),
+        u64::try_from(valid_until).unwrap_or(u64::MAX),
+    )
+}
+
+/// This server's signed key document, as `/_matrix/key/v2/server` serves it.
+fn own_key_document(
+    server_name: &str,
+    key_id: &str,
+    public_key: &str,
+    pair: &Ed25519KeyPair,
+    valid_until_ts: u64,
+) -> Value {
     let document = json!({
-        "server_name": state.config.server.name,
-        "valid_until_ts": u64::try_from(valid_until).unwrap_or(u64::MAX),
+        "server_name": server_name,
+        "valid_until_ts": valid_until_ts,
         "verify_keys": {
-            state.key.key_id(): { "key": state.key.public_key_base64() },
+            key_id: { "key": public_key },
         },
         // No key has been retired, and saying so explicitly is not the same as
         // omitting it: a peer reads this to decide whether a signature made
@@ -414,21 +438,16 @@ fn own_key_document(state: &AppState) -> Value {
     // the network path. Our own verifier refuses unsigned documents, so an
     // unsigned one here would mean no other Spindle could ever trust us —
     // which is exactly how the first server-to-server test found this.
-    sign_with_own_key(state, document)
+    sign_with_own_key(server_name, pair, document)
 }
 
 /// Add this server's signature to a JSON object, keeping any it carries.
-fn sign_with_own_key(state: &AppState, document: Value) -> Value {
+fn sign_with_own_key(server_name: &str, pair: &Ed25519KeyPair, document: Value) -> Value {
     ruma::CanonicalJsonValue::try_from(document.clone())
         .ok()
         .and_then(|canonical| match canonical {
             ruma::CanonicalJsonValue::Object(mut object) => {
-                ruma::signatures::sign_json(
-                    &state.config.server.name,
-                    state.key.pair(),
-                    &mut object,
-                )
-                .ok()?;
+                ruma::signatures::sign_json(server_name, pair, &mut object).ok()?;
                 serde_json::to_value(&object).ok()
             }
             _ => None,
@@ -475,23 +494,29 @@ async fn key_query_batch(
     State(state): State<AppState>,
     Json(request): Json<KeyQueryBatch>,
 ) -> Json<Value> {
-    let names: Vec<String> = request
-        .server_keys
-        .into_keys()
-        .take(MAX_NOTARY_QUERY_NAMES)
-        .collect();
+    let names = notary_names(request.server_keys);
     let server_keys = notary_documents(&state, &names).await;
     Json(json!({ "server_keys": server_keys }))
+}
+
+/// The names of a notary query that are answered.
+fn notary_names(server_keys: BTreeMap<String, Value>) -> Vec<String> {
+    server_keys
+        .into_keys()
+        .take(MAX_NOTARY_QUERY_NAMES)
+        .collect()
 }
 
 async fn notary_documents(state: &AppState, names: &[String]) -> Vec<Value> {
     let mut documents = Vec::new();
     for name in names {
         let document = if *name == state.config.server.name {
-            own_key_document(state)
+            current_key_document(state)
         } else {
             match state.federation.peer_key_document(name).await {
-                Ok(document) => sign_with_own_key(state, document),
+                Ok(document) => {
+                    sign_with_own_key(&state.config.server.name, state.key.pair(), document)
+                }
                 Err(error) => {
                     tracing::debug!(server = %name, "notary: no key document: {error}");
                     continue;
@@ -511,10 +536,7 @@ async fn federation_timestamp_to_event(
     axum::extract::Query(query): axum::extract::Query<TimestampToEventQuery>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     crate::inbound::federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     timestamp_lookup(&state, &room_id, &query)
 }
@@ -526,10 +548,7 @@ async fn federation_event_auth(
     axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     crate::inbound::federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     let auth_chain = state
         .rooms
@@ -548,10 +567,7 @@ async fn federation_public_rooms(
     axum::extract::Query(query): axum::extract::Query<PublicRoomsQuery>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     federation_origin(&state, &headers, "GET", &uri, None).await?;
     directory_page(&state, query.limit, query.since.as_deref(), None, &[])
 }
@@ -562,10 +578,7 @@ async fn federation_public_rooms_filtered(
     headers: axum::http::HeaderMap,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024)
         .await
         .map_err(|error| MatrixError::bad_json(error.to_string()))?;
@@ -583,13 +596,19 @@ async fn federation_public_rooms_filtered(
     )
 }
 
+/// [`allowed_room_ids`] of the room's current state. A state that cannot be
+/// read admits nobody.
+fn restricted_allow(state: &AppState, room_id: &str) -> Vec<String> {
+    state
+        .rooms
+        .state_unscoped(room_id)
+        .map_or_else(|_| Vec::new(), |events| allowed_room_ids(&events))
+}
+
 /// The rooms whose members a restricted (or knock-restricted) room admits.
 /// Empty for any other join rule, which is what the spec's
 /// `allowed_room_ids` means for a room that is not restricted.
-fn restricted_allow(state: &AppState, room_id: &str) -> Vec<String> {
-    let Ok(events) = state.rooms.state_unscoped(room_id) else {
-        return Vec::new();
-    };
+fn allowed_room_ids(events: &[Value]) -> Vec<String> {
     let Some(rules) = events
         .iter()
         .find(|event| event["type"] == "m.room.join_rules")
@@ -612,6 +631,34 @@ fn restricted_allow(state: &AppState, room_id: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the requesting server may see `room_id` in a space walk. The
+/// reads are passed in as closures so that each one happens only when the
+/// ones before it have not already decided.
+fn visible_to_server(
+    room_id: &str,
+    summary: &RoomSummary,
+    acl_permits: impl FnOnce() -> bool,
+    server_in_room: impl Fn(&str) -> bool,
+    allowed_rooms: impl FnOnce() -> Vec<String>,
+) -> bool {
+    // A server the room's `m.room.server_acl` denies is not one of its
+    // servers, whatever its members' membership or the join rule says: the
+    // other room reads refuse it, and so does this one.
+    if !acl_permits() {
+        return false;
+    }
+    if server_in_room(room_id) {
+        return true;
+    }
+    let open =
+        summary.world_readable || matches!(summary.join_rule.as_deref(), Some("public" | "knock"));
+    // A restricted room is visible to a server that is in a room its rule
+    // admits: that server's users can join it, so they may see it.
+    open || allowed_rooms()
+        .iter()
+        .any(|allowed| server_in_room(allowed))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct FederationHierarchyQuery {
     #[serde(default)]
@@ -632,40 +679,24 @@ async fn federation_hierarchy(
     axum::extract::Query(query): axum::extract::Query<FederationHierarchyQuery>,
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<Json<Value>, MatrixError> {
-    let uri = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
+    let uri = signed_target(request.uri());
     let origin = federation_origin(&state, &headers, "GET", &uri, None).await?;
-    let visible = |room: &str| -> Option<crate::rooms::RoomSummary> {
+    let visible = |room: &str| -> Option<RoomSummary> {
         let summary = state.rooms.summary(room).ok()?;
-        // A server the room's `m.room.server_acl` denies is not one of its
-        // servers, whatever its members' membership or the join rule says:
-        // the other room reads refuse it, and so does this one. A store
-        // error fails closed.
-        if !state
-            .rooms
-            .server_acl_permits(room, &origin)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        if state.rooms.server_in_room(room, &origin).unwrap_or(false) {
-            return Some(summary);
-        }
-        let open = summary.world_readable
-            || matches!(summary.join_rule.as_deref(), Some("public" | "knock"));
-        // A restricted room is visible to a server that is in a room its
-        // rule admits: that server's users can join it, so they may see it.
-        let admitted = || {
-            restricted_allow(&state, room).iter().any(|allowed| {
+        visible_to_server(
+            room,
+            &summary,
+            // A store error fails closed.
+            || {
                 state
                     .rooms
-                    .server_in_room(allowed, &origin)
+                    .server_acl_permits(room, &origin)
                     .unwrap_or(false)
-            })
-        };
-        (open || admitted()).then_some(summary)
+            },
+            |room| state.rooms.server_in_room(room, &origin).unwrap_or(false),
+            || restricted_allow(&state, room),
+        )
+        .then_some(summary)
     };
     let Some(root) = visible(&room_id) else {
         return Err(MatrixError::new(
@@ -674,7 +705,7 @@ async fn federation_hierarchy(
             "the room is not known here, or not visible to the requesting server",
         ));
     };
-    let with_children = |summary: &crate::rooms::RoomSummary| -> Value {
+    let with_children = |summary: &RoomSummary| -> Value {
         let mut entry = match chunk_of(summary) {
             Value::Object(entry) => entry,
             _ => serde_json::Map::new(),
@@ -704,4 +735,189 @@ async fn federation_hierarchy(
         "children": children,
         "inaccessible_children": inaccessible,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const SERVER: &str = "example.org";
+
+    fn key_pair() -> Ed25519KeyPair {
+        let der = Ed25519KeyPair::generate();
+        Ed25519KeyPair::from_der(&der, "0".to_owned()).expect("parse")
+    }
+
+    fn verifies(document: &Value, pair: &Ed25519KeyPair) -> bool {
+        let Ok(ruma::CanonicalJsonValue::Object(object)) =
+            ruma::CanonicalJsonValue::try_from(document.clone())
+        else {
+            return false;
+        };
+        let mut keys = ruma::signatures::PublicKeyMap::new();
+        keys.entry(SERVER.to_owned()).or_default().insert(
+            "ed25519:0".to_owned(),
+            ruma::serde::Base64::new(pair.public_key().to_vec()),
+        );
+        ruma::signatures::verify_json(&keys, &object).is_ok()
+    }
+
+    #[test]
+    fn the_signed_target_is_the_path_and_query() {
+        let uri = "https://example.org/a/b?c=%21d".parse().expect("uri");
+        assert_eq!(signed_target(&uri), "/a/b?c=%21d");
+        let uri = "/a/b".parse().expect("uri");
+        assert_eq!(signed_target(&uri), "/a/b");
+        // An authority-form target has no path and query to sign.
+        let uri = "example.org:8448".parse().expect("uri");
+        assert_eq!(signed_target(&uri), "");
+    }
+
+    #[test]
+    fn only_local_profiles_are_answered() {
+        assert!(require_local_user("@alice:example.org", SERVER).is_ok());
+        for user in ["@alice:elsewhere.example", "@alice:x:example.org", "alice"] {
+            let error = require_local_user(user, SERVER).expect_err("refused");
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert_eq!(error.errcode, "M_NOT_FOUND");
+            assert_eq!(error.error, format!("{user} is not here"));
+        }
+    }
+
+    #[test]
+    fn the_key_document_is_signed_with_the_key_it_publishes() {
+        let pair = key_pair();
+        let document = own_key_document(SERVER, "ed25519:0", "published", &pair, 1234);
+        assert_eq!(document["server_name"], SERVER);
+        assert_eq!(document["valid_until_ts"], 1234);
+        assert_eq!(document["verify_keys"]["ed25519:0"]["key"], "published");
+        assert_eq!(document["old_verify_keys"], json!({}));
+        assert!(verifies(&document, &pair));
+        assert!(!verifies(&document, &key_pair()));
+    }
+
+    #[test]
+    fn signing_keeps_other_signatures_and_leaves_non_objects_alone() {
+        let pair = key_pair();
+        let signed = sign_with_own_key(
+            SERVER,
+            &pair,
+            json!({ "signatures": { "other.example": { "ed25519:1": "sig" } } }),
+        );
+        assert_eq!(signed["signatures"]["other.example"]["ed25519:1"], "sig");
+        assert!(signed["signatures"][SERVER]["ed25519:0"].is_string());
+        for unsignable in [json!([1]), json!({ "float": 1.5 })] {
+            assert_eq!(
+                sign_with_own_key(SERVER, &pair, unsignable.clone()),
+                unsignable
+            );
+        }
+    }
+
+    #[test]
+    fn a_notary_query_is_answered_for_a_bounded_number_of_names() {
+        let ask = |count: usize| -> BTreeMap<String, Value> {
+            (0..count)
+                .map(|n| (format!("s{n:03}.example"), json!({})))
+                .collect()
+        };
+        assert_eq!(notary_names(ask(2)), ["s000.example", "s001.example"]);
+        let names = notary_names(ask(MAX_NOTARY_QUERY_NAMES + 1));
+        assert_eq!(names.len(), MAX_NOTARY_QUERY_NAMES);
+        assert_eq!(names.last().map(String::as_str), Some("s031.example"));
+    }
+
+    #[test]
+    fn only_a_restricted_rule_names_allowed_rooms() {
+        let rules = |join_rule: &str| {
+            vec![
+                json!({ "type": "m.room.create", "content": {} }),
+                json!({ "type": "m.room.join_rules", "content": {
+                    "join_rule": join_rule,
+                    "allow": [
+                        { "type": "m.room_membership", "room_id": "!a:x" },
+                        { "type": "other", "room_id": "!b:x" },
+                        { "type": "m.room_membership" },
+                    ],
+                }}),
+            ]
+        };
+        assert_eq!(allowed_room_ids(&rules("restricted")), ["!a:x"]);
+        assert_eq!(allowed_room_ids(&rules("knock_restricted")), ["!a:x"]);
+        assert!(allowed_room_ids(&rules("public")).is_empty());
+        assert!(allowed_room_ids(&[]).is_empty());
+    }
+
+    /// The verdict for `!room`, and the store reads it took, in order.
+    fn visibility(
+        join_rule: &str,
+        world_readable: bool,
+        acl_permits: bool,
+        joined: &[&str],
+    ) -> (bool, Vec<String>) {
+        let summary = RoomSummary {
+            room_id: "!room".to_owned(),
+            name: None,
+            topic: None,
+            avatar_url: None,
+            canonical_alias: None,
+            num_joined_members: 0,
+            world_readable,
+            guest_can_join: false,
+            join_rule: Some(join_rule.to_owned()),
+            room_type: None,
+            encryption: None,
+        };
+        let reads = RefCell::new(Vec::new());
+        let read = |what: &str| reads.borrow_mut().push(what.to_owned());
+        let visible = visible_to_server(
+            "!room",
+            &summary,
+            || {
+                read("acl");
+                acl_permits
+            },
+            |room| {
+                read(room);
+                joined.contains(&room)
+            },
+            || {
+                read("allow");
+                vec!["!a".to_owned(), "!b".to_owned(), "!c".to_owned()]
+            },
+        );
+        (visible, reads.into_inner())
+    }
+
+    #[test]
+    fn a_denied_server_sees_nothing_and_nothing_else_is_read() {
+        let (visible, reads) = visibility("public", true, false, &["!room"]);
+        assert!(!visible);
+        assert_eq!(reads, ["acl"]);
+    }
+
+    #[test]
+    fn a_member_or_an_open_room_needs_no_allow_list() {
+        for (rule, readable, joined) in [
+            ("invite", false, &["!room"][..]),
+            ("public", false, &[]),
+            ("knock", false, &[]),
+            ("invite", true, &[]),
+        ] {
+            let (visible, reads) = visibility(rule, readable, true, joined);
+            assert!(visible, "{rule}");
+            assert_eq!(reads, ["acl", "!room"]);
+        }
+    }
+
+    #[test]
+    fn a_restricted_room_is_seen_from_an_admitted_room_only() {
+        let (visible, reads) = visibility("restricted", false, true, &["!b"]);
+        assert!(visible);
+        assert_eq!(reads, ["acl", "!room", "allow", "!a", "!b"]);
+        let (visible, reads) = visibility("restricted", false, true, &[]);
+        assert!(!visible);
+        assert_eq!(reads, ["acl", "!room", "allow", "!a", "!b", "!c"]);
+    }
 }
