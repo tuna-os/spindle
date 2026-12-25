@@ -37,14 +37,14 @@ pub use sticky::{STICKY_KEY, UNSTABLE_STICKY_KEY};
 /// Sticky events: a sticky duration is capped at one hour.
 pub const MAX_STICKY_MS: u64 = 3_600_000;
 
-/// The membership index stores the membership verbatim, not a flag. `join` and
-/// `leave` are two of six states, and a boolean would have to be recomputed
-/// from the room the moment invites or knocks matter.
 /// Log entries `/search` examines per hold of the room's read lock: what
 /// the log's first three cold reads (16, 32 and 64 rows) return, so a batch
 /// reads no rows it then drops.
 const SEARCH_BATCH: usize = 112;
 
+/// The membership index stores the membership verbatim, not a flag. `join` and
+/// `leave` are two of six states, and a boolean would have to be recomputed
+/// from the room the moment invites or knocks matter.
 const JOIN: &[u8] = b"join";
 
 /// The same word as [`JOIN`], as a `str`, for comparing against event content
