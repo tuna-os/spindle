@@ -5,6 +5,7 @@ use crate::AppState;
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::routes::{device_list_updates, limit_exceeded};
+use crate::user_ids::is_on;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -76,19 +77,7 @@ async fn upload_keys(
     Json(request): Json<UploadKeysRequest>,
 ) -> Result<Json<Value>, MatrixError> {
     if let Some(device_keys) = &request.device_keys {
-        // The claim inside must match the authenticated caller. Accepting a
-        // body that names another user or device would let any account plant
-        // keys on another's identity, and verification downstream trusts
-        // exactly this mapping.
-        let claimed_user = device_keys["user_id"].as_str();
-        let claimed_device = device_keys["device_id"].as_str();
-        if claimed_user != Some(identity.user_id.as_str())
-            || claimed_device != Some(identity.device_id.as_str())
-        {
-            return Err(MatrixError::forbidden(
-                "device_keys must belong to the uploading device",
-            ));
-        }
+        require_own_device_keys(device_keys, &identity.user_id, &identity.device_id)?;
         state
             .devices
             .upload_device_keys(&identity.user_id, &identity.device_id, device_keys)
@@ -149,6 +138,25 @@ async fn upload_keys(
     Ok(Json(json!({ "one_time_key_counts": counts })))
 }
 
+/// The claim inside `device_keys` must match the authenticated caller.
+/// Accepting a body that names another user or device would let any account
+/// plant keys on another's identity, and verification downstream trusts
+/// exactly this mapping.
+fn require_own_device_keys(
+    device_keys: &Value,
+    user_id: &str,
+    device_id: &str,
+) -> Result<(), MatrixError> {
+    if device_keys["user_id"].as_str() != Some(user_id)
+        || device_keys["device_id"].as_str() != Some(device_id)
+    {
+        return Err(MatrixError::forbidden(
+            "device_keys must belong to the uploading device",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct QueryKeysRequest {
     device_keys: serde_json::Map<String, Value>,
@@ -165,9 +173,7 @@ async fn query_keys(
 ) -> Result<Json<Value>, MatrixError> {
     let deadline = crate::e2ee_federation::remote_keys_deadline(request.timeout.as_ref());
     let mut device_keys = serde_json::Map::new();
-    let local = |user_id: &str| {
-        user_id.split_once(':').map(|(_, domain)| domain) == Some(state.config.server.name.as_str())
-    };
+    let local = |user_id: &str| is_on(user_id, &state.config.server.name);
     for (user_id, wanted) in &request.device_keys {
         if !local(user_id) {
             continue;
@@ -176,16 +182,7 @@ async fn query_keys(
             .devices
             .all_device_keys(user_id)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        // An empty list means every device; a non-empty one narrows.
-        let mut narrowed: serde_json::Map<String, Value> = match wanted.as_array() {
-            Some(list) if !list.is_empty() => {
-                let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-                all.into_iter()
-                    .filter(|(device_id, _)| names.contains(&device_id.as_str()))
-                    .collect()
-            }
-            _ => all,
-        };
+        let mut narrowed = narrow_device_keys(all, wanted);
         // A user the store knows nothing about, who exists only through
         // an appservice, gets MSC3984's second chance: the service
         // answers for its own users' keys. Local keys win when present —
@@ -257,6 +254,23 @@ async fn query_keys(
     Ok(Json(Value::Object(response)))
 }
 
+/// The devices of `all` that `wanted` asks for. An empty list, or anything
+/// that is not a list, means every device; a non-empty one narrows.
+fn narrow_device_keys(
+    all: serde_json::Map<String, Value>,
+    wanted: &Value,
+) -> serde_json::Map<String, Value> {
+    match wanted.as_array() {
+        Some(list) if !list.is_empty() => {
+            let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            all.into_iter()
+                .filter(|(device_id, _)| names.contains(&device_id.as_str()))
+                .collect()
+        }
+        _ => all,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ClaimKeysRequest {
     one_time_keys: serde_json::Map<String, Value>,
@@ -282,9 +296,7 @@ async fn claim_keys(
     )
     .await;
     for (user_id, devices) in &request.one_time_keys {
-        if user_id.split_once(':').map(|(_, domain)| domain)
-            != Some(state.config.server.name.as_str())
-        {
+        if !is_on(user_id, &state.config.server.name) {
             continue;
         }
         let Some(devices) = devices.as_object() else {
@@ -348,35 +360,33 @@ async fn key_changes(
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<KeyChangesQuery>,
 ) -> Result<Json<Value>, MatrixError> {
-    // A Synapse token from before the migration is a point this server
-    // cannot place: as `from` it widens the window to everything, which
-    // costs the client a few key downloads and loses no change; as `to` it
-    // is now (#568).
-    //
-    // MSC4543 lets either end be a sliding-sync `pos` (`s{stream}.{number}`),
-    // which names the same stream; a token that is neither is M_UNKNOWN_POS,
-    // the error a client answers by dropping the token.
-    let resume = |token: &str| {
-        let stream = match token.split_once('.') {
-            Some((stream, number)) if number.parse::<u64>().is_ok() => stream,
-            _ => token,
-        };
-        crate::tokens::Sync::resume(Some(stream)).map_err(|error| {
-            MatrixError::new(
-                axum::http::StatusCode::BAD_REQUEST,
-                "M_UNKNOWN_POS",
-                error.to_string(),
-            )
-        })
-    };
-    let from = resume(&query.from)?.position().unwrap_or(0);
-    let to = resume(&query.to)?
-        .position()
-        .unwrap_or_else(|| state.rooms.stream_position());
+    let from = resume_position(&query.from)?.unwrap_or(0);
+    let to = resume_position(&query.to)?.unwrap_or_else(|| state.rooms.stream_position());
     let updates = device_list_updates(&state, &identity, from, to, None)?;
     Ok(Json(
         json!({ "changed": updates.changed, "left": updates.left }),
     ))
+}
+
+/// The stream position that a `from` or `to` of `/keys/changes` names.
+///
+/// A Synapse token from before the migration is a point this server cannot
+/// place, so it is `None`: as `from` it widens the window to everything,
+/// which costs the client a few key downloads and loses no change; as `to`
+/// it is now (#568).
+///
+/// MSC4543 lets either end be a sliding-sync `pos` (`s{stream}.{number}`),
+/// which names the same stream; a token that is neither is `M_UNKNOWN_POS`,
+/// the error a client answers by dropping the token.
+fn resume_position(token: &str) -> Result<Option<u64>, MatrixError> {
+    let stream = match token.split_once('.') {
+        Some((stream, number)) if number.parse::<u64>().is_ok() => stream,
+        _ => token,
+    };
+    let resume = crate::tokens::Sync::resume(Some(stream)).map_err(|error| {
+        MatrixError::new(StatusCode::BAD_REQUEST, "M_UNKNOWN_POS", error.to_string())
+    })?;
+    Ok(resume.position())
 }
 
 // The postfix repetition is the spec's: these are the endpoint's three wire
@@ -389,6 +399,27 @@ struct CrossSigningUpload {
     master_key: Option<Value>,
     self_signing_key: Option<Value>,
     user_signing_key: Option<Value>,
+}
+
+/// Every uploaded cross-signing key must name the caller.
+fn require_own_signing_keys<'a>(
+    keys: impl IntoIterator<Item = &'a Value>,
+    user_id: &str,
+) -> Result<(), MatrixError> {
+    if keys
+        .into_iter()
+        .any(|key| key["user_id"].as_str() != Some(user_id))
+    {
+        return Err(MatrixError::forbidden(
+            "cross-signing keys must belong to the uploading user",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `upload` replaces the `current` key with different `keys`.
+fn replaces_key(current: Option<&Value>, upload: &Value) -> bool {
+    current.is_some_and(|current| current["keys"] != upload["keys"])
 }
 
 /// `POST /_matrix/client/v3/keys/device_signing/upload`
@@ -409,14 +440,10 @@ async fn upload_cross_signing(
     // master key on another's identity and own every verification derived
     // from it. Checking here also means a malformed body does not consume
     // a provider approval (MSC4312) the user would have to re-obtain.
-    for (_, key) in uploads {
-        let Some(key) = key else { continue };
-        if key["user_id"].as_str() != Some(identity.user_id.as_str()) {
-            return Err(MatrixError::forbidden(
-                "cross-signing keys must belong to the uploading user",
-            ));
-        }
-    }
+    require_own_signing_keys(
+        uploads.iter().filter_map(|(_, key)| key.as_ref()),
+        &identity.user_id,
+    )?;
     // Planting keys on a user with none is free; replacing keys that exist
     // is the step a stolen token must not be enough for, so it needs UIA.
     let mut replaces = false;
@@ -426,7 +453,7 @@ async fn upload_cross_signing(
             .devices
             .cross_signing_key(&identity.user_id, key_type)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        replaces |= current.is_some_and(|current| current["keys"] != key["keys"]);
+        replaces |= replaces_key(current.as_ref(), key);
     }
     if replaces {
         let manages = crate::routes::appservice_of(&state, &headers)
@@ -578,17 +605,7 @@ async fn upload_signatures(
                 }
             }
             if !added {
-                // The spec's failure shape: per-target errors, not a failed
-                // request — the other signatures in the batch still landed.
-                failures
-                    .entry(user_id.clone())
-                    .or_insert_with(|| Value::Object(serde_json::Map::new()))
-                    .as_object_mut()
-                    .expect("just inserted an object")
-                    .insert(
-                        target.clone(),
-                        json!({ "errcode": "M_NOT_FOUND", "error": "no such key" }),
-                    );
+                add_signature_failure(&mut failures, user_id, target);
             }
         }
     }
@@ -627,6 +644,24 @@ async fn upload_signatures(
     Ok(Json(json!({ "failures": failures })))
 }
 
+/// The spec's failure shape: per-target errors, not a failed request — the
+/// other signatures in the batch still landed.
+fn add_signature_failure(
+    failures: &mut serde_json::Map<String, Value>,
+    user_id: &str,
+    target: &str,
+) {
+    failures
+        .entry(user_id.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .expect("just inserted an object")
+        .insert(
+            target.to_owned(),
+            json!({ "errcode": "M_NOT_FOUND", "error": "no such key" }),
+        );
+}
+
 /// A key as `viewer` may see it: signatures by anyone other than the
 /// key's owner or the viewer are dropped. A user-signing signature is the
 /// signer's private opinion of who they have verified; the spec has the
@@ -641,13 +676,27 @@ fn signatures_visible_to(mut key: Value, owner: &str, viewer: &str) -> Value {
 /// The API's version is a string; storage counts. Anything non-numeric can
 /// name no stored version, and "no such version" is 404 territory.
 fn parse_backup_version(version: &str) -> Result<u64, MatrixError> {
-    version.parse::<u64>().map_err(|_| {
-        MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            format!("no backup version {version}"),
-        )
-    })
+    version.parse::<u64>().map_err(|_| no_such_version(version))
+}
+
+fn no_such_version(version: impl std::fmt::Display) -> MatrixError {
+    MatrixError::new(
+        StatusCode::NOT_FOUND,
+        "M_NOT_FOUND",
+        format!("no backup version {version}"),
+    )
+}
+
+/// Same algorithm only: changing the algorithm mid-version would leave a
+/// backup whose entries no one recipe decrypts. A new algorithm is a new
+/// version.
+fn require_same_algorithm(existing: &str, requested: &str) -> Result<(), MatrixError> {
+    if requested != existing {
+        return Err(MatrixError::bad_json(
+            "the algorithm of an existing backup cannot change".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn backup_version_body(info: &crate::backups::VersionInfo) -> Value {
@@ -714,11 +763,7 @@ async fn get_backup_version(
         .version(&identity.user_id, version)
         .map_err(|error| backup_error(&error))?
     else {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            format!("no backup version {version}"),
-        ));
+        return Err(no_such_version(version));
     };
     Ok(Json(backup_version_body(&info)))
 }
@@ -736,20 +781,9 @@ async fn update_backup_version(
         .version(&identity.user_id, version)
         .map_err(|error| backup_error(&error))?
     else {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            format!("no backup version {version}"),
-        ));
+        return Err(no_such_version(version));
     };
-    // Same algorithm only: changing the algorithm mid-version would leave a
-    // backup whose entries no one recipe decrypts. A new algorithm is a new
-    // version.
-    if request.algorithm != info.algorithm {
-        return Err(MatrixError::bad_json(
-            "the algorithm of an existing backup cannot change".to_owned(),
-        ));
-    }
+    require_same_algorithm(&info.algorithm, &request.algorithm)?;
     state
         .backups
         .update_version(
@@ -797,13 +831,7 @@ fn require_live_version(
         .backups
         .version(user_id, version)
         .map_err(|error| backup_error(&error))?
-        .ok_or_else(|| {
-            MatrixError::new(
-                StatusCode::NOT_FOUND,
-                "M_NOT_FOUND",
-                format!("no backup version {version}"),
-            )
-        })?;
+        .ok_or_else(|| no_such_version(version))?;
     Ok(version)
 }
 
@@ -830,14 +858,20 @@ fn require_current_version(
                 "no backup exists".to_owned(),
             )
         })?;
-    if requested != current.version {
+    require_named_version(requested, current.version)?;
+    Ok(requested)
+}
+
+/// Whether the version a write names is the `current` one.
+fn require_named_version(requested: u64, current: u64) -> Result<(), MatrixError> {
+    if requested != current {
         return Err(MatrixError::new(
             StatusCode::FORBIDDEN,
             "M_WRONG_ROOM_KEYS_VERSION",
-            format!("the current backup version is {}", current.version),
+            format!("the current backup version is {current}"),
         ));
     }
-    Ok(requested)
+    Ok(())
 }
 
 fn backup_summary(state: &AppState, user_id: &str, version: u64) -> Result<Value, MatrixError> {
@@ -1018,17 +1052,24 @@ async fn get_backup_session(
         .backups
         .keys(&identity.user_id, version)
         .map_err(|error| backup_error(&error))?;
-    let Some(data) = rooms
-        .get(&room_id)
-        .and_then(|room| room["sessions"].get(&session_id))
-    else {
-        return Err(MatrixError::new(
-            StatusCode::NOT_FOUND,
-            "M_NOT_FOUND",
-            "no such session in the backup".to_owned(),
-        ));
-    };
-    Ok(Json(data.clone()))
+    Ok(Json(backup_session(&rooms, &room_id, &session_id)?.clone()))
+}
+
+fn backup_session<'a>(
+    rooms: &'a serde_json::Map<String, Value>,
+    room_id: &str,
+    session_id: &str,
+) -> Result<&'a Value, MatrixError> {
+    rooms
+        .get(room_id)
+        .and_then(|room| room["sessions"].get(session_id))
+        .ok_or_else(|| {
+            MatrixError::new(
+                StatusCode::NOT_FOUND,
+                "M_NOT_FOUND",
+                "no such session in the backup".to_owned(),
+            )
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1067,9 +1108,7 @@ async fn send_to_device(
     // still has its own id, including wildcard/explicit-device overlaps.
     let mut batch_write = None;
     for (target_user, per_device) in &request.messages {
-        if target_user.split_once(':').map(|(_, domain)| domain)
-            != Some(state.config.server.name.as_str())
-        {
+        if !is_on(target_user, &state.config.server.name) {
             continue;
         }
         let Some(per_device) = per_device.as_object() else {
@@ -1122,4 +1161,172 @@ async fn send_to_device(
     // message lands in no room, so nothing else would wake them.
     state.rooms.wake_sync_waiters();
     Ok(Json(json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: &str = "@alice:example.org";
+
+    fn refusal<T: std::fmt::Debug>(
+        result: Result<T, MatrixError>,
+    ) -> (StatusCode, &'static str, String) {
+        let error = result.expect_err("refused");
+        (error.status, error.errcode, error.error)
+    }
+
+    fn not_found(message: &str) -> (StatusCode, &'static str, String) {
+        (StatusCode::NOT_FOUND, "M_NOT_FOUND", message.to_owned())
+    }
+
+    #[test]
+    fn device_keys_must_name_the_uploading_device() {
+        let keys = |user: &str, device: &str| json!({ "user_id": user, "device_id": device });
+        assert!(require_own_device_keys(&keys(ALICE, "D"), ALICE, "D").is_ok());
+        for other in [
+            keys("@bob:example.org", "D"),
+            keys(ALICE, "E"),
+            json!({ "user_id": ALICE }),
+            json!({ "device_id": "D" }),
+        ] {
+            assert_eq!(
+                refusal(require_own_device_keys(&other, ALICE, "D")),
+                (
+                    StatusCode::FORBIDDEN,
+                    "M_FORBIDDEN",
+                    "device_keys must belong to the uploading device".to_owned()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn every_cross_signing_key_must_name_the_caller() {
+        let own = json!({ "user_id": ALICE });
+        let other = json!({ "user_id": "@bob:example.org" });
+        assert!(require_own_signing_keys([], ALICE).is_ok());
+        assert!(require_own_signing_keys([&own, &own], ALICE).is_ok());
+        for bad in [&other, &json!({})] {
+            assert_eq!(
+                refusal(require_own_signing_keys([&own, bad], ALICE)),
+                (
+                    StatusCode::FORBIDDEN,
+                    "M_FORBIDDEN",
+                    "cross-signing keys must belong to the uploading user".to_owned()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn only_different_keys_replace_an_existing_key() {
+        let held = json!({ "keys": { "ed25519:a": "a" }, "signatures": {} });
+        let same = json!({ "keys": { "ed25519:a": "a" } });
+        let new = json!({ "keys": { "ed25519:b": "b" } });
+        assert!(!replaces_key(None, &new));
+        assert!(!replaces_key(Some(&held), &same));
+        assert!(replaces_key(Some(&held), &new));
+    }
+
+    #[test]
+    fn a_wanted_list_narrows_the_devices() {
+        let all: serde_json::Map<String, Value> =
+            [("A".to_owned(), json!(1)), ("B".to_owned(), json!(2))]
+                .into_iter()
+                .collect();
+        for every in [json!([]), json!(null), json!("A"), json!({ "A": 1 })] {
+            assert_eq!(narrow_device_keys(all.clone(), &every), all);
+        }
+        assert_eq!(
+            Value::Object(narrow_device_keys(all.clone(), &json!(["B", "C", 3]))),
+            json!({ "B": 2 })
+        );
+        assert!(narrow_device_keys(all, &json!([3])).is_empty());
+    }
+
+    #[test]
+    fn a_change_window_end_may_be_either_kind_of_token() {
+        let token = crate::tokens::Sync(7).to_string();
+        assert_eq!(resume_position(&token).unwrap(), Some(7));
+        // The sliding-sync `pos` names the same stream.
+        assert_eq!(resume_position(&format!("{token}.3")).unwrap(), Some(7));
+        for bad in ["nonsense", &format!("{token}.x")] {
+            let (status, errcode, _) = refusal(resume_position(bad));
+            assert_eq!(
+                (status, errcode),
+                (StatusCode::BAD_REQUEST, "M_UNKNOWN_POS")
+            );
+        }
+    }
+
+    #[test]
+    fn signature_failures_are_grouped_by_user() {
+        let mut failures = serde_json::Map::new();
+        add_signature_failure(&mut failures, ALICE, "A");
+        add_signature_failure(&mut failures, ALICE, "B");
+        let failure = json!({ "errcode": "M_NOT_FOUND", "error": "no such key" });
+        assert_eq!(
+            Value::Object(failures),
+            json!({ ALICE: { "A": failure, "B": failure } })
+        );
+    }
+
+    #[test]
+    fn a_missing_backup_version_is_not_found() {
+        assert_eq!(
+            refusal(Err::<(), _>(no_such_version(4))),
+            not_found("no backup version 4")
+        );
+        assert_eq!(
+            refusal(parse_backup_version("abc")),
+            not_found("no backup version abc")
+        );
+    }
+
+    #[test]
+    fn a_backup_keeps_its_algorithm() {
+        assert!(require_same_algorithm("a", "a").is_ok());
+        assert_eq!(
+            refusal(require_same_algorithm("a", "b")),
+            (
+                StatusCode::BAD_REQUEST,
+                "M_BAD_JSON",
+                "the algorithm of an existing backup cannot change".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_write_must_name_the_current_version() {
+        assert!(require_named_version(2, 2).is_ok());
+        for stale in [1, 3] {
+            assert_eq!(
+                refusal(require_named_version(stale, 2)),
+                (
+                    StatusCode::FORBIDDEN,
+                    "M_WRONG_ROOM_KEYS_VERSION",
+                    "the current backup version is 2".to_owned()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_is_found_by_room_and_id() {
+        let rooms: serde_json::Map<String, Value> =
+            [("!r".to_owned(), json!({ "sessions": { "s": { "k": 1 } } }))]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            backup_session(&rooms, "!r", "s").unwrap(),
+            &json!({ "k": 1 })
+        );
+        for (room, session) in [("!r", "t"), ("!q", "s")] {
+            assert_eq!(
+                refusal(backup_session(&rooms, room, session)),
+                not_found("no such session in the backup")
+            );
+        }
+    }
 }
