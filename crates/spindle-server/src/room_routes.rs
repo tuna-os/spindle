@@ -2377,12 +2377,11 @@ async fn upgrade_room(
             ),
         ));
     }
-    let old_state = state
+    let reader = state
         .rooms
         .reader(&identity.user_id, &room_id)
-        .map_err(room_error)?
-        .state()
         .map_err(room_error)?;
+    let old_state = reader.state().map_err(room_error)?;
 
     // Whether this user may end the room, asked of the old room before
     // anything is built. The tombstone is a real state event and faces the
