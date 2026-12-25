@@ -834,6 +834,7 @@ fn spawn_delivery_loops(state: &AppState) {
                 account_data: Arc::downgrade(&state.account_data),
                 profiles: Arc::downgrade(&state.profiles),
                 gateway: Arc::downgrade(&state.push),
+                metrics: Arc::downgrade(&state.metrics),
             },
             std::time::Duration::from_millis(state.config.federation.retry_base_ms),
         ));

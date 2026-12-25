@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use spindle_store::{FjallStore, ReadView, Store};
 
 use crate::account_data::AccountData;
+use crate::metrics::{Metrics, PushKind};
 use crate::netguard::{Cidr, VettingResolver, parse_allow_list, permits, redirect_policy};
 use crate::profiles::Profiles;
 use crate::pushers::Pushers;
@@ -247,6 +248,7 @@ pub struct Sources {
     pub account_data: Weak<AccountData>,
     pub profiles: Weak<Profiles>,
     pub gateway: Weak<Gateway>,
+    pub metrics: Weak<Metrics>,
 }
 
 /// One notification body bound for one gateway, with the pushkeys it
@@ -259,6 +261,9 @@ struct Pending {
     /// `(app_id, pushkey)` of every device in the body.
     devices: Vec<(String, String)>,
     attempts: u32,
+    /// Its event's kind and commit time. Not persisted: what a restart
+    /// restores is left untimed, as is an event no longer remembered.
+    timing: Option<(PushKind, Instant)>,
 }
 
 /// What a pending notification's row holds: everything but its attempt
@@ -324,7 +329,14 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
                 Ok((records, advance_to)) => {
                     let judged = records
                         .iter()
-                        .flat_map(|(room_id, event)| pass.notifications_for(room_id, event))
+                        .flat_map(|(room_id, event)| {
+                            let timing = pass.timing_of(event);
+                            let mut found = pass.notifications_for(room_id, event);
+                            for (_, pending) in &mut found {
+                                pending.timing = timing;
+                            }
+                            found
+                        })
                         .collect();
                     queue_judged(&store, &mut queues, &mut next_seq, judged, advance_to);
                 }
@@ -346,8 +358,18 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
             .collect();
         queues.retain(|_, queue| !queue.is_empty());
 
-        let (removals, done) =
-            send_batches(&gateway, due, &mut queues, &mut backoff, retry_base).await;
+        let Some(metrics) = sources.metrics.upgrade() else {
+            return;
+        };
+        let (removals, done) = send_batches(
+            &gateway,
+            &metrics,
+            due,
+            &mut queues,
+            &mut backoff,
+            retry_base,
+        )
+        .await;
         if done.is_empty() && removals.is_empty() {
             continue;
         }
@@ -451,6 +473,7 @@ fn restore(store: &FjallStore) -> (Queues, u64) {
                 body: stored.body.into_owned(),
                 devices: stored.devices.into_owned(),
                 attempts: 0,
+                timing: None,
             });
     }
     (queues, next_seq)
@@ -463,6 +486,7 @@ fn restore(store: &FjallStore) -> (Queues, u64) {
 /// of every notification finished with -- answered, or given up on.
 async fn send_batches(
     gateway: &Gateway,
+    metrics: &Metrics,
     due: Vec<(String, VecDeque<Pending>)>,
     queues: &mut HashMap<String, VecDeque<Pending>>,
     backoff: &mut HashMap<String, (u32, Instant)>,
@@ -475,6 +499,9 @@ async fn send_batches(
             match gateway.notify(&url, &pending.body).await {
                 Ok(rejected) => {
                     backoff.remove(&url);
+                    if let Some((kind, committed)) = pending.timing {
+                        metrics.observe_push_dispatch(kind, committed.elapsed());
+                    }
                     for (app_id, pushkey) in &pending.devices {
                         if rejected.contains(pushkey) {
                             // The gateway has said this device is gone
@@ -670,11 +697,24 @@ impl Pass<'_> {
                         body,
                         devices: device_ids,
                         attempts: 0,
+                        timing: None,
                     },
                 ));
             }
         }
         out
+    }
+
+    /// What a delivery of `event` is timed as and from, if its commit is
+    /// still remembered.
+    fn timing_of(&self, event: &Value) -> Option<(PushKind, Instant)> {
+        let kind = if is_ring(event["type"].as_str().unwrap_or_default()) {
+            PushKind::Ring
+        } else {
+            PushKind::Other
+        };
+        let committed = self.rooms.committed_at(event["event_id"].as_str()?)?;
+        Some((kind, committed))
     }
 
     fn facts_of(&mut self, room_id: &str) -> Option<&RoomFacts> {
