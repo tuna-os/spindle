@@ -128,12 +128,23 @@ these are true:
       [#1283](https://github.com/tuna-os/spindle/pull/1283)).
 - [ ] The maintainer has recorded the result of the
       [security review](#security-review), and no finding from it is open.
+      The review is pending.
 - [x] A build with the feature and the setting off passes the wire checks of
       `hub_mode_disabled.rs`. The file covers builds with and without the
       feature ([#1286](https://github.com/tuna-os/spindle/pull/1286)).
-- [ ] The `hub-mode-interop` job has passed on 30 nights in a row.
+- [ ] The `hub-mode-interop` job has passed on 30 nights in a row
+      ([the job](../../.github/workflows/compliance.yml),
+      [its scheduled runs](https://github.com/tuna-os/spindle/actions/workflows/compliance.yml?query=event%3Aschedule)).
 - [ ] An operator with two or more Spindle servers asks for it and supplies
-      the fork fraction above from their own rooms.
+      the fork fraction above from their own rooms. No request is recorded.
+      An operator asks and supplies the fraction in
+      [#1281](https://github.com/tuna-os/spindle/issues/1281).
+
+Until every line of this step has a tick, `FEATURES` in
+[`release.yml`](../../.github/workflows/release.yml) and the default in the
+[`Dockerfile`](../../Dockerfile) both stay at `mas-import,synapse-import`,
+without `hub-mode`. Then they change together, and `[federation.hub] enabled`
+stays off by default.
 
 **The documents recommend it for production** when, in addition:
 
