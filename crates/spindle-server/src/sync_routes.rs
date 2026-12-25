@@ -115,46 +115,61 @@ fn badge(
     if unread.notification_count == 0 {
         return Ok(Badge::NONE);
     }
-    let pending = state
-        .rooms
-        .unscored(room_id, &identity.user_id, boundary)
-        .map_err(room_error)?;
-    let mut scored = pending.scored;
-    if !pending.events.is_empty() {
-        let ruleset = ruleset_of(state, &identity.user_id)?;
-        let ignored = state.account_data.ignored_users(&identity.user_id);
-        let profile = state
-            .profiles
-            .get(&identity.user_id)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        let room = RoomRuleContext::of(state, room_id)?;
-        let context = room.for_reader(&identity.user_id, profile.displayname.as_deref(), room_id);
-        for (li, event) in &pending.events {
-            // A badge for a message the reader is never shown could not be
-            // cleared by reading it.
-            let actions = (!ignored.hides(event))
-                .then(|| crate::push_rules::evaluate(&ruleset, event, &context))
-                .flatten();
-            let relation = &event["content"]["m.relates_to"];
-            let thread = (relation["rel_type"] == "m.thread")
-                .then(|| relation["event_id"].as_str().map(str::to_owned))
-                .flatten();
-            scored.push(crate::rooms::Scored {
-                li: *li,
-                notifies: actions.is_some(),
-                highlights: actions
-                    .as_deref()
-                    .is_some_and(crate::push_rules::is_highlight),
-                thread,
-            });
+    // One batch at a time, so only that many bodies are held together.
+    let mut scored = Vec::new();
+    // Read once, and only if some batch has something to score.
+    let mut rules = None;
+    let mut walk = None;
+    let upto = loop {
+        let pending = state
+            .rooms
+            .unscored(room_id, &identity.user_id, boundary, walk)
+            .map_err(room_error)?;
+        scored.extend(pending.scored);
+        if !pending.events.is_empty() {
+            if rules.is_none() {
+                let ruleset = ruleset_of(state, &identity.user_id)?;
+                let ignored = state.account_data.ignored_users(&identity.user_id);
+                let profile = state
+                    .profiles
+                    .get(&identity.user_id)
+                    .map_err(|error| MatrixError::internal(&error.to_string()))?;
+                let room = RoomRuleContext::of(state, room_id)?;
+                rules = Some((ruleset, ignored, profile, room));
+            }
+            if let Some((ruleset, ignored, profile, room)) = &rules {
+                let context =
+                    room.for_reader(&identity.user_id, profile.displayname.as_deref(), room_id);
+                for (li, event) in &pending.events {
+                    // A badge for a message the reader is never shown could
+                    // not be cleared by reading it.
+                    let actions = (!ignored.hides(event))
+                        .then(|| crate::push_rules::evaluate(ruleset, event, &context))
+                        .flatten();
+                    let relation = &event["content"]["m.relates_to"];
+                    let thread = (relation["rel_type"] == "m.thread")
+                        .then(|| relation["event_id"].as_str().map(str::to_owned))
+                        .flatten();
+                    scored.push(crate::rooms::Scored {
+                        li: *li,
+                        notifies: actions.is_some(),
+                        highlights: actions
+                            .as_deref()
+                            .is_some_and(crate::push_rules::is_highlight),
+                        thread,
+                    });
+                }
+            }
         }
-        state.rooms.record_scores(
-            room_id,
-            &identity.user_id,
-            boundary,
-            pending.upto,
-            scored.clone(),
-        );
+        walk = pending.next;
+        if walk.is_none() {
+            break pending.upto;
+        }
+    };
+    if rules.is_some() {
+        state
+            .rooms
+            .record_scores(room_id, &identity.user_id, boundary, upto, scored.clone());
     }
     let floors = state
         .rooms

@@ -206,7 +206,7 @@ pub use retention::{PassReport, RoomPolicy, TruncationReport};
 pub use retention::{RETENTION_EVENT_TYPE, effective_max_lifetime_ms, retention_loop};
 pub use synapse_positions::SynapseGap;
 
-pub use unread::{Receipt, Scored, Unread, Unscored};
+pub use unread::{Receipt, Scored, Unread, Unscored, Walk};
 use unread::{ScoreTally, UnreadIndex};
 
 pub use gaps::{GapChunk, GapChunkOutcome, GapProgress};
