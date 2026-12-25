@@ -215,6 +215,36 @@ impl FjallStore {
         self.scanned.load(Ordering::Relaxed)
     }
 
+    /// Up to `limit` rows with keys in `start..=end`, from `start`
+    /// upwards, or from `end` downwards when `reverse` is set.
+    ///
+    /// Both keys must share the caller's prefix; the range then cannot
+    /// leave it.
+    pub(crate) fn scan_limited(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<Record>, StoreError> {
+        let mut range = self.partition.range(start.to_vec()..=end.to_vec());
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let next = if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            };
+            let Some(pair) = next else {
+                break;
+            };
+            let (key, value) = pair.into_inner()?;
+            out.push((key.to_vec(), value.to_vec()));
+        }
+        self.scanned.fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
     /// Rows written since this store was opened, counting a delete as a
     /// write because that is what it is on an LSM tree: a tombstone is a
     /// row, and it is merged and compacted like any other.

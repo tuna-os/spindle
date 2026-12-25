@@ -59,12 +59,18 @@ pub trait LogReader: std::fmt::Debug + Send + Sync {
     /// The newest entry at or before `li`, as the store holds it.
     fn entry_at_or_before(&self, li: i64) -> Option<LogEntry>;
 
-    /// Every entry whose index falls in `range`, oldest first.
+    /// The oldest `limit` entries with indices in `start..=end`, oldest
+    /// first. Fewer than `limit` means there are no more.
     ///
-    /// A row that does not decode ends the scan: the entries before it
-    /// are returned and the rest are answered as absent, rather than a
-    /// hole being invented in the middle of the room's history.
-    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry>;
+    /// Bounded because a walk usually stops after a page, and a read of
+    /// the whole range would cost the room's history in memory (#1313).
+    /// A row that does not decode ends the scan, rather than a hole being
+    /// invented in the middle of the room's history.
+    fn first_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry>;
+
+    /// The newest `limit` entries with indices in `start..=end`, still
+    /// oldest first: [`Self::first_in`] from the other end.
+    fn last_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry>;
 
     /// The position of `event_id` in this room, as the store's
     /// event-to-position index holds it.
@@ -2092,12 +2098,31 @@ fn owned_bound(bound: Bound<&i64>) -> Bound<i64> {
     }
 }
 
+/// How many cold rows a walk reads first: a `/messages` page of ten and
+/// its token fit, so the common page is one read.
+const FIRST_COLD_BATCH: usize = 16;
+
+/// Where the doubling stops, which bounds what a full walk holds at once.
+const MAX_COLD_BATCH: usize = 1024;
+
+/// The part of a walk only the reader holds, read from either end.
+struct ColdRows {
+    /// Indices, inclusive, neither end has read yet.
+    unread: Option<(i64, i64)>,
+    /// Read by the forward walk and not yet taken, oldest first.
+    front: VecDeque<LogEntry>,
+    /// Read by the backward walk and not yet taken, oldest first.
+    back: VecDeque<LogEntry>,
+    /// The next read's size.
+    batch: usize,
+}
+
 /// A walk over a [`RoomLog`]'s entries in a range, oldest first: the
 /// resident ones from the index, the rest read back through the log's
 /// reader (#816).
 ///
-/// The read-back part is taken once, when the walk first reaches it, so
-/// a walk that stays in the resident tail -- `.rev().take(..)` over
+/// The read-back part is taken in growing batches as the walk reaches it
+/// ([`ColdRows`]), and a walk that stays in the resident tail -- `.rev().take(..)` over
 /// recent history is the common one -- never pays for it: from the back,
 /// the reader is only probed for its newest index in the range, and the
 /// scan itself waits until the resident tail is drained past it. The
@@ -2114,12 +2139,8 @@ pub struct LogEntries<'a> {
     /// O(log n), the same cost the map's own range iterator pays.
     front_bound: Bound<i64>,
     back_bound: Bound<i64>,
-    /// The reader's entries in range that are not resident, oldest
-    /// first, read on first reach. `front` and `back` are the cursors
-    /// the two walk directions consume it from.
-    cold: Option<Vec<LogEntry>>,
-    front: usize,
-    back: usize,
+    /// The reader's side of the walk; `None` until the walk reaches it.
+    cold: Option<ColdRows>,
     /// The reader's newest index in range, probed once, so a backward
     /// walk knows when the resident tail stops being the whole answer.
     /// The outer `Option` is "not probed yet"; the inner is the probe's
@@ -2151,8 +2172,6 @@ impl<'a> LogEntries<'a> {
             front_bound: range.0,
             back_bound: range.1,
             cold: None,
-            front: 0,
-            back: 0,
             ceiling: None,
             bottom: None,
         }
@@ -2195,21 +2214,56 @@ impl<'a> LogEntries<'a> {
     }
 
     fn materialize(&mut self) {
-        if self.cold.is_some() {
-            return;
+        if self.cold.is_none() {
+            self.cold = Some(ColdRows {
+                unread: self.cold_range,
+                front: VecDeque::new(),
+                back: VecDeque::new(),
+                batch: FIRST_COLD_BATCH,
+            });
         }
-        let mut entries = match (&self.log.reader, self.cold_range) {
-            (Some(reader), Some((start, end))) => {
-                reader.entries_in((Bound::Included(start), Bound::Included(end)))
-            }
-            _ => Vec::new(),
+    }
+
+    /// The next batch of the unread cold range from one end.
+    ///
+    /// The reader serves rows, not the log's view of them: what is
+    /// resident is dropped, because the index's copy is the live one.
+    /// Nothing below the floor is here to drop -- the cold part starts
+    /// at it.
+    fn read_cold(&mut self, from_back: bool) {
+        let (Some(cold), Some(reader)) = (&mut self.cold, &self.log.reader) else {
+            return;
         };
-        // The reader serves rows, not the log's view of them: drop what
-        // is resident, because the index's copy is the live one. Nothing
-        // below the floor is here to drop -- the cold part starts at it.
-        entries.retain(|entry| !self.log.entries.contains_key(&entry.li.get()));
-        self.back = entries.len();
-        self.cold = Some(entries);
+        let Some((start, end)) = cold.unread else {
+            return;
+        };
+        let limit = cold.batch;
+        cold.batch = (limit * 2).min(MAX_COLD_BATCH);
+        let mut rows = if from_back {
+            reader.last_in(start, end, limit)
+        } else {
+            reader.first_in(start, end, limit)
+        };
+        // A short batch is the last one there is.
+        cold.unread = if rows.len() < limit {
+            None
+        } else if from_back {
+            rows.first()
+                .and_then(|entry| entry.li.get().checked_sub(1))
+                .map(|end| (start, end))
+                .filter(|(start, end)| start <= end)
+        } else {
+            rows.last()
+                .and_then(|entry| entry.li.get().checked_add(1))
+                .map(|start| (start, end))
+                .filter(|(start, end)| start <= end)
+        };
+        rows.retain(|entry| !self.log.entries.contains_key(&entry.li.get()));
+        if from_back {
+            cold.back = rows.into();
+        } else {
+            cold.front = rows.into();
+        }
     }
 
     fn probe_ceiling(&self) -> Option<i64> {
@@ -2255,36 +2309,45 @@ impl<'a> LogEntries<'a> {
         reader.entry_at_or_before(end).map(|entry| entry.li.get())
     }
 
-    fn cold_front_li(&self) -> Option<LinearIndex> {
-        if self.front >= self.back {
-            return None;
+    /// The oldest cold entry not yet taken, reading on as needed. Once
+    /// nothing is unread, that is the oldest of what the back end read.
+    fn cold_front_li(&mut self) -> Option<LinearIndex> {
+        loop {
+            let cold = self.cold.as_ref()?;
+            if let Some(entry) = cold.front.front() {
+                return Some(entry.li);
+            }
+            if cold.unread.is_none() {
+                return cold.back.front().map(|entry| entry.li);
+            }
+            self.read_cold(false);
         }
-        self.cold.as_ref()?.get(self.front).map(|entry| entry.li)
     }
 
-    fn cold_back_li(&self) -> Option<LinearIndex> {
-        if self.front >= self.back {
-            return None;
+    /// [`Self::cold_front_li`] from the other end.
+    fn cold_back_li(&mut self) -> Option<LinearIndex> {
+        loop {
+            let cold = self.cold.as_ref()?;
+            if let Some(entry) = cold.back.back() {
+                return Some(entry.li);
+            }
+            if cold.unread.is_none() {
+                return cold.front.back().map(|entry| entry.li);
+            }
+            self.read_cold(true);
         }
-        self.cold.as_ref()?.get(self.back - 1).map(|entry| entry.li)
     }
 
+    /// The entry [`Self::cold_front_li`] just named.
     fn take_cold_front(&mut self) -> Option<LogEntry> {
-        if self.front >= self.back {
-            return None;
-        }
-        let entry = self.cold.as_ref()?.get(self.front)?.clone();
-        self.front += 1;
-        Some(entry)
+        let cold = self.cold.as_mut()?;
+        cold.front.pop_front().or_else(|| cold.back.pop_front())
     }
 
+    /// The entry [`Self::cold_back_li`] just named.
     fn take_cold_back(&mut self) -> Option<LogEntry> {
-        if self.front >= self.back {
-            return None;
-        }
-        let entry = self.cold.as_ref()?.get(self.back - 1)?.clone();
-        self.back -= 1;
-        Some(entry)
+        let cold = self.cold.as_mut()?;
+        cold.back.pop_back().or_else(|| cold.front.pop_back())
     }
 
     fn take_resident_back(&mut self) -> Option<LogEntry> {
