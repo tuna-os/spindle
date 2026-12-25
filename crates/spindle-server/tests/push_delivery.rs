@@ -120,6 +120,7 @@ struct Instance {
     name: String,
     client: reqwest::Client,
     store: Arc<FjallStore>,
+    metrics: Arc<spindle_server::metrics::Metrics>,
     server: tokio::task::JoinHandle<()>,
     #[cfg(feature = "synapse-import")]
     import_proof: Option<spindle_server::import::synapse::notifications::Proof>,
@@ -171,7 +172,10 @@ impl Instance {
              [federation]\nretry_base_ms = 25\n[push]\nenabled = {push_enabled}\n{allow}"
         ))
         .unwrap();
-        let app = spindle_server::app(config, Arc::clone(&store)).expect("the app builds");
+        let metrics = Arc::new(spindle_server::metrics::Metrics::new());
+        let app =
+            spindle_server::app_with_metrics(config, Arc::clone(&store), Arc::clone(&metrics))
+                .expect("the app builds");
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -180,6 +184,7 @@ impl Instance {
             name,
             client: reqwest::Client::new(),
             store,
+            metrics,
             server,
             #[cfg(feature = "synapse-import")]
             import_proof,
@@ -638,6 +643,38 @@ async fn a_ring_reaches_who_it_mentions_at_high_priority_and_a_decline_reaches_n
         assert_eq!(delivery["notification"]["prio"], "high");
     }
     gateway.settle(before + 3).await;
+}
+
+/// #1314: the time from an event's commit to the gateway's answer is a
+/// series, with rings apart from everything else.
+#[tokio::test]
+async fn a_delivered_ring_is_timed_from_commit_to_the_gateways_answer() {
+    let (gateway, url) = Gateway::serve().await;
+    let hs = Instance::start().await;
+    let (alice, _, bob_id, room) = alice_and_bob(&hs, &gateway, &url).await;
+
+    hs.send(
+        &alice,
+        &room,
+        "m.rtc.notification",
+        &json!({ "m.mentions": { "user_ids": [bob_id] } }),
+    )
+    .await;
+    gateway.wait_for(2).await;
+
+    // The observation follows the answer, so it may trail the delivery.
+    let ring = "spindle_push_dispatch_duration_seconds_count{kind=\"ring\"} 1\n";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !hs.metrics.render().contains(ring) {
+        assert!(Instant::now() < deadline, "{}", hs.metrics.render());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The invite that summoned bob is the other kind's one.
+    assert!(
+        hs.metrics
+            .render()
+            .contains("spindle_push_dispatch_duration_seconds_count{kind=\"other\"} 1\n")
+    );
 }
 
 #[tokio::test]

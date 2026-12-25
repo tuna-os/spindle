@@ -163,6 +163,7 @@ type Destinations = ([u8; 32], Arc<Vec<String>>);
 
 mod admin;
 pub mod class;
+mod commit_times;
 mod departure;
 mod erasure;
 pub mod extremities;
@@ -394,6 +395,8 @@ pub struct Rooms {
     /// Where the stream holds the history of rooms an offline recovery put
     /// back, which is not news to anyone (`recovered`, #1310).
     recovered: recovered::Recovered,
+    /// When recent events were committed, for push dispatch latency.
+    commit_times: commit_times::CommitTimes,
 }
 
 /// The events around one event, and the state there.
@@ -706,6 +709,7 @@ impl Rooms {
             appended: tokio::sync::Notify::new(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
             recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
+            commit_times: commit_times::CommitTimes::default(),
         })
     }
 
@@ -4237,6 +4241,14 @@ impl Rooms {
         }
     }
 
+    /// When `event_id` was committed, if it was recently and by this
+    /// process.
+    #[must_use]
+    pub fn committed_at(&self, event_id: &str) -> Option<std::time::Instant> {
+        self.commit_times.get(event_id)
+    }
+
+    #[must_use]
     pub fn stream_position(&self) -> u64 {
         self.stream.position()
     }
@@ -8385,7 +8397,12 @@ impl Rooms {
         // which does not lose this event -- it makes every later event
         // invisible to every client.
         match &landed {
-            Ok(()) => self.stream.commit(stream_id),
+            Ok(()) => {
+                // Before the id is released: push may read the event as
+                // soon as the stream position covers it.
+                self.commit_times.record(event_id);
+                self.stream.commit(stream_id);
+            }
             Err(_) => self.stream.abandon(stream_id),
         }
         landed?;

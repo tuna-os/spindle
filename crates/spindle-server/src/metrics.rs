@@ -394,6 +394,9 @@ pub struct Metrics {
     /// durations.
     outbound_txns: [AtomicU64; TxnResult::ALL.len()],
     outbound_txn_latency: [Histogram; TxnResult::ALL.len()],
+    /// Commit to gateway answer for delivered notifications, by
+    /// [`PushKind`].
+    push_dispatch: [Histogram; PushKind::ALL.len()],
     /// Rooms the startup warm-up has still to load, and has loaded.
     warmup_pending: AtomicU64,
     warmup_loaded: AtomicU64,
@@ -503,6 +506,7 @@ impl Default for Metrics {
             blocking_in_flight: Default::default(),
             outbound_txns: Default::default(),
             outbound_txn_latency: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
+            push_dispatch: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
             warmup_pending: AtomicU64::new(0),
             warmup_loaded: AtomicU64::new(0),
             backfill_chunks: Default::default(),
@@ -695,6 +699,26 @@ impl TxnResult {
     }
 }
 
+/// What a push notification was for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PushKind {
+    /// A `MatrixRTC` ring (MSC4075) sent in the clear.
+    Ring,
+    /// Anything else, every encrypted event included.
+    Other,
+}
+
+impl PushKind {
+    pub const ALL: [Self; 2] = [Self::Ring, Self::Other];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Which lock a wait was for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockKind {
@@ -840,6 +864,11 @@ impl Metrics {
     #[must_use]
     pub fn outbound_txns(&self, result: TxnResult) -> u64 {
         self.outbound_txns[result.index()].load(Ordering::Relaxed)
+    }
+
+    /// Record one delivered notification, timed from its event's commit.
+    pub fn observe_push_dispatch(&self, kind: PushKind, elapsed: Duration) {
+        self.push_dispatch[slot(&PushKind::ALL, kind)].observe(elapsed);
     }
 
     /// Set how many destinations the outbox is backing off from: `short`
@@ -1592,6 +1621,19 @@ impl Metrics {
                 out,
                 "spindle_federation_outbound_transaction_duration_seconds",
                 &format!("result=\"{}\"", result.label()),
+            );
+        }
+
+        out.push_str(
+            "# HELP spindle_push_dispatch_duration_seconds Time from an event's commit to \
+             the push gateway accepting its notification, by kind.\n\
+             # TYPE spindle_push_dispatch_duration_seconds histogram\n",
+        );
+        for kind in PushKind::ALL {
+            self.push_dispatch[slot(&PushKind::ALL, kind)].render_into(
+                out,
+                "spindle_push_dispatch_duration_seconds",
+                &format!("kind=\"{}\"", kind.label()),
             );
         }
 
