@@ -80,6 +80,7 @@ const NOT_YET_LAYERED: &[&str] = &[
     "delegated",
     "e2ee_federation",
     "email",
+    "host_admin",
     "hub",
     "inbound",
     "livekit",

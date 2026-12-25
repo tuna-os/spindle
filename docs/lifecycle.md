@@ -376,6 +376,70 @@ offline. For a live server, use
 `{"password_hash": "...", "logout_devices": false}`. This also works while
 authentication is still delegated, so hashes can land before a cutover.
 
+## Issuing an admin token on the host
+
+```
+spindle issue-admin-token <config> <localpart> [--ttl 15m]
+spindle revoke-admin-token <config> <token-id>
+```
+
+This gives you a token for one or two admin API calls, for an account that
+is an admin already. It needs no password, no new account and no restart.
+Unlike the other commands here, it asks the **running** server.
+
+This is a prototype and it is off by default. To turn it on, name a Unix
+socket and restart the server one time:
+
+```toml
+[auth]
+admin_token_socket = "/var/lib/spindle/admin.sock"
+```
+
+Then use the token:
+
+```sh
+token=$(spindle issue-admin-token /etc/spindle/spindle.toml alice)
+curl -H "Authorization: Bearer $token" http://127.0.0.1:8008/_spindle/admin/v1/users
+```
+
+In a container, run the command in it: `docker exec <container> spindle
+issue-admin-token /etc/spindle/spindle.toml alice`. With the systemd unit,
+run it as root.
+
+**The token.** The command prints it to stdout, and prints its ID to stderr.
+It opens `/_spindle/admin` and `/_synapse/admin` only. It is not a Matrix
+session: it adds no device, and `/_matrix` routes refuse it, the `lock` and
+`suspend` routes in `/_matrix/client/v1/admin` included.
+`--ttl` takes `10m`, `1h` or seconds: 15 minutes by default, an hour at most.
+The token ends at that time, when you revoke its ID, or when the server
+stops. The server keeps only a digest of it, in memory.
+
+**Who can get one.** The server asks the kernel who is on the other end of
+the socket. It answers only root and its own user. No HTTP route issues a
+token. Any process that runs as that user on the host, or in the container,
+can ask, and that user can also read the store. Do not mount the directory
+of the socket into another container: the same uid there gets an answer too.
+The server does not start if each user of the host can write to that
+directory, or if the path holds a file that is not a socket.
+
+**Which accounts.** Give the localpart, or the full user ID. The server
+refuses a user ID of another server. The account must be an admin
+(`promote-admin` makes the first one). The server refuses an account that is
+deactivated, locked or suspended. It checks again each time the token is
+used. With `[auth.delegated]`, the account also needs the admin flag here,
+because the provider is not asked.
+
+**What the audit log has.** `GET /_spindle/admin/v1/audit` shows
+`issue_admin_token` and `revoke_admin_token` with the actor `host` and the
+uid that asked. It shows one `use_admin_token` for each request with the
+token, reads included, with the method and the route. Each has the ID of the
+token, never the token. If the server cannot write the record, it refuses
+the request.
+
+Revocation ends the token, not what was done with it. An admin can make
+other admins and set passwords. If a token leaks, revoke it and then read
+the audit log for its ID.
+
 ## Issuing a password-reset link
 
 ```

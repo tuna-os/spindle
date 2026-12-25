@@ -4,15 +4,27 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+#[cfg(unix)]
+use super::admin_token;
 use super::{admin, backup, import, maintenance, recover, sfu};
+
+/// The state a command needs the server in.
+#[derive(Clone, Copy)]
+enum Server {
+    /// The command opens the store, and fjall lets one process hold it.
+    Stopped,
+    /// The command asks the server to do the work.
+    #[cfg(unix)]
+    Running,
+    Any,
+}
 
 /// One command as the help shows it.
 pub(super) struct Command {
     name: &'static str,
     /// One sentence with no full stop, for the list and the command's own help.
     summary: &'static str,
-    /// The command opens the store, and fjall lets one process hold it.
-    needs_server_stopped: bool,
+    server: Server,
     /// The text the command itself prints when its arguments are wrong.
     usage: &'static str,
     /// The cargo feature this build lacks and the command needs.
@@ -23,7 +35,7 @@ const fn offline(name: &'static str, summary: &'static str, usage: &'static str)
     Command {
         name,
         summary,
-        needs_server_stopped: true,
+        server: Server::Stopped,
         usage,
         missing_feature: None,
     }
@@ -77,6 +89,15 @@ const COMMANDS: &[Command] = &[
             import::REHEARSAL_USAGE,
         )
     },
+    #[cfg(unix)]
+    Command {
+        server: Server::Running,
+        ..offline(
+            "issue-admin-token",
+            "Print a short-lived admin API token for an admin account",
+            admin_token::ISSUE_USAGE,
+        )
+    },
     offline(
         "issue-reset-link",
         "Print a single-use password-reset link for an account",
@@ -108,7 +129,7 @@ const COMMANDS: &[Command] = &[
         admin::PROMOTE_ADMIN_USAGE,
     ),
     Command {
-        needs_server_stopped: false,
+        server: Server::Any,
         ..offline(
             "prune-snapshots",
             "Remove old copies of the store that upgrades left",
@@ -116,7 +137,7 @@ const COMMANDS: &[Command] = &[
         )
     },
     Command {
-        needs_server_stopped: false,
+        server: Server::Any,
         missing_feature: NO_SYNAPSE,
         ..offline(
             "recover-synapse-rooms",
@@ -134,6 +155,15 @@ const COMMANDS: &[Command] = &[
         "Load a backup file into the store and check its media",
         backup::RESTORE_USAGE,
     ),
+    #[cfg(unix)]
+    Command {
+        server: Server::Running,
+        ..offline(
+            "revoke-admin-token",
+            "End an admin API token before it expires",
+            admin_token::REVOKE_USAGE,
+        )
+    },
     offline(
         "set-password-hash",
         "Store password hashes read from stdin",
@@ -204,10 +234,11 @@ fn print_overview() {
         .max()
         .unwrap_or(0);
     for command in COMMANDS {
-        let server = if command.needs_server_stopped {
-            "stopped"
-        } else {
-            "any"
+        let server = match command.server {
+            Server::Stopped => "stopped",
+            #[cfg(unix)]
+            Server::Running => "running",
+            Server::Any => "any",
         };
         let note = if command.missing_feature.is_some() {
             " (not in this build)"
@@ -222,10 +253,11 @@ fn print_overview() {
 }
 
 pub(super) fn print_command(command: &Command) {
-    let server = if command.needs_server_stopped {
-        "The server must be stopped."
-    } else {
-        "The server can be running."
+    let server = match command.server {
+        Server::Stopped => "The server must be stopped.",
+        #[cfg(unix)]
+        Server::Running => "The server must be running.",
+        Server::Any => "The server can be running.",
     };
     println!("{}. {server}\n\n{}", command.summary, command.usage);
     if let Some(feature) = command.missing_feature {

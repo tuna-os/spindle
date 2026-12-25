@@ -439,13 +439,27 @@ pub const MAX_RESET_LINK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// enough to reach the user by whatever channel the operator has.
 pub const DEFAULT_RESET_LINK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Parse a lifetime like `24h`, `30m`, `2d` or `900s` (a bare number is
-/// seconds) into milliseconds, refusing zero and anything past a week.
+/// Parse the lifetime of a reset link ([`parse_lifetime`]), refusing zero
+/// and anything past a week.
 ///
 /// # Errors
 ///
 /// What is wrong with it.
 pub fn parse_ttl(text: &str) -> Result<u64, String> {
+    let ttl = parse_lifetime(text)?;
+    if ttl == 0 || ttl > MAX_RESET_LINK_TTL_MS {
+        return Err("a reset link lives more than nothing and at most 7d".to_owned());
+    }
+    Ok(ttl)
+}
+
+/// Parse a lifetime like `24h`, `30m`, `2d` or `900s` (a bare number is
+/// seconds) into milliseconds. The bounds are the caller's.
+///
+/// # Errors
+///
+/// What is wrong with it.
+pub fn parse_lifetime(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let (digits, unit) = text.split_at(
         text.find(|c: char| !c.is_ascii_digit())
@@ -461,11 +475,7 @@ pub fn parse_ttl(text: &str) -> Result<u64, String> {
         "d" => 24 * 60 * 60 * 1000,
         _ => return Err(format!("{text:?} is not a lifetime such as 24h, 30m or 2d")),
     };
-    let ttl = count.saturating_mul(unit_ms);
-    if ttl == 0 || ttl > MAX_RESET_LINK_TTL_MS {
-        return Err("a reset link lives more than nothing and at most 7d".to_owned());
-    }
-    Ok(ttl)
+    Ok(count.saturating_mul(unit_ms))
 }
 
 /// Mint a password-reset link for `localpart` on an administrator's say-so
