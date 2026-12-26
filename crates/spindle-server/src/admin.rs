@@ -785,18 +785,8 @@ struct UsersQuery {
     dir: Option<String>,
 }
 
-/// `GET /users` — Synapse's v2 listing.
-///
-/// `user_id` matches part of the user ID; `name` matches part of the user
-/// ID or the display name, either case-insensitively. `deactivated`,
-/// `admins`, `locked` and `suspended` narrow to accounts with or without
-/// the flag. `guests=true` adds nothing, since there are no guests.
-/// `from` is an offset, and `next_token` the next one, as a string.
-async fn list_users(
-    State(state): State<AppState>,
-    _actor: AdminActor,
-    Query(query): Query<UsersQuery>,
-) -> Result<Json<Value>, MatrixError> {
+/// The user listing's `from`, `limit`, sort field and whether it ascends.
+fn user_listing_params(query: &UsersQuery) -> Result<(usize, usize, &str, bool), MatrixError> {
     let from = match query.from.as_deref() {
         None => 0,
         Some(from) => from.parse::<usize>().map_err(|_| {
@@ -831,39 +821,41 @@ async fn list_users(
         "b" => false,
         other => return Err(invalid_param(format!("Unknown direction: {other}"))),
     };
-    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
-    let all = accounts
-        .all_accounts()
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
-    let user_needle = query.user_id.as_deref().map(str::to_lowercase);
-    let name_needle = query.name.as_deref().map(str::to_lowercase);
-    let mut users: Vec<Value> = all
-        .iter()
-        .filter(|account| {
-            query
-                .deactivated
-                .is_none_or(|wanted| account.deactivated == wanted)
-                && query.admins.is_none_or(|wanted| account.admin == wanted)
-                && query.locked.is_none_or(|wanted| account.locked == wanted)
-                && query
-                    .suspended
-                    .is_none_or(|wanted| account.suspended == wanted)
-        })
-        .map(|account| user_json(&state, account))
-        .filter(|user| {
-            let id = user["name"].as_str().unwrap_or_default().to_lowercase();
-            let displayname = user["displayname"]
-                .as_str()
-                .unwrap_or_default()
-                .to_lowercase();
-            user_needle
-                .as_deref()
-                .is_none_or(|needle| id.contains(needle))
-                && name_needle
-                    .as_deref()
-                    .is_none_or(|needle| id.contains(needle) || displayname.contains(needle))
-        })
-        .collect();
+    Ok((from, limit, order_by, ascending))
+}
+
+/// Whether an account passes the listing's flag filters.
+fn account_matches(account: &Account, query: &UsersQuery) -> bool {
+    query
+        .deactivated
+        .is_none_or(|wanted| account.deactivated == wanted)
+        && query.admins.is_none_or(|wanted| account.admin == wanted)
+        && query.locked.is_none_or(|wanted| account.locked == wanted)
+        && query
+            .suspended
+            .is_none_or(|wanted| account.suspended == wanted)
+}
+
+/// Whether a listed user passes the `user_id` and `name` searches, both
+/// lowercased once for the whole listing.
+fn user_matches(user: &Value, user_needle: Option<&str>, name_needle: Option<&str>) -> bool {
+    let id = user["name"].as_str().unwrap_or_default().to_lowercase();
+    let displayname = user["displayname"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    user_needle.is_none_or(|needle| id.contains(needle))
+        && name_needle.is_none_or(|needle| id.contains(needle) || displayname.contains(needle))
+}
+
+/// Sort every matching user and cut the page out of them.
+fn user_listing_body(
+    mut users: Vec<Value>,
+    from: usize,
+    limit: usize,
+    order_by: &str,
+    ascending: bool,
+) -> Value {
     users.sort_by(|a, b| {
         let order = compare_field(&a[order_by], &b[order_by])
             .then_with(|| compare_field(&a["name"], &b["name"]));
@@ -875,7 +867,37 @@ async fn list_users(
     if from + limit < total && limit > 0 {
         body["next_token"] = json!((from + limit).to_string());
     }
-    Ok(Json(body))
+    body
+}
+
+/// `GET /users` — Synapse's v2 listing.
+///
+/// `user_id` matches part of the user ID; `name` matches part of the user
+/// ID or the display name, either case-insensitively. `deactivated`,
+/// `admins`, `locked` and `suspended` narrow to accounts with or without
+/// the flag. `guests=true` adds nothing, since there are no guests.
+/// `from` is an offset, and `next_token` the next one, as a string.
+async fn list_users(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+    Query(query): Query<UsersQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let (from, limit, order_by, ascending) = user_listing_params(&query)?;
+    let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
+    let all = accounts
+        .all_accounts()
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    let user_needle = query.user_id.as_deref().map(str::to_lowercase);
+    let name_needle = query.name.as_deref().map(str::to_lowercase);
+    let users: Vec<Value> = all
+        .iter()
+        .filter(|account| account_matches(account, &query))
+        .map(|account| user_json(&state, account))
+        .filter(|user| user_matches(user, user_needle.as_deref(), name_needle.as_deref()))
+        .collect();
+    Ok(Json(user_listing_body(
+        users, from, limit, order_by, ascending,
+    )))
 }
 
 /// `GET /users/{userId}`
@@ -921,9 +943,9 @@ struct PutUser {
 /// Check every requested address before any is bound, so a bad or taken
 /// entry refuses the whole call rather than leaving half the change behind.
 fn verified_threepids(
-    state: &AppState,
     localpart: &str,
     threepids: &[Threepid],
+    owner_of: impl Fn(&str) -> Result<Option<String>, MatrixError>,
 ) -> Result<Vec<String>, MatrixError> {
     let mut addresses = Vec::with_capacity(threepids.len());
     for threepid in threepids {
@@ -935,7 +957,7 @@ fn verified_threepids(
         }
         let address = crate::email::normalize(&threepid.address)
             .ok_or_else(|| invalid_param("not a valid email address"))?;
-        let owner = crate::email::owner_of(state, &address)?;
+        let owner = owner_of(&address)?;
         if owner.is_some() && owner.as_deref() != Some(localpart) {
             return Err(MatrixError::new(
                 StatusCode::BAD_REQUEST,
@@ -997,6 +1019,28 @@ fn external_ids_of(state: &AppState, localpart: &str) -> Result<Vec<Value>, Matr
     )
 }
 
+/// How a refused link is answered.
+fn link_refusal(refusal: LinkRefusal) -> MatrixError {
+    match refusal {
+        LinkRefusal::UnknownProvider(_) => MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            refusal.to_string(),
+        ),
+        LinkRefusal::EmptySubject => MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "external_id is empty",
+        ),
+        LinkRefusal::Taken => MatrixError::new(
+            StatusCode::CONFLICT,
+            "M_UNKNOWN",
+            "External id is already in use.",
+        ),
+        LinkRefusal::Storage(error) => MatrixError::internal(&error.to_string()),
+    }
+}
+
 /// Refuse `external_ids` before anything is written: a provider that is
 /// not configured, an empty subject, or an identity linked to someone else
 /// (Synapse's 409).
@@ -1013,24 +1057,7 @@ fn check_external_ids(
             &id.external_id,
             localpart,
         )
-        .map_err(|refusal| match refusal {
-            LinkRefusal::UnknownProvider(_) => MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                refusal.to_string(),
-            ),
-            LinkRefusal::EmptySubject => MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                "external_id is empty",
-            ),
-            LinkRefusal::Taken => MatrixError::new(
-                StatusCode::CONFLICT,
-                "M_UNKNOWN",
-                "External id is already in use.",
-            ),
-            LinkRefusal::Storage(error) => MatrixError::internal(&error.to_string()),
-        })?;
+        .map_err(link_refusal)?;
     }
     Ok(())
 }
@@ -1145,7 +1172,11 @@ async fn put_user(
     let threepids = request
         .threepids
         .as_deref()
-        .map(|threepids| verified_threepids(&state, &localpart, threepids))
+        .map(|threepids| {
+            verified_threepids(&localpart, threepids, |address| {
+                crate::email::owner_of(&state, address)
+            })
+        })
         .transpose()?;
     // The profile too: its size is known before anything is written.
     let profile_id = accounts.user_id(&localpart);
@@ -1503,6 +1534,17 @@ struct SetAdmin {
     admin: bool,
 }
 
+fn check_self_demotion(actor: &str, user_id: &str, admin: bool) -> Result<(), MatrixError> {
+    if !admin && actor == user_id {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_UNKNOWN",
+            "You may not demote yourself.",
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT /users/{userId}/admin` — `{admin}`. As in Synapse, an admin
 /// cannot take their own admin flag away: the last admin doing so by
 /// mistake leaves nobody able to give it back.
@@ -1513,13 +1555,7 @@ async fn put_user_admin(
     Json(request): Json<SetAdmin>,
 ) -> Result<Json<Value>, MatrixError> {
     let (localpart, _) = target_account(&state, &user_id)?;
-    if !request.admin && actor.identity().user_id == user_id {
-        return Err(MatrixError::new(
-            StatusCode::BAD_REQUEST,
-            "M_UNKNOWN",
-            "You may not demote yourself.",
-        ));
-    }
+    check_self_demotion(&actor.identity().user_id, &user_id, request.admin)?;
     Accounts::new(state.store.as_ref(), &state.config.server.name)
         .set_admin(&localpart, request.admin)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
@@ -1552,6 +1588,18 @@ struct SfuSwitch {
     enabled: bool,
 }
 
+/// The SFU program cannot be switched on without its configuration.
+fn check_sfu_switch(enabled: bool, configured: bool) -> Result<(), MatrixError> {
+    if enabled && !configured {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_UNKNOWN",
+            "the LiveKit SFU program is not configured — set [rtc.livekit] first",
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT /rtc/sfu` — `{enabled}`. The runtime switch: stored server-side,
 /// surviving restarts, never rewriting the operator's config file. Turning
 /// off stops the supervised child and silences every minter path to
@@ -1561,13 +1609,7 @@ async fn sfu_switch(
     actor: AdminActor,
     Json(request): Json<SfuSwitch>,
 ) -> Result<Json<Value>, MatrixError> {
-    if request.enabled && state.config.rtc.livekit.is_none() {
-        return Err(MatrixError::new(
-            StatusCode::BAD_REQUEST,
-            "M_UNKNOWN",
-            "the LiveKit SFU program is not configured — set [rtc.livekit] first",
-        ));
-    }
+    check_sfu_switch(request.enabled, state.config.rtc.livekit.is_some())?;
     crate::livekit::set_switch(&state.store, request.enabled)
         .map_err(|error| MatrixError::internal(&error))?;
     if request.enabled {
@@ -1594,14 +1636,9 @@ struct UsernameQuery {
     username: String,
 }
 
-/// `GET /username_available?username=` — `{available: true}`, or a 400
-/// `M_USER_IN_USE` / `M_INVALID_USERNAME`, as Synapse answers.
-async fn username_available(
-    State(state): State<AppState>,
-    _actor: AdminActor,
-    Query(query): Query<UsernameQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    let localpart = query.username.to_lowercase();
+/// The localpart a username asks for, if it is one an account can have.
+fn checked_username(username: &str) -> Result<String, MatrixError> {
+    let localpart = username.to_lowercase();
     if localpart.is_empty()
         || !localpart.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._=-/+".contains(&byte)
@@ -1609,6 +1646,17 @@ async fn username_available(
     {
         return Err(MatrixError::invalid_username());
     }
+    Ok(localpart)
+}
+
+/// `GET /username_available?username=` — `{available: true}`, or a 400
+/// `M_USER_IN_USE` / `M_INVALID_USERNAME`, as Synapse answers.
+async fn username_available(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+    Query(query): Query<UsernameQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let localpart = checked_username(&query.username)?;
     let taken = Accounts::new(state.store.as_ref(), &state.config.server.name)
         .account(&localpart)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
@@ -1925,18 +1973,10 @@ fn compare_field(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-/// `GET /rooms?from&limit&order_by&dir&search_term&public_rooms&empty_rooms`
-///
-/// Synapse's room listing, field for field: `search_term` matches a
-/// room's name or canonical alias case-insensitively, or its ID exactly;
-/// `public_rooms` filters on the directory; `empty_rooms` on whether
-/// anyone is joined. `from` is an offset, and the page carries
-/// `offset`, `total_rooms`, and `next_batch`/`prev_batch` offsets.
-async fn list_rooms(
-    State(state): State<AppState>,
-    actor: AdminActor,
-    Query(query): Query<RoomsQuery>,
-) -> Result<Json<Value>, MatrixError> {
+/// The listing's `from`, `limit`, sort field and whether it ascends.
+fn room_listing_params(
+    query: &RoomsQuery,
+) -> Result<(usize, usize, &'static str, bool), MatrixError> {
     let from = usize::try_from(query.from.unwrap_or(0))
         .map_err(|_| invalid_param("Query parameter from must be a non-negative integer."))?;
     let limit = usize::try_from(query.limit.unwrap_or(100))
@@ -1949,6 +1989,66 @@ async fn list_rooms(
         "b" => !ascending,
         other => return Err(invalid_param(format!("Unknown direction: {other}"))),
     };
+    Ok((from, limit, field, ascending))
+}
+
+/// Whether a listed room passes the search and the filters. `needle` is
+/// the search term lowercased, once for the whole listing.
+fn room_matches(room: &Value, room_id: &str, query: &RoomsQuery, needle: Option<&str>) -> bool {
+    needle.is_none_or(|needle| {
+        room_id == query.search_term.as_deref().unwrap_or_default()
+            || room["name"]
+                .as_str()
+                .is_some_and(|name| name.to_lowercase().contains(needle))
+            || room["canonical_alias"]
+                .as_str()
+                .is_some_and(|alias| alias_matches(alias, needle))
+    }) && query
+        .public_rooms
+        .is_none_or(|public| room["public"] == public)
+        && query
+            .empty_rooms
+            .is_none_or(|empty| (room["joined_members"] == 0) == empty)
+}
+
+/// Sort every matching room and cut the page out of them.
+fn room_listing_body(
+    mut rooms: Vec<Value>,
+    from: usize,
+    limit: usize,
+    field: &str,
+    ascending: bool,
+) -> Value {
+    rooms.sort_by(|a, b| {
+        let order = compare_field(&a[field], &b[field])
+            .then_with(|| compare_field(&a["room_id"], &b["room_id"]));
+        if ascending { order } else { order.reverse() }
+    });
+    let total = rooms.len();
+    let page: Vec<Value> = rooms.into_iter().skip(from).take(limit).collect();
+    let mut body = json!({ "rooms": page, "offset": from, "total_rooms": total });
+    if from + limit < total {
+        body["next_batch"] = json!(from + limit);
+    }
+    if from > 0 {
+        body["prev_batch"] = json!(from.saturating_sub(limit));
+    }
+    body
+}
+
+/// `GET /rooms?from&limit&order_by&dir&search_term&public_rooms&empty_rooms`
+///
+/// Synapse's room listing, field for field: `search_term` matches a
+/// room's name or canonical alias case-insensitively, or its ID exactly;
+/// `public_rooms` filters on the directory; `empty_rooms` on whether
+/// anyone is joined. `from` is an offset, and the page carries
+/// `offset`, `total_rooms`, and `next_batch`/`prev_batch` offsets.
+async fn list_rooms(
+    State(state): State<AppState>,
+    actor: AdminActor,
+    Query(query): Query<RoomsQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let (from, limit, field, ascending) = room_listing_params(&query)?;
     let needle = query.search_term.as_deref().map(str::to_lowercase);
 
     let mut rooms = Vec::new();
@@ -1965,39 +2065,13 @@ async fn list_rooms(
             Err(crate::rooms::RoomError::UnknownRoom(_)) => continue,
             Err(error) => return Err(crate::routes::room_error(error)),
         };
-        let matches = needle.as_deref().is_none_or(|needle| {
-            room_id == query.search_term.as_deref().unwrap_or_default()
-                || room["name"]
-                    .as_str()
-                    .is_some_and(|name| name.to_lowercase().contains(needle))
-                || room["canonical_alias"]
-                    .as_str()
-                    .is_some_and(|alias| alias_matches(alias, needle))
-        }) && query
-            .public_rooms
-            .is_none_or(|public| room["public"] == public)
-            && query
-                .empty_rooms
-                .is_none_or(|empty| (room["joined_members"] == 0) == empty);
-        if matches {
+        if room_matches(&room, &room_id, &query, needle.as_deref()) {
             rooms.push(room);
         }
     }
-    rooms.sort_by(|a, b| {
-        let order = compare_field(&a[field], &b[field])
-            .then_with(|| compare_field(&a["room_id"], &b["room_id"]));
-        if ascending { order } else { order.reverse() }
-    });
-    let total = rooms.len();
-    let page: Vec<Value> = rooms.into_iter().skip(from).take(limit).collect();
-    let mut body = json!({ "rooms": page, "offset": from, "total_rooms": total });
-    if from + limit < total {
-        body["next_batch"] = json!(from + limit);
-    }
-    if from > 0 {
-        body["prev_batch"] = json!(from.saturating_sub(limit));
-    }
-    Ok(Json(body))
+    Ok(Json(room_listing_body(
+        rooms, from, limit, field, ascending,
+    )))
 }
 
 /// `GET /rooms/{roomId}`
@@ -2047,6 +2121,21 @@ struct StateAtQuery {
     event_id: Option<String>,
 }
 
+/// The one point a `state_at` request names.
+fn state_at_anchor(
+    li: Option<i64>,
+    ts: Option<u64>,
+    event_id: Option<String>,
+) -> Result<crate::rooms::StateAtAnchor, MatrixError> {
+    use crate::rooms::StateAtAnchor;
+    match (li, ts, event_id) {
+        (Some(li), None, None) => Ok(StateAtAnchor::Li(li)),
+        (None, Some(ts), None) => Ok(StateAtAnchor::Ts(ts)),
+        (None, None, Some(event_id)) => Ok(StateAtAnchor::Event(event_id)),
+        _ => Err(invalid_param("exactly one of li, ts, event_id")),
+    }
+}
+
 /// `GET /rooms/{roomId}/state_at?li|ts|event_id`
 ///
 /// The capability #83 §4 gives its own endpoint: "what did this room
@@ -2061,19 +2150,7 @@ async fn room_state_at(
     Path(room_id): Path<String>,
     Query(query): Query<StateAtQuery>,
 ) -> Result<Json<Value>, MatrixError> {
-    use crate::rooms::StateAtAnchor;
-    let anchor = match (query.li, query.ts, query.event_id) {
-        (Some(li), None, None) => StateAtAnchor::Li(li),
-        (None, Some(ts), None) => StateAtAnchor::Ts(ts),
-        (None, None, Some(event_id)) => StateAtAnchor::Event(event_id),
-        _ => {
-            return Err(MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                "exactly one of li, ts, event_id",
-            ));
-        }
-    };
+    let anchor = state_at_anchor(query.li, query.ts, query.event_id)?;
     let (li, event_id, resident, events) = state
         .rooms
         .admin(&actor)
@@ -2101,34 +2178,18 @@ struct TimelineQuery {
     dir: Option<String>,
 }
 
-/// `GET /rooms/{roomId}/timeline?from&limit&dir`
-///
-/// The admin view of the log, in storage order — which for this store
-/// *is* the topological order, the query #83's table calls trivial.
-/// Forward is the default because the operator's question is "what does
-/// the log say", read the way the log is written.
-async fn room_timeline(
-    State(state): State<AppState>,
-    actor: AdminActor,
-    Path(room_id): Path<String>,
-    Query(query): Query<TimelineQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    let forward = match query.dir.as_deref().unwrap_or("f") {
-        "f" => true,
-        "b" => false,
-        other => {
-            return Err(MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                format!("dir must be \"f\" or \"b\", not {other:?}"),
-            ));
-        }
-    };
-    let (events, next) = state
-        .rooms
-        .admin(&actor)
-        .admin_timeline(&room_id, query.from, query.limit.unwrap_or(100), forward)
-        .map_err(crate::routes::room_error)?;
+/// Whether the timeline is read forward.
+fn timeline_forward(dir: Option<&str>) -> Result<bool, MatrixError> {
+    match dir.unwrap_or("f") {
+        "f" => Ok(true),
+        "b" => Ok(false),
+        other => Err(invalid_param(format!(
+            "dir must be \"f\" or \"b\", not {other:?}"
+        ))),
+    }
+}
+
+fn timeline_body(events: Vec<crate::rooms::AdminTimelineEntry>, next: Option<i64>) -> Value {
     let chunk: Vec<Value> = events
         .into_iter()
         .map(|entry| {
@@ -2145,7 +2206,28 @@ async fn room_timeline(
     if let Some(next) = next {
         body["next_token"] = json!(next);
     }
-    Ok(Json(body))
+    body
+}
+
+/// `GET /rooms/{roomId}/timeline?from&limit&dir`
+///
+/// The admin view of the log, in storage order — which for this store
+/// *is* the topological order, the query #83's table calls trivial.
+/// Forward is the default because the operator's question is "what does
+/// the log say", read the way the log is written.
+async fn room_timeline(
+    State(state): State<AppState>,
+    actor: AdminActor,
+    Path(room_id): Path<String>,
+    Query(query): Query<TimelineQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let forward = timeline_forward(query.dir.as_deref())?;
+    let (events, next) = state
+        .rooms
+        .admin(&actor)
+        .admin_timeline(&room_id, query.from, query.limit.unwrap_or(100), forward)
+        .map_err(crate::routes::room_error)?;
+    Ok(Json(timeline_body(events, next)))
 }
 
 /// Lowercase hex, for the 32-byte chain values the admin timeline shows.
@@ -2169,6 +2251,51 @@ struct PurgeRequest {
     truncate: bool,
 }
 
+/// The one point a purge request names.
+#[derive(Debug, PartialEq, Eq)]
+enum PurgeCutoff {
+    Li(i64),
+    Ts(u64),
+}
+
+fn purge_cutoff(
+    before_li: Option<i64>,
+    before_ts: Option<u64>,
+) -> Result<PurgeCutoff, MatrixError> {
+    match (before_li, before_ts) {
+        (Some(li), None) => Ok(PurgeCutoff::Li(li)),
+        (None, Some(ts)) => Ok(PurgeCutoff::Ts(ts)),
+        _ => Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "exactly one of before_li, before_ts",
+        )),
+    }
+}
+
+/// The purge's answer, and the detail its audit record carries.
+fn purge_report(
+    before_li: i64,
+    purged: u64,
+    truncation: Option<&crate::rooms::TruncationReport>,
+) -> (Value, Value) {
+    let mut answer = json!({ "purged_up_to": before_li, "events_purged": purged });
+    if let Some(report) = truncation {
+        answer["truncated"] = json!({
+            "floor": report.floor,
+            "refused": report.refused,
+            "entries_removed": report.entries,
+            "bodies_removed": report.bodies,
+            "index_rows_removed": report.index_rows,
+        });
+    }
+    let mut detail = json!({ "before_li": before_li, "events_purged": purged });
+    if let Some(truncated) = answer.get("truncated") {
+        detail["truncated"] = truncated.clone();
+    }
+    (answer, detail)
+}
+
 /// `POST /rooms/{roomId}/purge_history` — `{before_li}` or `{before_ts}`.
 ///
 /// Deletes the bodies, keeps the spine (#83 §3): entries below the cutoff
@@ -2188,9 +2315,9 @@ async fn purge_history(
     Json(request): Json<PurgeRequest>,
 ) -> Result<Json<Value>, MatrixError> {
     use crate::rooms::StateAtAnchor;
-    let before_li = match (request.before_li, request.before_ts) {
-        (Some(li), None) => li,
-        (None, Some(ts)) => {
+    let before_li = match purge_cutoff(request.before_li, request.before_ts)? {
+        PurgeCutoff::Li(li) => li,
+        PurgeCutoff::Ts(ts) => {
             // "Everything at or before this time" purges up to, and
             // including, the entry that anchor resolves to.
             let (li, _) = state
@@ -2198,13 +2325,6 @@ async fn purge_history(
                 .resolve_anchor(&room_id, &StateAtAnchor::Ts(ts))
                 .map_err(crate::routes::room_error)?;
             li + 1
-        }
-        _ => {
-            return Err(MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                "exactly one of before_li, before_ts",
-            ));
         }
     };
     let admin = state.rooms.admin(&actor);
@@ -2219,20 +2339,7 @@ async fn purge_history(
             .map_err(crate::routes::room_error)?;
         (purged, None)
     };
-    let mut answer = json!({ "purged_up_to": before_li, "events_purged": purged });
-    if let Some(report) = truncation {
-        answer["truncated"] = json!({
-            "floor": report.floor,
-            "refused": report.refused,
-            "entries_removed": report.entries,
-            "bodies_removed": report.bodies,
-            "index_rows_removed": report.index_rows,
-        });
-    }
-    let mut detail = json!({ "before_li": before_li, "events_purged": purged });
-    if let Some(truncated) = answer.get("truncated") {
-        detail["truncated"] = truncated.clone();
-    }
+    let (answer, detail) = purge_report(before_li, purged, truncation.as_ref());
     audit(
         &state,
         &actor.identity().user_id,
@@ -2290,11 +2397,13 @@ fn bare_room(state: &AppState, creator: &str) -> Result<String, MatrixError> {
         .map_err(crate::routes::room_error)
 }
 
-/// Check what can be checked before a deletion starts, so the v2 endpoint
-/// refuses a bad request rather than scheduling a task that will fail.
-pub(crate) fn validate_delete(state: &AppState, request: &DeleteRoom) -> Result<(), MatrixError> {
-    if let Some(creator) = &request.new_room_user_id
-        && local_localpart(state, creator).is_none()
+/// A replacement room is opened by a user this server can act as.
+fn check_new_room_owner(
+    new_room_user_id: Option<&str>,
+    server_name: &str,
+) -> Result<(), MatrixError> {
+    if let Some(creator) = new_room_user_id
+        && crate::user_ids::local_localpart(creator, server_name).is_none()
     {
         return Err(MatrixError::new(
             StatusCode::BAD_REQUEST,
@@ -2303,6 +2412,24 @@ pub(crate) fn validate_delete(state: &AppState, request: &DeleteRoom) -> Result<
         ));
     }
     Ok(())
+}
+
+/// The members a deletion evicts: the ones on this server.
+fn local_members<'a>(members: impl Iterator<Item = &'a String>, server_name: &str) -> Vec<String> {
+    let local_suffix = format!(":{server_name}");
+    members
+        .filter(|user| user.ends_with(&local_suffix))
+        .cloned()
+        .collect()
+}
+
+/// Check what can be checked before a deletion starts, so the v2 endpoint
+/// refuses a bad request rather than scheduling a task that will fail.
+pub(crate) fn validate_delete(state: &AppState, request: &DeleteRoom) -> Result<(), MatrixError> {
+    check_new_room_owner(
+        request.new_room_user_id.as_deref(),
+        &state.config.server.name,
+    )
 }
 
 /// Delete a room as Synapse's `DELETE /rooms/{roomId}` does: block it if
@@ -2335,16 +2462,9 @@ pub(crate) async fn shutdown_room(
         Err(crate::rooms::RoomError::UnknownRoom(_)) if request.block => None,
         Err(error) => return Err(crate::routes::room_error(error)),
     };
-    let local_suffix = format!(":{}", state.config.server.name);
-    let locals: Vec<String> = members
+    let locals = members
         .as_ref()
-        .map(|members| {
-            members
-                .keys()
-                .filter(|user| user.ends_with(&local_suffix))
-                .cloned()
-                .collect()
-        })
+        .map(|members| local_members(members.keys(), &state.config.server.name))
         .unwrap_or_default();
 
     if request.block {
@@ -2567,6 +2687,46 @@ struct MakeRoomAdmin {
     user_id: Option<String>,
 }
 
+/// The local member who can author the power-level grant, and the level
+/// it gives `target`: the author's own.
+fn plan_room_admin<'a>(
+    levels: &Value,
+    members: impl Iterator<Item = &'a String>,
+    server_name: &str,
+    target: &str,
+) -> Result<(String, i64), MatrixError> {
+    // Room versions before 10 allow a level written as a string.
+    let parse = crate::rooms::power_level;
+    let users_default = parse(&levels["users_default"]).unwrap_or(0);
+    let level_of = |user: &str| -> i64 { parse(&levels["users"][user]).unwrap_or(users_default) };
+    let required = parse(&levels["events"]["m.room.power_levels"])
+        .or_else(|| parse(&levels["state_default"]))
+        .unwrap_or(50);
+
+    let local_suffix = format!(":{server_name}");
+    let author = members
+        .filter(|user| user.ends_with(&local_suffix))
+        .max_by_key(|user| level_of(user))
+        .filter(|user| level_of(user) >= required)
+        .cloned()
+        .ok_or_else(|| {
+            MatrixError::new(
+                StatusCode::BAD_REQUEST,
+                "M_UNKNOWN",
+                "no local user has the power to author m.room.power_levels here",
+            )
+        })?;
+    let granted = level_of(&author);
+    if level_of(target) >= granted {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_UNKNOWN",
+            "the user is already at or above the highest local power level",
+        ));
+    }
+    Ok((author, granted))
+}
+
 /// `POST /rooms/{roomId}/make_room_admin` — `{user_id}`, default caller.
 ///
 /// Authors a real `m.room.power_levels` event *as a local user who has
@@ -2594,36 +2754,8 @@ async fn make_room_admin(
         .admin(&actor)
         .state_event(&room_id, "m.room.power_levels", "")
         .unwrap_or_else(|_| json!({}));
-    // Room versions before 10 allow a level written as a string.
-    let parse = crate::rooms::power_level;
-    let users_default = parse(&levels["users_default"]).unwrap_or(0);
-    let level_of = |user: &str| -> i64 { parse(&levels["users"][user]).unwrap_or(users_default) };
-    let required = parse(&levels["events"]["m.room.power_levels"])
-        .or_else(|| parse(&levels["state_default"]))
-        .unwrap_or(50);
-
-    let local_suffix = format!(":{}", state.config.server.name);
-    let author = members
-        .keys()
-        .filter(|user| user.ends_with(&local_suffix))
-        .max_by_key(|user| level_of(user))
-        .filter(|user| level_of(user) >= required)
-        .cloned()
-        .ok_or_else(|| {
-            MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_UNKNOWN",
-                "no local user has the power to author m.room.power_levels here",
-            )
-        })?;
-    let granted = level_of(&author);
-    if level_of(&target) >= granted {
-        return Err(MatrixError::new(
-            StatusCode::BAD_REQUEST,
-            "M_UNKNOWN",
-            "the user is already at or above the highest local power level",
-        ));
-    }
+    let (author, granted) =
+        plan_room_admin(&levels, members.keys(), &state.config.server.name, &target)?;
 
     let mut content = levels;
     content["users"][&target] = json!(granted);
@@ -2682,27 +2814,52 @@ struct ReportsQuery {
     event_sender_user_id: Option<String>,
 }
 
-/// `GET /event_reports?from&limit&dir&room_id&user_id&event_sender_user_id`
-///
-/// Newest first by default, as Synapse lists them: the report an operator
-/// has not yet seen is the one filed most recently. `dir=f` is oldest
-/// first. `user_id` matches part of the reporter's ID; `room_id` part of
-/// the room's; `event_sender_user_id` is the reported user, exactly.
-/// `next_token` is an integer offset, as Synapse's is.
-async fn list_event_reports(
-    State(state): State<AppState>,
-    actor: AdminActor,
-    Query(query): Query<ReportsQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    let from = usize::try_from(query.from.unwrap_or(0))
+/// The report listing's `from`, `limit` and whether it is newest first.
+fn report_params(
+    from: Option<i64>,
+    limit: Option<i64>,
+    dir: Option<&str>,
+) -> Result<(usize, usize, bool), MatrixError> {
+    let from = usize::try_from(from.unwrap_or(0))
         .map_err(|_| invalid_param("The start parameter must be a positive integer."))?;
-    let limit = usize::try_from(query.limit.unwrap_or(100))
+    let limit = usize::try_from(limit.unwrap_or(100))
         .map_err(|_| invalid_param("The limit parameter must be a positive integer."))?;
-    let newest_first = match query.dir.as_deref().unwrap_or("b") {
+    let newest_first = match dir.unwrap_or("b") {
         "b" => true,
         "f" => false,
         other => return Err(invalid_param(format!("Unknown direction: {other}"))),
     };
+    Ok((from, limit, newest_first))
+}
+
+/// `room_id` and `user_id` match part of the record's; `sender` is exact.
+fn report_matches(
+    record: &Value,
+    room_id: Option<&str>,
+    user_id: Option<&str>,
+    sender: Option<&str>,
+) -> bool {
+    let contains = |field: &str, wanted: Option<&str>| {
+        wanted.is_none_or(|wanted| {
+            record[field]
+                .as_str()
+                .is_some_and(|value| value.contains(wanted))
+        })
+    };
+    contains("room_id", room_id)
+        && contains("user_id", user_id)
+        && sender.is_none_or(|sender| record["sender"] == sender)
+}
+
+/// One page of the matching reports, and how many match in all.
+/// `records` come oldest first.
+fn page_reports(
+    records: impl Iterator<Item = Result<Value, MatrixError>>,
+    matches: impl Fn(&Value) -> bool,
+    from: usize,
+    limit: usize,
+    newest_first: bool,
+) -> Result<(Vec<Value>, usize), MatrixError> {
     // The page is taken as the scan goes, not after it: every match is
     // counted for `total`, but only the window the page needs is held.
     // Newest first reads its window off the end of the ascending scan,
@@ -2711,26 +2868,9 @@ async fn list_event_reports(
     let window = from.saturating_add(limit);
     let mut kept: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
     let mut total = 0_usize;
-    for (_, raw) in
-        spindle_store::ReadView::scan_prefix(state.store.as_ref(), &keys::event_reports_prefix())
-            .map_err(|error| MatrixError::internal(&error.to_string()))?
-    {
-        let record: Value = serde_json::from_slice(&raw)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        let contains = |field: &str, wanted: Option<&String>| {
-            wanted.is_none_or(|wanted| {
-                record[field]
-                    .as_str()
-                    .is_some_and(|value| value.contains(wanted.as_str()))
-            })
-        };
-        if !(contains("room_id", query.room_id.as_ref())
-            && contains("user_id", query.user_id.as_ref())
-            && query
-                .event_sender_user_id
-                .as_deref()
-                .is_none_or(|sender| record["sender"] == sender))
-        {
+    for record in records {
+        let record = record?;
+        if !matches(&record) {
             continue;
         }
         total += 1;
@@ -2756,6 +2896,52 @@ async fn list_event_reports(
     } else {
         held
     };
+    Ok((page, total))
+}
+
+fn report_body(page: &[Value], total: usize, from: usize, limit: usize) -> Value {
+    let mut body = json!({ "event_reports": page, "total": total });
+    if from + limit < total && limit > 0 {
+        body["next_token"] = json!(from + limit);
+    }
+    body
+}
+
+/// `GET /event_reports?from&limit&dir&room_id&user_id&event_sender_user_id`
+///
+/// Newest first by default, as Synapse lists them: the report an operator
+/// has not yet seen is the one filed most recently. `dir=f` is oldest
+/// first. `user_id` matches part of the reporter's ID; `room_id` part of
+/// the room's; `event_sender_user_id` is the reported user, exactly.
+/// `next_token` is an integer offset, as Synapse's is.
+async fn list_event_reports(
+    State(state): State<AppState>,
+    actor: AdminActor,
+    Query(query): Query<ReportsQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let (from, limit, newest_first) = report_params(query.from, query.limit, query.dir.as_deref())?;
+    let records =
+        spindle_store::ReadView::scan_prefix(state.store.as_ref(), &keys::event_reports_prefix())
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .into_iter()
+            .map(|(_, raw)| {
+                serde_json::from_slice(&raw)
+                    .map_err(|error| MatrixError::internal(&error.to_string()))
+            });
+    let (page, total) = page_reports(
+        records,
+        |record| {
+            report_matches(
+                record,
+                query.room_id.as_deref(),
+                query.user_id.as_deref(),
+                query.event_sender_user_id.as_deref(),
+            )
+        },
+        from,
+        limit,
+        newest_first,
+    )?;
     let page: Vec<Value> = page
         .into_iter()
         .map(|mut record| {
@@ -2763,11 +2949,7 @@ async fn list_event_reports(
             record
         })
         .collect();
-    let mut body = json!({ "event_reports": page, "total": total });
-    if from + limit < total && limit > 0 {
-        body["next_token"] = json!(from + limit);
-    }
-    Ok(Json(body))
+    Ok(Json(report_body(&page, total, from, limit)))
 }
 
 /// `DELETE /event_reports/{reportId}` — the report is dealt with.
@@ -2863,13 +3045,26 @@ struct NewTokenRequest {
     length: Option<usize>,
 }
 
+/// How a token the store would not create is answered.
+fn token_refusal(error: crate::registration_tokens::TokenError) -> MatrixError {
+    use crate::registration_tokens::TokenError;
+    match error {
+        TokenError::InUse | TokenError::Invalid => MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            error.to_string(),
+        ),
+        TokenError::Storage(inner) => store_error(&inner),
+    }
+}
+
 /// `POST /registration_tokens/new`
 async fn new_registration_token(
     State(state): State<AppState>,
     actor: AdminActor,
     Json(request): Json<NewTokenRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    use crate::registration_tokens::{DEFAULT_TOKEN_LEN, TokenError};
+    use crate::registration_tokens::DEFAULT_TOKEN_LEN;
     let row = tokens(&state)
         .create(
             request.token,
@@ -2877,14 +3072,7 @@ async fn new_registration_token(
             request.expiry_time,
             request.length.unwrap_or(DEFAULT_TOKEN_LEN),
         )
-        .map_err(|error| match error {
-            TokenError::InUse | TokenError::Invalid => MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_INVALID_PARAM",
-                error.to_string(),
-            ),
-            TokenError::Storage(inner) => store_error(&inner),
-        })?;
+        .map_err(token_refusal)?;
     audit(
         &state,
         &actor.identity().user_id,
@@ -2918,6 +3106,22 @@ fn no_such_token() -> MatrixError {
     )
 }
 
+/// One limit of a token update: absent keeps it, `null` clears it.
+#[allow(
+    clippy::option_option,
+    reason = "the shape `RegistrationTokens::update` takes: keep, clear or set"
+)]
+fn token_bound(request: &Value, field: &str) -> Result<Option<Option<u64>>, MatrixError> {
+    match request.get(field) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => value
+            .as_u64()
+            .map(|n| Some(Some(n)))
+            .ok_or_else(|| invalid_param(format!("{field} is a non-negative integer or null"))),
+    }
+}
+
 /// `PUT /registration_tokens/{token}` with `uses_allowed` and
 /// `expiry_time`, each absent to keep, `null` to clear.
 async fn update_registration_token(
@@ -2926,21 +3130,8 @@ async fn update_registration_token(
     Path(token): Path<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, MatrixError> {
-    let bound = |field: &str| -> Result<Option<Option<u64>>, MatrixError> {
-        match request.get(field) {
-            None => Ok(None),
-            Some(Value::Null) => Ok(Some(None)),
-            Some(value) => value.as_u64().map(|n| Some(Some(n))).ok_or_else(|| {
-                MatrixError::new(
-                    StatusCode::BAD_REQUEST,
-                    "M_INVALID_PARAM",
-                    format!("{field} is a non-negative integer or null"),
-                )
-            }),
-        }
-    };
-    let uses_allowed = bound("uses_allowed")?;
-    let expiry_time = bound("expiry_time")?;
+    let uses_allowed = token_bound(&request, "uses_allowed")?;
+    let expiry_time = token_bound(&request, "expiry_time")?;
     let Some(row) = tokens(&state)
         .update(&token, uses_allowed, expiry_time)
         .map_err(|error| store_error(&error))?
@@ -3063,6 +3254,14 @@ struct ServerNoticeRequest {
     event_type: Option<String>,
 }
 
+/// The event type a notice is sent as, once its content can be sent.
+fn notice_type<'a>(content: &Value, event_type: Option<&'a str>) -> Result<&'a str, MatrixError> {
+    if !content.is_object() {
+        return Err(MatrixError::bad_json("content is an object"));
+    }
+    Ok(event_type.unwrap_or("m.room.message"))
+}
+
 /// `POST /send_server_notice`
 ///
 /// A message from the operator to one user, as a real event in a room
@@ -3072,10 +3271,7 @@ async fn send_server_notice(
     actor: AdminActor,
     Json(request): Json<ServerNoticeRequest>,
 ) -> Result<Json<Value>, MatrixError> {
-    if !request.content.is_object() {
-        return Err(MatrixError::bad_json("content is an object"));
-    }
-    let event_type = request.event_type.as_deref().unwrap_or("m.room.message");
+    let event_type = notice_type(&request.content, request.event_type.as_deref())?;
     let event_id = crate::server_notices::send(
         &state,
         &crate::server_notices::Notice {
@@ -3095,6 +3291,43 @@ async fn send_server_notice(
     Ok(Json(json!({ "event_id": event_id })))
 }
 
+fn audit_matches(record: &Value, actor: Option<&str>, action: Option<&str>) -> bool {
+    actor.is_none_or(|actor| record["actor"] == actor)
+        && action.is_none_or(|action| record["action"] == action)
+}
+
+/// One page of the matching audit records, and how many match in all.
+fn page_audit(
+    records: impl Iterator<Item = Result<Value, MatrixError>>,
+    actor: Option<&str>,
+    action: Option<&str>,
+    from: usize,
+    limit: usize,
+) -> Result<(Vec<Value>, usize), MatrixError> {
+    // As the report list: count every match, hold only the page.
+    let mut page: Vec<Value> = Vec::new();
+    let mut total = 0_usize;
+    for record in records {
+        let record = record?;
+        if audit_matches(&record, actor, action) {
+            total += 1;
+            if total > from && page.len() < limit {
+                page.push(record);
+            }
+        }
+    }
+    Ok((page, total))
+}
+
+/// Unlike the report list's, this `next_token` is a string.
+fn audit_body(page: &[Value], total: usize, from: usize, limit: usize) -> Value {
+    let mut body = json!({ "entries": page, "total": total });
+    if from + limit < total {
+        body["next_token"] = json!((from + limit).to_string());
+    }
+    body
+}
+
 /// `GET /audit?from&limit&actor&action`
 async fn audit_log(
     State(state): State<AppState>,
@@ -3102,33 +3335,638 @@ async fn audit_log(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, MatrixError> {
     let prefix = [keys::KEY_SCHEMA_VERSION, keys::Keyspace::AuditLog as u8];
-    // As the report list: count every match, hold only the page.
     let limit = query.limit.unwrap_or(100);
-    let mut page: Vec<Value> = Vec::new();
-    let mut total = 0_usize;
-    for (_, raw) in spindle_store::ReadView::scan_prefix(state.store.as_ref(), &prefix)
+    let records = spindle_store::ReadView::scan_prefix(state.store.as_ref(), &prefix)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
-    {
-        let record: Value = serde_json::from_slice(&raw)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        let keep = query
-            .actor
-            .as_deref()
-            .is_none_or(|actor| record["actor"] == actor)
-            && query
-                .action
-                .as_deref()
-                .is_none_or(|action| record["action"] == action);
-        if keep {
-            total += 1;
-            if total > query.from && page.len() < limit {
-                page.push(record);
-            }
+        .into_iter()
+        .map(|(_, raw)| {
+            serde_json::from_slice(&raw).map_err(|error| MatrixError::internal(&error.to_string()))
+        });
+    let (page, total) = page_audit(
+        records,
+        query.actor.as_deref(),
+        query.action.as_deref(),
+        query.from,
+        limit,
+    )?;
+    Ok(Json(audit_body(&page, total, query.from, limit)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    const SERVER: &str = "example.org";
+
+    fn refusal<T: std::fmt::Debug>(result: Result<T, MatrixError>) -> (StatusCode, String, String) {
+        let error = result.expect_err("refused");
+        (error.status, error.errcode.to_string(), error.error)
+    }
+
+    fn invalid(message: &str) -> (StatusCode, String, String) {
+        (
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM".to_owned(),
+            message.to_owned(),
+        )
+    }
+
+    fn numbered(count: usize) -> impl Iterator<Item = Result<Value, MatrixError>> {
+        (0..count).map(|n| {
+            let actor = if n % 2 == 0 { "@even:x" } else { "@odd:x" };
+            Ok(json!({ "n": n, "actor": actor, "action": "a" }))
+        })
+    }
+
+    fn ns(records: &[Value]) -> Vec<u64> {
+        records.iter().filter_map(|r| r["n"].as_u64()).collect()
+    }
+
+    #[test]
+    fn report_page_parameters() {
+        assert_eq!(report_params(None, None, None).unwrap(), (0, 100, true));
+        assert_eq!(
+            report_params(Some(2), Some(0), Some("f")).unwrap(),
+            (2, 0, false)
+        );
+        assert!(report_params(None, None, Some("b")).unwrap().2);
+        assert_eq!(
+            refusal(report_params(Some(-1), Some(-1), Some("x"))),
+            invalid("The start parameter must be a positive integer.")
+        );
+        assert_eq!(
+            refusal(report_params(None, Some(-1), Some("x"))),
+            invalid("The limit parameter must be a positive integer.")
+        );
+        assert_eq!(
+            refusal(report_params(None, None, Some("x"))),
+            invalid("Unknown direction: x")
+        );
+    }
+
+    #[test]
+    fn report_filter() {
+        let record = json!({ "room_id": "!abc:x", "user_id": "@rep:x", "sender": "@bad:x" });
+        assert!(report_matches(&record, None, None, None));
+        assert!(report_matches(
+            &record,
+            Some("abc"),
+            Some("rep"),
+            Some("@bad:x")
+        ));
+        assert!(!report_matches(&record, Some("zzz"), None, None));
+        assert!(!report_matches(&record, None, Some("zzz"), None));
+        // The reported user is matched exactly, not by part.
+        assert!(!report_matches(&record, None, None, Some("bad")));
+        assert!(!report_matches(&json!({}), Some(""), None, None));
+    }
+
+    #[test]
+    fn report_paging_in_both_directions() {
+        let page = |from, limit, newest_first| {
+            let even = |r: &Value| r["actor"] == "@even:x";
+            let (page, total) =
+                page_reports(numbered(10), even, from, limit, newest_first).unwrap();
+            (ns(&page), total)
+        };
+        assert_eq!(page(0, 2, false), (vec![0, 2], 5));
+        assert_eq!(page(4, 2, false), (vec![8], 5));
+        assert_eq!(page(5, 2, false), (vec![], 5));
+        assert_eq!(page(0, 2, true), (vec![8, 6], 5));
+        assert_eq!(page(4, 2, true), (vec![0], 5));
+        assert_eq!(page(5, 2, true), (vec![], 5));
+        assert_eq!(page(0, 0, false), (vec![], 5));
+        assert_eq!(page(0, 0, true), (vec![], 5));
+    }
+
+    #[test]
+    fn report_paging_stops_at_a_bad_record() {
+        let records = vec![Ok(json!({})), Err(MatrixError::internal("broken"))];
+        assert!(page_reports(records.into_iter(), |_| true, 0, 1, false).is_err());
+    }
+
+    #[test]
+    fn report_answer_offers_a_numeric_next_token() {
+        let body = |from, limit, total| report_body(&[], total, from, limit);
+        assert_eq!(body(0, 2, 3)["next_token"], json!(2));
+        assert_eq!(body(0, 2, 3)["total"], json!(3));
+        assert_eq!(body(0, 2, 3)["event_reports"], json!([]));
+        assert!(body(1, 2, 3).get("next_token").is_none());
+        assert!(body(0, 0, 3).get("next_token").is_none());
+    }
+
+    #[test]
+    fn audit_filter_and_paging() {
+        let record = json!({ "actor": "@a:x", "action": "purge" });
+        assert!(audit_matches(&record, None, None));
+        assert!(audit_matches(&record, Some("@a:x"), Some("purge")));
+        assert!(!audit_matches(&record, Some("@a"), None));
+        assert!(!audit_matches(&record, None, Some("other")));
+
+        let page = |actor, from, limit| {
+            let (page, total) = page_audit(numbered(6), actor, None, from, limit).unwrap();
+            (ns(&page), total)
+        };
+        assert_eq!(page(None, 0, 2), (vec![0, 1], 6));
+        assert_eq!(page(Some("@odd:x"), 1, 2), (vec![3, 5], 3));
+        assert_eq!(page(Some("@odd:x"), 3, 2), (vec![], 3));
+        assert_eq!(page(None, 0, 0), (vec![], 6));
+        let records = vec![Err(MatrixError::internal("broken"))];
+        assert!(page_audit(records.into_iter(), None, None, 0, 1).is_err());
+    }
+
+    #[test]
+    fn audit_answer_offers_a_string_next_token() {
+        let body = |from, limit, total| audit_body(&[], total, from, limit);
+        assert_eq!(body(0, 2, 3)["next_token"], json!("2"));
+        assert_eq!(body(0, 2, 3)["entries"], json!([]));
+        assert_eq!(body(0, 2, 3)["total"], json!(3));
+        assert!(body(1, 2, 3).get("next_token").is_none());
+        // Unlike the report list, an empty page still points onward.
+        assert_eq!(body(0, 0, 3)["next_token"], json!("0"));
+    }
+
+    #[test]
+    fn purge_takes_exactly_one_cutoff() {
+        assert_eq!(purge_cutoff(Some(3), None).unwrap(), PurgeCutoff::Li(3));
+        assert_eq!(purge_cutoff(None, Some(4)).unwrap(), PurgeCutoff::Ts(4));
+        for (li, ts) in [(None, None), (Some(1), Some(1))] {
+            assert_eq!(
+                refusal(purge_cutoff(li, ts)),
+                invalid("exactly one of before_li, before_ts")
+            );
         }
     }
-    let mut body = json!({ "entries": page, "total": total });
-    if query.from + limit < total {
-        body["next_token"] = json!((query.from + limit).to_string());
+
+    #[test]
+    fn purge_answer_and_audit_detail() {
+        let (answer, detail) = purge_report(7, 2, None);
+        assert_eq!(answer, json!({ "purged_up_to": 7, "events_purged": 2 }));
+        assert_eq!(detail, json!({ "before_li": 7, "events_purged": 2 }));
+
+        let report = crate::rooms::TruncationReport {
+            refused: Some("why"),
+            floor: 5,
+            entries: 1,
+            bodies: 2,
+            index_rows: 3,
+        };
+        let (answer, detail) = purge_report(7, 2, Some(&report));
+        let truncated = json!({
+            "floor": 5,
+            "refused": "why",
+            "entries_removed": 1,
+            "bodies_removed": 2,
+            "index_rows_removed": 3,
+        });
+        assert_eq!(answer["truncated"], truncated);
+        assert_eq!(detail["truncated"], truncated);
     }
-    Ok(Json(body))
+
+    #[test]
+    fn local_members_are_this_servers() {
+        let members = [
+            "@a:example.org".to_owned(),
+            "@b:other.example.org".to_owned(),
+            "@c:elsewhere".to_owned(),
+        ];
+        assert_eq!(local_members(members.iter(), SERVER), ["@a:example.org"]);
+        assert!(local_members(std::iter::empty(), SERVER).is_empty());
+    }
+
+    #[test]
+    fn replacement_room_owner_must_be_local() {
+        assert!(check_new_room_owner(None, SERVER).is_ok());
+        assert!(check_new_room_owner(Some("@a:example.org"), SERVER).is_ok());
+        for user in ["@a:elsewhere", "a"] {
+            assert_eq!(
+                refusal(check_new_room_owner(Some(user), SERVER)),
+                invalid("new_room_user_id must be a user of this server")
+            );
+        }
+    }
+
+    #[test]
+    fn room_admin_grant() {
+        let members = [
+            "@high:elsewhere".to_owned(),
+            "@low:example.org".to_owned(),
+            "@mod:example.org".to_owned(),
+        ];
+        let plan = |levels: &Value, target| plan_room_admin(levels, members.iter(), SERVER, target);
+        let levels = json!({ "users": {
+            "@high:elsewhere": 100, "@mod:example.org": "75",
+        } });
+        assert_eq!(
+            plan(&levels, "@low:example.org").unwrap(),
+            ("@mod:example.org".to_owned(), 75)
+        );
+        let refused = |result| {
+            let (status, errcode, message) = refusal(result);
+            assert_eq!(
+                (status, errcode.as_str()),
+                (StatusCode::BAD_REQUEST, "M_UNKNOWN")
+            );
+            message
+        };
+        assert_eq!(
+            refused(plan(&levels, "@high:elsewhere")),
+            "the user is already at or above the highest local power level"
+        );
+        assert_eq!(
+            refused(plan(&levels, "@mod:example.org")),
+            "the user is already at or above the highest local power level"
+        );
+        let unpowered = "no local user has the power to author m.room.power_levels here";
+        assert_eq!(refused(plan(&json!({}), "@x:elsewhere")), unpowered);
+        // The event's own level comes before `state_default`.
+        let levels = json!({
+            "users_default": 10, "state_default": 90,
+            "events": { "m.room.power_levels": 10 },
+        });
+        assert_eq!(
+            plan(&levels, "@x:elsewhere").unwrap_err().error.as_str(),
+            "the user is already at or above the highest local power level"
+        );
+        let levels = json!({ "users_default": 10, "state_default": 11 });
+        assert_eq!(refused(plan(&levels, "@x:elsewhere")), unpowered);
+    }
+
+    fn query(value: Value) -> RoomsQuery {
+        serde_json::from_value(value).expect("query")
+    }
+
+    #[test]
+    fn room_listing_parameters() {
+        let params = |value| room_listing_params(&query(value));
+        assert_eq!(params(json!({})).unwrap(), (0, 100, "name", true));
+        assert_eq!(
+            params(json!({ "from": 1, "limit": 2, "order_by": "size", "dir": "b" })).unwrap(),
+            (1, 2, "joined_members", true)
+        );
+        assert_eq!(
+            refusal(params(json!({ "from": -1, "limit": -1 }))),
+            invalid("Query parameter from must be a non-negative integer.")
+        );
+        assert_eq!(
+            refusal(params(json!({ "limit": -1, "order_by": "x" }))),
+            invalid("Query parameter limit must be a non-negative integer.")
+        );
+        assert_eq!(
+            refusal(params(json!({ "order_by": "x", "dir": "x" }))),
+            invalid("Unknown value for order_by: x")
+        );
+        assert_eq!(
+            refusal(params(json!({ "dir": "x" }))),
+            invalid("Unknown direction: x")
+        );
+    }
+
+    #[test]
+    fn room_listing_filter() {
+        let room = json!({
+            "name": "The Lounge", "canonical_alias": "#tea:example.org",
+            "public": true, "joined_members": 0,
+        });
+        let matches = |value| {
+            let query = query(value);
+            let needle = query.search_term.as_deref().map(str::to_lowercase);
+            room_matches(&room, "!Id:x", &query, needle.as_deref())
+        };
+        assert!(matches(json!({})));
+        for term in ["lounge", "TEA", "!Id:x"] {
+            assert!(matches(json!({ "search_term": term })), "{term}");
+        }
+        for term in ["!id:x", "example", "coffee"] {
+            assert!(!matches(json!({ "search_term": term })), "{term}");
+        }
+        assert!(matches(
+            json!({ "public_rooms": true, "empty_rooms": true })
+        ));
+        assert!(!matches(json!({ "public_rooms": false })));
+        assert!(!matches(json!({ "empty_rooms": false })));
+    }
+
+    #[test]
+    fn room_listing_sorts_and_pages() {
+        let rooms = || {
+            vec![
+                json!({ "room_id": "!c", "name": null }),
+                json!({ "room_id": "!b", "name": "x" }),
+                json!({ "room_id": "!a", "name": "x" }),
+            ]
+        };
+        let ids = |body: &Value| -> Vec<String> {
+            body["rooms"]
+                .as_array()
+                .expect("rooms")
+                .iter()
+                .filter_map(|room| room["room_id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let first = room_listing_body(rooms(), 0, 2, "name", true);
+        assert_eq!(ids(&first), ["!a", "!b"]);
+        assert_eq!(first["offset"], json!(0));
+        assert_eq!(first["total_rooms"], json!(3));
+        assert_eq!(first["next_batch"], json!(2));
+        assert!(first.get("prev_batch").is_none());
+        let last = room_listing_body(rooms(), 1, 2, "name", true);
+        assert_eq!(ids(&last), ["!b", "!c"]);
+        assert!(last.get("next_batch").is_none());
+        assert_eq!(last["prev_batch"], json!(0));
+        let reversed = room_listing_body(rooms(), 0, 3, "name", false);
+        assert_eq!(ids(&reversed), ["!c", "!b", "!a"]);
+    }
+
+    #[test]
+    fn plain_room_helpers() {
+        assert!(alias_matches("#Tea:example.org", "tea"));
+        assert!(!alias_matches("#tea:example.org", "example"));
+        assert!(!alias_matches("tea:example.org", "tea"));
+        assert_eq!(room_order("alphabetical"), Some(("name", true)));
+        assert_eq!(room_order("size"), Some(("joined_members", false)));
+        assert_eq!(room_order("topic"), None);
+        assert_eq!(compare_field(&Value::Null, &json!("a")), Ordering::Greater);
+        assert_eq!(compare_field(&json!(2), &json!(10)), Ordering::Less);
+        assert_eq!(compare_field(&json!("6"), &json!("12")), Ordering::Greater);
+        assert!(legal_room_id("!a:x").is_ok());
+        for id in ["a:x", "!a"] {
+            assert_eq!(
+                refusal(legal_room_id(id)),
+                invalid(&format!("{id} is not a legal room ID"))
+            );
+        }
+    }
+
+    fn users_query(value: Value) -> UsersQuery {
+        serde_json::from_value(value).expect("query")
+    }
+
+    #[test]
+    fn user_listing_parameters() {
+        let params = |value| {
+            user_listing_params(&users_query(value))
+                .map(|(from, limit, field, ascending)| (from, limit, field.to_owned(), ascending))
+        };
+        assert_eq!(
+            params(json!({})).unwrap(),
+            (0, 100, "name".to_owned(), true)
+        );
+        assert_eq!(
+            params(json!({ "from": "1", "limit": 0, "order_by": "admin", "dir": "b" })).unwrap(),
+            (1, 0, "admin".to_owned(), false)
+        );
+        assert_eq!(
+            refusal(params(json!({ "from": "-1", "limit": -1 }))),
+            invalid("Query parameter from must be a string representing a positive integer.")
+        );
+        assert_eq!(
+            refusal(params(json!({ "limit": -1, "order_by": "x" }))),
+            invalid("Query parameter limit must be a positive integer.")
+        );
+        assert_eq!(
+            refusal(params(json!({ "order_by": "x", "dir": "x" }))),
+            invalid("Unknown value for order_by: x")
+        );
+        assert_eq!(
+            refusal(params(json!({ "dir": "x" }))),
+            invalid("Unknown direction: x")
+        );
+    }
+
+    #[test]
+    fn user_listing_filters() {
+        let account: Account =
+            serde_json::from_value(json!({ "localpart": "a", "password_hash": "", "admin": true }))
+                .expect("account");
+        let flags = |value| account_matches(&account, &users_query(value));
+        assert!(flags(json!({})));
+        assert!(flags(json!({
+            "admins": true, "deactivated": false, "locked": false, "suspended": false,
+        })));
+        for refused in [
+            json!({ "admins": false }),
+            json!({ "deactivated": true }),
+            json!({ "locked": true }),
+            json!({ "suspended": true }),
+        ] {
+            assert!(!flags(refused));
+        }
+
+        let user = json!({ "name": "@Ann:x", "displayname": "Bee" });
+        assert!(user_matches(&user, None, None));
+        assert!(user_matches(&user, Some("ann"), Some("bee")));
+        assert!(user_matches(&user, None, Some("ann")));
+        // `user_id` does not look at the display name.
+        assert!(!user_matches(&user, Some("bee"), None));
+        assert!(!user_matches(&user, None, Some("cat")));
+    }
+
+    #[test]
+    fn user_listing_sorts_and_pages() {
+        let users = || {
+            vec![
+                json!({ "name": "@c", "displayname": null }),
+                json!({ "name": "@b", "displayname": "x" }),
+                json!({ "name": "@a", "displayname": "x" }),
+            ]
+        };
+        let names = |body: &Value| -> Vec<String> {
+            body["users"]
+                .as_array()
+                .expect("users")
+                .iter()
+                .filter_map(|user| user["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let first = user_listing_body(users(), 0, 2, "displayname", true);
+        assert_eq!(names(&first), ["@a", "@b"]);
+        assert_eq!(first["total"], json!(3));
+        assert_eq!(first["next_token"], json!("2"));
+        let last = user_listing_body(users(), 1, 2, "displayname", true);
+        assert_eq!(names(&last), ["@b", "@c"]);
+        assert!(last.get("next_token").is_none());
+        let reversed = user_listing_body(users(), 0, 3, "displayname", false);
+        assert_eq!(names(&reversed), ["@c", "@b", "@a"]);
+        let empty = user_listing_body(users(), 0, 0, "name", true);
+        assert!(empty.get("next_token").is_none());
+    }
+
+    #[test]
+    fn registration_token_bounds() {
+        let request = json!({ "clear": null, "set": 3, "negative": -1, "text": "3" });
+        assert_eq!(token_bound(&request, "absent").unwrap(), None);
+        assert_eq!(token_bound(&request, "clear").unwrap(), Some(None));
+        assert_eq!(token_bound(&request, "set").unwrap(), Some(Some(3)));
+        for field in ["negative", "text"] {
+            assert_eq!(
+                refusal(token_bound(&request, field)),
+                invalid(&format!("{field} is a non-negative integer or null"))
+            );
+        }
+    }
+
+    #[test]
+    fn registration_token_refusals() {
+        use crate::registration_tokens::TokenError;
+        for error in [TokenError::InUse, TokenError::Invalid] {
+            let message = error.to_string();
+            assert_eq!(refusal::<()>(Err(token_refusal(error))), invalid(&message));
+        }
+    }
+
+    #[test]
+    fn state_at_takes_exactly_one_anchor() {
+        use crate::rooms::StateAtAnchor;
+        let id = || Some("$e".to_owned());
+        assert!(matches!(
+            state_at_anchor(Some(1), None, None),
+            Ok(StateAtAnchor::Li(1))
+        ));
+        assert!(matches!(
+            state_at_anchor(None, Some(2), None),
+            Ok(StateAtAnchor::Ts(2))
+        ));
+        assert!(matches!(
+            state_at_anchor(None, None, id()),
+            Ok(StateAtAnchor::Event(event)) if event == "$e"
+        ));
+        for (li, ts, event) in [
+            (None, None, None),
+            (Some(1), Some(2), None),
+            (None, Some(2), id()),
+        ] {
+            let Err(error) = state_at_anchor(li, ts, event) else {
+                panic!("accepted");
+            };
+            assert_eq!(error.error, "exactly one of li, ts, event_id");
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn timeline_direction_and_answer() {
+        assert!(timeline_forward(None).unwrap());
+        assert!(timeline_forward(Some("f")).unwrap());
+        assert!(!timeline_forward(Some("b")).unwrap());
+        assert_eq!(
+            refusal(timeline_forward(Some("x"))),
+            invalid("dir must be \"f\" or \"b\", not \"x\"")
+        );
+
+        let entry = crate::rooms::AdminTimelineEntry {
+            li: 4,
+            event_id: "$e".to_owned(),
+            chain: Some([0xab; 32]),
+            json: None,
+        };
+        let body = timeline_body(vec![entry], Some(5));
+        assert_eq!(
+            body,
+            json!({
+                "chunk": [{
+                    "li": 4, "event_id": "$e", "chain": "ab".repeat(32),
+                    "purged": true, "event": null,
+                }],
+                "next_token": 5,
+            })
+        );
+        assert_eq!(timeline_body(Vec::new(), None), json!({ "chunk": [] }));
+    }
+
+    #[test]
+    fn an_admin_may_not_demote_themselves() {
+        assert!(check_self_demotion("@a:x", "@a:x", true).is_ok());
+        assert!(check_self_demotion("@a:x", "@b:x", false).is_ok());
+        assert_eq!(
+            refusal(check_self_demotion("@a:x", "@a:x", false)),
+            (
+                StatusCode::BAD_REQUEST,
+                "M_UNKNOWN".to_owned(),
+                "You may not demote yourself.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn username_grammar() {
+        assert_eq!(checked_username("Ann.0_=-/+").unwrap(), "ann.0_=-/+");
+        for name in ["", "a b", "@a:x"] {
+            assert_eq!(
+                refusal(checked_username(name)).1,
+                "M_INVALID_USERNAME",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sfu_switches_on_only_when_configured() {
+        assert!(check_sfu_switch(true, true).is_ok());
+        assert!(check_sfu_switch(false, false).is_ok());
+        assert_eq!(refusal(check_sfu_switch(true, false)).1, "M_UNKNOWN");
+    }
+
+    #[test]
+    fn server_notice_type() {
+        assert_eq!(notice_type(&json!({}), None).unwrap(), "m.room.message");
+        assert_eq!(notice_type(&json!({}), Some("t")).unwrap(), "t");
+        assert_eq!(refusal(notice_type(&json!("hi"), None)).1, "M_BAD_JSON");
+    }
+
+    #[test]
+    fn requested_threepids() {
+        let wanted = |medium: &str, address: &str| Threepid {
+            medium: medium.to_owned(),
+            address: address.to_owned(),
+        };
+        let owner_of = |address: &str| {
+            Ok(match address {
+                "mine@example.org" => Some("me".to_owned()),
+                "theirs@example.org" => Some("them".to_owned()),
+                _ => None,
+            })
+        };
+        let check = |threepids: &[Threepid]| verified_threepids("me", threepids, owner_of);
+        assert_eq!(
+            check(&[
+                wanted("email", "mine@example.org"),
+                wanted("email", "new@example.org"),
+                wanted("email", "new@example.org"),
+            ])
+            .unwrap(),
+            ["mine@example.org", "new@example.org"]
+        );
+        assert_eq!(
+            refusal(check(&[wanted("msisdn", "1")])),
+            invalid("only email threepids are supported, not msisdn")
+        );
+        assert_eq!(
+            refusal(check(&[wanted("email", "nonsense")])),
+            invalid("not a valid email address")
+        );
+        assert_eq!(
+            refusal(check(&[wanted("email", "theirs@example.org")])).1,
+            "M_THREEPID_IN_USE"
+        );
+    }
+
+    #[test]
+    fn external_id_refusals() {
+        let answer = |refused| {
+            let error = link_refusal(refused);
+            (error.status, error.errcode.to_string())
+        };
+        let invalid_param = (StatusCode::BAD_REQUEST, "M_INVALID_PARAM".to_owned());
+        assert_eq!(
+            answer(LinkRefusal::UnknownProvider("p".to_owned())),
+            invalid_param
+        );
+        assert_eq!(answer(LinkRefusal::EmptySubject), invalid_param);
+        assert_eq!(
+            answer(LinkRefusal::Taken),
+            (StatusCode::CONFLICT, "M_UNKNOWN".to_owned())
+        );
+    }
 }
