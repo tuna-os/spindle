@@ -67,6 +67,8 @@ the incident it was supposed to explain.
 | `spindle_rooms_resident` | gauge | — | Rooms held open in memory. Each one keeps its whole log index until it is evicted, so this is the number that bounds resident memory. |
 | `spindle_rooms_evicted_total` | counter | — | Rooms dropped from memory because more than `[storage] max_resident_rooms` were open. An evicted room loads from the store the next time anything asks for it. A fast climb means the budget is below the working set and rooms reload often (see `spindle_room_cold_loads_total`). |
 | `spindle_reset_links_issued_total` | counter | — | Reset links issued through the admin API (the offline CLI cannot count into a running server). |
+| `process_resident_memory_bytes` | gauge | — | Resident memory of the process (`VmRSS`). Read from `/proc/self/status` at each scrape; absent where that file or field is (any system but Linux). |
+| `spindle_process_memory_bytes` | gauge | `kind` = `anon`\|`file`\|`shmem` | The same memory by kind (`RssAnon`, `RssFile`, `RssShmem`), absent in the same way. `anon` holds both live heap and memory the allocator has kept. |
 
 ## Alert rules, a scrape target and a dashboard
 
@@ -210,6 +212,22 @@ client keeping up sees milliseconds; a server falling behind sees this
 climb. Syncs that deliver nothing are not counted — an empty sync is a
 client that is up to date, not a lagging one, and scoring it zero would
 flatten the average that matters.
+
+## Soaking for memory growth
+
+To see whether memory levels off (#1313):
+
+1. Record `process_resident_memory_bytes`,
+   `spindle_process_memory_bytes{kind="anon"}` and `{kind="file"}`, and
+   `spindle_rooms_resident` over several hours.
+2. Restart with `MALLOC_ARENA_MAX=2` in the container environment and
+   record the same under similar load. A clearly lower `anon` plateau
+   points to glibc arena retention. Similar values do not rule out other
+   forms of retention.
+3. Re-enable presence only after memory holds.
+
+Anonymous memory includes both live heap and memory the allocator has
+freed but kept, so these gauges alone cannot separate the two.
 
 ## What is not here yet
 
