@@ -3823,7 +3823,9 @@ fn plan_transactions(
     // the outbox: a destination backing off costs nothing here however
     // long its queue is (#821).
     let queues = outbox.snapshot();
-    let mut durable = edu_outbox::EduOutbox::waiting(store);
+    // Durable EDUs likewise: who has some from the keys, the rows only for
+    // the destinations chosen below.
+    let durable = edu_outbox::EduOutbox::destinations(store);
     let mut owed: std::collections::BTreeSet<String> = queues.keys().cloned().collect();
     // A destination with only EDUs waiting still gets a transaction:
     // typing must not wait for the next event, nor a to-device message.
@@ -3831,7 +3833,7 @@ fn plan_transactions(
         federation
             .edu_destinations()
             .into_iter()
-            .chain(durable.keys().cloned()),
+            .chain(durable.iter().cloned()),
     );
     // A destination `[federation] allow`/`deny` refuses is not planned at
     // all: its rows wait, unsent and without backoff, so removing it from
@@ -3857,7 +3859,11 @@ fn plan_transactions(
         // ephemeral ones fill the transaction, taken from memory and so
         // dropped if it fails -- a stale ephemeral redelivered late is a
         // lie about the present.
-        let carried = durable.remove(&destination).unwrap_or_default();
+        let carried = if durable.contains(&destination) {
+            federation.durable_edus.head(store, &destination)
+        } else {
+            Vec::new()
+        };
         let edus: Vec<Value> = carried
             .iter()
             .map(|(_, edu)| edu.clone())
@@ -4888,6 +4894,31 @@ mod outbox_planning_tests {
             }
         }
 
+        fn queue_to_device(&self, destination: &str, rows: usize) {
+            for number in 0..rows {
+                let edu = json!({
+                    "edu_type": "m.direct_to_device",
+                    "content": {
+                        "sender": "@a:example.org",
+                        "type": "m.room_key",
+                        "message_id": format!("m{number}"),
+                        "messages": {},
+                    },
+                });
+                self.federation
+                    .durable_edus
+                    .push(&self.store, destination, &edu)
+                    .unwrap();
+            }
+        }
+
+        fn decoded(&self) -> u64 {
+            self.federation
+                .durable_edus
+                .decoded
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn plan(
             &self,
             outbox: &outbox::OutboxIndex,
@@ -4938,6 +4969,48 @@ mod outbox_planning_tests {
             scanned, 5,
             "rows read for 4,000 queued for backed-off destinations"
         );
+    }
+
+    #[test]
+    fn a_pass_decodes_durable_edus_only_for_the_destinations_it_chose() {
+        let rig = Rig::new();
+        let mut backoff = HashMap::new();
+        for number in 0..3 {
+            let dead = format!("dead{number}.example");
+            rig.queue_to_device(&dead, 10);
+            backoff.insert(dead, backing_off());
+            rig.queue_to_device(&format!("peer{number}.example"), 10);
+        }
+        let outbox = outbox::OutboxIndex::load(&rig.store);
+
+        // One slot: one healthy destination is chosen, two have to wait.
+        let planned = rig.plan(&outbox, &backoff, 1);
+
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].edus.len(), 10);
+        assert_eq!(
+            rig.decoded(),
+            10,
+            "durable EDUs decoded for one chosen destination of six"
+        );
+    }
+
+    #[test]
+    fn a_destination_with_only_its_sequence_mark_is_owed_nothing() {
+        let rig = Rig::new();
+        rig.queue_to_device("peer.example", 2);
+        let outbox = outbox::OutboxIndex::load(&rig.store);
+        let planned = rig.plan(&outbox, &HashMap::new(), 8);
+        rig.federation
+            .durable_edus
+            .acknowledge(&rig.store, "peer.example", &planned[0].edus);
+        assert!(
+            ReadView::get(rig.store.as_ref(), &keys::edu_outbox_next("peer.example"))
+                .unwrap()
+                .is_some(),
+            "the mark outlives the rows"
+        );
+        assert!(rig.plan(&outbox, &HashMap::new(), 8).is_empty());
     }
 
     #[test]
