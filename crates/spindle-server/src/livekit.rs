@@ -460,6 +460,41 @@ struct Grant<'a> {
     full_access: bool,
 }
 
+fn check_sfu_request(room: &str, device_id: &str) -> Result<(), MatrixError> {
+    if room.is_empty() {
+        return Err(MatrixError::missing_param("room"));
+    }
+    if device_id.is_empty() {
+        return Err(MatrixError::missing_param("device_id"));
+    }
+    Ok(())
+}
+
+fn check_service_token_request(request: &ServiceTokenRequest) -> Result<(), MatrixError> {
+    if request.room_id.is_empty() || request.slot_id.is_empty() {
+        return Err(MatrixError::bad_json(
+            "the request body is missing `room_id` or `slot_id`",
+        ));
+    }
+    if request.member.id.is_empty()
+        || request.member.claimed_user_id.is_empty()
+        || request.member.claimed_device_id.is_empty()
+    {
+        return Err(MatrixError::bad_json(
+            "the request body's `member` is missing `id`, `claimed_user_id` or `claimed_device_id`",
+        ));
+    }
+    Ok(())
+}
+
+/// The member's claimed user must be the one the `OpenID` token names.
+fn check_claimed_user(token_user: &str, claimed: &str) -> Result<(), MatrixError> {
+    if token_user != claimed {
+        return Err(unconfirmed());
+    }
+    Ok(())
+}
+
 /// `POST /_spindle/rtc/livekit/sfu/get`
 ///
 /// Unauthenticated in the Matrix sense -- the `OpenID` token in the body is
@@ -476,12 +511,7 @@ async fn sfu_get(
     if !effective_enabled(&state.config, &state.store) {
         return Err(program_off());
     }
-    if request.room.is_empty() {
-        return Err(MatrixError::missing_param("room"));
-    }
-    if request.device_id.is_empty() {
-        return Err(MatrixError::missing_param("device_id"));
-    }
+    check_sfu_request(&request.room, &request.device_id)?;
     let user_id = openid_user(&state, &request.openid_token).await?;
     check_transport_delegation(&state, &user_id, &request.delay_id)?;
     let grant = Grant {
@@ -513,23 +543,9 @@ async fn service_get_token(
     if !effective_enabled(&state.config, &state.store) {
         return Err(program_off());
     }
-    if request.room_id.is_empty() || request.slot_id.is_empty() {
-        return Err(MatrixError::bad_json(
-            "the request body is missing `room_id` or `slot_id`",
-        ));
-    }
-    if request.member.id.is_empty()
-        || request.member.claimed_user_id.is_empty()
-        || request.member.claimed_device_id.is_empty()
-    {
-        return Err(MatrixError::bad_json(
-            "the request body's `member` is missing `id`, `claimed_user_id` or `claimed_device_id`",
-        ));
-    }
+    check_service_token_request(&request)?;
     let user_id = openid_user(&state, &request.openid_token).await?;
-    if user_id != request.member.claimed_user_id {
-        return Err(unconfirmed());
-    }
+    check_claimed_user(&user_id, &request.member.claimed_user_id)?;
     check_transport_delegation(&state, &user_id, &request.delay_id)?;
     let grant = Grant {
         user_id: &user_id,
@@ -725,6 +741,40 @@ struct GetTokenRequest {
     device_id: String,
 }
 
+/// The room, device and slot a `get_token` request is for, with the
+/// caller's own device when it names none.
+fn get_token_targets<'a>(
+    request: &'a GetTokenRequest,
+    own_device: &'a str,
+) -> Result<(&'a str, &'a str, &'a str), MatrixError> {
+    let room = if request.room_id.is_empty() {
+        request.room.as_str()
+    } else {
+        request.room_id.as_str()
+    };
+    if room.is_empty() {
+        return Err(MatrixError::missing_param("room_id"));
+    }
+    let device_id = [
+        request.member.claimed_device_id.as_str(),
+        request.device_id.as_str(),
+        own_device,
+    ]
+    .into_iter()
+    .find(|device| !device.is_empty())
+    .ok_or_else(|| MatrixError::missing_param("device_id"))?;
+    Ok((room, device_id, slot_or_call(&request.slot_id)))
+}
+
+/// The slot a token is for: the room's call when none is named.
+fn slot_or_call(slot_id: &str) -> &str {
+    if slot_id.is_empty() {
+        CALL_SLOT
+    } else {
+        slot_id
+    }
+}
+
 async fn get_token(State(state): State<AppState>, request: Request) -> Response {
     match crate::appservice_proxy::forward_claimed(&state, request).await {
         Err(response) => response,
@@ -747,36 +797,12 @@ async fn get_token_builtin(state: &AppState, request: Request) -> Result<Json<Va
         .await?
         .0;
     let request: GetTokenRequest = read_json(body).await?;
-    let room = if request.room_id.is_empty() {
-        request.room.clone()
-    } else {
-        request.room_id.clone()
-    };
-    if room.is_empty() {
-        return Err(MatrixError::missing_param("room_id"));
-    }
-    let device_id = [
-        &request.member.claimed_device_id,
-        &request.device_id,
-        &identity.device_id,
-    ]
-    .into_iter()
-    .find(|device| !device.is_empty())
-    .cloned()
-    .unwrap_or_default();
-    if device_id.is_empty() {
-        return Err(MatrixError::missing_param("device_id"));
-    }
-    let slot = if request.slot_id.is_empty() {
-        CALL_SLOT
-    } else {
-        request.slot_id.as_str()
-    };
+    let (room, device_id, slot) = get_token_targets(&request, &identity.device_id)?;
     let grant = Grant {
         user_id: &identity.user_id,
-        room_id: &room,
-        alias: room_alias(&room, slot),
-        identity: identity_for(&identity.user_id, &device_id, &request.member.id),
+        room_id: room,
+        alias: room_alias(room, slot),
+        identity: identity_for(&identity.user_id, device_id, &request.member.id),
         full_access: true,
     };
     let jwt = mint_for(state, &livekit, &grant).await?;
@@ -809,6 +835,37 @@ struct FederationTokenRequest {
     slot_id: String,
     #[serde(default)]
     member: Member,
+}
+
+/// The required fields of a federation token request, answering with the
+/// device it is for.
+fn federation_token_device(request: &FederationTokenRequest) -> Result<&str, MatrixError> {
+    if request.room_id.is_empty() {
+        return Err(MatrixError::missing_param("room_id"));
+    }
+    if request.user_id.is_empty() {
+        return Err(MatrixError::missing_param("user_id"));
+    }
+    let device_id = if request.device_id.is_empty() {
+        &request.member.claimed_device_id
+    } else {
+        &request.device_id
+    };
+    if device_id.is_empty() {
+        return Err(MatrixError::missing_param("device_id"));
+    }
+    Ok(device_id)
+}
+
+/// A server may ask for tokens for its own users only.
+fn check_origin_vouches(user_id: &str, origin: &str) -> Result<(), MatrixError> {
+    let origin_suffix = format!(":{origin}");
+    if !user_id.ends_with(origin_suffix.as_str()) {
+        return Err(MatrixError::forbidden(
+            "a server vouches for its own users only",
+        ));
+    }
+    Ok(())
 }
 
 async fn federation_get_token(State(state): State<AppState>, request: Request) -> Response {
@@ -852,42 +909,20 @@ async fn federation_get_token_builtin(
     .await?;
     let request: FederationTokenRequest =
         serde_json::from_value(body).map_err(|_| MatrixError::bad_json("the body is not JSON"))?;
-    if request.room_id.is_empty() {
-        return Err(MatrixError::missing_param("room_id"));
-    }
-    if request.user_id.is_empty() {
-        return Err(MatrixError::missing_param("user_id"));
-    }
-    let device_id = if request.device_id.is_empty() {
-        request.member.claimed_device_id.clone()
-    } else {
-        request.device_id.clone()
-    };
-    if device_id.is_empty() {
-        return Err(MatrixError::missing_param("device_id"));
-    }
-    let origin_suffix = format!(":{origin}");
-    if !request.user_id.ends_with(origin_suffix.as_str()) {
-        return Err(MatrixError::forbidden(
-            "a server vouches for its own users only",
-        ));
-    }
+    let device_id = federation_token_device(&request)?;
+    check_origin_vouches(&request.user_id, &origin)?;
     if let Err(retry) = state.limiter.check(
         &format!("livekit:server:{origin}"),
         LIVEKIT_TOKEN_PER_REMOTE_SERVER,
     ) {
         return Err(MatrixError::limit_exceeded(retry.as_millis()));
     }
-    let slot = if request.slot_id.is_empty() {
-        CALL_SLOT
-    } else {
-        request.slot_id.as_str()
-    };
+    let slot = slot_or_call(&request.slot_id);
     let grant = Grant {
         user_id: &request.user_id,
         room_id: &request.room_id,
         alias: room_alias(&request.room_id, slot),
-        identity: identity_for(&request.user_id, &device_id, &request.member.id),
+        identity: identity_for(&request.user_id, device_id, &request.member.id),
         full_access: full_access(state, &livekit, &request.user_id),
     };
     let jwt = mint_for(state, &livekit, &grant).await?;
@@ -919,6 +954,31 @@ struct DelegateRequest {
     member: Member,
 }
 
+/// The room and device a delegation's hold records.
+fn delegation_target<'a>(
+    request: &'a DelegateRequest,
+    own_device: &'a str,
+) -> Result<(&'a str, &'a str), MatrixError> {
+    if request.delay_id.is_empty() {
+        return Err(MatrixError::missing_param("delay_id"));
+    }
+    // The delay ID is the store key; nothing near this long is one.
+    if request.delay_id.len() > MAX_DELAY_ID_LEN {
+        return Err(MatrixError::bad_json("`delay_id` is too long".to_owned()));
+    }
+    let room = if request.room_id.is_empty() {
+        request.room.as_str()
+    } else {
+        request.room_id.as_str()
+    };
+    let device_id = if request.member.claimed_device_id.is_empty() {
+        own_device
+    } else {
+        request.member.claimed_device_id.as_str()
+    };
+    Ok((room, device_id))
+}
+
 async fn delegate_delayed_leave(State(state): State<AppState>, request: Request) -> Response {
     match crate::appservice_proxy::forward_claimed(&state, request).await {
         Err(response) => response,
@@ -943,29 +1003,13 @@ async fn delegate_delayed_leave_builtin(
         .await?
         .0;
     let request: DelegateRequest = read_json(body).await?;
-    if request.delay_id.is_empty() {
-        return Err(MatrixError::missing_param("delay_id"));
-    }
-    // The delay ID is the store key; nothing near this long is one.
-    if request.delay_id.len() > MAX_DELAY_ID_LEN {
-        return Err(MatrixError::bad_json("`delay_id` is too long".to_owned()));
-    }
-    let room = if request.room_id.is_empty() {
-        request.room.clone()
-    } else {
-        request.room_id.clone()
-    };
-    let device_id = if request.member.claimed_device_id.is_empty() {
-        identity.device_id.as_str()
-    } else {
-        request.member.claimed_device_id.as_str()
-    };
+    let (room, device_id) = delegation_target(&request, &identity.device_id)?;
     put_hold(
         state,
         &identity.user_id,
         device_id,
         &identity_for(&identity.user_id, device_id, &request.member.id),
-        &room,
+        room,
         &request.delay_id,
     )?;
     Ok(Json(json!({ "held": true })))
@@ -1044,6 +1088,25 @@ fn put_hold(
         .map_err(|error| MatrixError::internal(&error.to_string()))
 }
 
+/// The identities of the participants a webhook body says have left: one
+/// event, or a batch under `events`. A departure naming nobody is an empty
+/// identity, which releases nothing.
+fn departed_identities(body: &Value) -> Vec<&str> {
+    body.get("events")
+        .and_then(Value::as_array)
+        .map_or_else(|| std::slice::from_ref(body), Vec::as_slice)
+        .iter()
+        .filter(|event| event.get("event").and_then(Value::as_str) == Some("participant_left"))
+        .map(|event| {
+            event
+                .get("participant")
+                .and_then(|participant| participant.get("identity"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// The SFU webhook: `LiveKit`'s event sink, pointed at this path by the
 /// generated sidecar config (and by the operator's hand on the remote
 /// model). On a participant leaving the media, the held delegated leave —
@@ -1078,23 +1141,7 @@ async fn sfu_webhook(
     let events: Value =
         serde_json::from_str(&body).map_err(|_| MatrixError::missing_param("event"))?;
     let mut released = 0_u64;
-    for event in events
-        .get("events")
-        .and_then(Value::as_array)
-        .map_or_else(|| vec![events.clone()], Clone::clone)
-    {
-        let name = event
-            .get("event")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if name != "participant_left" {
-            continue;
-        }
-        let identity = event
-            .get("participant")
-            .and_then(|participant| participant.get("identity"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+    for identity in departed_identities(&events) {
         released += release_holds_for(&state, identity).await;
     }
     if released > 0 {
@@ -1649,4 +1696,153 @@ pub async fn sidecar_version(binary: &str) -> Option<String> {
     })
     .await
     .ok()?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse<T: serde::de::DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).expect("a request")
+    }
+
+    #[test]
+    fn sfu_get_needs_a_room_and_a_device() {
+        assert!(check_sfu_request("!r:here", "D").is_ok());
+        for (room, device, name) in [("", "D", "room"), ("!r:here", "", "device_id")] {
+            let error = check_sfu_request(room, device).unwrap_err();
+            assert_eq!(error.error, MatrixError::missing_param(name).error);
+        }
+    }
+
+    #[test]
+    fn a_service_token_request_needs_its_room_slot_and_member() {
+        let full = json!({
+            "room_id": "!r:here",
+            "slot_id": "s",
+            "openid_token": {},
+            "member": { "id": "m", "claimed_user_id": "@a:here", "claimed_device_id": "D" },
+        });
+        assert!(check_service_token_request(&parse(full.clone())).is_ok());
+        for pointer in [
+            "/room_id",
+            "/slot_id",
+            "/member/id",
+            "/member/claimed_user_id",
+            "/member/claimed_device_id",
+        ] {
+            let mut body = full.clone();
+            *body.pointer_mut(pointer).unwrap() = json!("");
+            let error = check_service_token_request(&parse(body)).unwrap_err();
+            assert_eq!(error.errcode, "M_BAD_JSON", "{pointer}");
+        }
+    }
+
+    #[test]
+    fn a_claimed_user_must_be_the_tokens_user() {
+        assert!(check_claimed_user("@a:here", "@a:here").is_ok());
+        let error = check_claimed_user("@a:here", "@b:here").unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+    }
+
+    fn targets(body: Value, own: &str) -> Result<(String, String, String), MatrixError> {
+        get_token_targets(&parse(body), own)
+            .map(|(room, device, slot)| (room.to_owned(), device.to_owned(), slot.to_owned()))
+    }
+
+    #[test]
+    fn get_token_falls_back_for_room_device_and_slot() {
+        let owned = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+        assert_eq!(
+            targets(json!({ "room": "!b" }), "OWN").unwrap(),
+            owned("!b", "OWN", CALL_SLOT)
+        );
+        assert_eq!(
+            targets(
+                json!({ "room_id": "!a", "room": "!b", "slot_id": "s", "device_id": "D" }),
+                "OWN"
+            )
+            .unwrap(),
+            owned("!a", "D", "s")
+        );
+        let member = json!({
+            "room_id": "!a",
+            "device_id": "D",
+            "member": { "claimed_device_id": "M" },
+        });
+        assert_eq!(targets(member, "OWN").unwrap().1, "M");
+        assert_eq!(
+            targets(json!({}), "").unwrap_err().error,
+            MatrixError::missing_param("room_id").error
+        );
+        assert_eq!(
+            targets(json!({ "room_id": "!a" }), "").unwrap_err().error,
+            MatrixError::missing_param("device_id").error
+        );
+    }
+
+    #[test]
+    fn a_federation_token_request_needs_room_user_and_device_in_that_order() {
+        let check = |body: Value| {
+            federation_token_device(&parse(body))
+                .map(str::to_owned)
+                .map_err(|error| error.error)
+        };
+        let missing = |name| Err(MatrixError::missing_param(name).error);
+        assert_eq!(check(json!({})), missing("room_id"));
+        assert_eq!(check(json!({ "room_id": "!r" })), missing("user_id"));
+        let mut body = json!({ "room_id": "!r", "user_id": "@a:there" });
+        assert_eq!(check(body.clone()), missing("device_id"));
+        body["member"] = json!({ "claimed_device_id": "M" });
+        assert_eq!(check(body.clone()), Ok("M".to_owned()));
+        body["device_id"] = json!("D");
+        assert_eq!(check(body), Ok("D".to_owned()));
+    }
+
+    #[test]
+    fn a_server_vouches_for_its_own_users_only() {
+        assert!(check_origin_vouches("@a:there", "there").is_ok());
+        for user in ["@a:here", "@a:nothere", "there"] {
+            let error = check_origin_vouches(user, "there").unwrap_err();
+            assert_eq!(error.status, StatusCode::FORBIDDEN, "{user}");
+        }
+    }
+
+    #[test]
+    fn a_delegation_needs_a_delay_id_of_bounded_length() {
+        let check = |delay_id: &str| {
+            delegation_target(&parse(json!({ "delay_id": delay_id })), "OWN").map(|_| ())
+        };
+        assert!(check(&"x".repeat(MAX_DELAY_ID_LEN)).is_ok());
+        assert_eq!(check("").unwrap_err().errcode, "M_MISSING_PARAM");
+        let long = "x".repeat(MAX_DELAY_ID_LEN + 1);
+        assert_eq!(check(&long).unwrap_err().errcode, "M_BAD_JSON");
+    }
+
+    #[test]
+    fn a_delegation_falls_back_for_room_and_device() {
+        let request = parse(json!({ "delay_id": "d", "room": "!b" }));
+        assert_eq!(delegation_target(&request, "OWN").unwrap(), ("!b", "OWN"));
+        let request = parse(json!({
+            "delay_id": "d",
+            "room_id": "!a",
+            "room": "!b",
+            "member": { "claimed_device_id": "M" },
+        }));
+        assert_eq!(delegation_target(&request, "OWN").unwrap(), ("!a", "M"));
+    }
+
+    #[test]
+    fn the_webhook_picks_who_left() {
+        let left = |identity: &str| json!({ "event": "participant_left", "participant": { "identity": identity } });
+        assert_eq!(departed_identities(&left("a")), ["a"]);
+        let batch = json!({ "events": [
+            left("a"),
+            { "event": "participant_joined", "participant": { "identity": "b" } },
+            { "event": "participant_left" },
+            left("c"),
+        ] });
+        assert_eq!(departed_identities(&batch), ["a", "", "c"]);
+        assert!(departed_identities(&json!({})).is_empty());
+    }
 }

@@ -112,11 +112,38 @@ async fn is_joined(
         calling_service(&state, &headers).is_some_and(Registration::may_look_up_membership);
     let admin = crate::admin::is_server_admin(&state, &identity.user_id)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
+    may_look_up(scoped, admin)?;
+    let joined = match lookup_subject(&room_id, query)? {
+        Subject::User(user_id) => state.rooms.is_joined(&user_id, &room_id).unwrap_or(false),
+        // Answering for a room the caller is not in is this endpoint's
+        // purpose; the scope-or-admin check above is its gate.
+        // nosemgrep: room-read-without-authorization
+        Subject::Server(server_name) => state
+            .rooms
+            .server_in_room(&room_id, &server_name)
+            .unwrap_or(false),
+    };
+    Ok(Json(json!({ "joined": joined })))
+}
+
+/// The gate on membership look-ups: a scoped service or a server admin.
+fn may_look_up(scoped: bool, admin: bool) -> Result<(), MatrixError> {
     if !scoped && !admin {
         return Err(MatrixError::forbidden(
             "membership look-ups need the urn:matrix:client:rooms:is_joined scope",
         ));
     }
+    Ok(())
+}
+
+/// Whose membership an `is_joined` request asks about.
+enum Subject {
+    User(String),
+    Server(String),
+}
+
+/// The room ID check, then exactly one well-formed `mxid` or `server_name`.
+fn lookup_subject(room_id: &str, query: IsJoinedQuery) -> Result<Subject, MatrixError> {
     if !room_id.starts_with('!') {
         return Err(MatrixError::new(
             StatusCode::BAD_REQUEST,
@@ -124,7 +151,7 @@ async fn is_joined(
             "not a room ID",
         ));
     }
-    let joined = match (query.mxid, query.server_name) {
+    match (query.mxid, query.server_name) {
         (Some(user_id), None) => {
             if ruma::UserId::parse(&user_id).is_err() {
                 return Err(MatrixError::new(
@@ -133,7 +160,7 @@ async fn is_joined(
                     "mxid is not a user ID",
                 ));
             }
-            state.rooms.is_joined(&user_id, &room_id).unwrap_or(false)
+            Ok(Subject::User(user_id))
         }
         (None, Some(server_name)) => {
             if ruma::ServerName::parse(&server_name).is_err() {
@@ -143,21 +170,12 @@ async fn is_joined(
                     "server_name is not a server name",
                 ));
             }
-            // Answering for a room the caller is not in is this endpoint's
-            // purpose; the scope-or-admin check above is its gate.
-            // nosemgrep: room-read-without-authorization
-            state
-                .rooms
-                .server_in_room(&room_id, &server_name)
-                .unwrap_or(false)
+            Ok(Subject::Server(server_name))
         }
-        _ => {
-            return Err(MatrixError::missing_param(
-                "exactly one of mxid and server_name is required",
-            ));
-        }
-    };
-    Ok(Json(json!({ "joined": joined })))
+        _ => Err(MatrixError::missing_param(
+            "exactly one of mxid and server_name is required",
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,8 +196,9 @@ fn fed_proxy_refusal(status: StatusCode, errcode: &'static str, why: &str) -> Ma
 /// on it has been checked: where, how, the path with its query, and the
 /// body.
 fn fed_proxy_target(
-    state: &AppState,
-    service: &Registration,
+    own_server: &str,
+    federation_enabled: bool,
+    proxy_prefix: Option<&str>,
     request: FedProxyRequest,
 ) -> Result<(String, reqwest::Method, String, Option<Value>), MatrixError> {
     let (Some(destination), Some(method), Some(path)) =
@@ -223,14 +242,14 @@ fn fed_proxy_target(
             "destination is not a server name",
         ));
     }
-    if destination == state.config.server.name || !state.config.federation.enabled {
+    if destination == own_server || !federation_enabled {
         return Err(fed_proxy_refusal(
             StatusCode::FORBIDDEN,
             "IO.ELEMENT.MSC4512_FEDPROXY_DESTINATION_DENIED",
             "this server will not send that request there",
         ));
     }
-    let allowed = service.proxy().is_some_and(|(prefix, _)| {
+    let allowed = proxy_prefix.is_some_and(|prefix| {
         split(&path).is_some_and(|(api, rest)| {
             api == Api::Federation && crate::appservices::claims_path(prefix, rest)
         }) && is_plain_path(&path)
@@ -278,7 +297,12 @@ async fn fed_proxy(
             "only an application service may use fed_proxy",
         ));
     };
-    let (destination, method, uri, body) = fed_proxy_target(&state, service, request)?;
+    let (destination, method, uri, body) = fed_proxy_target(
+        &state.config.server.name,
+        state.config.federation.enabled,
+        service.proxy().map(|(prefix, _)| prefix),
+        request,
+    )?;
     match state
         .federation
         .remote_proxy(&destination, method, &uri, body.as_ref())
@@ -531,4 +555,127 @@ fn forwarded(name: &HeaderName) -> bool {
         && !NOT_FORWARDED.contains(&name)
         // CORS is answered by this server's own layer, once.
         && !name.starts_with("access-control-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn membership_look_ups_need_the_scope_or_an_admin() {
+        for (scoped, admin) in [(true, false), (false, true), (true, true)] {
+            assert!(may_look_up(scoped, admin).is_ok());
+        }
+        let error = may_look_up(false, false).expect_err("refused");
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+    }
+
+    fn subject(mxid: Option<&str>, server_name: Option<&str>) -> Result<Subject, MatrixError> {
+        lookup_subject(
+            "!r:here",
+            IsJoinedQuery {
+                mxid: mxid.map(str::to_owned),
+                server_name: server_name.map(str::to_owned),
+            },
+        )
+    }
+
+    #[test]
+    fn a_look_up_names_exactly_one_valid_subject() {
+        assert!(matches!(subject(Some("@a:here"), None), Ok(Subject::User(u)) if u == "@a:here"));
+        assert!(matches!(subject(None, Some("here")), Ok(Subject::Server(s)) if s == "here"));
+        for (mxid, server, errcode) in [
+            (Some("a"), None, "M_INVALID_PARAM"),
+            (None, Some("not a server"), "M_INVALID_PARAM"),
+            (None, None, "M_MISSING_PARAM"),
+            (Some("@a:here"), Some("here"), "M_MISSING_PARAM"),
+        ] {
+            assert_eq!(
+                subject(mxid, server).err().expect("refused").errcode,
+                errcode
+            );
+        }
+    }
+
+    #[test]
+    fn a_look_up_checks_the_room_id_first() {
+        let query = IsJoinedQuery {
+            mxid: None,
+            server_name: None,
+        };
+        let error = lookup_subject("#alias:here", query).err().expect("refused");
+        assert_eq!(error.error, "not a room ID");
+    }
+
+    fn target(
+        request: Value,
+        prefix: Option<&str>,
+        federating: bool,
+    ) -> Result<(String, reqwest::Method, String, Option<Value>), MatrixError> {
+        let request = serde_json::from_value(request).expect("a request");
+        fed_proxy_target("here", federating, prefix, request)
+    }
+
+    fn get(destination: &str, path: &str) -> Value {
+        json!({ "destination": destination, "method": "GET", "path": path })
+    }
+
+    #[test]
+    fn a_proxied_request_goes_under_the_prefix_with_its_query() {
+        let mut request = get("there", "/_matrix/federation/v1/svc/x");
+        request["query"] = json!({ "a": "b c" });
+        let (destination, method, uri, body) = target(request, Some("svc"), true).expect("allowed");
+        assert_eq!(destination, "there");
+        assert_eq!(method, reqwest::Method::GET);
+        assert_eq!(uri, "/_matrix/federation/v1/svc/x?a=b+c");
+        assert!(body.is_none());
+    }
+
+    #[test]
+    fn a_proxied_request_is_refused_for_the_wrong_destination_or_path() {
+        let path = "/_matrix/federation/v1/svc/x";
+        for (destination, federating) in [("here", true), ("there", false)] {
+            let error =
+                target(get(destination, path), Some("svc"), federating).expect_err("refused");
+            assert_eq!(
+                error.errcode,
+                "IO.ELEMENT.MSC4512_FEDPROXY_DESTINATION_DENIED"
+            );
+        }
+        for (path, prefix) in [
+            (path, None),
+            (path, Some("other")),
+            ("/_matrix/client/v1/svc/x", Some("svc")),
+            ("/_matrix/federation/v1/svc/../y", Some("svc")),
+        ] {
+            let error = target(get("there", path), prefix, true).expect_err("refused");
+            assert_eq!(
+                error.errcode,
+                "IO.ELEMENT.MSC4512_FEDPROXY_PATH_NOT_ALLOWED"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_proxied_request_is_refused() {
+        let path = "/_matrix/federation/v1/svc/x";
+        let base = |method: &str| json!({ "destination": "there", "method": method, "path": path });
+        let mut get_with_body = base("GET");
+        get_with_body["body"] = json!({});
+        let mut array_body = base("PUT");
+        array_body["body"] = json!([]);
+        let mut number_query = base("GET");
+        number_query["query"] = json!({ "a": 1 });
+        for (request, errcode) in [
+            (json!({ "method": "GET" }), "M_MISSING_PARAM"),
+            (base("PATCH"), "M_INVALID_PARAM"),
+            (get_with_body, "M_INVALID_PARAM"),
+            (array_body, "M_INVALID_PARAM"),
+            (get("not a server", path), "M_INVALID_PARAM"),
+            (number_query, "M_INVALID_PARAM"),
+        ] {
+            let error = target(request, Some("svc"), true).expect_err("refused");
+            assert_eq!(error.errcode, errcode);
+        }
+    }
 }

@@ -13,6 +13,29 @@ pub fn routes() -> Router<AppState> {
     )
 }
 
+/// Where to ping: a service may ping only itself, and only if its
+/// registration says where it is.
+fn ping_url<'a>(
+    own_id: &str,
+    url: Option<&'a str>,
+    asked_id: &str,
+) -> Result<&'a str, MatrixError> {
+    if own_id != asked_id {
+        return Err(MatrixError::new(
+            StatusCode::FORBIDDEN,
+            "M_FORBIDDEN",
+            "an appservice can only ping itself",
+        ));
+    }
+    url.ok_or_else(|| {
+        MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_URL_NOT_SET",
+            "the registration has no url to ping",
+        )
+    })
+}
+
 /// MSC2659 (spec v1.7): an appservice asks to be pinged back, to prove the
 /// homeserver can reach its push URL before anything real depends on it.
 ///
@@ -39,20 +62,11 @@ async fn appservice_ping(
             "only an appservice can ask for its own ping",
         )
     })?;
-    if registration.id != appservice_id {
-        return Err(MatrixError::new(
-            StatusCode::FORBIDDEN,
-            "M_FORBIDDEN",
-            "an appservice can only ping itself",
-        ));
-    }
-    let Some(url) = &registration.url else {
-        return Err(MatrixError::new(
-            StatusCode::BAD_REQUEST,
-            "M_URL_NOT_SET",
-            "the registration has no url to ping",
-        ));
-    };
+    let url = ping_url(
+        &registration.id,
+        registration.url.as_deref(),
+        &appservice_id,
+    )?;
     let mut ping_body = json!({});
     if let Some(Json(body)) = &body
         && let Some(transaction_id) = body["transaction_id"].as_str()
@@ -87,5 +101,34 @@ async fn appservice_ping(
         Ok(_) => Ok(Json(json!({
             "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_pings_itself_at_its_url() {
+        assert_eq!(
+            ping_url("bridge", Some("http://b"), "bridge").expect("allowed"),
+            "http://b"
+        );
+    }
+
+    #[test]
+    fn a_service_cannot_ping_another_whether_or_not_it_has_a_url() {
+        for url in [Some("http://b"), None] {
+            let error = ping_url("bridge", url, "other").expect_err("refused");
+            assert_eq!(error.status, StatusCode::FORBIDDEN);
+            assert_eq!(error.errcode, "M_FORBIDDEN");
+        }
+    }
+
+    #[test]
+    fn a_registration_without_a_url_cannot_be_pinged() {
+        let error = ping_url("bridge", None, "bridge").expect_err("refused");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode, "M_URL_NOT_SET");
     }
 }
