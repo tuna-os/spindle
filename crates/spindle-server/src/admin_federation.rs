@@ -163,26 +163,30 @@ fn ascending(dir: Option<&str>) -> Result<bool, MatrixError> {
     }
 }
 
-/// `GET /federation/destinations?from&limit&order_by&dir&destination`
-async fn list_destinations(
-    State(state): State<AppState>,
-    actor: AdminActor,
-    Query(query): Query<PageQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    let (from, limit) = page_bounds(&query)?;
-    let forward = ascending(query.dir.as_deref())?;
-    let needle = query.destination.as_deref().map(str::to_lowercase);
-    let mut rows: Vec<(String, DeliveryHealth)> = known_destinations(&state, &actor)?
+/// The destinations whose name contains `needle`, ignoring case.
+fn matching_destinations(
+    known: BTreeMap<String, DeliveryHealth>,
+    needle: Option<&str>,
+) -> Vec<(String, DeliveryHealth)> {
+    let needle = needle.map(str::to_lowercase);
+    known
         .into_iter()
         .filter(|(destination, _)| {
             needle
                 .as_deref()
                 .is_none_or(|needle| destination.to_lowercase().contains(needle))
         })
-        .collect();
-    // Synapse's orderings, ties broken by name; a null sorts as the
-    // smallest value, so it comes first ascending and last descending.
-    let order = query.order_by.as_deref().unwrap_or("destination");
+        .collect()
+}
+
+/// Synapse's orderings, ties broken by name; a null sorts as the
+/// smallest value, so it comes first ascending and last descending.
+fn order_destinations(
+    rows: &mut [(String, DeliveryHealth)],
+    order_by: Option<&str>,
+    forward: bool,
+) -> Result<(), MatrixError> {
+    let order = order_by.unwrap_or("destination");
     let key = |health: &DeliveryHealth| -> Option<u64> {
         match order {
             "retry_last_ts" => Some(health.retry_last_ts),
@@ -202,6 +206,11 @@ async fn list_destinations(
     if !forward {
         rows.reverse();
     }
+    Ok(())
+}
+
+/// One page of the listing, with the count of all matching destinations.
+fn destinations_page(rows: &[(String, DeliveryHealth)], from: usize, limit: usize) -> Value {
     let total = rows.len();
     let page: Vec<Value> = rows
         .iter()
@@ -209,11 +218,28 @@ async fn list_destinations(
         .take(limit)
         .map(|(destination, health)| destination_json(destination, health))
         .collect();
+    let next = from + page.len();
     let mut body = json!({ "destinations": page, "total": total });
-    if from + page.len() < total && limit > 0 {
-        body["next_token"] = json!((from + page.len()).to_string());
+    if next < total && limit > 0 {
+        body["next_token"] = json!(next.to_string());
     }
-    Ok(Json(body))
+    body
+}
+
+/// `GET /federation/destinations?from&limit&order_by&dir&destination`
+async fn list_destinations(
+    State(state): State<AppState>,
+    actor: AdminActor,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    let (from, limit) = page_bounds(&query)?;
+    let forward = ascending(query.dir.as_deref())?;
+    let mut rows = matching_destinations(
+        known_destinations(&state, &actor)?,
+        query.destination.as_deref(),
+    );
+    order_destinations(&mut rows, query.order_by.as_deref(), forward)?;
+    Ok(Json(destinations_page(&rows, from, limit)))
 }
 
 /// `GET /federation/destinations/{destination}`
@@ -351,4 +377,142 @@ async fn put_deny(
         &json!({ "added": added, "removed": removed }),
     )?;
     Ok(Json(json!({ "deny": list })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal<T: std::fmt::Debug>(result: Result<T, MatrixError>) -> (StatusCode, String, String) {
+        let error = result.expect_err("refused");
+        (error.status, error.errcode.to_string(), error.error)
+    }
+
+    fn refused(message: &str) -> (StatusCode, String, String) {
+        (
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM".to_owned(),
+            message.to_owned(),
+        )
+    }
+
+    fn query(from: Option<&str>, limit: Option<i64>) -> PageQuery {
+        PageQuery {
+            from: from.map(str::to_owned),
+            limit,
+            order_by: None,
+            dir: None,
+            destination: None,
+        }
+    }
+
+    fn health(number: u64, optional: Option<u64>) -> DeliveryHealth {
+        DeliveryHealth {
+            retry_last_ts: number,
+            retry_interval: number,
+            failure_ts: optional,
+            last_successful_stream_ordering: optional,
+            ..DeliveryHealth::default()
+        }
+    }
+
+    fn rows() -> Vec<(String, DeliveryHealth)> {
+        vec![
+            ("c.example".to_owned(), health(1, Some(5))),
+            ("a.example".to_owned(), health(2, None)),
+            ("d.example".to_owned(), health(1, None)),
+            ("b.example".to_owned(), health(0, Some(3))),
+        ]
+    }
+
+    fn initials<'a>(names: impl Iterator<Item = &'a str>) -> String {
+        names.filter_map(|name| name.chars().next()).collect()
+    }
+
+    fn ordered(order_by: Option<&str>, forward: bool) -> String {
+        let mut rows = rows();
+        order_destinations(&mut rows, order_by, forward).unwrap();
+        initials(rows.iter().map(|row| row.0.as_str()))
+    }
+
+    #[test]
+    fn page_parameters() {
+        assert_eq!(page_bounds(&query(None, None)).unwrap(), (0, 100));
+        assert_eq!(page_bounds(&query(Some("2"), Some(0))).unwrap(), (2, 0));
+        for from in ["-1", "x", ""] {
+            assert_eq!(
+                refusal(page_bounds(&query(Some(from), Some(-1)))),
+                refused("Query parameter from must be a string representing a positive integer.")
+            );
+        }
+        assert_eq!(
+            refusal(page_bounds(&query(None, Some(-1)))),
+            refused("Query parameter limit must be a positive integer.")
+        );
+    }
+
+    #[test]
+    fn directions() {
+        assert!(ascending(None).unwrap());
+        assert!(ascending(Some("f")).unwrap());
+        assert!(!ascending(Some("b")).unwrap());
+        assert_eq!(
+            refusal(ascending(Some("x"))),
+            refused("Unknown direction: x")
+        );
+    }
+
+    #[test]
+    fn name_filter_ignores_case() {
+        let names = |needle| {
+            let known = ["Alpha.Example", "beta.example", "gamma.test"]
+                .map(|name| (name.to_owned(), DeliveryHealth::default()));
+            matching_destinations(BTreeMap::from(known), needle)
+                .into_iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(None).len(), 3);
+        assert_eq!(names(Some("EXAMPLE")), ["Alpha.Example", "beta.example"]);
+        assert_eq!(names(Some("alpha")), ["Alpha.Example"]);
+        assert!(names(Some("delta")).is_empty());
+    }
+
+    #[test]
+    fn ordering_tie_break_and_direction() {
+        assert_eq!(ordered(None, true), "abcd");
+        assert_eq!(ordered(Some("destination"), false), "dcba");
+        for order in ["retry_last_ts", "retry_interval"] {
+            assert_eq!(ordered(Some(order), true), "bcda");
+            assert_eq!(ordered(Some(order), false), "adcb");
+        }
+        // A null sorts as the smallest value.
+        for order in ["failure_ts", "last_successful_stream_ordering"] {
+            assert_eq!(ordered(Some(order), true), "adbc");
+            assert_eq!(ordered(Some(order), false), "cbda");
+        }
+        assert_eq!(
+            refusal(order_destinations(&mut rows(), Some("name"), true)),
+            refused("Unknown value for order_by: name")
+        );
+    }
+
+    #[test]
+    fn page_boundaries() {
+        let page = |from, limit| {
+            let body = destinations_page(&rows(), from, limit);
+            assert_eq!(body["total"], 4);
+            let names = body["destinations"].as_array().unwrap().iter();
+            (
+                initials(names.filter_map(|row| row["destination"].as_str())),
+                body.get("next_token").cloned(),
+            )
+        };
+        assert_eq!(page(0, 2), ("ca".to_owned(), Some(json!("2"))));
+        assert_eq!(page(2, 2), ("db".to_owned(), None));
+        assert_eq!(page(3, 9), ("b".to_owned(), None));
+        assert_eq!(page(4, 2), (String::new(), None));
+        assert_eq!(page(9, 2), (String::new(), None));
+        assert_eq!(page(0, 0), (String::new(), None));
+    }
 }

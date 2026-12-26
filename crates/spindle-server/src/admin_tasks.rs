@@ -160,17 +160,10 @@ struct TasksQuery {
     max_timestamp: Option<u64>,
 }
 
-/// `GET /scheduled_tasks?action_name&resource_id&job_status&max_timestamp`
-async fn list_scheduled_tasks(
-    State(state): State<AppState>,
-    _actor: AdminActor,
-    Query(query): Query<TasksQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    if let Some(status) = &query.job_status
-        && !matches!(
-            status.as_str(),
-            "scheduled" | "active" | "complete" | "failed"
-        )
+/// Refuse a `job_status` filter that no task can have.
+fn check_job_status(status: Option<&str>) -> Result<(), MatrixError> {
+    if let Some(status) = status
+        && !matches!(status, "scheduled" | "active" | "complete" | "failed")
     {
         return Err(MatrixError::new(
             StatusCode::BAD_REQUEST,
@@ -178,25 +171,38 @@ async fn list_scheduled_tasks(
             "job_status is one of scheduled, active, complete, failed",
         ));
     }
+    Ok(())
+}
+
+/// Whether `task` passes every filter the query gives.
+fn task_matches(task: &Task, query: &TasksQuery) -> bool {
+    query
+        .action_name
+        .as_deref()
+        .is_none_or(|action| task.action == action)
+        && query
+            .resource_id
+            .as_deref()
+            .is_none_or(|resource| task.resource_id.as_deref() == Some(resource))
+        && query
+            .job_status
+            .as_deref()
+            .is_none_or(|status| task.status == status)
+        && query
+            .max_timestamp
+            .is_none_or(|max| task.timestamp_ms <= max)
+}
+
+/// `GET /scheduled_tasks?action_name&resource_id&job_status&max_timestamp`
+async fn list_scheduled_tasks(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+    Query(query): Query<TasksQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    check_job_status(query.job_status.as_deref())?;
     let tasks: Vec<Value> = all_tasks(&state)?
         .into_iter()
-        .filter(|task| {
-            query
-                .action_name
-                .as_deref()
-                .is_none_or(|action| task.action == action)
-                && query
-                    .resource_id
-                    .as_deref()
-                    .is_none_or(|resource| task.resource_id.as_deref() == Some(resource))
-                && query
-                    .job_status
-                    .as_deref()
-                    .is_none_or(|status| task.status == status)
-                && query
-                    .max_timestamp
-                    .is_none_or(|max| task.timestamp_ms <= max)
-        })
+        .filter(|task| task_matches(task, &query))
         .map(|task| task.json())
         .collect();
     Ok(Json(json!({ "scheduled_tasks": tasks })))
@@ -320,4 +326,92 @@ async fn delete_status(
         object.remove("delete_id");
     }
     Ok(Json(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task() -> Task {
+        Task {
+            id: "id".to_owned(),
+            action: "act".to_owned(),
+            status: "active".to_owned(),
+            timestamp_ms: 10,
+            resource_id: Some("!r:x".to_owned()),
+            result: None,
+            error: None,
+            boot: String::new(),
+        }
+    }
+
+    fn query() -> TasksQuery {
+        TasksQuery {
+            action_name: None,
+            resource_id: None,
+            job_status: None,
+            max_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn job_status_values() {
+        for status in [
+            None,
+            Some("scheduled"),
+            Some("active"),
+            Some("complete"),
+            Some("failed"),
+        ] {
+            assert!(check_job_status(status).is_ok(), "{status:?}");
+        }
+        for status in ["", "Active", "cancelled"] {
+            let error = check_job_status(Some(status)).expect_err("refused");
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.errcode.to_string(), "M_INVALID_PARAM");
+            assert_eq!(
+                error.error,
+                "job_status is one of scheduled, active, complete, failed"
+            );
+        }
+    }
+
+    #[test]
+    fn task_filter() {
+        let matching = TasksQuery {
+            action_name: Some("act".to_owned()),
+            resource_id: Some("!r:x".to_owned()),
+            job_status: Some("active".to_owned()),
+            max_timestamp: Some(10),
+        };
+        assert!(task_matches(&task(), &query()));
+        assert!(task_matches(&task(), &matching));
+        let refusing = [
+            TasksQuery {
+                action_name: Some("other".to_owned()),
+                ..query()
+            },
+            TasksQuery {
+                resource_id: Some("!other:x".to_owned()),
+                ..query()
+            },
+            TasksQuery {
+                job_status: Some("failed".to_owned()),
+                ..query()
+            },
+            TasksQuery {
+                max_timestamp: Some(9),
+                ..query()
+            },
+        ];
+        for filter in &refusing {
+            assert!(!task_matches(&task(), filter));
+        }
+        let unnamed = Task {
+            resource_id: None,
+            ..task()
+        };
+        assert!(task_matches(&unnamed, &query()));
+        assert!(!task_matches(&unnamed, &matching));
+    }
 }
