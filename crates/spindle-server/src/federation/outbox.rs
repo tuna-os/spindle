@@ -91,7 +91,7 @@ pub struct OutboxIndex {
 }
 
 /// Stops a [`ReadView::visit_prefix`] once a page is read.
-const PAGE_FULL: &str = "outbox page full";
+pub(super) const PAGE_FULL: &str = "outbox page full";
 
 /// The first `limit` rows queued for `destination`, oldest first. Reads
 /// only those: the scan stops at the page, however long the queue is.
