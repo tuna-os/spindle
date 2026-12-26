@@ -14,6 +14,7 @@
 //! of that block (#311) and not a new boundary yet.
 
 use std::collections::HashSet;
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
@@ -969,9 +970,8 @@ impl Rooms {
                 .map(|entry| entry.li)
                 .max()
                 .ok_or_else(|| RoomError::MissingBody(from.join(", ")))?;
-            log.entries()
+            log.entries_in(..=start.get())
                 .rev()
-                .filter(|entry| entry.li <= start)
                 .take(limit)
                 // The stored PDU as signed: see `Rooms::pdu` for why no
                 // `event_id` is added. The ID travels beside it for the
@@ -1024,14 +1024,19 @@ impl Rooms {
                 // Nothing they name is ours: there is no gap to fill.
                 return Ok(Vec::new());
             };
+            // The peer chooses both ends, and a range with nothing between
+            // them is one `entries_in` panics on.
+            if floor.is_some_and(|floor| floor >= ceiling) {
+                return Ok(Vec::new());
+            }
+            let gap = (
+                floor.map_or(Bound::Unbounded, |floor| Bound::Excluded(floor.get())),
+                Bound::Excluded(ceiling.get()),
+            );
             let mut newest_first: Vec<IdentifiedEvent> = log
-                .entries()
+                .entries_in(gap)
                 .rev()
-                .filter(|entry| {
-                    entry.li < ceiling
-                        && floor.is_none_or(|floor| entry.li > floor)
-                        && entry.depth >= min_depth
-                })
+                .filter(|entry| entry.depth >= min_depth)
                 .take(limit)
                 // The stored PDU as signed: see `Rooms::pdu` for why no
                 // `event_id` is added.
