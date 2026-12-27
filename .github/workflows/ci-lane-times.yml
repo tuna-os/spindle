@@ -17,11 +17,25 @@
 # after_cutoff to a commit to start the after side of both lanes there
 # instead, so that only runs that include a later change count; the before
 # sides stay the same. Of the other inputs, only min_runs is read then.
+#
+# mode=concurrency (#1215) runs a different report: what cancelling superseded
+# main runs saved. For ci.yml and compliance.yml it compares the `days` before
+# and after the cutoff 822e66d1c8b6cf9d12d46ca1d20d593db953b7e9 (#1227), over
+# every completed run on main of every event, cancelled ones included, and
+# prints a line with the schedule and workflow_dispatch runs cancelled after
+# the cutoff, which must be 0. The other inputs are not read then. The default,
+# mode=lanes, is the measurement above.
 name: ci-lane-times
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: lanes (the #1194 lane times) or concurrency (the #1215 report on cancelled runs)
+        default: lanes
+      days:
+        description: With mode concurrency, days on each side of the cutoff
+        default: "7"
       workflow:
         description: Workflow file to measure, or "both" for ci.yml and compliance.yml
         default: ci.yml
@@ -51,7 +65,7 @@ permissions:
 jobs:
   measure:
     name: Measure lane times
-    if: inputs.workflow != 'both'
+    if: inputs.mode != 'concurrency' && inputs.workflow != 'both'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -80,7 +94,7 @@ jobs:
 
   measure-ci:
     name: Measure ci.yml lane
-    if: inputs.workflow == 'both'
+    if: inputs.mode != 'concurrency' && inputs.workflow == 'both'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -103,7 +117,7 @@ jobs:
 
   measure-compliance:
     name: Measure compliance.yml lane
-    if: inputs.workflow == 'both'
+    if: inputs.mode != 'concurrency' && inputs.workflow == 'both'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -123,3 +137,32 @@ jobs:
             --before-cutoff e7877d661331e9f0f86bebe4e328c109c40876a8 \
             --cutoff "${AFTER_CUTOFF:-2fe5039146bcea4ebedca0910531f46ab6fd305e}" \
             --min-runs "$MIN_RUNS" --event pull_request
+
+  measure-concurrency:
+    name: Measure concurrency (${{ matrix.workflow }})
+    if: inputs.mode == 'concurrency'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      # The count line fails the job when it is not 0; the other workflow
+      # still gets its report.
+      fail-fast: false
+      matrix:
+        workflow: [ci.yml, compliance.yml]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+          WORKFLOW: ${{ matrix.workflow }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          test "$MODE" = concurrency
+          python3 scripts/ci-lane-times-test.py
+          python3 scripts/ci-lane-times.py --repo "$REPO" --workflow "$WORKFLOW" \
+            --cutoff 822e66d1c8b6cf9d12d46ca1d20d593db953b7e9 \
+            --days "$DAYS" --concurrency-report
