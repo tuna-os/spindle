@@ -294,6 +294,14 @@ after side of the two lanes at that commit in place of `01ed6087` and
 `2fe50391`. Use it to count only runs that include a later change. The
 before sides stay the same.
 
+Setting `mode` to `concurrency` (#1215) runs `--concurrency-report` instead,
+for `ci.yml` and `compliance.yml` in two jobs. It reads every completed run
+on main, of every event and conclusion, in `days` (default 7) either side of
+`822e66d1c8b6cf9d12d46ca1d20d593db953b7e9` (#1227), and prints runs, job-min
+per day, jobs per run, peak concurrent jobs, push wall time and failure rate
+per side. Its last line counts the schedule and dispatch runs cancelled after
+the cutoff, which must be 0; the job fails otherwise.
+
 `LANES` in the script lists the jobs of each lane. When you add a job that
 the required job waits for, add its name there. If you do not,
 `scripts/ci-lane-times-test.py` fails, and each measurement runs that test

@@ -17,6 +17,13 @@ Which side a run is on: the compare API, `cutoff...head_sha`. "ahead" or
 it) is on neither side and is left out. Comparing created_at against the
 cutoff's date would put such a branch on the wrong side.
 
+--concurrency-report is a second mode (#1215): it measures what cancelling
+superseded main runs saved. run_numbers drops every run whose required job
+did not succeed, so it cannot see cancelled or failed runs; this mode reads
+every completed run on the branch, of every event, in the --days before and
+after the cutoff commit's date, and counts cancelled ones too. Read-only:
+GET requests only.
+
 Scope: the lane's own jobs (LANES), one event type (push to main, or
 pull_request for the sharded Complement lane), so both sides run the same
 work, the newest --window runs per side. Standard library only.
@@ -26,12 +33,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 API = "https://api.github.com"
 WALL_GAIN = 0.40  # wall time must fall by at least this much
@@ -448,11 +456,183 @@ def fetch(repo, workflow, job, cutoff, token, event="push", branch="main",
     return before, after
 
 
+# --- concurrency report (#1215) ------------------------------------------
+# Pure aggregation over run and job dicts first, the network below it.
+
+
+def _span(j: dict):
+    """(start, end) of a job that ran, or None: a job cancelled in the queue has no times."""
+    if not (j.get("started_at") and j.get("completed_at")):
+        return None
+    return _ts(j["started_at"]), _ts(j["completed_at"])
+
+
+def job_minutes(jobs: list[dict]) -> float:
+    """Sum of job durations in minutes, whatever their conclusion."""
+    return sum((e - s).total_seconds() / 60 for s, e in filter(None, map(_span, jobs)))
+
+
+def peak_concurrent(jobs: list[dict]) -> int:
+    """Most job intervals open at one moment (runner slots in use).
+
+    A job that ends at the instant another starts does not overlap it, so
+    ends sort before starts at the same time.
+    """
+    edges = []
+    for span in filter(None, map(_span, jobs)):
+        edges += [(span[0], 1), (span[1], -1)]
+    peak = cur = 0
+    for _, delta in sorted(edges):
+        cur += delta
+        peak = max(peak, cur)
+    return peak
+
+
+def failure_rate(runs: list[dict]):
+    """failure / (success + failure); cancelled runs are neither. None if no run decided."""
+    ok = sum(1 for r in runs if r.get("conclusion") == "success")
+    bad = sum(1 for r in runs if r.get("conclusion") == "failure")
+    return bad / (ok + bad) if ok + bad else None
+
+
+def _percentile(values: list[float], pct: float):
+    """Nearest-rank percentile, so p90 of two runs is the slower one."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(math.ceil(pct * len(ordered)), 1) - 1]
+
+
+def _count(items) -> dict:
+    out: dict = {}
+    for i in items:
+        out[i] = out.get(i, 0) + 1
+    return out
+
+
+def side_summary(runs: list[dict], jobs_by_run: dict, days: float) -> dict:
+    """The numbers for one side of the cutoff.
+
+    jobs_by_run maps a run id to its jobs. Job-minutes and the peak count
+    every job, cancelled ones included: a cancelled job still held a runner.
+    The peak is taken over the whole side's intervals, so runs of different
+    days do not overlap unless they really ran together.
+    """
+    all_jobs = [j for r in runs for j in jobs_by_run.get(r["id"], [])]
+    walls = [
+        (_ts(r["updated_at"]) - _ts(r["run_started_at"])).total_seconds() / 60
+        for r in runs
+        if r.get("event") == "push" and r.get("conclusion") == "success"
+        and r.get("run_started_at") and r.get("updated_at")
+    ]
+    return {
+        "runs": len(runs),
+        "events": _count(r.get("event") for r in runs),
+        "conclusions": _count(r.get("conclusion") for r in runs),
+        "job_min_per_day": round(job_minutes(all_jobs) / days, 1) if days else 0.0,
+        "jobs_per_run": round(len(all_jobs) / len(runs), 1) if runs else None,
+        "peak_jobs": peak_concurrent(all_jobs),
+        "push_wall_median": statistics.median(walls) if walls else None,
+        "push_wall_p90": _percentile(walls, 0.9),
+        "failure_rate": failure_rate(runs),
+    }
+
+
+def cancelled_unattended(runs: list[dict], cutoff: datetime) -> int:
+    """Cancelled schedule and workflow_dispatch runs created at or after the cutoff.
+
+    The change cancels only superseded push runs, so this must be 0: a nightly
+    or manual run that was cancelled means the concurrency group is wrong.
+    """
+    return sum(
+        1 for r in runs
+        if r.get("event") in ("schedule", "workflow_dispatch")
+        and r.get("conclusion") == "cancelled"
+        and _ts(r["created_at"]) >= cutoff
+    )
+
+
+def _fmt(x, spec=".1f"):
+    return "n/a" if x is None else format(x, spec)
+
+
+def concurrency_table(workflow: str, before: dict, after: dict) -> str:
+    rows = [
+        f"### Concurrency `{workflow}`",
+        "",
+        "| | before | after |",
+        "|---|---|---|",
+    ]
+
+    def row(label, f):
+        rows.append(f"| {label} | {f(before)} | {f(after)} |")
+
+    def counts(key):
+        return lambda d: ", ".join(f"{k} {v}" for k, v in sorted(d[key].items())) or "none"
+
+    row("runs", lambda d: str(d["runs"]))
+    row("runs per event", counts("events"))
+    row("runs per conclusion", counts("conclusions"))
+    row("job-min per day", lambda d: _fmt(d["job_min_per_day"]))
+    row("jobs per run", lambda d: _fmt(d["jobs_per_run"]))
+    row("peak concurrent jobs", lambda d: str(d["peak_jobs"]))
+    row("push wall median (min)", lambda d: _fmt(d["push_wall_median"]))
+    row("push wall p90 (min)", lambda d: _fmt(d["push_wall_p90"]))
+    row("failure rate", lambda d: _fmt(d["failure_rate"], ".1%"))
+    return "\n".join(rows) + "\n"
+
+
+def _all_pages(path: str, key: str, token: str) -> list:
+    sep = "&" if "?" in path else "?"
+    items: list = []
+    for page in range(1, 51):
+        data = _get(f"{path}{sep}per_page=100&page={page}", token)[key]
+        items += data
+        if len(data) < 100:
+            break
+    return items
+
+
+def fetch_side(repo, workflow, branch, start, end, token):
+    """Completed runs created in [start, end) of every event, with their jobs."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    q = (f"status=completed&branch={branch}"
+         f"&created={start.strftime(fmt)}..{end.strftime(fmt)}")
+    runs = _all_pages(f"/repos/{repo}/actions/workflows/{workflow}/runs?{q}",
+                      "workflow_runs", token)
+    jobs = {r["id"]: _all_pages(f"/repos/{repo}/actions/runs/{r['id']}/jobs", "jobs", token)
+            for r in runs}
+    return runs, jobs
+
+
+def concurrency_report(repo, workflow, cutoff, days, branch, token, now=None):
+    """(markdown table, count line, count) for the --days either side of the cutoff."""
+    cutoff_date = _ts(
+        _get(f"/repos/{repo}/commits/{cutoff}", token)["commit"]["committer"]["date"]
+    )
+    now = now or datetime.now(timezone.utc)
+    span = timedelta(days=days)
+    after_end = min(cutoff_date + span, now)
+    b_runs, b_jobs = fetch_side(repo, workflow, branch, cutoff_date - span, cutoff_date, token)
+    a_runs, a_jobs = fetch_side(repo, workflow, branch, cutoff_date, after_end, token)
+    after_days = max((after_end - cutoff_date).total_seconds() / 86400, 0)
+    table = concurrency_table(
+        workflow,
+        side_summary(b_runs, b_jobs, days),
+        side_summary(a_runs, a_jobs, after_days),
+    )
+    n = cancelled_unattended(a_runs, cutoff_date)
+    level = "notice" if n == 0 else "error"
+    line = (f"::{level}::concurrency {workflow} cancelled schedule/dispatch runs "
+            f"after cutoff: {n} (must be 0; after window {after_days:.1f} days)")
+    return table, line, n
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--repo", required=True)
     p.add_argument("--workflow", required=True)
-    p.add_argument("--job", required=True)
+    p.add_argument("--job", help="required job (not used by --concurrency-report)")
     p.add_argument("--cutoff", required=True)
     p.add_argument("--before-cutoff", default=None,
                    help="end of the before side, if earlier than --cutoff")
@@ -461,11 +641,27 @@ def main(argv=None) -> int:
     p.add_argument("--window", type=int, default=10,
                    help="most recent runs kept on each side")
     p.add_argument("--branch", default="main")
+    p.add_argument("--concurrency-report", action="store_true",
+                   help="report what cancelling superseded runs saved (#1215)")
+    p.add_argument("--days", type=int, default=7,
+                   help="days either side of the cutoff for --concurrency-report")
     args = p.parse_args(argv)
+    if not args.concurrency_report and not args.job:
+        p.error("--job is required unless --concurrency-report is set")
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
         print("::error::GITHUB_TOKEN is not set")
         return 2
+    if args.concurrency_report:
+        table, line, n = concurrency_report(args.repo, args.workflow, args.cutoff,
+                                            args.days, args.branch, token)
+        print(table)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as f:
+                f.write(table + "\n")
+        print(line)
+        return 0 if n == 0 else 1
     before, after = fetch(args.repo, args.workflow, args.job, args.cutoff, token,
                           args.event, args.branch, args.window,
                           before_cutoff=args.before_cutoff or None)
