@@ -25,6 +25,7 @@ const LAYERED: &[&str] = &[
     "branding",
     "captcha",
     "client_addr",
+    "compress",
     "config",
     "delayed",
     "device_changes",

@@ -41,6 +41,7 @@ pub mod blocking;
 pub mod branding;
 pub mod captcha;
 pub mod client_addr;
+mod compress;
 pub mod config;
 pub mod dehydrated;
 pub mod delayed;
