@@ -245,7 +245,7 @@ mod tests {
                     .wait(seen, |room| {
                         room == "!mine" && filed.load(std::sync::atomic::Ordering::Relaxed)
                     })
-                    .await
+                    .await;
             }
         });
         wakes.room("!mine");
