@@ -749,6 +749,7 @@ text = "A request with no account adds to it."
 "presence.rs Presence.live" = { sweep = "sweep", untested = true, shared_by = "account", at_cap = "expire" }
 "presence.rs Presence.syncing" = { none = "one-per" }
 "push_rules.rs CACHE" = { caps = ["DEFAULTS_CACHE_CAP"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache of the default rules of an account. A lost entry is built again from the defaults." }
+"pushers.rs Pushers.holders" = { none = "one-per" }
 "ratelimit.rs RateLimiter.buckets" = { caps = ["MAX_TRACKED_KEYS"], test = "bucket_flood_cannot_reset_live_budgets", shared_by = "all", at_cap = "refuse", accepted = "The limiter judges a key it cannot track as over its limit, so a flood of keys cannot reset a live budget (test `bucket_flood_cannot_reset_live_budgets`). A flood can make new keys wait, which is the safe side." }
 "ratelimit.rs RateLimiter.windows" = { caps = ["MAX_TRACKED_KEYS"], test = "identifier_flood_cannot_allocate_or_reset_live_budgets", shared_by = "all", at_cap = "refuse", accepted = "The limiter judges a key it cannot track as over its limit, so a flood of keys cannot reset a live budget (test `identifier_flood_cannot_allocate_or_reset_live_budgets`). A flood can make new keys wait, which is the safe side." }
 "remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A short-lived result of a hierarchy fetch that a signed-in account asked for. A lost snapshot is fetched again." }
