@@ -55,7 +55,7 @@ rand = "0.10"
 # `synapse-import` feature. `bundled` compiles SQLite itself: a one-shot
 # migration tool is not a reason to make every operator install a system
 # library, nor to make the default build pay for one.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Native reads from a live Synapse PostgreSQL database. Kept behind the same
 # one-shot migration feature as the SQLite fixture reader.
 postgres = "0.19"
@@ -78,7 +78,7 @@ serde_json = "1.0"
 # and parses through `unsafe-libyaml`, an unmaintained machine translation
 # of C (RUSTSEC-2024-0449, #653). This one is a maintained native Rust parser, and
 # only reading is needed, so only the deserializer is built.
-serde-saphyr = { version = "2.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 regex = "1"
 tempfile = "3"
 # Tests only: the certificate a test server needs to bring up its TLS

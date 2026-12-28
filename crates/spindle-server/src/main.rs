@@ -27,8 +27,15 @@ async fn main() -> ExitCode {
 
 /// Open the configured store, logging why when it will not open.
 fn open_serve_store(config: &Config) -> Option<Arc<FjallStore>> {
-    match FjallStore::open(&config.storage.path) {
-        Ok(store) => Some(Arc::new(store)),
+    match FjallStore::open_with_cache(&config.storage.path, config.storage.cache_bytes()) {
+        Ok(store) => {
+            tracing::info!(
+                block_cache_bytes = store.cache_capacity(),
+                "opened storage at {}",
+                config.storage.path.display()
+            );
+            Some(Arc::new(store))
+        }
         Err(error) => {
             tracing::error!(
                 "cannot open storage at {}: {error}",

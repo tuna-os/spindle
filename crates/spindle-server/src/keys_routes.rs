@@ -827,11 +827,13 @@ fn require_live_version(
     requested: &str,
 ) -> Result<u64, MatrixError> {
     let version = parse_backup_version(requested)?;
-    state
+    let live = state
         .backups
-        .version(user_id, version)
-        .map_err(|error| backup_error(&error))?
-        .ok_or_else(|| no_such_version(version))?;
+        .is_live(user_id, version)
+        .map_err(|error| backup_error(&error))?;
+    if !live {
+        return Err(no_such_version(version));
+    }
     Ok(version)
 }
 
@@ -849,7 +851,7 @@ fn require_current_version(
     let requested = parse_backup_version(requested)?;
     let current = state
         .backups
-        .latest_version(user_id)
+        .latest_version_number(user_id)
         .map_err(|error| backup_error(&error))?
         .ok_or_else(|| {
             MatrixError::new(
@@ -858,7 +860,7 @@ fn require_current_version(
                 "no backup exists".to_owned(),
             )
         })?;
-    require_named_version(requested, current.version)?;
+    require_named_version(requested, current)?;
     Ok(requested)
 }
 
@@ -952,15 +954,11 @@ async fn get_backup_room(
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
 ) -> Result<Json<Value>, MatrixError> {
     let version = require_live_version(&state, &identity.user_id, &query.version)?;
-    let rooms = state
+    let sessions = state
         .backups
-        .keys(&identity.user_id, version)
+        .room_sessions(&identity.user_id, version, &room_id)
         .map_err(|error| backup_error(&error))?;
-    let sessions = rooms
-        .get(&room_id)
-        .cloned()
-        .unwrap_or_else(|| json!({ "sessions": {} }));
-    Ok(Json(sessions))
+    Ok(Json(json!({ "sessions": sessions })))
 }
 
 /// `PUT /_matrix/client/v3/room_keys/keys/{room_id}/{session_id}`
@@ -1048,28 +1046,21 @@ async fn get_backup_session(
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
 ) -> Result<Json<Value>, MatrixError> {
     let version = require_live_version(&state, &identity.user_id, &query.version)?;
-    let rooms = state
+    let session = state
         .backups
-        .keys(&identity.user_id, version)
+        .session(&identity.user_id, version, &room_id, &session_id)
         .map_err(|error| backup_error(&error))?;
-    Ok(Json(backup_session(&rooms, &room_id, &session_id)?.clone()))
+    Ok(Json(require_session(session)?))
 }
 
-fn backup_session<'a>(
-    rooms: &'a serde_json::Map<String, Value>,
-    room_id: &str,
-    session_id: &str,
-) -> Result<&'a Value, MatrixError> {
-    rooms
-        .get(room_id)
-        .and_then(|room| room["sessions"].get(session_id))
-        .ok_or_else(|| {
-            MatrixError::new(
-                StatusCode::NOT_FOUND,
-                "M_NOT_FOUND",
-                "no such session in the backup".to_owned(),
-            )
-        })
+fn require_session(session: Option<Value>) -> Result<Value, MatrixError> {
+    session.ok_or_else(|| {
+        MatrixError::new(
+            StatusCode::NOT_FOUND,
+            "M_NOT_FOUND",
+            "no such session in the backup".to_owned(),
+        )
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1313,20 +1304,14 @@ mod tests {
     }
 
     #[test]
-    fn a_session_is_found_by_room_and_id() {
-        let rooms: serde_json::Map<String, Value> =
-            [("!r".to_owned(), json!({ "sessions": { "s": { "k": 1 } } }))]
-                .into_iter()
-                .collect();
+    fn a_session_the_backup_lacks_is_not_found() {
         assert_eq!(
-            backup_session(&rooms, "!r", "s").unwrap(),
-            &json!({ "k": 1 })
+            require_session(Some(json!({ "k": 1 }))).unwrap(),
+            json!({ "k": 1 })
         );
-        for (room, session) in [("!r", "t"), ("!q", "s")] {
-            assert_eq!(
-                refusal(backup_session(&rooms, room, session)),
-                not_found("no such session in the backup")
-            );
-        }
+        assert_eq!(
+            refusal(require_session(None)),
+            not_found("no such session in the backup")
+        );
     }
 }

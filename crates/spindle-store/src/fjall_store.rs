@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::group_commit::GroupCommit;
 use crate::interface::{BatchOp, Durability, ReadView, Record, RowVisitor, Store};
 use fjall::{
-    Config, Database as FjallDatabase, Keyspace as FjallPartition,
+    Database as FjallDatabase, Keyspace as FjallPartition,
     KeyspaceCreateOptions as PartitionCreateOptions, PersistMode, Readable,
 };
 use spindle_core::{
@@ -555,6 +555,28 @@ impl FjallStore {
         Ok(store)
     }
 
+    /// [`Self::open`] with a block cache of up to `cache_bytes`, where
+    /// [`Self::open`] sizes it from the memory available.
+    ///
+    /// The server opens its store this way, with `[storage]
+    /// block_cache_bytes`. See [`crate::cache_size`] for why the size
+    /// matters and how it is chosen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the keyspace cannot be opened.
+    pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: u64) -> Result<Self, StoreError> {
+        let store = Self::open_unchecked_with_cache(path, cache_bytes)?;
+        store.check_schema()?;
+        Ok(store)
+    }
+
+    /// The most bytes of blocks this store's cache will hold.
+    #[must_use]
+    pub fn cache_capacity(&self) -> u64 {
+        self.db.cache_capacity()
+    }
+
     /// Open without checking the schema marker.
     ///
     /// For `spindle migrate` and nothing else. Migration has to read a store
@@ -571,12 +593,22 @@ impl FjallStore {
     ///
     /// Returns [`StoreError`] if the keyspace cannot be opened.
     pub fn open_unchecked(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_unchecked_with_cache(path, crate::cache_size::automatic())
+    }
+
+    fn open_unchecked_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: u64,
+    ) -> Result<Self, StoreError> {
         // `Database::open`, not `create_or_recover`: the latter is
         // `#[doc(hidden)]` and documented as fjall's own no-background-threads
         // variant for testing. It happens to be what `open` calls today, and
         // depending on that would make a patch release of the engine a
         // silent change to how this server runs.
-        let db = FjallDatabase::open(Config::new(path.as_ref())).map_err(|error| {
+        let opened = FjallDatabase::builder(path.as_ref())
+            .cache_size(cache_bytes)
+            .open();
+        let db = opened.map_err(|error| {
             // fjall 3 refuses a store written by fjall 2 outright: the on-disk
             // format changed and there is no in-process upgrade. Its own error
             // says `InvalidVersion(Some(V2))`, which tells an operator that

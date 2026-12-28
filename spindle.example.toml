@@ -55,6 +55,16 @@ path = "./data"
 # are read back from disk on demand, so a long room's index stays this deep
 # however long the room gets. 0 keeps the whole log in memory.
 # log_tail_window = 8192
+# Most bytes of the store's blocks kept in memory. Once the store holds more
+# than a few hundred megabytes, a cache that is too small makes each row read
+# from disk re-read megabytes of index: a few hundred MiB suits a store of
+# several gigabytes, and less than 16 MiB per core is always too little for
+# one. It is a ceiling, reached only as blocks are read, and memory use grows
+# by up to this much. 0, the default, is an eighth of the machine's memory,
+# or of a container or systemd limit when that is lower, between 32 MiB and
+# 512 MiB (32 MiB per core past 16 cores). The startup log names the size
+# chosen. A value from 1 to 1048575 is refused.
+# block_cache_bytes = 0
 # How hard a commit is made durable before it is acknowledged.
 #   "strict"  fsync data and metadata for every commit.
 #   "group"   one fsync shared by concurrent commits. The default.
