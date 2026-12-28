@@ -87,6 +87,10 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net"] }
 toml = "1.1"
 tower = "0.5"
+# gzip for the large read answers (`compress.rs`). reqwest already brings
+# this crate in to decode gzip, so naming it adds no crate; brotli and zstd
+# would.
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
