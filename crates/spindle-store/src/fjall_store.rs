@@ -33,6 +33,17 @@ pub enum Fault {
     AfterWrites(u64),
 }
 
+/// Journal bytes past which a flush also deletes the journal.
+///
+/// The engine starts a new journal, and so can delete the old one, on a flush
+/// that finds it longer than 64 MB. A new journal is allocated at 64 MiB, so
+/// a file larger than that is one that was written past both.
+const JOURNAL_ROTATES_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Unmerged segments at which the engine starts a compaction (its default,
+/// which [`FjallStore`] does not change).
+const COMPACTION_TRIGGER: usize = 4;
+
 const NO_FAULT: u8 = 0;
 const FAULT_AT_SYNC: u8 = 1;
 const FAULT_REFUSING: u8 = 2;
@@ -390,6 +401,67 @@ impl FjallStore {
         self.injected(false)?;
         self.latch(self.partition.major_compact().map_err(StoreError::from))?;
         Ok(())
+    }
+
+    /// Bytes the journal files take on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if a file cannot be measured.
+    pub fn journal_bytes(&self) -> Result<u64, StoreError> {
+        Ok(self.db.journal_disk_space()?)
+    }
+
+    /// Turn a long journal into a segment, so the next open does not replay
+    /// it. Returns whether it did.
+    ///
+    /// An open replays the journal row by row before the server can answer
+    /// anything. Rows already in a segment are read and looked up too, only
+    /// not inserted, which is most of the cost: what helps is the journal
+    /// being deleted. The engine does that by itself on the first memtable
+    /// flush past 64 MB, and one that comes just short of it leaves the
+    /// journal to grow to twice that. This brings the flush forward.
+    ///
+    /// It does nothing when the journal is too short to be deleted
+    /// ([`JOURNAL_ROTATES_BYTES`]), or when one more segment would start a
+    /// compaction: the close would have to wait for that, and it can rewrite
+    /// hundreds of megabytes. The next flush while serving starts it
+    /// instead, in the background.
+    ///
+    /// Only ever an optimisation. The engine deletes the journal after the
+    /// segment that replaces it is durable, so a process killed in here, a
+    /// full disk or a `false` leaves a store that opens as it does without
+    /// this call.
+    ///
+    /// It waits for the segment for `limit` at most, and polls rather than
+    /// calling the engine's own wait: that one never returns if the thread
+    /// writing the segment has failed. Call it with no other writer left.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error, or the disk guard's refusal, if the flush
+    /// cannot start.
+    pub fn flush_for_close(&self, limit: std::time::Duration) -> Result<bool, StoreError> {
+        if self.journal_bytes()? <= JOURNAL_ROTATES_BYTES
+            || !self.accepts_writes()
+            || self.partition.l0_table_count() + 1 >= COMPACTION_TRIGGER
+        {
+            return Ok(false);
+        }
+        // The engine takes the journal's length from the file's offset, and
+        // the offset of a journal it reopened is zero until something is
+        // appended. So append something: the marker, unchanged. Going
+        // through `put` also asks the disk guard for the room.
+        self.put(&store_marker(), &SchemaMarker::current().encode())?;
+        self.latch(self.partition.rotate_memtable().map_err(StoreError::from))?;
+        let deadline = std::time::Instant::now() + limit;
+        while self.partition.sealed_memtable_count() > 0 {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(true)
     }
 
     /// Journal a finished batch of `rows` operations without syncing it.
