@@ -59,6 +59,11 @@ The v0.1 deployment envelope needs these controls:
 - Set a process/container memory ceiling and a finite storage quota for
   the database and media. Size them from the intended workload and measured
   usage. Monitor memory, free disk, health, federation backlog and errors.
+  `[storage] block_cache_bytes` is the largest single part of that memory
+  that you can set. By default it is an eighth of the memory ceiling,
+  between 32 MiB and 512 MiB. A store of several gigabytes needs a few
+  hundred MiB: below that, each row read from disk re-reads the store's
+  index.
   A quota prevents runaway growth, but a full disk causes an outage.
   The disk-full drill in CI checks write refusals. It does not prove continued availability.
 - Take stopped-server database backups and separate media backups. Keep

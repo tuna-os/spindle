@@ -1065,7 +1065,6 @@ impl Rooms {
                 recovery: recovery.as_ref(),
             },
         )
-        .map(|_| ())
     }
 
     /// Store the bodies of the state a seed names, and index its memberships
@@ -1486,6 +1485,11 @@ impl Rooms {
         let (create_id, create_json, room_id) = self.birth(creator, key, &create_content)?;
         let mut log = RoomLog::new(spindle_store::ReadView::key_table(self.store.as_ref()));
         self.authorize(&log, &room_id, &create_id, &create_json, None)?;
+        // Held until the room is registered, so no position covers a part of
+        // it. A sync that saw one loaded the room as it stood on disk, and
+        // went on reading that copy while later events landed: their
+        // positions were in its token, and the events were in no answer.
+        let birth = self.reserve_stream_id();
         self.commit_event(
             &mut log,
             &room_id,
@@ -1559,6 +1563,7 @@ impl Rooms {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(room_id.clone(), self.slot(Arc::new(RwLock::new(log))));
+        drop(birth);
         self.enforce_resident_budget();
         Ok(room_id)
     }
@@ -7720,9 +7725,6 @@ impl Rooms {
                 None => (serde_json::json!({ "membership": "leave" }), entry.li.get()),
             };
             self.index_membership(room_id, Some(key.state_key()), &content, li)?;
-            // The append's own wake came before this row, and to a user it
-            // files under the room for the first time was another room's.
-            self.wakes.room(room_id);
         }
         // After the index above: the class counts live remote members.
         self.note_class(log, room_id, entry, settling.resolved)
@@ -7826,7 +7828,7 @@ impl Rooms {
             case_of(state_key.is_some(), resolved),
         );
 
-        let settling = self.persist_entry(
+        self.persist_entry(
             log,
             room_id,
             &entry,
@@ -7845,7 +7847,6 @@ impl Rooms {
                 recovery: None,
             },
         )?;
-        self.settle(log, room_id, &entry, &settling)?;
         self.prune_stuck_extremities(log, room_id, &entry.event_id, &json);
         self.enqueue_outbound(log, room_id, &event_id, &json)?;
         Ok(event_id)
@@ -8254,7 +8255,7 @@ impl Rooms {
         );
 
         let content = json["content"].clone();
-        let settling = self.persist_entry(
+        self.persist_entry(
             log,
             room_id,
             &entry,
@@ -8273,7 +8274,6 @@ impl Rooms {
                 recovery: None,
             },
         )?;
-        self.settle(log, room_id, &entry, &settling)?;
         self.prune_stuck_extremities(log, room_id, &entry.event_id, json);
         // A federated redaction has the same effect as one authored here.
         // The target's location changed in v11, so it was resolved above
@@ -8501,7 +8501,7 @@ impl Rooms {
         entry: &LogEntry,
         event_id: &str,
         input: &PersistInput<'_>,
-    ) -> Result<Settling, RoomError> {
+    ) -> Result<(), RoomError> {
         // Keep the unread index current while it is warm. Only if cached:
         // a cold room's index is built from the log on first use, so there
         // is nothing to maintain until someone asks.
@@ -8663,44 +8663,91 @@ impl Rooms {
         // a number the target does not describe.
         let started = std::time::Instant::now();
         let landed = room_store.journal_entry_with(entry, log, &extra);
-        // The id is released on *both* outcomes, before the `?`. An
-        // allocated id that is never resolved holds the watermark forever,
-        // which does not lose this event -- it makes every later event
-        // invisible to every client.
-        let released = match &landed {
-            Ok(()) => {
-                // Before the id is released: push may read the event as
-                // soon as the stream position covers it.
-                self.commit_times.record(event_id);
-                self.stream.commit(stream_id)
-            }
-            Err(_) => self.stream.abandon(stream_id),
-        };
-        // Events in other rooms may have been waiting for this id, and
-        // the wakes of their own appends came too early to show them.
-        if released == Released::Others {
-            self.wakes.everyone();
-        }
-        landed?;
-        self.metrics.observe_append("group", started.elapsed());
+        let took = started.elapsed();
+        let published = self.publish_entry(
+            log,
+            room_id,
+            entry,
+            event_id,
+            stream_id,
+            input,
+            &settling,
+            landed.map_err(Into::into),
+        );
+        self.metrics.observe_append("group", took);
+        published
+    }
 
-        // The index is derived from the event that just landed, and only from
-        // an event that landed: writing it before the commit would leave a
-        // user joined to a room whose membership event was never stored.
-        let indexed = if input.event_type == "m.room.member" {
+    /// Release an append's stream position, once everything a sync reads
+    /// for it is in place, and wake the waiters it is news for.
+    ///
+    /// The membership index is derived from the event that just landed, and
+    /// only from an event that landed: writing it before the entry would
+    /// leave a user joined to a room whose membership event was never
+    /// stored. It is written before the position is released, because a
+    /// sync reads the rooms it is to describe from the index and hands out
+    /// the position as its token. One that saw the position and not the row
+    /// would skip the join, and no later sync would go back for it.
+    ///
+    /// Settling is inside the same gate, for the same reason: state
+    /// resolution can move a membership other than this event's own, and
+    /// re-indexing that after the position was released left the same gap
+    /// one step removed -- a sync could hand out a token covering the
+    /// resolution while the index still described the membership it
+    /// replaced. Only the live append paths settle (`before` is set);
+    /// import and seeding keep the behaviour they had.
+    ///
+    /// The position is released on *every* outcome, including an index or
+    /// settle failure after the entry landed. An allocated id that is
+    /// never resolved holds the watermark forever, which does not lose this
+    /// event -- it makes every later event invisible to every client. The
+    /// commit time is likewise recorded before the release even then:
+    /// push may read the event as soon as the position covers it.
+    ///
+    /// The wake comes after all of it, so a waiter that looks to see
+    /// whether the room is any business of its user's finds the index
+    /// already saying so, someone this very event brings in included.
+    /// It is for everyone when the release also made other writers' ids
+    /// visible -- their wakes came too early to show their news, and this
+    /// writer is the only one left to say so -- and on a failure after
+    /// the entry landed, because the event itself is news however the
+    /// indexing went. Abandoning an id that releases others wakes
+    /// everyone for the same reason; abandoning one that releases only
+    /// itself is no news at all.
+    #[allow(clippy::too_many_arguments, reason = "an append is what it is")]
+    fn publish_entry(
+        &self,
+        log: &RoomLog,
+        room_id: &str,
+        entry: &LogEntry,
+        event_id: &str,
+        stream_id: u64,
+        input: &PersistInput<'_>,
+        settling: &Settling,
+        landed: Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        if let Err(error) = landed {
+            if self.stream.abandon(stream_id) == Released::Others {
+                self.wakes.everyone();
+            }
+            return Err(error);
+        }
+        let mut outcome = if input.event_type == "m.room.member" {
             self.index_membership(room_id, input.state_key, input.content, entry.li.get())
         } else {
             Ok(())
         };
-        // After the index, which is where a waiter looks to see whether
-        // the room is any business of its user's: someone this very event
-        // brings in must find themselves there. On a failure too, because
-        // the event itself landed.
-        match indexed {
-            Ok(()) => self.wakes.room(room_id),
-            Err(_) => self.wakes.everyone(),
+        if outcome.is_ok() && input.before.is_some() {
+            outcome = self.settle(log, room_id, entry, settling);
         }
-        indexed.map(|()| settling)
+        self.commit_times.record(event_id);
+        let released = self.stream.commit(stream_id);
+        if released == Released::Others || outcome.is_err() {
+            self.wakes.everyone();
+        } else {
+            self.wakes.room(room_id);
+        }
+        outcome
     }
 
     /// Record `(user, room) -> membership` so `/joined_rooms` need not open
@@ -10053,7 +10100,7 @@ fn highest_stream_id(
 
 #[cfg(test)]
 mod stream_index_tests {
-    use spindle_store::{FjallStore, Store};
+    use spindle_store::{FjallStore, ReadView, Store};
     use tempfile::TempDir;
 
     use super::{StreamRecord, backfill_room_stream_index, highest_stream_id, highest_stream_row};
@@ -10189,6 +10236,189 @@ mod stream_index_tests {
             "the third row is above the position this sync may describe"
         );
         assert_eq!(rooms.room_slice(room, 1, 2).unwrap(), vec![11]);
+    }
+
+    /// Run `write` and stop it as it starts to index the membership it has
+    /// just stored, then say what position a sync would answer with there.
+    ///
+    /// Indexing a membership starts by taking the `departures` lock, so
+    /// holding it stops the writer at that point, with no race to win.
+    fn position_while_indexing(
+        rooms: &super::Rooms,
+        store: &FjallStore,
+        stream_id: u64,
+        write: impl FnOnce() + Send,
+    ) -> u64 {
+        std::thread::scope(|scope| {
+            let held = rooms.departures.lock().unwrap();
+            let writer = scope.spawn(write);
+            let waiting = std::time::Instant::now();
+            while store
+                .get(&spindle_core::keys::stream(stream_id))
+                .unwrap()
+                .is_none()
+            {
+                assert!(waiting.elapsed().as_secs() < 30, "nothing was stored");
+                std::thread::yield_now();
+            }
+            // Stored. Time for a writer that would publish it already.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let position = rooms.stream_position();
+            drop(held);
+            writer.join().unwrap();
+            position
+        })
+    }
+
+    fn signing_key() -> ruma::signatures::Ed25519KeyPair {
+        let document = ruma::signatures::Ed25519KeyPair::generate();
+        ruma::signatures::Ed25519KeyPair::from_der(&document, "0".to_owned()).unwrap()
+    }
+
+    fn create_public(rooms: &super::Rooms, key: &ruma::signatures::Ed25519KeyPair) -> String {
+        rooms
+            .create(
+                "@alice:example.org",
+                key,
+                None,
+                None,
+                Some("public_chat"),
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &serde_json::Map::new(),
+            )
+            .unwrap()
+    }
+
+    /// A position covers no part of a room that is still being created. A
+    /// sync given one loaded the room half made, went on reading that copy,
+    /// and answered with a token past events it had not sent: the client got
+    /// the room without its create event and its own join.
+    #[test]
+    fn a_position_covers_none_of_a_room_still_being_created() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let key = signing_key();
+        // Whether or not a position is set aside for the birth, the first
+        // stored event of the room is at one of these two.
+        let before = rooms.stream_position();
+        let during = position_while_indexing(&rooms, &store, before + 2, || {
+            create_public(&rooms, &key);
+        });
+        assert_eq!(during, before, "a sync was shown part of the room");
+        assert!(rooms.stream_position() > before + 2);
+    }
+
+    /// A position covers a join only once the index a sync reads its rooms
+    /// from has it. A token handed out in between skips the room.
+    #[test]
+    fn a_position_covers_no_join_the_index_lacks() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let (bob, key) = ("@bob:example.org", signing_key());
+        let room_id = create_public(&rooms, &key);
+        let before = rooms.stream_position();
+        let during = position_while_indexing(&rooms, &store, before + 1, || {
+            rooms
+                .set_membership(&room_id, bob, bob, "join", None, &key)
+                .unwrap();
+        });
+        assert_eq!(during, before, "the position covers an unindexed join");
+        assert_eq!(rooms.stream_position(), before + 1);
+        assert_eq!(rooms.joined(bob).unwrap(), vec![room_id]);
+    }
+
+    /// Settling is inside the same gate. State resolution can move a
+    /// membership other than the appended event's own; publishing the
+    /// position before re-indexing it would hand out a token covering
+    /// the resolution while the index still described the membership it
+    /// replaced. Driven through `publish_entry` directly, with the index
+    /// first made to disagree with the room's state, so the only writer
+    /// that can put it right is the settle under test.
+    #[test]
+    fn a_position_covers_no_membership_settling_has_not_indexed() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let (bob, key) = ("@bob:example.org", signing_key());
+        let room_id = create_public(&rooms, &key);
+        rooms
+            .set_membership(&room_id, bob, bob, "join", None, &key)
+            .unwrap();
+        // The index now disagrees with the state settling reads.
+        rooms
+            .index_membership(
+                &room_id,
+                Some(bob),
+                &serde_json::json!({ "membership": "leave" }),
+                0,
+            )
+            .unwrap();
+        assert!(rooms.joined(bob).unwrap().is_empty());
+
+        let before = rooms.stream_position();
+        let stream_id = rooms.stream.allocate();
+        assert_eq!(stream_id, before + 1);
+        rooms
+            .with_room_read(&room_id, |rooms, log| {
+                let entry = log.entries().next_back().unwrap();
+                let content = serde_json::json!({ "body": "hi" });
+                let json = serde_json::json!({ "type": "m.room.message" });
+                let tips = std::collections::BTreeSet::new();
+                let input = super::PersistInput {
+                    event_type: "m.room.message",
+                    state_key: None,
+                    sender: bob,
+                    content: &content,
+                    json: &json,
+                    transaction: None,
+                    before: Some(super::Before {
+                        current: None,
+                        tips: &tips,
+                    }),
+                    recovery: None,
+                };
+                let settling = super::Settling {
+                    moved: [super::StateKey::new("m.room.member", bob)]
+                        .into_iter()
+                        .collect(),
+                    changes: Vec::new(),
+                    resolved: true,
+                };
+                std::thread::scope(|scope| {
+                    // Indexing starts by taking this lock, so holding it
+                    // stops the settle at that point, with no race to win.
+                    let held = rooms.departures.lock().unwrap();
+                    let writer = scope.spawn(|| {
+                        rooms.publish_entry(
+                            log,
+                            &room_id,
+                            &entry,
+                            entry.event_id.as_str(),
+                            stream_id,
+                            &input,
+                            &settling,
+                            Ok(()),
+                        )
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    assert_eq!(
+                        rooms.stream_position(),
+                        before,
+                        "the position covers a membership settling has not indexed"
+                    );
+                    drop(held);
+                    writer.join().unwrap()
+                })
+            })
+            .unwrap();
+        assert_eq!(rooms.stream_position(), before + 1);
+        assert_eq!(rooms.joined(bob).unwrap(), vec![room_id]);
     }
 
     /// A hole above the highest indexed id is filled; the rows below it are
