@@ -986,6 +986,7 @@ mod tests {
                 .rooms
                 .stream_events(before, self.rooms.stream_position(), BATCH_LIMIT)
                 .unwrap();
+            let mut badges = Badges::default();
             let mut pass = Pass {
                 rooms: &self.rooms,
                 pushers: &self.pushers,
@@ -995,6 +996,7 @@ mod tests {
                 readers_of: HashMap::new(),
                 rulesets: HashMap::new(),
                 facts: HashMap::new(),
+                badges: &mut badges,
             };
             let scans = self.store.scans();
             let notified = records
