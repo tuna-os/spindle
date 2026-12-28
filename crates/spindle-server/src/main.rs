@@ -95,6 +95,11 @@ async fn serve() -> ExitCode {
         }
     };
 
+    #[cfg(unix)]
+    let Ok(admin_socket) = bind_admin_token_socket(&config) else {
+        return ExitCode::FAILURE;
+    };
+
     tracing::info!("spindle listening on {bind} as {name}");
     warn_if_proxy_unset(&bind, &config.server.trusted_proxies);
     warn_if_registration_open(&config, &bind);
@@ -102,7 +107,7 @@ async fn serve() -> ExitCode {
     // that binds and then discovers it cannot sign has already told a client it
     // was ready to take events it cannot create.
     let metrics = Arc::new(spindle_server::metrics::Metrics::new());
-    let Some(app) = build_app(config, Arc::clone(&store), Arc::clone(&metrics)) else {
+    let Some((app, state)) = build_app(config, Arc::clone(&store), Arc::clone(&metrics)) else {
         return ExitCode::FAILURE;
     };
     // into_make_service_with_connect_info, so the rate limiter can see peer
@@ -138,6 +143,12 @@ async fn serve() -> ExitCode {
         None => None,
     };
 
+    // Nothing after this returns early, so its task is always closed below.
+    #[cfg(unix)]
+    let admin_socket = admin_socket.map(|socket| socket.serve(state));
+    #[cfg(not(unix))]
+    drop(state);
+
     // One signal drains both listeners. The main one stops accepting and
     // waits for its connections itself; the federation one is told the
     // same and joined below, so that when the store closes no task still
@@ -162,10 +173,20 @@ async fn serve() -> ExitCode {
             tracing::error!("federation listener did not stop cleanly: {error}");
         }
     }
+    #[cfg(unix)]
+    if let Some(socket) = admin_socket {
+        socket.close().await;
+    }
     drop(periodic_sync);
     close_store(store).await;
     flush_traces(tracer_provider);
-    if wedged.load(std::sync::atomic::Ordering::Acquire) {
+    exit_code(served, wedged.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// What the process says on its way out: a failure when the store wedged or
+/// the listener stopped on its own, so that a supervisor restarts it.
+fn exit_code(served: std::io::Result<()>, wedged: bool) -> ExitCode {
+    if wedged {
         return ExitCode::FAILURE;
     }
     match served {
@@ -339,12 +360,33 @@ async fn close_store(mut store: Arc<FjallStore>) {
         }
     }
 }
-/// The router, or `None` with the reason logged.
+
+/// Bind the socket `spindle issue-admin-token` asks on, when the config
+/// names one (#1269). Failing to is fatal, as for every listener the
+/// operator asked for; the reason is logged here.
+#[cfg(unix)]
+fn bind_admin_token_socket(
+    config: &Config,
+) -> Result<Option<spindle_server::host_admin::socket::Listener>, ()> {
+    let Some(path) = &config.auth.admin_token_socket else {
+        return Ok(None);
+    };
+    spindle_server::host_admin::socket::Listener::bind(path)
+        .map(Some)
+        .map_err(|error| {
+            tracing::error!(
+                "cannot bind auth.admin_token_socket {}: {error}",
+                path.display()
+            );
+        })
+}
+
+/// The router and the state behind it, or `None` with the reason logged.
 fn build_app(
     config: spindle_server::Config,
     store: Arc<FjallStore>,
     metrics: Arc<spindle_server::metrics::Metrics>,
-) -> Option<axum::Router> {
+) -> Option<(axum::Router, spindle_server::AppState)> {
     match spindle_server::app_warming(config, store, metrics) {
         Ok(app) => Some(app),
         Err(error) => {

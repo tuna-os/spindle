@@ -446,6 +446,13 @@ registrations = []
 # builtin_oidc = true.
 # oidc_issuer = "https://auth.example.org/"
 
+# A prototype, off unless set (#1269). A Unix socket on which the running
+# server gives `spindle issue-admin-token <config> <localpart>` a short-lived
+# admin API token. Only root and the server's own user get an answer. Use an
+# absolute path in a directory only the server writes to, such as the storage
+# directory; never one shared with another container. See docs/lifecycle.md.
+# admin_token_socket = "/var/lib/spindle/admin.sock"
+
 # Upstream OIDC identity providers (#610): sign-in through Authelia,
 # Keycloak, Kanidm, ... with each upstream identity linked to one account
 # here, as MAS's upstream_oauth2. The sign-in pages show a button per

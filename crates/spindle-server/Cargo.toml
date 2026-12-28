@@ -45,7 +45,8 @@ serde-saphyr.workspace = true
 regex.workspace = true
 spindle-core = { path = "../spindle-core" }
 spindle-store = { path = "../spindle-store" }
-tokio.workspace = true
+# `io-util` for the admin token socket (`host_admin/socket.rs`).
+tokio = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

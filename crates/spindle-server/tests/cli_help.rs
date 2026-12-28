@@ -5,30 +5,34 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-/// Every command, and whether it needs the server stopped. Written out so
+/// Every command, and the state it needs the server in. Written out so
 /// that a command added without its help line shows up as a difference.
-const COMMANDS: &[(&str, bool)] = &[
-    ("backup", true),
-    ("gc", true),
-    ("import-mas", true),
-    ("import-synapse", true),
-    ("import-synapse-rehearsal", true),
-    ("issue-reset-link", true),
-    ("link-identity", true),
-    ("list-identities", true),
-    ("maintain", true),
-    ("migrate", true),
-    ("promote-admin", true),
-    ("prune-snapshots", false),
-    ("recover-synapse-rooms", false),
-    ("reindex-search", true),
-    ("restore", true),
-    ("set-password-hash", true),
-    ("sfu", true),
-    ("stats", true),
-    ("unlink-identity", true),
-    ("verify", true),
-    ("verify-media", true),
+const COMMANDS: &[(&str, &str)] = &[
+    ("backup", "stopped"),
+    ("gc", "stopped"),
+    ("import-mas", "stopped"),
+    ("import-synapse", "stopped"),
+    ("import-synapse-rehearsal", "stopped"),
+    #[cfg(unix)]
+    ("issue-admin-token", "running"),
+    ("issue-reset-link", "stopped"),
+    ("link-identity", "stopped"),
+    ("list-identities", "stopped"),
+    ("maintain", "stopped"),
+    ("migrate", "stopped"),
+    ("promote-admin", "stopped"),
+    ("prune-snapshots", "any"),
+    ("recover-synapse-rooms", "any"),
+    ("reindex-search", "stopped"),
+    ("restore", "stopped"),
+    #[cfg(unix)]
+    ("revoke-admin-token", "running"),
+    ("set-password-hash", "stopped"),
+    ("sfu", "stopped"),
+    ("stats", "stopped"),
+    ("unlink-identity", "stopped"),
+    ("verify", "stopped"),
+    ("verify-media", "stopped"),
 ];
 
 /// Run in an empty directory, so that no stray file is taken for a config
@@ -52,12 +56,12 @@ fn text(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn help_lists_every_command_and_whether_the_server_must_be_stopped() {
+fn help_lists_every_command_and_the_state_the_server_must_be_in() {
     for form in ["help", "--help", "-h"] {
         let output = run(&[form]);
         assert!(output.status.success(), "{form}: {output:?}");
         let help = text(&output.stdout);
-        let listed: Vec<(&str, bool)> = help
+        let listed: Vec<(&str, &str)> = help
             .lines()
             .skip_while(|line| !line.starts_with("Commands"))
             .skip(1)
@@ -65,13 +69,9 @@ fn help_lists_every_command_and_whether_the_server_must_be_stopped() {
             .map(|line| {
                 let mut words = line.split_whitespace();
                 let name = words.next().unwrap();
-                let stopped = match words.next() {
-                    Some("stopped") => true,
-                    Some("any") => false,
-                    other => panic!("{other:?} in {line}"),
-                };
+                let server = words.next().unwrap();
                 assert!(words.next().is_some(), "no description: {line}");
-                (name, stopped)
+                (name, server)
             })
             .collect();
         assert_eq!(listed, COMMANDS, "{help}");

@@ -1357,13 +1357,13 @@ pub fn unguessable_password() -> String {
     hex(&bytes)
 }
 
-fn random_token(prefix: &str) -> String {
+pub(crate) fn random_token(prefix: &str) -> String {
     let mut bytes = [0_u8; TOKEN_BYTES];
     crate::secrets::fill(&mut bytes);
     format!("{prefix}_{}", hex(&bytes))
 }
 
-fn random_id(prefix: &str) -> String {
+pub(crate) fn random_id(prefix: &str) -> String {
     let mut bytes = [0_u8; 8];
     crate::secrets::fill(&mut bytes);
     format!("{prefix}{}", hex(&bytes).to_uppercase())
