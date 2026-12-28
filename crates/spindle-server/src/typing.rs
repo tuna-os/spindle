@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
+use crate::wakes::Missed;
 
 /// The longest a client may claim to be typing.
 ///
@@ -32,7 +32,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Who is typing where.
 pub struct Typing {
     active: Mutex<HashMap<String, HashMap<String, Instant>>>,
-    changed: Notify,
+    changed: crate::wakes::Wakes,
     max_timeout: Duration,
 }
 
@@ -59,7 +59,7 @@ impl Typing {
     pub fn with_max_timeout(max_timeout: Duration) -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
-            changed: Notify::new(),
+            changed: crate::wakes::Wakes::default(),
             max_timeout,
         }
     }
@@ -103,7 +103,7 @@ impl Typing {
             }
         };
         if changed {
-            self.changed.notify_waiters();
+            self.changed.room(room_id);
         }
     }
 
@@ -133,18 +133,27 @@ impl Typing {
         users
     }
 
-    /// Wait until the set of typists changes anywhere, or `timeout` elapses.
+    /// Where the changes stand, for [`Self::wait`]. Take it before the read
+    /// whose empty answer is the reason to wait.
+    #[must_use]
+    pub fn cursor(&self) -> crate::wakes::Cursor {
+        self.changed.cursor()
+    }
+
+    /// Wait until the set of typists changes after `seen` in a room that
+    /// `concerns` the waiter, or `timeout` elapses.
     ///
     /// Only a *change* wakes a waiter, never the mere fact that someone is
     /// typing. A `/sync` that returned early whenever anyone was mid-sentence
     /// would answer instantly, be re-issued instantly, and burn a client's
     /// battery for as long as the conversation lasted.
-    pub async fn wait(&self, timeout: Duration) {
-        // Created before the caller re-reads, for the same reason
-        // `Rooms::wait_past` does it: a change landing in between would
-        // otherwise be missed and the client would wait out the full timeout.
-        let notified = self.changed.notified();
-        let _ = tokio::time::timeout(timeout, notified).await;
+    pub async fn wait(
+        &self,
+        seen: crate::wakes::Cursor,
+        timeout: Duration,
+        concerns: impl Fn(&str) -> bool,
+    ) {
+        let _ = tokio::time::timeout(timeout, self.changed.wait(seen, concerns)).await;
     }
 
     /// [`Self::wait`], but also until the next notice runs out.
@@ -154,13 +163,39 @@ impl Typing {
     /// of an expiry too, or the client shows the typist until the poll's
     /// own timeout (#902). Only a notice not yet expired can end the wait,
     /// so one that has run out does not wake it again and again.
-    pub async fn wait_or_expiry(&self, timeout: Duration) {
-        let notified = self.changed.notified();
-        let now = Instant::now();
-        let until_expiry = self
-            .next_expiry(now)
-            .map_or(timeout, |at| timeout.min(at.saturating_duration_since(now)));
-        let _ = tokio::time::timeout(until_expiry, notified).await;
+    pub async fn wait_or_expiry(
+        &self,
+        mut seen: crate::wakes::Cursor,
+        timeout: Duration,
+        concerns: impl Fn(&str) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // Before the record is read, as `Wakes::wait` does it.
+            let next = self.changed.next();
+            match self.changed.missed(seen) {
+                Missed::Nothing => {}
+                Missed::Everyone => return,
+                Missed::Rooms(rooms, upto) => {
+                    if rooms.iter().any(|room| concerns(room)) {
+                        return;
+                    }
+                    seen = upto;
+                }
+            }
+            // Read again after every change, whichever room it was in: a
+            // new notice can be the next to run out.
+            let now = Instant::now();
+            let until = self
+                .next_expiry(now)
+                .map_or(deadline, |at| deadline.min(at));
+            if tokio::time::timeout(until.saturating_duration_since(now), next)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
     }
 
     /// The soonest moment after `now` at which a notice runs out.

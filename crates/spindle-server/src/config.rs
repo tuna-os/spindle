@@ -2021,6 +2021,13 @@ pub struct StorageConfig {
     /// resident, the behaviour before the window existed.
     #[serde(default = "default_log_tail_window")]
     pub log_tail_window: usize,
+    /// The most bytes of store blocks kept in memory. A store of several
+    /// gigabytes has index blocks of megabytes each, and one that is not
+    /// in this cache is read and checksummed again for every row looked
+    /// up through it. `0`, the default, sizes it from the memory this
+    /// process may use: see [`spindle_store::cache_size::automatic`].
+    #[serde(default)]
+    pub block_cache_bytes: u64,
     /// How hard a commit is made durable before it is acknowledged.
     /// `group` (the default) shares one fsync between concurrent commits.
     /// See [`DurabilityMode`] for what each mode does to security writes.
@@ -2085,6 +2092,22 @@ impl From<DurabilityMode> for spindle_store::Durability {
             DurabilityMode::Strict => Self::Strict,
             DurabilityMode::Group => Self::Group,
             DurabilityMode::Relaxed => Self::Relaxed,
+        }
+    }
+}
+
+/// The smallest cache an operator may ask for: below it the likely mistake
+/// is a number of mebibytes where bytes were meant.
+const MIN_BLOCK_CACHE_BYTES: u64 = 1024 * 1024;
+
+impl StorageConfig {
+    /// The block cache the server opens its store with: what the operator
+    /// chose, or the automatic size.
+    #[must_use]
+    pub fn cache_bytes(&self) -> u64 {
+        match self.block_cache_bytes {
+            0 => spindle_store::cache_size::automatic(),
+            chosen => chosen,
         }
     }
 }
@@ -2204,6 +2227,7 @@ impl Default for StorageConfig {
             warm_concurrency: default_warm_concurrency(),
             max_resident_rooms: default_max_resident_rooms(),
             log_tail_window: default_log_tail_window(),
+            block_cache_bytes: 0,
             durability: DurabilityMode::default(),
             relaxed_sync_interval_ms: default_relaxed_sync_interval_ms(),
             exit_on_write_refused_secs: default_exit_on_write_refused_secs(),
@@ -2469,6 +2493,15 @@ impl Config {
     }
 
     fn validate_storage(&self) -> Result<(), ConfigError> {
+        if (1..MIN_BLOCK_CACHE_BYTES).contains(&self.storage.block_cache_bytes) {
+            return Err(ConfigError::Invalid {
+                field: "storage.block_cache_bytes",
+                message: format!(
+                    "must be 0 (sized automatically) or at least {MIN_BLOCK_CACHE_BYTES}; \
+                     the value is in bytes"
+                ),
+            });
+        }
         if self.storage.relaxed_sync_interval_ms == 0 {
             return Err(ConfigError::Invalid {
                 field: "storage.relaxed_sync_interval_ms",

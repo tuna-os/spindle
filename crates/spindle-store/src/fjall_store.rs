@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::group_commit::GroupCommit;
 use crate::interface::{BatchOp, Durability, ReadView, Record, RowVisitor, Store};
 use fjall::{
-    Config, Database as FjallDatabase, Keyspace as FjallPartition,
+    Database as FjallDatabase, Keyspace as FjallPartition,
     KeyspaceCreateOptions as PartitionCreateOptions, PersistMode, Readable,
 };
 use spindle_core::{
@@ -33,6 +33,17 @@ pub enum Fault {
     AfterWrites(u64),
 }
 
+/// Journal bytes past which a flush also deletes the journal.
+///
+/// The engine starts a new journal, and so can delete the old one, on a flush
+/// that finds it longer than 64 MB. A new journal is allocated at 64 MiB, so
+/// a file larger than that is one that was written past both.
+const JOURNAL_ROTATES_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Unmerged segments at which the engine starts a compaction (its default,
+/// which [`FjallStore`] does not change).
+const COMPACTION_TRIGGER: usize = 4;
+
 const NO_FAULT: u8 = 0;
 const FAULT_AT_SYNC: u8 = 1;
 const FAULT_REFUSING: u8 = 2;
@@ -57,6 +68,10 @@ pub struct FjallStore {
     /// increment is far cheaper than the read it is counting.
     reads: AtomicU64,
     scanned: AtomicU64,
+    /// Prefix scans opened, whatever they returned. Apart from `scanned`,
+    /// because a scan that finds nothing still seeks every level of the
+    /// tree, and counts as no rows at all.
+    scans: AtomicU64,
     written: AtomicU64,
     /// Rows written *outside* a batch -- by [`Store::put`] or
     /// [`Store::delete`] -- since open.
@@ -213,6 +228,13 @@ impl FjallStore {
     #[must_use]
     pub fn scanned(&self) -> u64 {
         self.scanned.load(Ordering::Relaxed)
+    }
+
+    /// Prefix scans opened since this store was opened, those that found
+    /// nothing included.
+    #[must_use]
+    pub fn scans(&self) -> u64 {
+        self.scans.load(Ordering::Relaxed)
     }
 
     /// Up to `limit` rows with keys in `start..=end`, from `start`
@@ -392,6 +414,67 @@ impl FjallStore {
         Ok(())
     }
 
+    /// Bytes the journal files take on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if a file cannot be measured.
+    pub fn journal_bytes(&self) -> Result<u64, StoreError> {
+        Ok(self.db.journal_disk_space()?)
+    }
+
+    /// Turn a long journal into a segment, so the next open does not replay
+    /// it. Returns whether it did.
+    ///
+    /// An open replays the journal row by row before the server can answer
+    /// anything. Rows already in a segment are read and looked up too, only
+    /// not inserted, which is most of the cost: what helps is the journal
+    /// being deleted. The engine does that by itself on the first memtable
+    /// flush past 64 MB, and one that comes just short of it leaves the
+    /// journal to grow to twice that. This brings the flush forward.
+    ///
+    /// It does nothing when the journal is too short to be deleted
+    /// ([`JOURNAL_ROTATES_BYTES`]), or when one more segment would start a
+    /// compaction: the close would have to wait for that, and it can rewrite
+    /// hundreds of megabytes. The next flush while serving starts it
+    /// instead, in the background.
+    ///
+    /// Only ever an optimisation. The engine deletes the journal after the
+    /// segment that replaces it is durable, so a process killed in here, a
+    /// full disk or a `false` leaves a store that opens as it does without
+    /// this call.
+    ///
+    /// It waits for the segment for `limit` at most, and polls rather than
+    /// calling the engine's own wait: that one never returns if the thread
+    /// writing the segment has failed. Call it with no other writer left.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error, or the disk guard's refusal, if the flush
+    /// cannot start.
+    pub fn flush_for_close(&self, limit: std::time::Duration) -> Result<bool, StoreError> {
+        if self.journal_bytes()? <= JOURNAL_ROTATES_BYTES
+            || !self.accepts_writes()
+            || self.partition.l0_table_count() + 1 >= COMPACTION_TRIGGER
+        {
+            return Ok(false);
+        }
+        // The engine takes the journal's length from the file's offset, and
+        // the offset of a journal it reopened is zero until something is
+        // appended. So append something: the marker, unchanged. Going
+        // through `put` also asks the disk guard for the room.
+        self.put(&store_marker(), &SchemaMarker::current().encode())?;
+        self.latch(self.partition.rotate_memtable().map_err(StoreError::from))?;
+        let deadline = std::time::Instant::now() + limit;
+        while self.partition.sealed_memtable_count() > 0 {
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(true)
+    }
+
     /// Journal a finished batch of `rows` operations without syncing it.
     fn finish_batch(&self, batch: fjall::OwnedWriteBatch, rows: usize) -> Result<(), StoreError> {
         // Always `Buffer`: the bytes reach the journal and nothing is synced.
@@ -555,6 +638,28 @@ impl FjallStore {
         Ok(store)
     }
 
+    /// [`Self::open`] with a block cache of up to `cache_bytes`, where
+    /// [`Self::open`] sizes it from the memory available.
+    ///
+    /// The server opens its store this way, with `[storage]
+    /// block_cache_bytes`. See [`crate::cache_size`] for why the size
+    /// matters and how it is chosen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the keyspace cannot be opened.
+    pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: u64) -> Result<Self, StoreError> {
+        let store = Self::open_unchecked_with_cache(path, cache_bytes)?;
+        store.check_schema()?;
+        Ok(store)
+    }
+
+    /// The most bytes of blocks this store's cache will hold.
+    #[must_use]
+    pub fn cache_capacity(&self) -> u64 {
+        self.db.cache_capacity()
+    }
+
     /// Open without checking the schema marker.
     ///
     /// For `spindle migrate` and nothing else. Migration has to read a store
@@ -571,12 +676,22 @@ impl FjallStore {
     ///
     /// Returns [`StoreError`] if the keyspace cannot be opened.
     pub fn open_unchecked(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_unchecked_with_cache(path, crate::cache_size::automatic())
+    }
+
+    fn open_unchecked_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: u64,
+    ) -> Result<Self, StoreError> {
         // `Database::open`, not `create_or_recover`: the latter is
         // `#[doc(hidden)]` and documented as fjall's own no-background-threads
         // variant for testing. It happens to be what `open` calls today, and
         // depending on that would make a patch release of the engine a
         // silent change to how this server runs.
-        let db = FjallDatabase::open(Config::new(path.as_ref())).map_err(|error| {
+        let opened = FjallDatabase::builder(path.as_ref())
+            .cache_size(cache_bytes)
+            .open();
+        let db = opened.map_err(|error| {
             // fjall 3 refuses a store written by fjall 2 outright: the on-disk
             // format changed and there is no in-process upgrade. Its own error
             // says `InvalidVersion(Some(V2))`, which tells an operator that
@@ -616,6 +731,7 @@ impl FjallStore {
         Ok(Self {
             reads: AtomicU64::new(0),
             scanned: AtomicU64::new(0),
+            scans: AtomicU64::new(0),
             written: AtomicU64::new(0),
             unbatched: AtomicU64::new(0),
             ungrouped_syncs: AtomicU64::new(0),
@@ -857,6 +973,7 @@ impl ReadView for FjallStore {
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Record>, StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut out = Vec::new();
         for pair in self.partition.prefix(prefix) {
             let (key, value) = pair.into_inner()?;
@@ -867,6 +984,7 @@ impl ReadView for FjallStore {
     }
 
     fn visit_prefix(&self, prefix: &[u8], visit: &mut RowVisitor<'_>) -> Result<(), StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut visited = 0_u64;
         let result = self.partition.prefix(prefix).try_for_each(|pair| {
             let (key, value) = pair.into_inner()?;

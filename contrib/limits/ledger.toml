@@ -697,11 +697,14 @@ text = "A request with no account adds to it."
 "Keyspace::PositionMarker" = { none = "one-per" }
 "Keyspace::RoomClassTransition" = { none = "history" }
 "Keyspace::RecoveredRoom" = { none = "one-per" }
+"backups.rs Backups.known" = { none = "one-per" }
 "delayed.rs Counts.per_room" = { none = "follows" }
 "delayed.rs Counts.per_user" = { none = "follows" }
 "delayed.rs Delayed.restarts" = { none = "follows" }
 "delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "A cache that only saves requests. A token that is not remembered costs one more check, and a live entry is never evicted." }
 "delegated.rs Delegated.verdicts" = { none = "account" }
+"device_changes.rs RecentChanges.in_order" = { caps = ["MAX_RECENT_CHANGES"], test = "it_answers_as_the_store_does_or_not_at_all", shared_by = "all", at_cap = "evict", accepted = "A copy of the newest rows of `Keyspace::DeviceListChange`. A sync whose token is older than the oldest row held reads the rows of the store." }
+"device_changes.rs RecentChanges.latest" = { none = "follows" }
 "devices.rs Devices.refetches" = { caps = ["MAX_WAITING_REFETCHES"], test = "waiting_device_list_fetches_are_capped", shared_by = "all", at_cap = "refuse", accepted = "A row lasts only until its fetch starts. When an update is let go the position of the user does not move, so the next update asks again." }
 "devices.rs Devices.reset_approvals" = { sweep = "approve_cross_signing_reset", untested = true, shared_by = "account", at_cap = "expire" }
 "devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true, shared_by = "account", at_cap = "expire" }
@@ -746,6 +749,7 @@ text = "A request with no account adds to it."
 "presence.rs Presence.live" = { sweep = "sweep", untested = true, shared_by = "account", at_cap = "expire" }
 "presence.rs Presence.syncing" = { none = "one-per" }
 "push_rules.rs CACHE" = { caps = ["DEFAULTS_CACHE_CAP"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache of the default rules of an account. A lost entry is built again from the defaults." }
+"pushers.rs Pushers.holders" = { none = "one-per" }
 "ratelimit.rs RateLimiter.buckets" = { caps = ["MAX_TRACKED_KEYS"], test = "bucket_flood_cannot_reset_live_budgets", shared_by = "all", at_cap = "refuse", accepted = "The limiter judges a key it cannot track as over its limit, so a flood of keys cannot reset a live budget (test `bucket_flood_cannot_reset_live_budgets`). A flood can make new keys wait, which is the safe side." }
 "ratelimit.rs RateLimiter.windows" = { caps = ["MAX_TRACKED_KEYS"], test = "identifier_flood_cannot_allocate_or_reset_live_budgets", shared_by = "all", at_cap = "refuse", accepted = "The limiter judges a key it cannot track as over its limit, so a flood of keys cannot reset a live budget (test `identifier_flood_cannot_allocate_or_reset_live_budgets`). A flood can make new keys wait, which is the safe side." }
 "remote_space.rs SNAPSHOTS" = { caps = ["MAX_SNAPSHOTS"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A short-lived result of a hierarchy fetch that a signed-in account asked for. A lost snapshot is fetched again." }
@@ -767,6 +771,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.participants" = { none = "follows" }
 "rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
 "rooms/mod.rs Rooms.room_versions" = { none = "follows" }
+"rooms/mod.rs Rooms.roster_turns" = { none = "in-flight" }
 "rooms/mod.rs Rooms.server_witnesses" = { none = "follows" }
 "rooms/mod.rs Rooms.state_heads" = { none = "follows" }
 "rooms/mod.rs Rooms.state_render" = { none = "follows" }
@@ -788,3 +793,4 @@ text = "A request with no account adds to it."
 "typing.rs Typing.active" = { none = "one-per" }
 "upstream.rs Provider.keys" = { none = "fixed" }
 "upstream.rs Upstream.spent" = { caps = ["MAX_SPENT"], untested = true, shared_by = "all", at_cap = "evict", accepted = "The entry nearest to its end goes. A replay of it would need the upstream provider to redeem a code twice, which a provider refuses." }
+"wakes.rs Log.rooms" = { caps = ["MAX_ROOM_WAKES"], test = "a_waiter_behind_the_record_is_told_to_look_at_everything", shared_by = "all", at_cap = "evict", accepted = "The record only spares waiting syncs work. A waiter that is behind the oldest wake held reads its rooms again, as each waiter did for each wake before the record was there." }

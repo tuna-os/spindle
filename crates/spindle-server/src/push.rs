@@ -40,6 +40,7 @@ use crate::account_data::AccountData;
 use crate::metrics::{Metrics, PushKind};
 use crate::netguard::{Cidr, VettingResolver, parse_allow_list, permits, redirect_policy};
 use crate::profiles::Profiles;
+use crate::push_badge::Badges;
 use crate::pushers::Pushers;
 use crate::rooms::Rooms;
 
@@ -415,6 +416,7 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
     else {
         return;
     };
+    let mut badges = Badges::default();
     let mut in_flight = InFlight::default();
     let mut next_tick = tokio::time::Instant::now() + TICK;
     loop {
@@ -426,7 +428,7 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
         // room, which is worth doing once for a tick's events and not once
         // for each answer.
         if answered.is_none() {
-            if !judge(&sources, &mut lanes, &mut next_seq) {
+            if !judge(&sources, &mut lanes, &mut next_seq, &mut badges) {
                 return;
             }
             next_tick = tokio::time::Instant::now() + TICK;
@@ -459,7 +461,7 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
 /// Holds the sources strongly for exactly this long, and awaits nothing: a
 /// request in flight to a gateway that never answers must not be what keeps
 /// the store open while the runtime shuts down (#292).
-fn judge(sources: &Sources, lanes: &mut Lanes, next_seq: &mut u64) -> bool {
+fn judge(sources: &Sources, lanes: &mut Lanes, next_seq: &mut u64, badges: &mut Badges) -> bool {
     let (Some(store), Some(rooms), Some(pushers), Some(account_data), Some(profiles)) = (
         sources.store.upgrade(),
         sources.rooms.upgrade(),
@@ -480,11 +482,23 @@ fn judge(sources: &Sources, lanes: &mut Lanes, next_seq: &mut u64) -> bool {
         account_data: &account_data,
         profiles: &profiles,
         pushers_of: HashMap::new(),
+        readers_of: HashMap::new(),
         rulesets: HashMap::new(),
         facts: HashMap::new(),
+        badges,
     };
     match rooms.stream_events(cursor, position, BATCH_LIMIT) {
         Ok((records, advance_to)) => {
+            // Before any badge is counted: the first event's badge
+            // covers what came after it too.
+            // Once per room, however many of the batch's events
+            // are in it: forgetting walks every reader remembered.
+            let mut forgotten = std::collections::HashSet::new();
+            for (room_id, _) in &records {
+                if forgotten.insert(room_id.as_str()) {
+                    pass.badges.forget_room(room_id);
+                }
+            }
             let judged = records
                 .iter()
                 .flat_map(|(room_id, event)| {
@@ -743,8 +757,11 @@ struct Pass<'a> {
     account_data: &'a AccountData,
     profiles: &'a Profiles,
     pushers_of: HashMap<String, Vec<Value>>,
+    /// The joined members of a room who may hold a pusher, by room.
+    readers_of: HashMap<String, Vec<String>>,
     rulesets: HashMap<String, std::sync::Arc<Value>>,
     facts: HashMap<String, RoomFacts>,
+    badges: &'a mut Badges,
 }
 
 impl Pass<'_> {
@@ -756,20 +773,13 @@ impl Pass<'_> {
             return Vec::new();
         }
         let sender = event["sender"].as_str().unwrap_or_default().to_owned();
+        let readers = self.readers_for(room_id, event, &sender);
+        if readers.is_empty() {
+            return Vec::new();
+        }
         let Some(facts) = self.facts_of(room_id) else {
             return Vec::new();
         };
-        // The readers: everyone joined, and -- for an invite -- the one
-        // person the event is addressed to, who is not joined yet and is
-        // exactly who `.m.rule.invite_for_me` exists to reach.
-        let mut readers: Vec<String> = facts.members.iter().cloned().collect();
-        if event["type"] == "m.room.member"
-            && event["content"]["membership"] == "invite"
-            && let Some(invitee) = event["state_key"].as_str()
-            && !readers.iter().any(|reader| reader == invitee)
-        {
-            readers.push(invitee.to_owned());
-        }
         let member_count = facts.members.len();
         let power_levels = facts.power_levels.clone();
         let room_name = facts.name.clone();
@@ -778,11 +788,6 @@ impl Pass<'_> {
 
         let mut out = Vec::new();
         for reader in readers {
-            // A reader's own events never notify: the spec's one rule the
-            // ruleset does not spell out.
-            if reader == sender {
-                continue;
-            }
             let http_pushers = self.live_http_pushers(&reader);
             if http_pushers.is_empty() {
                 continue;
@@ -805,7 +810,7 @@ impl Pass<'_> {
                 continue;
             };
             let tweaks = tweaks_of(&actions);
-            let unread = self.unread_of(&reader);
+            let unread = self.badges.unread(self.rooms, &reader);
 
             // One body per gateway per format: the spec lets devices on
             // the same gateway share a request, and the two formats say
@@ -877,6 +882,35 @@ impl Pass<'_> {
         };
         let committed = self.rooms.committed_at(event["event_id"].as_str()?)?;
         Some((kind, committed))
+    }
+
+    /// Who `event` may notify: everyone joined, and -- for an invite -- the
+    /// one person it is addressed to, who is not joined yet and is exactly
+    /// who `.m.rule.invite_for_me` exists to reach. Not its sender: a
+    /// reader's own events never notify, the spec's one rule the ruleset
+    /// does not spell out.
+    ///
+    /// Only those who may hold a pusher. Most members of a large room hold
+    /// none, and a remote member never does.
+    fn readers_for(&mut self, room_id: &str, event: &Value, sender: &str) -> Vec<String> {
+        if !self.readers_of.contains_key(room_id) {
+            let readers = self
+                .rooms
+                .joined_member_ids(room_id)
+                .map(|members| self.pushers.possible_holders(&members))
+                .unwrap_or_default();
+            self.readers_of.insert(room_id.to_owned(), readers);
+        }
+        let mut readers = self.readers_of[room_id].clone();
+        if event["type"] == "m.room.member"
+            && event["content"]["membership"] == "invite"
+            && let Some(invitee) = event["state_key"].as_str()
+            && !readers.iter().any(|reader| reader == invitee)
+        {
+            readers.extend(self.pushers.possible_holders(&[invitee.to_owned()]));
+        }
+        readers.retain(|reader| reader != sender);
+        readers
     }
 
     fn facts_of(&mut self, room_id: &str) -> Option<&RoomFacts> {
@@ -951,20 +985,6 @@ impl Pass<'_> {
             .or_else(|| self.profiles.get(user_id).ok().and_then(|p| p.displayname))
     }
 
-    /// The badge: what the reader has not read across every room they are
-    /// in, the same number `/sync` reports.
-    fn unread_of(&self, user_id: &str) -> usize {
-        self.rooms
-            .joined(user_id)
-            .unwrap_or_default()
-            .iter()
-            .map(|room_id| {
-                self.rooms
-                    .unread(room_id, user_id)
-                    .map_or(0, |unread| unread.notification_count)
-            })
-            .sum()
-    }
 }
 
 /// The `set_tweak` actions as the object the gateway expects: a tweak
@@ -1127,6 +1147,151 @@ mod tests {
         )]);
         dispatch(&gateway, &mut lanes, &mut InFlight::default());
         assert!(lanes.is_empty());
+    }
+
+    /// Everything a pass reads, over a store of its own.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Arc<FjallStore>,
+        rooms: Rooms,
+        pushers: Pushers,
+        account_data: AccountData,
+        profiles: Profiles,
+        key: ruma::signatures::Ed25519KeyPair,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+            let document = ruma::signatures::Ed25519KeyPair::generate();
+            Self {
+                rooms: Rooms::new(Arc::clone(&store), "example.org"),
+                pushers: Pushers::new(Arc::clone(&store)),
+                account_data: AccountData::new(Arc::clone(&store)),
+                profiles: Profiles::new(Arc::clone(&store)),
+                key: ruma::signatures::Ed25519KeyPair::from_der(&document, "1".to_owned()).unwrap(),
+                store,
+                _dir: dir,
+            }
+        }
+
+        /// A room of alice's with `members` others in it.
+        fn room_of(&self, members: usize) -> String {
+            let none = serde_json::Map::new();
+            let room = self
+                .rooms
+                .create(
+                    "@alice:example.org",
+                    &self.key,
+                    None,
+                    None,
+                    Some("public_chat"),
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &none,
+                )
+                .unwrap();
+            for index in 0..members {
+                let user = format!("@m{index}:example.org");
+                self.rooms
+                    .set_membership(&room, &user, &user, "join", None, &self.key)
+                    .unwrap();
+            }
+            room
+        }
+
+        fn set_pusher(&self, user_id: &str) {
+            let pusher = json!({
+                "app_id": "app", "pushkey": "key", "kind": "http",
+                "data": { "url": "https://push.example.org/_matrix/push/v1/notify" },
+            });
+            self.pushers.set(user_id, "app", "key", &pusher).unwrap();
+        }
+
+        /// Send a message to `room` and judge it in a pass of its own:
+        /// whom it notifies, and the store scans that took.
+        fn judge_a_message(&self, room: &str) -> (Vec<String>, u64) {
+            let before = self.rooms.stream_position();
+            let content = json!({ "msgtype": "m.text", "body": "hi" });
+            self.rooms
+                .send(
+                    room,
+                    "@alice:example.org",
+                    &self.key,
+                    "m.room.message",
+                    &content,
+                )
+                .unwrap();
+            let (records, _) = self
+                .rooms
+                .stream_events(before, self.rooms.stream_position(), BATCH_LIMIT)
+                .unwrap();
+            let mut badges = Badges::default();
+            let mut pass = Pass {
+                rooms: &self.rooms,
+                pushers: &self.pushers,
+                account_data: &self.account_data,
+                profiles: &self.profiles,
+                pushers_of: HashMap::new(),
+                readers_of: HashMap::new(),
+                rulesets: HashMap::new(),
+                facts: HashMap::new(),
+                badges: &mut badges,
+            };
+            let scans = self.store.scans();
+            let notified = records
+                .iter()
+                .flat_map(|(room_id, event)| pass.notifications_for(room_id, event))
+                .map(|(_, pending)| pending.user_id)
+                .collect();
+            (notified, self.store.scans() - scans)
+        }
+    }
+
+    /// Counted in scans opened, because one that finds nothing returns no
+    /// row and still seeks the whole tree.
+    #[test]
+    fn judging_an_event_does_not_ask_the_store_about_members_without_a_pusher() {
+        let fixture = Fixture::new();
+        let (small, large) = (fixture.room_of(3), fixture.room_of(120));
+        fixture.judge_a_message(&small);
+        for room in [&small, &large] {
+            assert_eq!(fixture.judge_a_message(room), (Vec::new(), 0));
+        }
+
+        fixture.set_pusher("@m1:example.org");
+        let (notified, scans) = fixture.judge_a_message(&small);
+        assert_eq!(notified, ["@m1:example.org"]);
+        assert_eq!(
+            fixture.judge_a_message(&large),
+            (notified, scans),
+            "one reader with a pusher costs the same in a room of any size"
+        );
+    }
+
+    #[test]
+    fn a_pusher_is_seen_from_the_moment_it_is_set_until_it_is_removed() {
+        let fixture = Fixture::new();
+        let room = fixture.room_of(2);
+        let notified = || fixture.judge_a_message(&room).0;
+        // One set before the first look, one after it.
+        fixture.set_pusher("@m0:example.org");
+        assert_eq!(notified(), ["@m0:example.org"]);
+        fixture.set_pusher("@m1:example.org");
+        assert_eq!(notified(), ["@m0:example.org", "@m1:example.org"]);
+        // Deleted the way the end of a session does it, past `Pushers`.
+        Store::delete(
+            fixture.store.as_ref(),
+            &spindle_core::keys::pusher("@m0:example.org", "app", "key"),
+        )
+        .unwrap();
+        assert_eq!(notified(), ["@m1:example.org"]);
+        fixture.set_pusher("@m0:example.org");
+        assert_eq!(notified(), ["@m0:example.org", "@m1:example.org"]);
     }
 
     #[test]
