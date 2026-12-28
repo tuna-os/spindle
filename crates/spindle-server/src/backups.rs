@@ -93,6 +93,26 @@ impl Backups {
     ///
     /// Returns [`StoreError`] if the scan fails.
     pub fn latest_version(&self, user_id: &str) -> Result<Option<VersionInfo>, StoreError> {
+        let Some((version, stored)) = self.latest_live(user_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.info(user_id, version, &stored)?))
+    }
+
+    /// The number of the latest live version, without counting its keys.
+    ///
+    /// Every write asks this before it touches a key, and only needs the
+    /// number: [`Self::latest_version`] reads the whole backup to report a
+    /// count that the check would throw away.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the scan fails.
+    pub fn latest_version_number(&self, user_id: &str) -> Result<Option<u64>, StoreError> {
+        Ok(self.latest_live(user_id)?.map(|(version, _)| version))
+    }
+
+    fn latest_live(&self, user_id: &str) -> Result<Option<(u64, Value)>, StoreError> {
         let prefix = keys::user_prefix(keys::Keyspace::KeyBackup, user_id);
         let mut latest = None;
         for (key, bytes) in ReadView::scan_prefix(self.store.as_ref(), &prefix)? {
@@ -107,10 +127,7 @@ impl Backups {
             }
             latest = Some((version, stored));
         }
-        let Some((version, stored)) = latest else {
-            return Ok(None);
-        };
-        Ok(Some(self.info(user_id, version, &stored)?))
+        Ok(latest)
     }
 
     /// A specific version, live or not. Deleted versions return `None`.
@@ -119,6 +136,23 @@ impl Backups {
     ///
     /// Returns [`StoreError`] if the read fails.
     pub fn version(&self, user_id: &str, version: u64) -> Result<Option<VersionInfo>, StoreError> {
+        let Some(stored) = self.live(user_id, version)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.info(user_id, version, &stored)?))
+    }
+
+    /// Whether a version exists and is not deleted, without counting its keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the read fails.
+    pub fn is_live(&self, user_id: &str, version: u64) -> Result<bool, StoreError> {
+        Ok(self.live(user_id, version)?.is_some())
+    }
+
+    /// The metadata row of a live version.
+    fn live(&self, user_id: &str, version: u64) -> Result<Option<Value>, StoreError> {
         let Some(bytes) = ReadView::get(
             self.store.as_ref(),
             &keys::key_backup_version(user_id, version),
@@ -132,7 +166,7 @@ impl Backups {
         if stored["deleted"] == Value::Bool(true) {
             return Ok(None);
         }
-        Ok(Some(self.info(user_id, version, &stored)?))
+        Ok(Some(stored))
     }
 
     /// Replace a version's auth data (same algorithm, re-encrypted secret).
@@ -147,13 +181,13 @@ impl Backups {
         algorithm: &str,
         auth_data: &Value,
     ) -> Result<bool, StoreError> {
-        let Some(info) = self.version(user_id, version)? else {
+        let Some(stored) = self.live(user_id, version)? else {
             return Ok(false);
         };
         Store::put(
             self.store.as_ref(),
             &keys::key_backup_version(user_id, version),
-            record(algorithm, auth_data, info.etag, false)
+            record(algorithm, auth_data, etag_of(&stored), false)
                 .to_string()
                 .as_bytes(),
         )?;
@@ -170,15 +204,20 @@ impl Backups {
     ///
     /// Returns [`StoreError`] if a read, write, or delete fails.
     pub fn delete_version(&self, user_id: &str, version: u64) -> Result<bool, StoreError> {
-        let Some(info) = self.version(user_id, version)? else {
+        let Some(stored) = self.live(user_id, version)? else {
             return Ok(false);
         };
         Store::put(
             self.store.as_ref(),
             &keys::key_backup_version(user_id, version),
-            record(&info.algorithm, &info.auth_data, info.etag, true)
-                .to_string()
-                .as_bytes(),
+            record(
+                algorithm_of(&stored),
+                &stored["auth_data"],
+                etag_of(&stored),
+                true,
+            )
+            .to_string()
+            .as_bytes(),
         )?;
         let prefix = data_prefix(user_id, version);
         for (key, _) in ReadView::scan_prefix(self.store.as_ref(), &prefix)? {
@@ -250,6 +289,55 @@ impl Backups {
         Ok(rooms)
     }
 
+    /// One backed-up session.
+    ///
+    /// A point read: a client that restores as it scrolls asks for sessions
+    /// one at a time, and each must not cost the whole backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the read fails.
+    pub fn session(
+        &self,
+        user_id: &str,
+        version: u64,
+        room_id: &str,
+        session_id: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let key = keys::key_backup_data(user_id, version, room_id, session_id);
+        Ok(ReadView::get(self.store.as_ref(), &key)?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+    }
+
+    /// One room's sessions, as `{session_id: data}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the scan fails.
+    pub fn room_sessions(
+        &self,
+        user_id: &str,
+        version: u64,
+        room_id: &str,
+    ) -> Result<Map<String, Value>, StoreError> {
+        let prefix = data_prefix(user_id, version);
+        let mut sessions = Map::new();
+        let rows = ReadView::scan_prefix(
+            self.store.as_ref(),
+            &scope_prefix(&prefix, Some(room_id), None),
+        )?;
+        for (key, bytes) in rows {
+            let Some((_, session_id)) = split_data_key(&key, &prefix) else {
+                continue;
+            };
+            let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            sessions.insert(session_id, data);
+        }
+        Ok(sessions)
+    }
+
     /// Delete backed-up keys: everything, one room, or one session.
     ///
     /// Deletion is not subject to the replacement rule — the rule guards
@@ -266,19 +354,7 @@ impl Backups {
         room_id: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<u64, StoreError> {
-        let mut prefix = data_prefix(user_id, version);
-        if let Some(room_id) = room_id {
-            let bytes = room_id.as_bytes();
-            let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
-            prefix.extend_from_slice(&len.to_be_bytes());
-            prefix.extend_from_slice(&bytes[..len as usize]);
-            if let Some(session_id) = session_id {
-                let bytes = session_id.as_bytes();
-                let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
-                prefix.extend_from_slice(&len.to_be_bytes());
-                prefix.extend_from_slice(&bytes[..len as usize]);
-            }
-        }
+        let prefix = scope_prefix(&data_prefix(user_id, version), room_id, session_id);
         let mut deleted = 0;
         for (key, _) in ReadView::scan_prefix(self.store.as_ref(), &prefix)? {
             Store::delete(self.store.as_ref(), &key)?;
@@ -302,13 +378,19 @@ impl Backups {
         // Counted, not cached: the count exists so clients can tell whether
         // a backup is worth restoring, and a cached count that drifts from
         // the rows would answer that question wrongly.
-        let count = ReadView::scan_prefix(self.store.as_ref(), &data_prefix(user_id, version))?
-            .len() as u64;
+        // Visited, not collected: the rows are the user's whole backup, and
+        // only their number is wanted.
+        let mut count = 0;
+        self.store
+            .visit_prefix(&data_prefix(user_id, version), &mut |_, _| {
+                count += 1;
+                Ok(())
+            })?;
         Ok(VersionInfo {
             version,
-            algorithm: stored["algorithm"].as_str().unwrap_or_default().to_owned(),
+            algorithm: algorithm_of(stored).to_owned(),
             auth_data: stored["auth_data"].clone(),
-            etag: stored["etag"].as_u64().unwrap_or(0),
+            etag: etag_of(stored),
             count,
         })
     }
@@ -321,7 +403,7 @@ impl Backups {
         let Ok(mut stored) = serde_json::from_slice::<Value>(&bytes) else {
             return Ok(());
         };
-        let etag = stored["etag"].as_u64().unwrap_or(0) + 1;
+        let etag = etag_of(&stored) + 1;
         stored["etag"] = Value::from(etag);
         Store::put(self.store.as_ref(), &key, stored.to_string().as_bytes())
     }
@@ -353,9 +435,32 @@ fn record(algorithm: &str, auth_data: &Value, etag: u64, deleted: bool) -> Value
     })
 }
 
+fn algorithm_of(stored: &Value) -> &str {
+    stored["algorithm"].as_str().unwrap_or_default()
+}
+
+fn etag_of(stored: &Value) -> u64 {
+    stored["etag"].as_u64().unwrap_or(0)
+}
+
 fn data_prefix(user_id: &str, version: u64) -> Vec<u8> {
     let mut prefix = keys::user_prefix(keys::Keyspace::KeyBackupData, user_id);
     prefix.extend_from_slice(&version.to_be_bytes());
+    prefix
+}
+
+/// Narrow a version's [`data_prefix`] to one room, or to one session in it.
+///
+/// The parts are framed as [`keys::key_backup_data`] frames them, so
+/// `!a` does not also match `!ab`.
+fn scope_prefix(version: &[u8], room_id: Option<&str>, session_id: Option<&str>) -> Vec<u8> {
+    let mut prefix = version.to_vec();
+    for part in room_id.into_iter().chain(room_id.and(session_id)) {
+        let bytes = part.as_bytes();
+        let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+        prefix.extend_from_slice(&len.to_be_bytes());
+        prefix.extend_from_slice(&bytes[..usize::from(len)]);
+    }
     prefix
 }
 
