@@ -485,6 +485,10 @@ fn judge(sources: &Sources, lanes: &mut Lanes, next_seq: &mut u64, badges: &mut 
         readers_of: HashMap::new(),
         rulesets: HashMap::new(),
         facts: HashMap::new(),
+        ignored: HashMap::new(),
+        display_names: HashMap::new(),
+        unread: HashMap::new(),
+        sender_names: HashMap::new(),
         badges,
     };
     match rooms.stream_events(cursor, position, BATCH_LIMIT) {
@@ -560,14 +564,20 @@ fn queue_judged(
         tracing::warn!("push: queueing notifications: {error}");
         return;
     }
+    let mut dropped = Vec::new();
     for (url, pending) in judged {
         let queue = &mut lanes.entry(url).or_default().queue;
         if queue.len() >= QUEUE_CAP
-            && let Some(dropped) = queue.pop_front()
+            && let Some(oldest) = queue.pop_front()
         {
-            let _ = Store::delete(store, &spindle_core::keys::push_pending(dropped.seq));
+            dropped.push(spindle_core::keys::push_pending(oldest.seq));
         }
         queue.push_back(pending);
+    }
+    // One write for every row the caps dropped, not one per row: a burst
+    // past a down gateway's cap drops as many as it queues.
+    if !dropped.is_empty() {
+        let _ = Store::delete_batch(store, &dropped);
     }
 }
 
@@ -674,6 +684,7 @@ fn settle(
     ) else {
         return false;
     };
+    let mut finished = Vec::new();
     for answer in answers {
         let (id, answer) = answer.unwrap_or_else(|error| {
             let why = Failure::Transient("delivery task failed".to_owned());
@@ -723,10 +734,15 @@ fn settle(
                 }
             }
         }
-        let _ = Store::delete(
-            store.as_ref(),
-            &spindle_core::keys::push_pending(pending.seq),
-        );
+        finished.push(spindle_core::keys::push_pending(pending.seq));
+    }
+    // One write for every row this round of answers finished with, not
+    // one per answer: a gateway answering a ring's worth at once used to
+    // cost a tombstone write per phone. A failed batch leaves the rows,
+    // and the next start sends those notifications again -- the same
+    // side a failed single delete erred on.
+    if !finished.is_empty() {
+        let _ = Store::delete_batch(store.as_ref(), &finished);
     }
     true
 }
@@ -761,6 +777,17 @@ struct Pass<'a> {
     readers_of: HashMap<String, Vec<String>>,
     rulesets: HashMap<String, std::sync::Arc<Value>>,
     facts: HashMap<String, RoomFacts>,
+    /// Who each reader ignores, their display name and their badge: each
+    /// is a store read (the badge a scan of their rooms too), and none of
+    /// them is a fact about the event being judged, so a batch asks once
+    /// per reader however many of its events notify them. The badge is
+    /// already that kind of snapshot: `judge` forgets the batch's rooms
+    /// before it starts, so the first event's count covers the rest.
+    ignored: HashMap<String, crate::account_data::IgnoredUsers>,
+    display_names: HashMap<String, Option<String>>,
+    unread: HashMap<String, usize>,
+    /// A sender as each room knows them, by `(room, sender)`.
+    sender_names: HashMap<(String, String), Option<String>>,
     badges: &'a mut Badges,
 }
 
@@ -784,7 +811,7 @@ impl Pass<'_> {
         let power_levels = facts.power_levels.clone();
         let room_name = facts.name.clone();
         let room_alias = facts.alias.clone();
-        let sender_display_name = self.display_name_in(room_id, &sender);
+        let sender_display_name = self.sender_name(room_id, &sender);
 
         let mut out = Vec::new();
         for reader in readers {
@@ -794,11 +821,11 @@ impl Pass<'_> {
             }
             // An invite is a state event and is hidden from them all the
             // same, so here the sender alone decides.
-            if self.account_data.ignored_users(&reader).contains(&sender) {
+            if self.ignores(&reader, &sender) {
                 continue;
             }
             let ruleset = self.ruleset_of(&reader);
-            let display_name = self.profiles.get(&reader).ok().and_then(|p| p.displayname);
+            let display_name = self.display_name_of(&reader);
             let context = crate::push_rules::Context {
                 user_id: &reader,
                 display_name: display_name.as_deref(),
@@ -810,7 +837,7 @@ impl Pass<'_> {
                 continue;
             };
             let tweaks = tweaks_of(&actions);
-            let unread = self.badges.unread(self.rooms, &reader);
+            let unread = self.unread_of(&reader);
 
             // One body per gateway per format: the spec lets devices on
             // the same gateway share a request, and the two formats say
@@ -974,6 +1001,39 @@ impl Pass<'_> {
             self.rulesets.insert(user_id.to_owned(), ruleset);
         }
         std::sync::Arc::clone(&self.rulesets[user_id])
+    }
+
+    fn ignores(&mut self, reader: &str, sender: &str) -> bool {
+        if !self.ignored.contains_key(reader) {
+            let ignored = self.account_data.ignored_users(reader);
+            self.ignored.insert(reader.to_owned(), ignored);
+        }
+        self.ignored[reader].contains(sender)
+    }
+
+    fn display_name_of(&mut self, reader: &str) -> Option<String> {
+        if !self.display_names.contains_key(reader) {
+            let name = self.profiles.get(reader).ok().and_then(|p| p.displayname);
+            self.display_names.insert(reader.to_owned(), name);
+        }
+        self.display_names[reader].clone()
+    }
+
+    fn unread_of(&mut self, reader: &str) -> usize {
+        if !self.unread.contains_key(reader) {
+            let unread = self.badges.unread(self.rooms, reader);
+            self.unread.insert(reader.to_owned(), unread);
+        }
+        self.unread[reader]
+    }
+
+    fn sender_name(&mut self, room_id: &str, sender: &str) -> Option<String> {
+        let key = (room_id.to_owned(), sender.to_owned());
+        if !self.sender_names.contains_key(&key) {
+            let name = self.display_name_in(room_id, sender);
+            self.sender_names.insert(key.clone(), name);
+        }
+        self.sender_names[&key].clone()
     }
 
     /// The sender as the room knows them, falling back to their profile.
@@ -1239,6 +1299,10 @@ mod tests {
                 readers_of: HashMap::new(),
                 rulesets: HashMap::new(),
                 facts: HashMap::new(),
+                ignored: HashMap::new(),
+                display_names: HashMap::new(),
+                unread: HashMap::new(),
+                sender_names: HashMap::new(),
                 badges: &mut badges,
             };
             let scans = self.store.scans();
@@ -1248,6 +1312,56 @@ mod tests {
                 .map(|(_, pending)| pending.user_id)
                 .collect();
             (notified, self.store.scans() - scans)
+        }
+
+        /// Send `count` messages to `room` and judge them in one pass, as
+        /// `judge` judges a tick's batch: how many notifications that
+        /// produced, and the store reads and scans it took.
+        fn judge_messages(&self, room: &str, count: usize) -> (usize, u64, u64) {
+            let before = self.rooms.stream_position();
+            let content = json!({ "msgtype": "m.text", "body": "hi" });
+            for _ in 0..count {
+                self.rooms
+                    .send(
+                        room,
+                        "@alice:example.org",
+                        &self.key,
+                        "m.room.message",
+                        &content,
+                    )
+                    .unwrap();
+            }
+            let (records, _) = self
+                .rooms
+                .stream_events(before, self.rooms.stream_position(), BATCH_LIMIT)
+                .unwrap();
+            let mut badges = Badges::default();
+            badges.forget_room(room);
+            let mut pass = Pass {
+                rooms: &self.rooms,
+                pushers: &self.pushers,
+                account_data: &self.account_data,
+                profiles: &self.profiles,
+                pushers_of: HashMap::new(),
+                readers_of: HashMap::new(),
+                rulesets: HashMap::new(),
+                facts: HashMap::new(),
+                ignored: HashMap::new(),
+                display_names: HashMap::new(),
+                unread: HashMap::new(),
+                sender_names: HashMap::new(),
+                badges: &mut badges,
+            };
+            let (reads, scans) = (self.store.reads(), self.store.scans());
+            let notified = records
+                .iter()
+                .map(|(room_id, event)| pass.notifications_for(room_id, event).len())
+                .sum();
+            (
+                notified,
+                self.store.reads() - reads,
+                self.store.scans() - scans,
+            )
         }
     }
 
@@ -1269,6 +1383,25 @@ mod tests {
             fixture.judge_a_message(&large),
             (notified, scans),
             "one reader with a pusher costs the same in a room of any size"
+        );
+    }
+
+    #[test]
+    fn judging_a_batch_asks_the_store_about_each_reader_once_not_once_per_event() {
+        let fixture = Fixture::new();
+        let room = fixture.room_of(8);
+        for index in 0..8 {
+            fixture.set_pusher(&format!("@m{index}:example.org"));
+        }
+        // Warm the room's own caches, so the counts below are the pass's.
+        fixture.judge_messages(&room, 1);
+        let (one, reads_one, scans_one) = fixture.judge_messages(&room, 1);
+        let (many, reads_many, scans_many) = fixture.judge_messages(&room, 32);
+        assert_eq!((one, many), (8, 256));
+        assert_eq!(
+            (reads_many, scans_many),
+            (reads_one, scans_one),
+            "32 events for the same 8 readers cost the store what 1 does"
         );
     }
 
