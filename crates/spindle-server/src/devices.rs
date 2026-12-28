@@ -1031,12 +1031,7 @@ mod tests {
             restarted.device_lists_changed(8, None).unwrap(),
             ["@a:example.org"]
         );
-        assert!(
-            restarted
-                .device_lists_changed(9, None)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(restarted.device_lists_changed(9, None).unwrap().is_empty());
     }
 
     #[test]
