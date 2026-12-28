@@ -6,6 +6,7 @@ use crate::disk_guard::DiskGuard;
 use crate::error::StoreError;
 use crate::group_commit::GroupCommit;
 use crate::interface::{BatchOp, Durability, ReadView, Record, RowVisitor, Store};
+use crate::journal_sync::JournalSync;
 use fjall::{
     Database as FjallDatabase, Keyspace as FjallPartition,
     KeyspaceCreateOptions as PartitionCreateOptions, PersistMode, Readable,
@@ -16,7 +17,7 @@ use spindle_core::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// When [`FjallStore::inject_fault`] starts to refuse writes.
 #[doc(hidden)]
@@ -128,6 +129,10 @@ pub struct FjallStore {
     /// Holds a drain through journal insertion so another room cannot
     /// persist nodes before the batch carrying their intern rows.
     intern_drain: Mutex<()>,
+    /// How to run a sync. See [`FjallStore::run_waits_in`].
+    waits: OnceLock<RunWait>,
+    /// How a grouped sync reaches the disk.
+    journal: JournalSync,
     /// The directory the store was opened at.
     ///
     /// Kept because the disk-pressure guard measures the filesystem
@@ -177,6 +182,9 @@ pub fn encode_intern_rows(pairs: &[spindle_core::AllocRecord]) -> Vec<Record> {
         })
         .collect()
 }
+
+/// Runs a sync for the store: [`FjallStore::run_waits_in`].
+pub type RunWait = fn(&mut dyn FnMut());
 
 impl FjallStore {
     /// A [`LogReader`] over this store for one room: how a windowed
@@ -512,7 +520,7 @@ impl FjallStore {
             return Ok(false);
         }
         self.injected(true)?;
-        self.latch(self.group.sync(&self.db, Durability::Group.persist_mode()))?;
+        self.latch(self.group_sync())?;
         self.periodic_seen.store(seen, Ordering::Release);
         Ok(true)
     }
@@ -551,6 +559,62 @@ impl FjallStore {
         }
     }
 
+    /// Run every sync inside `runner`.
+    ///
+    /// A sync takes as long as the disk does and happens on whatever thread
+    /// asked, which in a server is an async worker, and there are only as
+    /// many of those as cores. The store has no runtime to tell, so whoever
+    /// owns one says here how to tell it. `runner` must call its argument
+    /// exactly once, on the calling thread, before it returns.
+    ///
+    /// The first call wins. A store nobody calls this on waits in place,
+    /// which is right for an offline command and for a plain thread.
+    pub fn run_waits_in(&self, runner: RunWait) {
+        let _ = self.waits.set(runner);
+    }
+
+    /// Run `work`, a sync, as [`Self::run_waits_in`] said to.
+    fn waiting<T>(&self, work: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
+        let Some(runner) = self.waits.get() else {
+            return work();
+        };
+        let mut work = Some(work);
+        let mut done = None;
+        runner(&mut || {
+            if let Some(work) = work.take() {
+                done = Some(work());
+            }
+        });
+        // Said as an error rather than a panic: a runner that never called
+        // its argument did not write anything.
+        done.unwrap_or_else(|| Err(StoreError::Backend("the wait was never run".to_owned())))
+    }
+
+    /// Make everything journalled so far durable, sharing the sync with
+    /// whoever else is asking.
+    ///
+    /// Not `self.db.persist`, which would hold off every other writer until
+    /// the disk answered: see [`JournalSync`].
+    fn group_sync(&self) -> Result<(), StoreError> {
+        self.group.sync_with(|| {
+            // Hands any bytes the engine still buffers to the kernel, and
+            // refuses if an earlier failure has poisoned it.
+            self.db.persist(PersistMode::Buffer)?;
+            // Any failure is put to the engine's own sync, whose answer is
+            // the one that counts: the kernel reports a failed write-back
+            // to every open handle, so if this one was told of it the
+            // engine's will be too, and that poisons the engine as it must.
+            // If the engine can sync, this failed for a reason of its own,
+            // such as no file handle to spare, and the bytes are safe.
+            if !matches!(self.journal.sync(), Ok(true)) {
+                self.db.persist(Durability::Group.persist_mode())?;
+            }
+            // A journal rotation that failed meanwhile poisons the engine.
+            self.db.persist(PersistMode::Buffer)?;
+            Ok(())
+        })
+    }
+
     /// Pass `result` through, and latch [`Store::accepts_writes`] off if it
     /// is an error.
     fn latch<T>(&self, result: Result<T, StoreError>) -> Result<T, StoreError> {
@@ -579,6 +643,13 @@ impl FjallStore {
             }
         };
         self.fault.store(state, Ordering::Release);
+    }
+
+    /// Run `before` ahead of every grouped sync, where the wait for a slow
+    /// disk would be. For tests only. The first call wins.
+    #[doc(hidden)]
+    pub fn before_each_sync(&self, before: impl Fn() + Send + Sync + 'static) {
+        let _ = self.journal.before.set(Box::new(before));
     }
 
     /// Fail, and latch, if [`Self::inject_fault`] refuses this write or
@@ -746,6 +817,8 @@ impl FjallStore {
             partition,
             state_table,
             intern_drain: Mutex::new(()),
+            waits: OnceLock::new(),
+            journal: JournalSync::new(path.as_ref().to_path_buf()),
             path: path.as_ref().to_path_buf(),
             disk_guard: DiskGuard::default(),
         })
@@ -1286,22 +1359,22 @@ impl Store for FjallStore {
             // barrier they asked for, not the cheapest correct one.
             Durability::Strict => {
                 self.ungrouped_syncs.fetch_add(1, Ordering::Relaxed);
-                self.latch(self.db.persist(mode).map_err(StoreError::from))
+                self.latch(self.waiting(|| self.db.persist(mode).map_err(StoreError::from)))
             }
             // Take the next sync going -- ours to lead if nobody else is
             // already running one. The group hands the leader's failure to
             // every follower, so each of them latches too.
-            Durability::Group => self.latch(self.group.sync(&self.db, mode)),
+            Durability::Group => self.latch(self.waiting(|| self.group_sync())),
         }
     }
 
     fn flush(&self) -> Result<(), StoreError> {
         self.injected(true)?;
         self.ungrouped_syncs.fetch_add(1, Ordering::Relaxed);
-        self.latch(
+        self.latch(self.waiting(|| {
             self.db
                 .persist(PersistMode::SyncAll)
-                .map_err(StoreError::from),
-        )
+                .map_err(StoreError::from)
+        }))
     }
 }
