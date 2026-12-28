@@ -118,6 +118,8 @@ Both do four things:
 - They allow uploads up to `[media] max_upload_bytes`.
 - They pass events on and do not buffer them.
 
+Neither file turns compression on. Spindle sends its large room reads (`/sync`, `/messages`, `/members`, `/joined_members` and `/state`) in gzip to a client that accepts it, and nothing else, so leave `encode` and `gzip` out of the proxy.
+
 Federation also needs a valid certificate on the public host name.
 
 ## What is not here
