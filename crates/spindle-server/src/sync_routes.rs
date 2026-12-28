@@ -2,6 +2,7 @@
 
 use crate::AppState;
 use crate::auth::Authenticated;
+use crate::compress;
 use crate::errors::MatrixError;
 use crate::routes::{
     DeviceListUpdates, RoomRuleContext, account_data_error, device_list_updates, raw, room_error,
@@ -19,11 +20,14 @@ use std::collections::BTreeMap;
 /// `/sync` and sliding sync.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/_matrix/client/v3/sync", get(sync))
+        .route(
+            "/_matrix/client/v3/sync",
+            compress::large_answers(get(sync)),
+        )
         // Element X speaks the unstable path; MSC4186 has no stable one yet.
         .route(
             "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
-            post(sliding_sync),
+            compress::large_answers(post(sliding_sync)),
         )
 }
 
