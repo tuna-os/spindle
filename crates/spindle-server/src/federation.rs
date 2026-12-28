@@ -3823,9 +3823,9 @@ fn plan_transactions(
     // the outbox: a destination backing off costs nothing here however
     // long its queue is (#821).
     let queues = outbox.snapshot();
-    // Durable EDUs likewise: who has some from the keys, the rows only for
-    // the destinations chosen below.
-    let durable = edu_outbox::EduOutbox::destinations(store);
+    // Durable EDUs likewise: who has some from memory, the rows only for the
+    // destinations chosen below.
+    let durable = federation.durable_edus.destinations(store);
     let mut owed: std::collections::BTreeSet<String> = queues.keys().cloned().collect();
     // A destination with only EDUs waiting still gets a transaction:
     // typing must not wait for the next event, nor a to-device message.
@@ -3860,7 +3860,13 @@ fn plan_transactions(
         // dropped if it fails -- a stale ephemeral redelivered late is a
         // lie about the present.
         let carried = if durable.contains(&destination) {
-            federation.durable_edus.head(store, &destination)
+            let head = federation.durable_edus.head(store, &destination);
+            if head.is_empty() {
+                federation
+                    .durable_edus
+                    .forget_if_drained(store, &destination);
+            }
+            head
         } else {
             Vec::new()
         };
@@ -4993,6 +4999,36 @@ mod outbox_planning_tests {
             10,
             "durable EDUs decoded for one chosen destination of six"
         );
+    }
+
+    /// The rows waiting for unreachable servers only grow, and a pass runs
+    /// twice a second and after every delivery: it must not read them.
+    #[test]
+    fn a_pass_reads_no_durable_edus_waiting_for_destinations_backing_off() {
+        let rig = Rig::new();
+        let mut backoff = HashMap::new();
+        for number in 0..20 {
+            let dead = format!("dead{number}.example");
+            rig.queue_to_device(&dead, 50);
+            backoff.insert(dead, backing_off());
+        }
+        let outbox = outbox::OutboxIndex::load(&rig.store);
+        // The first pass reads the keys once, for rows from before a restart.
+        assert!(rig.plan(&outbox, &backoff, 8).is_empty());
+
+        let before = rig.store.scanned();
+        for _ in 0..10 {
+            assert!(rig.plan(&outbox, &backoff, 8).is_empty());
+        }
+        assert_eq!(rig.store.scanned() - before, 0, "rows read by idle passes");
+
+        rig.queue_to_device("live.example", 3);
+        let before = rig.store.scanned();
+        let planned = rig.plan(&outbox, &backoff, 8);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].edus.len(), 3);
+        // Its three rows and its sequence mark.
+        assert_eq!(rig.store.scanned() - before, 4);
     }
 
     #[test]
