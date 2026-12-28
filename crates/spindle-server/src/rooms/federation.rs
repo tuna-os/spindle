@@ -551,7 +551,7 @@ impl Rooms {
                 super::case_of(state_key.is_some(), false),
             );
             let content = json["content"].clone();
-            let settling = rooms.persist_entry(
+            rooms.persist_entry(
                 log,
                 room_id,
                 &entry,
@@ -571,9 +571,8 @@ impl Rooms {
                 },
             )?;
             // Two extremities now, ours and the peer's: their resolution is
-            // the room's current state, and every membership it moved is
-            // re-indexed from it.
-            rooms.settle(log, room_id, &entry, &settling)?;
+            // the room's current state, and `persist_entry` re-indexed every
+            // membership it moved before releasing the stream position.
             rooms.prune_stuck_extremities(log, room_id, &entry.event_id, json);
             if let Some(target) = redaction_target {
                 if log.get(&EventId::new(target.as_str())).is_some()
@@ -1836,7 +1835,13 @@ impl Rooms {
                 super::INVITE_STR.as_bytes(),
             )?;
         }
-        let _ = self.persist_entry(
+        // Held until the room is registered and every member is indexed,
+        // as a locally created room holds its birth position: the join's
+        // own position must not be publishable while a sync could read a
+        // token covering it and still find no index row -- or no room --
+        // for a member the seeding is about to write.
+        let seeding = self.reserve_stream_id();
+        self.persist_entry(
             &mut log,
             room_id,
             &join_entry,
@@ -1876,6 +1881,7 @@ impl Rooms {
         self.attach_log_reader(room_id, &mut log);
         open.insert(room_id.to_owned(), self.slot(Arc::new(RwLock::new(log))));
         drop(open);
+        drop(seeding);
         self.enforce_resident_budget();
         Ok(())
     }
