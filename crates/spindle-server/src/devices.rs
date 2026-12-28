@@ -498,6 +498,22 @@ impl Devices {
     ///
     /// Returns [`StoreError`] if the write fails.
     pub fn mark_device_list_changed(&self, user_id: &str, seq: u64) -> Result<(), StoreError> {
+        // Held across the row and the copy, as the load holds it across
+        // its scan: a mark and a load then cannot interleave into a copy
+        // that misses a row the scan was too early for and the mark too
+        // late to add.
+        let mut recent = self.recent_changes();
+        // Writers reserve their positions before they write, so two marks
+        // for one user can finish out of order. The row only ever moves
+        // forward: an older mark landing last would otherwise move it
+        // back, the copy would keep the newer position, and after a
+        // restart the change would be one no sync is told of.
+        if self
+            .read_u64(&keys::device_list_change(user_id))?
+            .is_some_and(|held| held >= seq)
+        {
+            return Ok(());
+        }
         Store::put(
             self.store.as_ref(),
             &keys::device_list_change(user_id),
@@ -506,7 +522,7 @@ impl Devices {
         // After the row, which a load that runs in between then finds. The
         // caller still holds `seq` back from the stream position, so no
         // sync asks about it before this returns.
-        self.recent_changes().note(user_id, seq);
+        recent.note(user_id, seq);
         Ok(())
     }
 
@@ -989,6 +1005,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         (dir, Devices::new(store))
+    }
+
+    /// Two marks for one user finishing out of order leave the newer
+    /// position in the row and the copy alike, so a restart does not
+    /// lose the change.
+    #[test]
+    fn a_device_list_change_never_moves_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let devices = Devices::new(Arc::clone(&store));
+        devices
+            .mark_device_list_changed("@a:example.org", 9)
+            .unwrap();
+        devices
+            .mark_device_list_changed("@a:example.org", 7)
+            .unwrap();
+        assert_eq!(
+            devices.device_lists_changed(8, None).unwrap(),
+            ["@a:example.org"]
+        );
+        // A fresh process over the same store: the row is the record.
+        let restarted = Devices::new(store);
+        assert_eq!(
+            restarted.device_lists_changed(8, None).unwrap(),
+            ["@a:example.org"]
+        );
+        assert!(
+            restarted
+                .device_lists_changed(9, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -89,6 +89,11 @@ impl RecentChanges {
         if !self.loaded || since < self.floor {
             return None;
         }
+        if since == u64::MAX {
+            // Nothing is after the last position; the range below would
+            // saturate and answer with the changes at it.
+            return Some(Vec::new());
+        }
         let after = Bound::Excluded((since.saturating_add(1), Arc::from("")));
         let mut users: Vec<String> = self
             .in_order
@@ -154,6 +159,31 @@ mod tests {
                 assert!(recent.in_order.len() <= 16 && recent.latest.len() <= 16);
             }
         }
+    }
+
+    /// The ends of the window, and the floor the record was cut at: a
+    /// reader at the floor is answered from here, one below it is not.
+    #[test]
+    fn the_window_ends_and_the_floor_are_exact() {
+        let mut recent = RecentChanges::keeping(2);
+        recent.load([
+            ("@a:example.org".to_owned(), 5),
+            ("@b:example.org".to_owned(), 6),
+            ("@c:example.org".to_owned(), 7),
+        ]);
+        // @a was dropped to make room, so the floor is its position.
+        assert_eq!(recent.between(4, None), None);
+        assert_eq!(
+            recent.between(5, None).unwrap(),
+            ["@b:example.org", "@c:example.org"]
+        );
+        assert_eq!(recent.between(5, Some(6)).unwrap(), ["@b:example.org"]);
+        assert!(recent.between(6, Some(6)).unwrap().is_empty());
+        assert!(recent.between(7, Some(5)).unwrap().is_empty());
+        assert!(recent.between(u64::MAX, None).unwrap().is_empty());
+        // A dropped user who changes again is held again.
+        recent.note("@a:example.org", 8);
+        assert_eq!(recent.between(7, None).unwrap(), ["@a:example.org"]);
     }
 
     #[test]
