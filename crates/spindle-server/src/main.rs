@@ -330,6 +330,7 @@ async fn close_store(mut store: Arc<FjallStore>) {
     loop {
         match Arc::try_unwrap(store) {
             Ok(store) => {
+                flush_journal(&store);
                 drop(store);
                 tracing::info!("storage closed");
                 return;
@@ -346,6 +347,21 @@ async fn close_store(mut store: Arc<FjallStore>) {
         }
     }
 }
+
+/// Spare the next start the replay of a long journal, which is most of the
+/// time a restart takes. A failure costs that time and nothing else, so it is
+/// logged and the store closes as usual.
+fn flush_journal(store: &FjallStore) {
+    // The shipped units allow 60 s to stop, and other supervisors 10 s.
+    match store.flush_for_close(Duration::from_secs(5)) {
+        Ok(true) => tracing::debug!("journal written to a segment"),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!("the next start replays the journal: cannot flush it: {error}");
+        }
+    }
+}
+
 /// The router, or `None` with the reason logged.
 fn build_app(
     config: spindle_server::Config,
