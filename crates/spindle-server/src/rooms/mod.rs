@@ -316,6 +316,13 @@ pub struct Rooms {
     /// stored-body read and a JSON parse per member, per ask. The root is
     /// the answer's identity, so a hit is provably current.
     member_ids: Mutex<HashMap<String, MemberIds>>,
+    /// One turn for each room whose entry in `member_ids` is being built.
+    ///
+    /// Everyone who waits on a `/sync` in a room asks for its roster at
+    /// the same moment, right after the state event that made the held one
+    /// stale, and each of them read every member to build the same thing.
+    /// Weak, so a room nobody is building for holds no entry.
+    roster_turns: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     /// For each room, what [`Rooms::has_joined_member_of`] last found, by
     /// server name.
     server_witnesses: Mutex<HashMap<(String, String), ServerWitness>>,
@@ -709,6 +716,7 @@ impl Rooms {
             receipt_marks: Mutex::new(HashMap::new()),
             state_render: Mutex::new(HashMap::new()),
             member_ids: Mutex::new(HashMap::new()),
+            roster_turns: Mutex::new(HashMap::new()),
             server_witnesses: Mutex::new(HashMap::new()),
             erased: Mutex::new(erasure::ErasedCache::default()),
             destinations: Mutex::new(HashMap::new()),
@@ -2711,13 +2719,9 @@ impl Rooms {
         Ok(joined)
     }
 
-    /// Who is joined, who is invited, and the first few of them with a
-    /// name and an avatar -- see [`Roster`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
-    pub fn roster(&self, room_id: &str) -> Result<Arc<Roster>, RoomError> {
+    /// The roster held for the room's state as it is now, if one is. A room
+    /// with no state has nobody in it.
+    fn held_roster(&self, room_id: &str) -> Result<Option<Arc<Roster>>, RoomError> {
         // The cache is asked with the root alone. Collecting the member keys
         // first, as this did, copied out every member's user ID on every
         // call -- a per-member cost on the warm path that the cache exists
@@ -2726,16 +2730,51 @@ impl Rooms {
             Ok(log.current_state().map(|state| *state.root().as_bytes()))
         })?;
         let Some(root) = root else {
-            return Ok(Arc::new(Roster::default()));
+            return Ok(Some(Arc::new(Roster::default())));
         };
-        if let Some((cached_root, roster)) = self
+        Ok(self
             .member_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(room_id)
-            && *cached_root == root
-        {
-            return Ok(Arc::clone(roster));
+            .filter(|(built_from, _)| *built_from == root)
+            .map(|(_, roster)| Arc::clone(roster)))
+    }
+
+    /// The turn to build `room_id`'s roster.
+    fn roster_turn(&self, room_id: &str) -> Arc<Mutex<()>> {
+        let mut turns = self
+            .roster_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(room_id).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(Mutex::new(()));
+        turns.insert(room_id.to_owned(), Arc::downgrade(&turn));
+        turn
+    }
+
+    /// Who is joined, who is invited, and the first few of them with a
+    /// name and an avatar -- see [`Roster`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
+    pub fn roster(&self, room_id: &str) -> Result<Arc<Roster>, RoomError> {
+        if let Some(held) = self.held_roster(room_id)? {
+            return Ok(held);
+        }
+        // One builds and the rest wait for it, then find it built. Asked
+        // again with the root as it is now: whoever waited through another
+        // change of state is served, or builds, for the newest.
+        let turn = self.roster_turn(room_id);
+        let _turn = turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = self.held_roster(room_id)? {
+            return Ok(held);
         }
         // Root and members again, under one lock, so the roster is cached
         // against the state it was built from even if the state moved since.
