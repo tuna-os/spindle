@@ -1,0 +1,177 @@
+{
+  "base_url": "http://127.0.0.1:8099",
+  "benchmarks": {
+    "context_deep/200": {
+      "lower_ns": 591808.0,
+      "mean_ns": 648669.0,
+      "samples": 25,
+      "upper_ns": 967096.0
+    },
+    "context_deep/3200": {
+      "lower_ns": 609127.0,
+      "mean_ns": 829208.0,
+      "samples": 25,
+      "upper_ns": 1004199.0
+    },
+    "context_deep/800": {
+      "lower_ns": 754507.0,
+      "mean_ns": 810981.0,
+      "samples": 25,
+      "upper_ns": 901143.0
+    },
+    "join/200": {
+      "lower_ns": 930634.0,
+      "mean_ns": 1280528.0,
+      "samples": 25,
+      "upper_ns": 4280078.0
+    },
+    "join/3200": {
+      "lower_ns": 1007060.0,
+      "mean_ns": 1449864.0,
+      "samples": 25,
+      "upper_ns": 4848008.0
+    },
+    "join/800": {
+      "lower_ns": 938984.0,
+      "mean_ns": 1352633.0,
+      "samples": 25,
+      "upper_ns": 7769880.0
+    },
+    "messages_page/200": {
+      "lower_ns": 580649.0,
+      "mean_ns": 791356.0,
+      "samples": 25,
+      "upper_ns": 1039773.0
+    },
+    "messages_page/3200": {
+      "lower_ns": 816991.0,
+      "mean_ns": 873229.0,
+      "samples": 25,
+      "upper_ns": 922930.0
+    },
+    "messages_page/800": {
+      "lower_ns": 594952.0,
+      "mean_ns": 674589.0,
+      "samples": 25,
+      "upper_ns": 1022297.0
+    },
+    "send/200": {
+      "lower_ns": 870671.0,
+      "mean_ns": 933490.0,
+      "samples": 25,
+      "upper_ns": 1264442.0
+    },
+    "send/3200": {
+      "lower_ns": 721917.0,
+      "mean_ns": 1040935.0,
+      "samples": 25,
+      "upper_ns": 1402143.0
+    },
+    "send/800": {
+      "lower_ns": 693570.0,
+      "mean_ns": 1046632.0,
+      "samples": 25,
+      "upper_ns": 1383383.0
+    },
+    "sliding_window/200": {
+      "lower_ns": 563235.0,
+      "mean_ns": 600906.0,
+      "samples": 25,
+      "upper_ns": 719832.0
+    },
+    "sliding_window/3200": {
+      "lower_ns": 605969.0,
+      "mean_ns": 681500.0,
+      "samples": 25,
+      "upper_ns": 754661.0
+    },
+    "sliding_window/800": {
+      "lower_ns": 597179.0,
+      "mean_ns": 636691.0,
+      "samples": 25,
+      "upper_ns": 679428.0
+    },
+    "state/200": {
+      "lower_ns": 288957.0,
+      "mean_ns": 318502.0,
+      "samples": 25,
+      "upper_ns": 344947.0
+    },
+    "state/3200": {
+      "lower_ns": 372277.0,
+      "mean_ns": 409258.0,
+      "samples": 25,
+      "upper_ns": 525575.0
+    },
+    "state/800": {
+      "lower_ns": 397327.0,
+      "mean_ns": 440337.0,
+      "samples": 25,
+      "upper_ns": 623181.0
+    },
+    "sync_delta/200": {
+      "lower_ns": 608035.0,
+      "mean_ns": 769825.0,
+      "samples": 25,
+      "upper_ns": 1382079.0
+    },
+    "sync_delta/3200": {
+      "lower_ns": 694118.0,
+      "mean_ns": 811007.0,
+      "samples": 25,
+      "upper_ns": 875309.0
+    },
+    "sync_delta/800": {
+      "lower_ns": 660574.0,
+      "mean_ns": 710505.0,
+      "samples": 25,
+      "upper_ns": 863370.0
+    },
+    "sync_initial/200": {
+      "lower_ns": 1223855.0,
+      "mean_ns": 1401747.0,
+      "samples": 25,
+      "upper_ns": 1539555.0
+    },
+    "sync_initial/3200": {
+      "lower_ns": 1310711.0,
+      "mean_ns": 1375246.0,
+      "samples": 25,
+      "upper_ns": 1712752.0
+    },
+    "sync_initial/800": {
+      "lower_ns": 1245773.0,
+      "mean_ns": 1427628.0,
+      "samples": 25,
+      "upper_ns": 1607557.0
+    },
+    "sync_poll/200": {
+      "lower_ns": 452693.0,
+      "mean_ns": 524924.0,
+      "samples": 25,
+      "upper_ns": 612440.0
+    },
+    "sync_poll/3200": {
+      "lower_ns": 477787.0,
+      "mean_ns": 586554.0,
+      "samples": 25,
+      "upper_ns": 672001.0
+    },
+    "sync_poll/800": {
+      "lower_ns": 424805.0,
+      "mean_ns": 562933.0,
+      "samples": 25,
+      "upper_ns": 632461.0
+    }
+  },
+  "clients": null,
+  "dimension": "events",
+  "round": 1,
+  "samples": 25,
+  "server": "spindle",
+  "sizes": [
+    200,
+    800,
+    3200
+  ]
+}
