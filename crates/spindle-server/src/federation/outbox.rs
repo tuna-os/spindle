@@ -243,9 +243,18 @@ impl OutboxIndex {
     /// race an enqueue.
     pub(super) fn rescan(&self, store: &FjallStore) {
         let mut found: BTreeMap<String, u64> = BTreeMap::new();
+        // Borrowed: the rows name the same destinations over and over --
+        // a dead peer's queue is thousands of rows for one name -- and
+        // this scan runs at start-up and every `RESCAN_EVERY` after it.
+        // A destination is owned once, the first time it is seen.
         let read = ReadView::visit_prefix(store, &keys::federation_outbox_all(), &mut |key, _| {
-            if let Some(destination) = keys::federation_outbox_destination(key) {
-                *found.entry(destination).or_default() += 1;
+            if let Some(destination) = keys::federation_outbox_destination_ref(key) {
+                match found.get_mut(destination) {
+                    Some(rows) => *rows += 1,
+                    None => {
+                        found.insert(destination.to_owned(), 1);
+                    }
+                }
             }
             Ok(())
         });

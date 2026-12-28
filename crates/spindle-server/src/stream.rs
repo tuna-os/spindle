@@ -87,6 +87,32 @@ impl Stream {
         id
     }
 
+    /// Take the next id if it is at or below `ceiling`, and take nothing
+    /// otherwise.
+    ///
+    /// The ceiling is the durable allocation lease (`Rooms`): an id above
+    /// it may not be handed out until the lease has been extended past
+    /// it, or a restart could resume below a position a drawer row
+    /// already holds. Checking and taking under the one lock is what
+    /// keeps two allocators from both seeing room under the ceiling and
+    /// the second of them taking the id above it.
+    pub fn allocate_within(&self, ceiling: u64) -> Option<u64> {
+        let mut state = self.lock();
+        if state.next > ceiling {
+            return None;
+        }
+        let id = state.next;
+        state.next += 1;
+        Some(id)
+    }
+
+    /// The id the next allocation will take, without taking it. A hint
+    /// for sizing the lease extension that allocation may need; another
+    /// allocator can move it before the caller acts on it.
+    pub fn next_id(&self) -> u64 {
+        self.lock().next
+    }
+
     /// Mark `id` durable, advancing the watermark over any run it completes.
     ///
     /// Committing out of order is the case this exists for: an id above the
@@ -204,6 +230,17 @@ mod tests {
         let stream = Stream::resuming_at(42);
         assert_eq!(stream.position(), 42);
         assert_eq!(stream.allocate(), 43);
+    }
+
+    #[test]
+    fn allocate_within_takes_nothing_above_the_ceiling() {
+        // The lease ceiling: an id above it may not be handed out until
+        // the lease is extended, and refusing must not consume the id.
+        let stream = Stream::resuming_at(42);
+        assert_eq!(stream.allocate_within(43), Some(43));
+        assert_eq!(stream.allocate_within(43), None);
+        assert_eq!(stream.next_id(), 44);
+        assert_eq!(stream.allocate_within(44), Some(44));
     }
 
     /// **The property this module exists for.**

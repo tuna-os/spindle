@@ -954,6 +954,24 @@ pub fn stream_checkpoint() -> Vec<u8> {
     vec![KEY_SCHEMA_VERSION, Keyspace::StreamCheckpoint as u8]
 }
 
+/// The allocation lease beside [`stream_checkpoint`]: the same floor,
+/// written in the same commit, by a binary that never hands out a stream
+/// position above it without first extending it durably.
+///
+/// The row's presence is the proof a start needs to resume the counter
+/// from the floor alone. Without it, a checkpoint is only a floor for
+/// tokens already issued, and positions allocated since -- pending
+/// to-device rows, device-list watermarks, outbox sequences and the other
+/// drawers that hold a position without a stream row -- can sit above it,
+/// so a start has to scan every drawer for its highest. With it, every
+/// position ever handed out is at or below the lease, and the drawers
+/// need no scan. A checkpoint that disagrees with the lease is a store
+/// some other binary wrote to since, and the proof is not trusted.
+#[must_use]
+pub fn stream_allocation_lease() -> Vec<u8> {
+    vec![KEY_SCHEMA_VERSION, Keyspace::StreamCheckpoint as u8, 1]
+}
+
 /// The durable proof that a fresh offline import owns its notification boundary.
 #[must_use]
 pub fn import_notification_fence() -> Vec<u8> {
@@ -1964,9 +1982,17 @@ pub fn federation_outbox_all() -> Vec<u8> {
 /// The destination a [`Keyspace::FederationOutbox`] key names.
 #[must_use]
 pub fn federation_outbox_destination(key: &[u8]) -> Option<String> {
+    federation_outbox_destination_ref(key).map(str::to_owned)
+}
+
+/// [`federation_outbox_destination`], borrowed: a scan counting rows per
+/// destination names the same few destinations for every row, and owning
+/// each name again is an allocation per queued row.
+#[must_use]
+pub fn federation_outbox_destination_ref(key: &[u8]) -> Option<&str> {
     let rest = key.strip_prefix(federation_outbox_all().as_slice())?;
     let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
-    String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
+    std::str::from_utf8(rest.get(2..2 + len)?).ok()
 }
 
 /// `(destination, seq)` key for [`Keyspace::EduOutbox`]: framed like
@@ -2338,9 +2364,16 @@ pub fn presence_prefix() -> Vec<u8> {
 /// The user a [`presence`] key names.
 #[must_use]
 pub fn presence_user(key: &[u8]) -> Option<String> {
+    presence_user_ref(key).map(str::to_owned)
+}
+
+/// [`presence_user`], borrowed, for the start-up scan that only keeps
+/// the users who are not offline.
+#[must_use]
+pub fn presence_user_ref(key: &[u8]) -> Option<&str> {
     let rest = key.strip_prefix(presence_prefix().as_slice())?;
     let len = usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?));
-    String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
+    std::str::from_utf8(rest.get(2..2 + len)?).ok()
 }
 
 /// One [`Keyspace::PresenceStream`] row: the position, then the user.

@@ -72,12 +72,17 @@ pub trait StateKeyTable: Send + Sync + std::fmt::Debug {
 /// An in-memory [`StateKeyTable`].
 ///
 /// The forward map nests by event type so a lookup hashes borrowed
-/// `&str` twice and allocates nothing: `Box<str>` borrows as `str`,
+/// `&str` twice and allocates nothing: `Arc<str>` borrows as `str`,
 /// and neither level needs an owned key to read. Only the first sight
-/// of a pair allocates, once per level. Allocation holds the mutex
-/// across the re-read and the write, so one identity gets one id no
-/// matter how the callers interleave. For persisted use the store owns
-/// the same shape with a write-through; see the store crate.
+/// of a pair allocates. The two maps share each string through the
+/// `Arc` rather than holding a copy apiece: the table holds a pair for
+/// every state key the server has ever seen -- on a migrated server,
+/// every member of every room -- and the event type alone (`m.room.
+/// member`, over and over) was a fresh allocation in the reverse map
+/// for every one of them. Allocation holds the mutex across the
+/// re-read and the write, so one identity gets one id no matter how
+/// the callers interleave. For persisted use the store owns the same
+/// shape with a write-through; see the store crate.
 #[derive(Debug, Default)]
 pub struct MemStateKeyTable {
     inner: Mutex<MemTable>,
@@ -85,12 +90,25 @@ pub struct MemStateKeyTable {
 
 #[derive(Debug, Default)]
 struct MemTable {
-    forward: HashMap<Box<str>, HashMap<Box<str>, u64>>,
-    reverse: Vec<(Box<str>, Box<str>)>,
+    forward: HashMap<Arc<str>, HashMap<Arc<str>, u64>>,
+    reverse: Vec<(Arc<str>, Arc<str>)>,
     /// The first reverse-map row not yet taken for persistence. Allocations
     /// are dense and ordered, so a cursor avoids retaining a third copy of
     /// every pair while a batch is being assembled.
     pending_from: usize,
+}
+
+impl MemTable {
+    /// The shared string for `event_type`, allocating it the first time
+    /// the type is seen and reusing the forward map's key after that.
+    fn event_type(&mut self, event_type: &str) -> Arc<str> {
+        if let Some((known, _)) = self.forward.get_key_value(event_type) {
+            return Arc::clone(known);
+        }
+        let known: Arc<str> = Arc::from(event_type);
+        self.forward.insert(Arc::clone(&known), HashMap::new());
+        known
+    }
 }
 
 impl MemStateKeyTable {
@@ -118,20 +136,39 @@ impl MemStateKeyTable {
     /// Returns the first gap or zero found: ids index the reverse vec
     /// directly, so a gap would repoint every id after it.
     pub fn from_pairs(pairs: Vec<AllocRecord>) -> Result<Self, String> {
-        let table = Self::new();
+        // Built directly, under no lock and moving each pair's strings
+        // into the table, rather than through `id_of` and `intern`:
+        // those take the mutex twice per pair, hash each string three
+        // times, and clone both strings into the maps while the
+        // caller's copies are still held -- so the table a start
+        // rebuilds cost roughly three copies of every pair at its peak,
+        // and the allocator kept the freed ones. This runs on every
+        // start, over every state key the server has ever seen.
+        let mut table = MemTable {
+            reverse: Vec::with_capacity(pairs.len()),
+            pending_from: pairs.len(),
+            ..MemTable::default()
+        };
         let mut next = 1_u64;
         for (id, pair) in pairs {
             if id != next {
                 return Err(format!("intern table jumps from {} to {id}", next - 1));
             }
-            if table.id_of(&pair.0, &pair.1).is_some() {
+            let event_type = table.event_type(&pair.0);
+            let state_key: Arc<str> = Arc::from(pair.1);
+            let keys = table
+                .forward
+                .get_mut(&event_type)
+                .expect("the event type was just inserted");
+            if keys.insert(Arc::clone(&state_key), id).is_some() {
                 return Err(format!("intern table repeats a pair at id {id}"));
             }
-            table.intern(&pair.0, &pair.1);
+            table.reverse.push((event_type, state_key));
             next += 1;
         }
-        table.take_allocated();
-        Ok(table)
+        Ok(Self {
+            inner: Mutex::new(table),
+        })
     }
 }
 
@@ -161,13 +198,14 @@ impl StateKeyTable for MemStateKeyTable {
             return *id;
         }
         let id = inner.reverse.len() as u64 + 1;
+        let event_type = inner.event_type(event_type);
+        let state_key: Arc<str> = Arc::from(state_key);
         inner
             .forward
-            .entry(event_type.into())
-            .or_default()
-            .insert(state_key.into(), id);
-        let pair: (Box<str>, Box<str>) = (event_type.into(), state_key.into());
-        inner.reverse.push(pair);
+            .get_mut(&event_type)
+            .expect("the event type was just inserted")
+            .insert(Arc::clone(&state_key), id);
+        inner.reverse.push((event_type, state_key));
         id
     }
 
@@ -179,7 +217,7 @@ impl StateKeyTable for MemStateKeyTable {
         inner
             .reverse
             .get(usize::try_from(id.checked_sub(1)?).ok()?)
-            .cloned()
+            .map(|pair| (Box::from(&*pair.0), Box::from(&*pair.1)))
     }
 
     fn contains_id(&self, id: u64) -> bool {
@@ -202,7 +240,12 @@ impl StateKeyTable for MemStateKeyTable {
             .iter()
             .enumerate()
             .skip(first)
-            .map(|(offset, pair)| (offset as u64 + 1, pair.clone()))
+            .map(|(offset, pair)| {
+                (
+                    offset as u64 + 1,
+                    (Box::from(&*pair.0), Box::from(&*pair.1)),
+                )
+            })
             .collect()
     }
 }
@@ -236,6 +279,28 @@ mod tests {
         assert_eq!(rebuilt.id_of("m.room.create", ""), Some(2));
         assert!(MemStateKeyTable::from_pairs(vec![(2, ("t".into(), "k".into()))]).is_err());
         assert!(MemStateKeyTable::from_pairs(vec![(0, ("t".into(), "k".into()))]).is_err());
+    }
+
+    #[test]
+    fn the_two_maps_share_each_string() {
+        // The memory claim, counted rather than timed: a pair's strings
+        // are held once between the forward and reverse maps, and an
+        // event type is held once however many pairs name it. The table
+        // holds every state key the server has ever seen, so a second
+        // copy of each is the table's whole size again.
+        let table = MemStateKeyTable::from_pairs(vec![
+            (1, ("m.room.member".into(), "@a:x".into())),
+            (2, ("m.room.member".into(), "@b:x".into())),
+        ])
+        .unwrap();
+        table.intern("m.room.member", "@c:x");
+        let inner = table.inner.lock().unwrap();
+        let (forward_type, keys) = inner.forward.get_key_value("m.room.member").unwrap();
+        for pair in &inner.reverse {
+            assert!(Arc::ptr_eq(forward_type, &pair.0));
+            let (forward_key, _) = keys.get_key_value(&*pair.1).unwrap();
+            assert!(Arc::ptr_eq(forward_key, &pair.1));
+        }
     }
 
     #[test]
