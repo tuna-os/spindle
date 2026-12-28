@@ -749,8 +749,12 @@ impl Media {
         if self.remote_held()? <= cap {
             return Ok(());
         }
-        let mut cached: Vec<_> = self
-            .records()?
+        let records = self.records()?;
+        // Counted from the same pass that lists the cache: asking the
+        // store again for every eviction, whether another record shares
+        // the blob, made evicting a cache cost its square.
+        let mut counts = Self::hash_counts(&records);
+        let mut cached: Vec<_> = records
             .into_iter()
             // A quarantined item is evidence, so the cap spares it as the
             // age purge does, and may be left over the cap by it.
@@ -759,12 +763,13 @@ impl Media {
             })
             .collect();
         cached.sort_by_key(|(id, record)| (record.created_ts.unwrap_or(0), id.clone()));
-        for (id, _) in cached {
+        for (id, record) in cached {
             if self.remote_held()? <= cap {
                 break;
             }
-            // `delete` takes the bytes off the running total itself.
-            self.delete(&id).await?;
+            // The delete takes the bytes off the running total itself.
+            self.delete_counted(&id, &record, &mut counts, false)
+                .await?;
         }
         Ok(())
     }
@@ -1015,6 +1020,89 @@ impl Media {
         let Some(record) = self.record(media_id)? else {
             return Ok(false);
         };
+        if record.hash.is_empty() {
+            let mut counts = HashMap::new();
+            return self
+                .delete_counted(media_id, &record, &mut counts, false)
+                .await;
+        }
+        let mut counts = Self::hash_counts(&self.records()?);
+        self.delete_counted(media_id, &record, &mut counts, false)
+            .await
+    }
+
+    /// Delete every ID in `media_ids` that still has a record, and return
+    /// the IDs deleted, in the order given.
+    ///
+    /// One pass over the records for the whole batch. Deleting them one
+    /// by one re-read every record for each item, to ask whether another
+    /// record shares its blob, so removing a user's uploads -- or a
+    /// cache purge -- cost the square of the records it walked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] if the store cannot be scanned, or a record
+    /// or blob cannot be deleted. Items before the failure stay deleted.
+    pub async fn delete_many(&self, media_ids: &[String]) -> Result<Vec<String>, MediaError> {
+        let records = self.records()?;
+        let mut counts = Self::hash_counts(&records);
+        let held: HashMap<&str, &MediaRecord> = records
+            .iter()
+            .map(|(id, record)| (id.as_str(), record))
+            .collect();
+        let mut deleted = Vec::new();
+        for media_id in media_ids {
+            let Some(record) = held.get(media_id.as_str()) else {
+                continue;
+            };
+            if self
+                .delete_counted(media_id, record, &mut counts, false)
+                .await?
+            {
+                deleted.push(media_id.clone());
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// How many records name each blob hash, from one pass over them.
+    /// The empty hash of a quarantine tombstone names no blob and is
+    /// left out.
+    fn hash_counts(records: &[(String, MediaRecord)]) -> HashMap<String, usize> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, record) in records {
+            if !record.hash.is_empty() {
+                *counts.entry(record.hash.clone()).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    /// [`Self::delete`] for a caller that has already read the records
+    /// once: `counts` says how many of them name each blob, `snapshot`
+    /// is this item's record in that pass, and each delete here takes
+    /// its own record out of the count, so the blob goes only with the
+    /// last record naming it. `spare_held` is [`Self::delete_unheld`]'s
+    /// rule, judged on the record as it stands now rather than in the
+    /// snapshot, so an item quarantined since the pass is still spared.
+    async fn delete_counted(
+        &self,
+        media_id: &str,
+        snapshot: &MediaRecord,
+        counts: &mut HashMap<String, usize>,
+        spare_held: bool,
+    ) -> Result<bool, MediaError> {
+        let Some(record) = self.record(media_id)? else {
+            // Already gone: whoever removed it judged the blob against
+            // a store that still held this batch's records, so taking
+            // it out of the count here is what lets the last of them
+            // remove the blob.
+            Self::discount(counts, &snapshot.hash);
+            return Ok(false);
+        };
+        if spare_held && record.held() {
+            return Ok(false);
+        }
         Store::delete(self.store.as_ref(), &keys::media(media_id))?;
         // The bytes stop counting with the record, whatever happens to the
         // blob: from here the upload is not the account's to serve.
@@ -1033,10 +1121,19 @@ impl Media {
         if record.hash.is_empty() {
             return Ok(true);
         }
-        let shared = self
-            .records()?
-            .iter()
-            .any(|(_, other)| other.hash == record.hash);
+        let shared = match counts.get_mut(&record.hash) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count > 0
+            }
+            // A hash the pass never saw: the record was replaced after
+            // it. Ask the store, as a lone delete always did, rather
+            // than guess from a count that cannot know.
+            None => self
+                .records()?
+                .iter()
+                .any(|(_, other)| other.hash == record.hash),
+        };
         if !shared {
             for (width, height) in THUMBNAIL_LADDER {
                 for method in ["crop", "scale"] {
@@ -1048,6 +1145,13 @@ impl Media {
             self.blobs.delete(&record.hash).await?;
         }
         Ok(true)
+    }
+
+    /// Take one record naming `hash` out of `counts`.
+    fn discount(counts: &mut HashMap<String, usize>, hash: &str) {
+        if let Some(count) = counts.get_mut(hash) {
+            *count = count.saturating_sub(1);
+        }
     }
 
     /// Quarantine (`Some(admin)`) or release (`None`) the record under
@@ -1160,15 +1264,21 @@ impl Media {
     ///
     /// Returns [`MediaError`] if the store or the blob backend fails.
     pub async fn purge_remote(&self, before_ts: u64) -> Result<Vec<String>, MediaError> {
+        let records = self.records()?;
+        // Counted from the pass that finds the candidates, so purging
+        // the cache reads its records once rather than once per item.
+        let mut counts = Self::hash_counts(&records);
         let mut purged = Vec::new();
-        for (media_id, record) in self.records()? {
+        for (media_id, record) in &records {
             let old = record.created_ts.is_none_or(|ts| ts < before_ts);
             if media_id.contains('/')
                 && !record.held()
                 && old
-                && self.delete_unheld(&media_id).await?
+                && self
+                    .delete_counted(media_id, record, &mut counts, true)
+                    .await?
             {
-                purged.push(media_id);
+                purged.push(media_id.clone());
             }
         }
         Ok(purged)
@@ -1669,6 +1779,63 @@ mod tests {
         )
         .unwrap();
         assert!(old.protected_by.is_none() && !old.held());
+    }
+
+    /// Purging the cache must cost one pass over the media records, not
+    /// one pass per item removed: deciding whether a blob is shared by
+    /// re-reading every record for every delete is quadratic in the size
+    /// of the cache the purge exists to shrink.
+    #[tokio::test]
+    async fn purging_the_remote_cache_reads_the_records_once() {
+        const CACHED: usize = 400;
+        let (_dir, media) = scratch();
+        for index in 0..CACHED {
+            media
+                .put_remote(
+                    "remote.example",
+                    &format!("item{index}"),
+                    format!("bytes {index}").as_bytes(),
+                    "text/plain",
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        // The same bytes under a local upload and a cached copy: purging
+        // the copy must keep the blob the upload still names.
+        let local = media
+            .put(
+                b"shared bytes",
+                "text/plain",
+                None,
+                "@a:example.org",
+                Quota::Exempt,
+            )
+            .await
+            .unwrap();
+        media
+            .put_remote(
+                "remote.example",
+                "shared",
+                b"shared bytes",
+                "text/plain",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let scanned = media.store.scanned();
+        let purged = media.purge_remote(u64::MAX).await.unwrap();
+        let scanned = media.store.scanned() - scanned;
+        assert_eq!(purged.len(), CACHED + 1);
+        assert!(
+            scanned <= 2 * (CACHED as u64 + 2),
+            "purging {} items scanned {scanned} media rows",
+            purged.len()
+        );
+        let (record, bytes) = media.bytes(&local).await.unwrap();
+        assert_eq!(bytes, b"shared bytes");
+        assert!(media.blobs.get(&record.hash).await.unwrap().is_some());
     }
 
     #[test]
