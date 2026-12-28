@@ -925,7 +925,7 @@ impl Media {
         );
         let cache_hash = blake3::hash(cache_key.as_bytes()).to_hex().to_string();
         if let Some(bytes) = self.blobs.get(&cache_hash).await? {
-            return Ok(("image/png".to_owned(), bytes));
+            return Ok((thumbnail_type(&bytes).to_owned(), bytes));
         }
 
         let source = self
@@ -949,7 +949,7 @@ impl Media {
         // (rename locally, atomic object PUT on S3) means a concurrent
         // request never reads a half-written thumbnail.
         self.blobs.put(&cache_hash, &bytes).await?;
-        Ok(("image/png".to_owned(), bytes))
+        Ok((thumbnail_type(&bytes).to_owned(), bytes))
     }
 
     /// Decode `source` and render the thumbnail, off the async workers and
@@ -1372,6 +1372,11 @@ pub const DEFAULT_MAX_THUMBNAIL_PIXELS: u64 = 40_000_000;
 /// compressible file can declare a huge canvas; decoding it first would
 /// allocate the canvas before any error. The decoder limits back that up for
 /// formats whose header can lie about the allocation it needs.
+///
+/// The thumbnail of a JPEG is a JPEG, and of anything else a PNG. PNG keeps
+/// every pixel exactly, which for a photograph costs five to nine times the
+/// bytes and shows nothing a JPEG source had not already lost. Any other
+/// source may be a drawing, or transparent, and JPEG serves neither.
 fn render_thumbnail(
     source: &[u8],
     width: u32,
@@ -1405,6 +1410,7 @@ fn render_thumbnail(
     limits.max_alloc = Some(max_pixels.saturating_mul(8));
     let mut reader = reader()?;
     reader.limits(limits);
+    let photo = reader.format() == Some(image::ImageFormat::Jpeg);
     started.fetch_add(1, Ordering::Relaxed);
     let decoded = reader.decode().map_err(|error| unreadable(&error))?;
     let resized = if crop {
@@ -1413,13 +1419,37 @@ fn render_thumbnail(
         decoded.resize(width, height, image::imageops::FilterType::Triangle)
     };
     let mut bytes = Vec::new();
-    resized
-        .write_to(
+    if photo {
+        // The encoder takes eight bits a sample, gray or colour.
+        let resized = match resized {
+            gray @ image::DynamicImage::ImageLuma8(_) => gray,
+            other => image::DynamicImage::ImageRgb8(other.into_rgb8()),
+        };
+        resized.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes,
+            THUMBNAIL_JPEG_QUALITY,
+        ))
+    } else {
+        resized.write_to(
             &mut std::io::Cursor::new(&mut bytes),
             image::ImageFormat::Png,
         )
-        .map_err(|error| unreadable(&error))?;
+    }
+    .map_err(|error| unreadable(&error))?;
     Ok(bytes)
+}
+
+/// The quality JPEG thumbnails are made at, of 100. Synapse uses 80.
+const THUMBNAIL_JPEG_QUALITY: u8 = 80;
+
+/// The type of a thumbnail this server made, read from its bytes: the cache
+/// holds PNG thumbnails of JPEG files from before those were made as JPEG.
+fn thumbnail_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else {
+        "image/png"
+    }
 }
 
 /// An opaque, unguessable media ID.
