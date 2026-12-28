@@ -570,3 +570,84 @@ async fn to_stops_a_page_at_a_token() {
         .await;
     assert_eq!(bodies(&page["chunk"]), vec!["m0", "m1", "m2", "m3"]);
 }
+
+/// `lazy_load_members` in the filter: the state block has the membership of
+/// the senders in the answer and no other, and everything else that is state.
+#[tokio::test]
+async fn a_lazy_filter_leaves_out_members_who_say_nothing_here() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let carol = harness.register("carol").await;
+    let (_, created) = harness
+        .post(
+            "/_matrix/client/v3/createRoom",
+            &alice,
+            &json!({ "preset": "public_chat" }),
+        )
+        .await;
+    let room = created["room_id"].as_str().unwrap().to_owned();
+    for token in [&bob, &carol] {
+        let (status, body) = harness
+            .post(
+                &format!("/_matrix/client/v3/rooms/{room}/join"),
+                token,
+                &json!({}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let before = harness.say(&room, &bob, "before", "t0").await;
+    let target = harness.say(&room, &alice, "target", "t1").await;
+
+    // The members and the other state types of one answer.
+    let split = |body: &Value| -> (Vec<String>, Vec<String>) {
+        let (members, rest): (Vec<_>, Vec<_>) = body["state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .partition(|event| event["type"] == "m.room.member");
+        (
+            members
+                .iter()
+                .map(|event| event["state_key"].as_str().unwrap().to_owned())
+                .collect(),
+            rest.iter()
+                .map(|event| event["type"].as_str().unwrap().to_owned())
+                .collect(),
+        )
+    };
+    let path =
+        |event: &str, tail: &str| format!("/_matrix/client/v3/rooms/{room}/context/{event}?{tail}");
+    let lazy = "filter=%7B%22lazy_load_members%22%3Atrue%7D";
+
+    let (status, whole) = harness.get(&path(&target, "limit=2"), &alice).await;
+    assert_eq!(status, StatusCode::OK, "{whole}");
+    let (everyone, other_state) = split(&whole);
+    assert_eq!(
+        everyone,
+        [
+            "@alice:example.org",
+            "@bob:example.org",
+            "@carol:example.org"
+        ]
+    );
+
+    // Alice's event with Bob's before it: both of them, and not Carol.
+    let (status, body) = harness
+        .get(&path(&target, &format!("limit=2&{lazy}")), &alice)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (members, rest) = split(&body);
+    assert_eq!(members, ["@alice:example.org", "@bob:example.org"]);
+    assert_eq!(rest, other_state, "only members are lazy");
+    for part in ["event", "events_before", "events_after", "start", "end"] {
+        assert_eq!(body[part], whole[part], "{part}");
+    }
+
+    // The event alone: its own sender, whoever is asking.
+    let (_, body) = harness
+        .get(&path(&before, &format!("limit=0&{lazy}")), &alice)
+        .await;
+    assert_eq!(split(&body).0, ["@bob:example.org"]);
+}

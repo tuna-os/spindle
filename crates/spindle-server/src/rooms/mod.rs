@@ -3523,12 +3523,16 @@ impl Rooms {
         after: usize,
         bound: Option<i64>,
     ) -> Result<Context, RoomError> {
-        self.context_visible(room_id, event_id, before, after, &bounded(bound))
+        self.context_visible(room_id, event_id, before, after, &bounded(bound), false)
     }
 
     /// As [`Self::context_within`], with the positions `visible` admits: a
     /// target the caller may not see is absent, and both halves of the
     /// window skip what they may not see (#268).
+    ///
+    /// With `lazy_members`, the state's membership events are only those of
+    /// the senders in the answer. They are chosen by key, before a body is
+    /// read, so the rest of the roster costs nothing.
     ///
     /// # Errors
     ///
@@ -3541,6 +3545,7 @@ impl Rooms {
         before_limit: usize,
         after_limit: usize,
         visible: &ReadScope,
+        lazy_members: bool,
     ) -> Result<Context, RoomError> {
         let spans = self.gap_spans(room_id)?;
         let found = if spans.is_empty() {
@@ -3578,14 +3583,59 @@ impl Rooms {
             events_after.push(self.event(room_id, &id)?);
         }
 
+        let event = self.event(room_id, event_id)?;
+        let senders: Option<HashSet<&str>> = lazy_members.then(|| {
+            std::iter::once(&event)
+                .chain(&events_before)
+                .chain(&events_after)
+                .filter_map(|event| event["sender"].as_str())
+                .collect()
+        });
+        let mut ids = Vec::new();
+        self.snapshot_of(room_id, event_id, state_root)?
+            .for_each(|key, id| {
+                if key.event_type().as_str() != "m.room.member"
+                    || senders
+                        .as_ref()
+                        .is_none_or(|senders| senders.contains(key.state_key()))
+                {
+                    ids.push(id.to_owned());
+                }
+            });
+        let state = ids
+            .iter()
+            .map(|id| self.event(room_id, id))
+            .collect::<Result<_, _>>()?;
+
         Ok(Context {
-            event: self.event(room_id, event_id)?,
+            event,
             events_before,
             events_after,
-            state: self.state_at(room_id, state_root)?,
+            state,
             start,
             end,
         })
+    }
+
+    /// The state `root` names, which is the state after `event_id`: the
+    /// snapshot in memory if the room still holds it, there or as its
+    /// current state, and otherwise the one rebuilt from the store. A
+    /// rebuild reads every node, about one for each member.
+    fn snapshot_of(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        root: spindle_core::StateRoot,
+    ) -> Result<StateSnapshot, RoomError> {
+        let held = self.with_room_read(room_id, |_, log| {
+            Ok(log
+                .state_after_event(&EventId::new(event_id))
+                .into_iter()
+                .chain(log.current_state())
+                .find(|state| state.root() == root)
+                .cloned())
+        })?;
+        held.map_or_else(|| self.snapshot_at(root), Ok)
     }
 
     /// The `/context` window from the log alone, for a room with no filled

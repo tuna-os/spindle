@@ -484,6 +484,20 @@ async fn room_event(
 #[derive(Debug, Deserialize)]
 struct ContextQuery {
     limit: Option<usize>,
+    filter: Option<String>,
+}
+
+/// Whether a `/context` filter asks for lazy-loaded members.
+///
+/// The filter is a JSON `RoomEventFilter` in the query. Its other fields are
+/// not applied here, and one that does not parse is no filter: this
+/// endpoint has always answered both, and a refusal would break a permalink
+/// that works.
+fn wants_lazy_members(filter: Option<&str>) -> bool {
+    filter
+        .and_then(|raw| serde_json::from_str::<crate::filters::EventFilter>(raw).ok())
+        .and_then(|filter| filter.lazy_load_members)
+        == Some(true)
 }
 
 /// How many events `/context` shows before and after the one asked for.
@@ -503,7 +517,9 @@ fn context_window(asked: Option<usize>) -> (usize, usize) {
 /// `GET /_matrix/client/v3/rooms/{room_id}/context/{event_id}`
 ///
 /// What a permalink resolves to: the event, a symmetric window either side of
-/// it, and the room's state as it stood there.
+/// it, and the room's state as it stood there. A client that lazy-loads
+/// members gets the membership of the events' senders and not the roster,
+/// which in a large room is nearly all of the answer.
 async fn room_context(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
@@ -511,11 +527,12 @@ async fn room_context(
     axum::extract::Query(query): axum::extract::Query<ContextQuery>,
 ) -> Result<Json<Value>, MatrixError> {
     let (before, after) = context_window(query.limit);
+    let lazy_members = wants_lazy_members(query.filter.as_deref());
 
     let mut context = state
         .rooms
         .reader(&identity.user_id, &room_id)
-        .and_then(|reader| reader.context(&event_id, before, after))
+        .and_then(|reader| reader.context_with(&event_id, before, after, lazy_members))
         .map_err(room_error)?;
     // The event itself was asked for by name, so it is answered whoever
     // sent it. Its neighbours were not.
@@ -1136,6 +1153,19 @@ mod tests {
             assert_eq!(page_limit(Some(asked), 20), given, "limit={asked}");
         }
         assert_eq!(page_limit(Some(usize::MAX), 10), 100);
+    }
+
+    #[test]
+    fn a_context_filter_is_read_for_lazy_members_alone() {
+        assert!(wants_lazy_members(Some(r#"{"lazy_load_members":true}"#)));
+        // What matrix-rust-sdk sends beside it.
+        assert!(wants_lazy_members(Some(
+            r#"{"lazy_load_members":true,"include_redundant_members":true}"#
+        )));
+        assert!(!wants_lazy_members(Some(r#"{"lazy_load_members":false}"#)));
+        assert!(!wants_lazy_members(Some(r#"{"types":["m.room.message"]}"#)));
+        assert!(!wants_lazy_members(Some("not json")));
+        assert!(!wants_lazy_members(None));
     }
 
     #[test]
