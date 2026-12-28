@@ -984,7 +984,6 @@ impl Pass<'_> {
             .and_then(|content| content["displayname"].as_str().map(str::to_owned))
             .or_else(|| self.profiles.get(user_id).ok().and_then(|p| p.displayname))
     }
-
 }
 
 /// The `set_tweak` actions as the object the gateway expects: a tweak
