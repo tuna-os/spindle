@@ -28,7 +28,7 @@
 //! address inside the network -- so a client learns at `/pushers/set`
 //! rather than by never being notified.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -87,15 +87,27 @@ const MAX_ATTEMPTS: u32 = 8;
 /// separate knob (`[federation] retry_base_ms`) and not tied to it.
 const TICK: Duration = Duration::from_millis(100);
 
-/// How many notifications one gateway is sent per pass.
+/// Notifications in flight at once, across gateways.
+const MAX_IN_FLIGHT: usize = 64;
+
+/// Of [`MAX_IN_FLIGHT`], how many may go to gateways whose last answer was a
+/// failure. The rest are kept for gateways that answered last time, as the
+/// federation outbox keeps slots for destinations that answer.
+const RETRY_SLOTS: usize = 48;
+
+/// Notifications in flight at once to one gateway.
 ///
 /// A gateway serves every device of every user on it, so a ring in a
-/// hundred-member room is a hundred notifications to one URL. One per
-/// tick would make the last phone ring ten seconds after the first; a
-/// batch keeps that to the time the gateway takes to answer, bounded so a
-/// slow gateway cannot hold the pass -- and every other gateway's turn --
-/// for long.
-const SEND_BATCH: usize = 64;
+/// hundred-member room is a hundred notifications to one URL. Sent one
+/// after another, the last phone rings a hundred round trips after the
+/// first. A gateway starts at one and gains one for each answer, up to
+/// this, so one that does not answer holds one slot and not sixteen.
+const GATEWAY_IN_FLIGHT: usize = 16;
+
+/// How far into one gateway's queue a pass looks for a device with nothing
+/// in flight. Bounded, because the queue may hold [`QUEUE_CAP`] and is
+/// looked at again after every answer.
+const LOOKAHEAD: usize = 256;
 
 /// MSC4075's ring under its unstable name, which is what clients send: the
 /// MSC now calls the event `m.rtc.invite`, and kept the earlier
@@ -175,7 +187,7 @@ impl Gateway {
     /// Deliver one notification. `Ok` carries the pushkeys the gateway
     /// reported `rejected`; `Err` says whether the attempt is worth
     /// repeating.
-    async fn notify(&self, url: &str, body: &Value) -> Result<Vec<String>, Failure> {
+    async fn notify(&self, url: &str, body: String) -> Result<Vec<String>, Failure> {
         // A registration that was fine when it was stored may name an
         // address the allow-list no longer covers; the resolver cannot
         // catch a literal, so the judgement is repeated here.
@@ -184,7 +196,7 @@ impl Gateway {
             .client
             .post(url)
             .header("content-type", "application/json")
-            .body(body.to_string())
+            .body(body)
             .send()
             .await
             .map_err(|error| {
@@ -277,132 +289,232 @@ struct Stored<'a> {
     devices: std::borrow::Cow<'a, [(String, String)]>,
 }
 
-/// Every gateway's waiting notifications, oldest first, by URL.
-type Queues = HashMap<String, VecDeque<Pending>>;
+/// A device as its gateway knows it: `(app_id, pushkey)`.
+type Device = (String, String);
+
+/// What one gateway is owed and how it has been answering. Dropped once
+/// nothing is queued or in flight.
+#[derive(Default)]
+struct Lane {
+    /// Waiting, in `seq` order.
+    queue: VecDeque<Pending>,
+    /// Devices with a notification in flight. The next one for the same
+    /// device waits for the answer, so its badge counts arrive in order.
+    busy: HashSet<Device>,
+    in_flight: usize,
+    /// Answers since the last failure, which is how far past one in flight
+    /// this gateway has earned.
+    answered: usize,
+    /// Failures in a row, and when the wait for the last one ends.
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl Lane {
+    fn waiting(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| until > now)
+    }
+
+    /// How many requests this gateway may have in flight.
+    fn width(&self) -> usize {
+        (1 + self.answered).min(GATEWAY_IN_FLIGHT)
+    }
+
+    /// Take the oldest notification whose devices all have nothing in
+    /// flight and nothing older still queued.
+    fn take(&mut self) -> Option<Pending> {
+        let mut held: HashSet<&Device> = HashSet::new();
+        let mut found = None;
+        for (index, pending) in self.queue.iter().take(LOOKAHEAD).enumerate() {
+            if pending
+                .devices
+                .iter()
+                .any(|device| self.busy.contains(device) || held.contains(device))
+            {
+                held.extend(&pending.devices);
+            } else {
+                found = Some(index);
+                break;
+            }
+        }
+        let pending = self.queue.remove(found?)?;
+        self.busy.extend(pending.devices.iter().cloned());
+        self.in_flight += 1;
+        Some(pending)
+    }
+
+    /// Put a notification that failed back where it was in the order.
+    fn put_back(&mut self, pending: Pending) {
+        let at = self
+            .queue
+            .partition_point(|queued| queued.seq < pending.seq);
+        self.queue.insert(at, pending);
+    }
+
+    fn released(&mut self, pending: &Pending) {
+        self.in_flight -= 1;
+        for device in &pending.devices {
+            self.busy.remove(device);
+        }
+    }
+
+    fn succeeded(&mut self, now: Instant) {
+        // An answer to a request sent beside the one that failed does not
+        // end the wait: the one that failed would be tried again at once,
+        // and use up its attempts in a moment.
+        if !self.waiting(now) {
+            self.answered = (self.answered + 1).min(GATEWAY_IN_FLIGHT);
+            self.failures = 0;
+            self.until = None;
+        }
+    }
+
+    fn failed(&mut self, now: Instant, retry_base: Duration) {
+        // Requests sent together fail together; that is one failure.
+        if !self.waiting(now) {
+            self.failures += 1;
+            self.until = Some(now + retry_base * 2_u32.saturating_pow(self.failures.min(6)));
+        }
+        self.answered = 0;
+    }
+}
+
+/// Every gateway's lane, by URL.
+type Lanes = HashMap<String, Lane>;
+
+/// The requests in flight, and what each one carries. The task holds only
+/// the request, so one that panics loses nothing.
+#[derive(Default)]
+struct InFlight {
+    tasks: tokio::task::JoinSet<Result<Vec<String>, Failure>>,
+    carried: HashMap<tokio::task::Id, (String, Pending)>,
+}
+
+type Answer = Result<(tokio::task::Id, Result<Vec<String>, Failure>), tokio::task::JoinError>;
 
 /// The delivery loop: walk the stream, judge, queue, send.
 ///
-/// A pass reads what the stream gained since the cursor, judges every
-/// event for every reader with a pusher, queues the notifications per
-/// gateway URL and advances the cursor; then it sends the head of every
-/// queue whose gateway is not backing off. One request per gateway per
-/// pass keeps a gateway's notifications in the order they happened, which
-/// is the order a badge count has to arrive in to be right at the end.
+/// Every [`TICK`] a pass reads what the stream gained since the cursor,
+/// judges every event for every reader with a pusher, queues the
+/// notifications per gateway URL and advances the cursor. Sending does not
+/// wait for the tick: whenever a pass has judged or a gateway has answered,
+/// every free slot is given to a notification that may go.
 ///
-/// Ends once the router is gone, like every delivery loop here.
+/// Gateways are sent to concurrently, and so are the devices behind one
+/// gateway ([`GATEWAY_IN_FLIGHT`]). They used to be sent one after another,
+/// so the last phone in a large room rang as many round trips after the
+/// first as there were phones. One device still has at most one request in
+/// flight:
+/// its notifications arrive in the order they happened, which is the order
+/// a badge count has to arrive in to be right at the end.
+///
+/// Ends once the router is gone, like every delivery loop here. The
+/// requests are tasks this loop owns and are dropped with it; their rows
+/// wait for the next start.
 pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
-    let Some((mut queues, mut next_seq)) = sources.store.upgrade().map(|store| restore(&store))
+    let Some((mut lanes, mut next_seq)) = sources.store.upgrade().map(|store| restore(&store))
     else {
         return;
     };
-    let mut backoff: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut badges = Badges::default();
+    let mut in_flight = InFlight::default();
+    let mut next_tick = tokio::time::Instant::now() + TICK;
     loop {
-        tokio::time::sleep(TICK).await;
-        // Plan under the strong references, send under none: a request in
-        // flight to a gateway that never answers must not be what keeps
-        // the store open while the runtime shuts down (#292).
-        let (Some(store), Some(rooms), Some(pushers), Some(account_data), Some(profiles)) = (
-            sources.store.upgrade(),
-            sources.rooms.upgrade(),
-            sources.pushers.upgrade(),
-            sources.account_data.upgrade(),
-            sources.profiles.upgrade(),
-        ) else {
-            return;
+        let answered = tokio::select! {
+            () = tokio::time::sleep_until(next_tick) => None,
+            done = in_flight.tasks.join_next_with_id(), if !in_flight.tasks.is_empty() => done,
         };
+        // Only a tick reads the stream: a pass looks up every reader of a
+        // room, which is worth doing once for a tick's events and not once
+        // for each answer.
+        if answered.is_none() {
+            if !judge(&sources, &mut lanes, &mut next_seq, &mut badges) {
+                return;
+            }
+            next_tick = tokio::time::Instant::now() + TICK;
+        }
+        let mut done: Vec<Answer> = answered.into_iter().collect();
+        while let Some(answer) = in_flight.tasks.try_join_next_with_id() {
+            done.push(answer);
+        }
+        if !done.is_empty()
+            && !settle(
+                &sources,
+                &mut lanes,
+                &mut in_flight.carried,
+                retry_base,
+                done,
+            )
+        {
+            return;
+        }
         let Some(gateway) = sources.gateway.upgrade() else {
             return;
         };
-
-        let cursor = read_cursor(&store);
-        let position = rooms.stream_position();
-        if position > cursor {
-            let mut pass = Pass {
-                rooms: &rooms,
-                pushers: &pushers,
-                account_data: &account_data,
-                profiles: &profiles,
-                pushers_of: HashMap::new(),
-                readers_of: HashMap::new(),
-                rulesets: HashMap::new(),
-                facts: HashMap::new(),
-                badges: &mut badges,
-            };
-            match rooms.stream_events(cursor, position, BATCH_LIMIT) {
-                Ok((records, advance_to)) => {
-                    // Before any badge is counted: the first event's badge
-                    // covers what came after it too.
-                    // Once per room, however many of the batch's events
-                    // are in it: forgetting walks every reader remembered.
-                    let mut forgotten = std::collections::HashSet::new();
-                    for (room_id, _) in &records {
-                        if forgotten.insert(room_id.as_str()) {
-                            pass.badges.forget_room(room_id);
-                        }
-                    }
-                    let judged = records
-                        .iter()
-                        .flat_map(|(room_id, event)| {
-                            let timing = pass.timing_of(event);
-                            let mut found = pass.notifications_for(room_id, event);
-                            for (_, pending) in &mut found {
-                                pending.timing = timing;
-                            }
-                            found
-                        })
-                        .collect();
-                    queue_judged(&store, &mut queues, &mut next_seq, judged, advance_to);
-                }
-                Err(error) => tracing::warn!("push: reading the stream: {error}"),
-            }
-        }
-        drop((store, rooms, pushers, account_data, profiles));
-
-        // A batch per gateway per pass, taken from the queues that are not
-        // backing off. The gateway client owns no store.
-        let now = Instant::now();
-        let due: Vec<(String, VecDeque<Pending>)> = queues
-            .iter_mut()
-            .filter(|(url, _)| backoff.get(*url).is_none_or(|(_, until)| *until <= now))
-            .map(|(url, queue)| {
-                let take = queue.len().min(SEND_BATCH);
-                (url.clone(), queue.drain(..take).collect())
-            })
-            .collect();
-        queues.retain(|_, queue| !queue.is_empty());
-
-        let Some(metrics) = sources.metrics.upgrade() else {
-            return;
-        };
-        let (removals, done) = send_batches(
-            &gateway,
-            &metrics,
-            due,
-            &mut queues,
-            &mut backoff,
-            retry_base,
-        )
-        .await;
-        if done.is_empty() && removals.is_empty() {
-            continue;
-        }
-        // Upgraded afresh, like the federation outbox's acknowledgement: if
-        // the router went while a request was in flight, the rows wait and
-        // the next start sends them again, and the registrations outlive a
-        // shutdown either way -- a rejected pushkey the loop could not
-        // forget is forgotten on the next answer from that gateway.
-        let (Some(store), Some(pushers)) = (sources.store.upgrade(), sources.pushers.upgrade())
-        else {
-            return;
-        };
-        for seq in done {
-            let _ = Store::delete(store.as_ref(), &spindle_core::keys::push_pending(seq));
-        }
-        for (user_id, app_id, pushkey) in removals {
-            let _ = pushers.remove(&user_id, &app_id, &pushkey);
-        }
+        dispatch(&gateway, &mut lanes, &mut in_flight);
     }
+}
+
+/// Judge what the stream gained since the cursor, and queue what that
+/// produced. Returns `false` once the router is gone, which ends the loop.
+///
+/// Holds the sources strongly for exactly this long, and awaits nothing: a
+/// request in flight to a gateway that never answers must not be what keeps
+/// the store open while the runtime shuts down (#292).
+fn judge(sources: &Sources, lanes: &mut Lanes, next_seq: &mut u64, badges: &mut Badges) -> bool {
+    let (Some(store), Some(rooms), Some(pushers), Some(account_data), Some(profiles)) = (
+        sources.store.upgrade(),
+        sources.rooms.upgrade(),
+        sources.pushers.upgrade(),
+        sources.account_data.upgrade(),
+        sources.profiles.upgrade(),
+    ) else {
+        return false;
+    };
+    let cursor = read_cursor(&store);
+    let position = rooms.stream_position();
+    if position <= cursor {
+        return true;
+    }
+    let mut pass = Pass {
+        rooms: &rooms,
+        pushers: &pushers,
+        account_data: &account_data,
+        profiles: &profiles,
+        pushers_of: HashMap::new(),
+        readers_of: HashMap::new(),
+        rulesets: HashMap::new(),
+        facts: HashMap::new(),
+        badges,
+    };
+    match rooms.stream_events(cursor, position, BATCH_LIMIT) {
+        Ok((records, advance_to)) => {
+            // Before any badge is counted: the first event's badge
+            // covers what came after it too.
+            // Once per room, however many of the batch's events
+            // are in it: forgetting walks every reader remembered.
+            let mut forgotten = std::collections::HashSet::new();
+            for (room_id, _) in &records {
+                if forgotten.insert(room_id.as_str()) {
+                    pass.badges.forget_room(room_id);
+                }
+            }
+            let judged = records
+                .iter()
+                .flat_map(|(room_id, event)| {
+                    let timing = pass.timing_of(event);
+                    let mut found = pass.notifications_for(room_id, event);
+                    for (_, pending) in &mut found {
+                        pending.timing = timing;
+                    }
+                    found
+                })
+                .collect();
+            queue_judged(&store, lanes, next_seq, judged, advance_to);
+        }
+        Err(error) => tracing::warn!("push: reading the stream: {error}"),
+    }
+    true
 }
 
 /// Queue what a pass judged, and move the cursor past the events it came
@@ -419,7 +531,7 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
 /// write per notification and one delete per answer.
 fn queue_judged(
     store: &FjallStore,
-    queues: &mut Queues,
+    lanes: &mut Lanes,
     next_seq: &mut u64,
     mut judged: Vec<(String, Pending)>,
     advance_to: u64,
@@ -449,7 +561,7 @@ fn queue_judged(
         return;
     }
     for (url, pending) in judged {
-        let queue = queues.entry(url).or_default();
+        let queue = &mut lanes.entry(url).or_default().queue;
         if queue.len() >= QUEUE_CAP
             && let Some(dropped) = queue.pop_front()
         {
@@ -461,8 +573,8 @@ fn queue_judged(
 
 /// What a previous run judged and its gateways never answered, back in
 /// the queues in the order it was judged; and the next row to write.
-fn restore(store: &FjallStore) -> (Queues, u64) {
-    let mut queues = Queues::new();
+fn restore(store: &FjallStore) -> (Lanes, u64) {
+    let mut lanes = Lanes::new();
     let mut next_seq = 0;
     let rows = ReadView::scan_prefix(store, &spindle_core::keys::push_pending_all())
         .unwrap_or_else(|error| {
@@ -478,9 +590,10 @@ fn restore(store: &FjallStore) -> (Queues, u64) {
             let _ = Store::delete(store, &key);
             continue;
         };
-        queues
+        lanes
             .entry(stored.url.into_owned())
             .or_default()
+            .queue
             .push_back(Pending {
                 seq,
                 user_id: stored.user_id.into_owned(),
@@ -490,83 +603,132 @@ fn restore(store: &FjallStore) -> (Queues, u64) {
                 timing: None,
             });
     }
-    (queues, next_seq)
+    (lanes, next_seq)
 }
 
-/// Send each gateway its batch, in order, stopping a gateway at its first
-/// transient failure: what was not sent goes back to the front of its
-/// queue and the gateway backs off. Returns the `(user_id, app_id,
-/// pushkey)` of every device a gateway reported `rejected`, and the rows
-/// of every notification finished with -- answered, or given up on.
-async fn send_batches(
-    gateway: &Gateway,
-    metrics: &Metrics,
-    due: Vec<(String, VecDeque<Pending>)>,
-    queues: &mut HashMap<String, VecDeque<Pending>>,
-    backoff: &mut HashMap<String, (u32, Instant)>,
+/// Give the free slots to notifications that may go. Each slot goes to the
+/// gateway with the fewest in flight, then the one that has waited longest,
+/// so a long queue for one gateway does not take them all.
+fn dispatch(gateway: &Arc<Gateway>, lanes: &mut Lanes, in_flight: &mut InFlight) {
+    let now = Instant::now();
+    // Gateways whose every waiting notification is behind one in flight.
+    let mut held: HashSet<String> = HashSet::new();
+    while in_flight.tasks.len() < MAX_IN_FLIGHT {
+        let retrying: usize = lanes
+            .values()
+            .filter(|lane| lane.failures > 0)
+            .map(|lane| lane.in_flight)
+            .sum();
+        let Some((url, lane)) = lanes
+            .iter_mut()
+            .filter(|(url, lane)| {
+                !lane.queue.is_empty()
+                    && !lane.waiting(now)
+                    && lane.in_flight < lane.width()
+                    && (lane.failures == 0 || retrying < RETRY_SLOTS)
+                    && !held.contains(*url)
+            })
+            .min_by_key(|(_, lane)| (lane.in_flight, lane.queue.front().map(|head| head.seq)))
+        else {
+            break;
+        };
+        let Some(pending) = lane.take() else {
+            held.insert(url.clone());
+            continue;
+        };
+        let task = in_flight.tasks.spawn({
+            let gateway = Arc::clone(gateway);
+            let url = url.clone();
+            let body = pending.body.to_string();
+            async move { gateway.notify(&url, body).await }
+        });
+        in_flight.carried.insert(task.id(), (url.clone(), pending));
+    }
+    // A lane with nothing queued or in flight is dropped, failures and
+    // all: a gateway URL is a user's to choose, so keeping one lane per
+    // URL that ever failed would grow without bound. Its next
+    // notification starts at one in flight, as a new gateway does.
+    lanes.retain(|_, lane| !lane.queue.is_empty() || lane.in_flight > 0);
+}
+
+/// Record what gateways answered: forget the rows of what is finished with
+/// -- answered, or given up on -- and the pushers a gateway `rejected`, and
+/// put what failed back in its queue to wait. Returns `false` once the
+/// store is gone, which ends the loop.
+fn settle(
+    sources: &Sources,
+    lanes: &mut Lanes,
+    carried: &mut HashMap<tokio::task::Id, (String, Pending)>,
     retry_base: Duration,
-) -> (Vec<(String, String, String)>, Vec<u64>) {
-    let mut removals: Vec<(String, String, String)> = Vec::new();
-    let mut done = Vec::new();
-    for (url, mut batch) in due {
-        while let Some(mut pending) = batch.pop_front() {
-            match gateway.notify(&url, &pending.body).await {
-                Ok(rejected) => {
-                    backoff.remove(&url);
-                    if let Some((kind, committed)) = pending.timing {
-                        metrics.observe_push_dispatch(kind, committed.elapsed());
-                    }
-                    for (app_id, pushkey) in &pending.devices {
-                        if rejected.contains(pushkey) {
-                            // The gateway has said this device is gone
-                            // (the app was uninstalled, the token
-                            // revoked). The spec has the homeserver
-                            // remove the pusher, and nothing else would.
-                            removals.push((
-                                pending.user_id.clone(),
-                                app_id.clone(),
-                                pushkey.clone(),
-                            ));
-                        }
-                    }
-                    done.push(pending.seq);
+    answers: Vec<Answer>,
+) -> bool {
+    // Upgraded afresh, like the federation outbox's acknowledgement: if the
+    // router went while a request was in flight, the rows wait and the next
+    // start sends them again, and the registrations outlive a shutdown
+    // either way -- a rejected pushkey the loop could not forget is
+    // forgotten on the next answer from that gateway.
+    let (Some(store), Some(pushers), Some(metrics)) = (
+        sources.store.upgrade(),
+        sources.pushers.upgrade(),
+        sources.metrics.upgrade(),
+    ) else {
+        return false;
+    };
+    for answer in answers {
+        let (id, answer) = answer.unwrap_or_else(|error| {
+            let why = Failure::Transient("delivery task failed".to_owned());
+            (error.id(), Err(why))
+        });
+        let Some((url, mut pending)) = carried.remove(&id) else {
+            continue;
+        };
+        let lane = lanes.entry(url.clone()).or_default();
+        lane.released(&pending);
+        let now = Instant::now();
+        match answer {
+            Ok(rejected) => {
+                lane.succeeded(now);
+                if let Some((kind, committed)) = pending.timing {
+                    metrics.observe_push_dispatch(kind, committed.elapsed());
                 }
-                Err(Failure::Permanent(why)) => {
-                    // Warn, not debug: the one question an operator asks of
-                    // push is why a phone was not told, and a dropped
-                    // notification is the answer. Only the host is logged:
-                    // a UnifiedPush gateway URL carries the device's topic,
-                    // which is as good as a credential.
-                    tracing::warn!("push to {} dropped: {why}", gateway_host(&url));
-                    done.push(pending.seq);
+                for (app_id, pushkey) in &pending.devices {
+                    if rejected.contains(pushkey) {
+                        // The gateway has said this device is gone (the app
+                        // was uninstalled, the token revoked). The spec has
+                        // the homeserver remove the pusher, and nothing
+                        // else would.
+                        let _ = pushers.remove(&pending.user_id, app_id, pushkey);
+                    }
                 }
-                Err(Failure::Transient(why)) => {
-                    tracing::warn!(
-                        "push to {} failed, attempt {}: {why}",
-                        gateway_host(&url),
-                        pending.attempts + 1
-                    );
-                    // The one that failed goes back first, then what
-                    // was behind it, in order, and the gateway waits.
-                    pending.attempts += 1;
-                    if pending.attempts < MAX_ATTEMPTS {
-                        batch.push_front(pending);
-                    } else {
-                        done.push(pending.seq);
-                    }
-                    let queue = queues.entry(url.clone()).or_default();
-                    for unsent in batch.into_iter().rev() {
-                        queue.push_front(unsent);
-                    }
-                    let failures = backoff.get(&url).map_or(0, |(count, _)| *count) + 1;
-                    let delay = retry_base * 2_u32.saturating_pow(failures.min(6));
-                    backoff.insert(url, (failures, Instant::now() + delay));
-                    break;
+            }
+            Err(Failure::Permanent(why)) => {
+                // Warn, not debug: the one question an operator asks of push
+                // is why a phone was not told, and a dropped notification is
+                // the answer. Only the host is logged: a UnifiedPush gateway
+                // URL carries the device's topic, which is as good as a
+                // credential.
+                tracing::warn!("push to {} dropped: {why}", gateway_host(&url));
+            }
+            Err(Failure::Transient(why)) => {
+                tracing::warn!(
+                    "push to {} failed, attempt {}: {why}",
+                    gateway_host(&url),
+                    pending.attempts + 1
+                );
+                lane.failed(now, retry_base);
+                pending.attempts += 1;
+                if pending.attempts < MAX_ATTEMPTS {
+                    lane.put_back(pending);
+                    continue;
                 }
             }
         }
+        let _ = Store::delete(
+            store.as_ref(),
+            &spindle_core::keys::push_pending(pending.seq),
+        );
     }
-    (removals, done)
+    true
 }
 
 /// The host of a gateway URL, for a log line. The path, query and any
@@ -904,6 +1066,87 @@ fn read_cursor(store: &FjallStore) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending(seq: u64, pushkey: &str) -> Pending {
+        Pending {
+            seq,
+            user_id: "@bob:x".to_owned(),
+            body: Value::Null,
+            devices: vec![("app".to_owned(), pushkey.to_owned())],
+            attempts: 0,
+            timing: None,
+        }
+    }
+
+    #[test]
+    fn a_device_waits_for_its_own_answer_and_not_for_another_devices() {
+        let mut lane = Lane::default();
+        for (seq, key) in [(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "b")] {
+            lane.queue.push_back(pending(seq, key));
+        }
+        let first = lane.take().unwrap();
+        assert_eq!(first.seq, 1);
+        let second = lane.take().unwrap();
+        assert_eq!(second.seq, 3, "device a is busy, device b is not");
+        assert!(lane.take().is_none(), "both devices are busy");
+
+        // A failure goes back ahead of what was queued behind it.
+        lane.released(&first);
+        lane.put_back(first);
+        assert_eq!(lane.take().unwrap().seq, 1);
+        lane.released(&second);
+        assert_eq!(lane.take().unwrap().seq, 5);
+    }
+
+    #[test]
+    fn a_notification_for_two_devices_is_not_overtaken_on_either() {
+        let mut lane = Lane::default();
+        lane.queue.push_back(pending(1, "a"));
+        let mut both = pending(2, "a");
+        both.devices.push(("app".to_owned(), "b".to_owned()));
+        lane.queue.push_back(both);
+        lane.queue.push_back(pending(3, "b"));
+        assert_eq!(lane.take().unwrap().seq, 1);
+        assert!(lane.take().is_none(), "3 is behind 2, which waits for 1");
+    }
+
+    #[test]
+    fn requests_that_fail_together_are_one_failure() {
+        let mut lane = Lane::default();
+        let base = Duration::from_millis(100);
+        let now = Instant::now();
+        for _ in 0..GATEWAY_IN_FLIGHT * 2 {
+            lane.succeeded(now);
+        }
+        assert_eq!(lane.width(), GATEWAY_IN_FLIGHT);
+        lane.failed(now, base);
+        lane.failed(now, base);
+        assert_eq!((lane.failures, lane.width()), (1, 1));
+        // One that was sent beside them and answered does not end the wait.
+        lane.succeeded(now);
+        assert!(lane.waiting(now));
+        let later = now + base * 2;
+        assert!(!lane.waiting(later));
+        lane.failed(later, base);
+        assert_eq!(lane.failures, 2);
+        assert!(lane.waiting(later + base * 3));
+        lane.succeeded(later + base * 4);
+        assert_eq!((lane.failures, lane.width()), (0, 2));
+    }
+
+    #[test]
+    fn a_lane_with_nothing_left_is_dropped_however_it_failed() {
+        let gateway = Arc::new(Gateway::new(&[]).unwrap());
+        let mut lanes = Lanes::from([(
+            "https://push.example.org/_matrix/push/v1/notify".to_owned(),
+            Lane {
+                failures: 3,
+                ..Lane::default()
+            },
+        )]);
+        dispatch(&gateway, &mut lanes, &mut InFlight::default());
+        assert!(lanes.is_empty());
+    }
 
     /// Everything a pass reads, over a store of its own.
     struct Fixture {

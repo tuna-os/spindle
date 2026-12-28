@@ -29,11 +29,13 @@ out.
 4. **No runtime, no loops.** When no tokio runtime exists, no loop
    starts. That caller gets a router that serves and never sends.
 5. **A short tick in every loop.** Each loop scans a bounded prefix on a
-   short tick, which finds a retry that fell due. For the push and appservice
-   loops, the tick is the only thing that starts a pass, and it is also the
-   floor of the retry backoff. The federation outbox also starts a pass when
-   `OutboxIndex::enqueue` queues a PDU and when a delivery finishes. Queuing
-   an EDU does not start one. An early pass does not end a backoff.
+   short tick, which finds a retry that fell due. For the appservice loop,
+   the tick is the only thing that starts a pass, and it is also the floor of
+   the retry backoff. The push loop reads the stream only on the tick, but
+   sends the next notification as soon as a gateway answers. The federation
+   outbox also starts a pass when `OutboxIndex::enqueue` queues a PDU and
+   when a delivery finishes. Queuing an EDU does not start one. An early pass
+   does not end a backoff.
 
 `crates/spindle-server/tests/delivery_loops.rs` tests rules 1 and 2: it
 drops the router while each loop is idle and while each is mid-request.
@@ -47,10 +49,10 @@ drops the router while each loop is idle and while each is mid-request.
 | Holds weakly | store, federation | store, rooms, pushers, account data, profiles, gateway | store, appservices, rooms, typing, devices |
 | Reads | the outbox rows and the retry rows | the room stream from the push cursor, the pushers and the push rules | the room stream from each service's cursor, typing, device lists, to-device queue |
 | Writes | deletes outbox rows after an acknowledgement; saves and forgets retry rows | the pending-notification rows and the push cursor; deletes a row once it is answered; removes a pusher that a gateway rejected | each service's cursor, after an acknowledgement; deletes the to-device rows that were delivered |
-| Order | one transaction at a time for each destination | one batch for each gateway on each pass, oldest first | one transaction at a time for each service |
+| Order | one transaction at a time for each destination | one notification at a time for each device, oldest first | one transaction at a time for each service |
 | Tick | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when a PDU is queued or a delivery finishes | 100 ms (`TICK`) | `retry_base_ms`, from 25 ms to 500 ms |
 | Backoff | grows with the outage, up to one day; ends early when the peer sends a request; survives a restart | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory |
-| Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 notifications per gateway per pass; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
+| Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 sends in flight, 48 of them to gateways that are retrying, 16 to one gateway; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
 | Gives up | never; a long outage bounds the queue of a destination that has no patience setting | a notification after 8 failed tries, or at once on a 4xx answer other than 429 | never |
 | Ephemeral data | EDUs are not retried | not applicable | an ephemeral-only transaction is dropped, not retried |
 
@@ -64,10 +66,13 @@ setting to explain.
   federation outbox and the appservice loop keep trying with a longer wait.
   The push loop drops a notification after 8 tries and keeps the
   gateway.
-- **A delivery task panics.** The outbox treats it as a failed delivery: the
-  destination backs off and its rows stay. The two other loops send inside
-  their own task, so a panic ends that loop until the next start. This is
-  a gap, not a promise.
+- **A gateway is slow.** It starts with one request in flight and gains one
+  for each answer, up to 16. A failure takes it back to one. Requests that
+  fail together count as one failure. Other gateways do not wait for it.
+- **A delivery task panics.** The outbox and the push loop treat it as a
+  failed delivery: the peer backs off and its rows stay. The appservice loop
+  sends inside its own task, so a panic ends that loop until the next start.
+  This is a gap, not a promise.
 - **The process stops.** Outbox rows, unsent push rows and cursors are in
   the store. The in-memory state is lost. The push and appservice backoff
   start again. Each queued push notification gets all its tries

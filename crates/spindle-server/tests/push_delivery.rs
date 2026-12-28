@@ -850,3 +850,187 @@ async fn fresh_import_boundary_skips_historical_pushes_but_delivers_next_live_me
     )
     .unwrap();
 }
+
+/// A gateway that answers its first requests and then holds every one
+/// after them until told to answer. Counts what is waiting for an answer,
+/// in all and for each device.
+#[derive(Clone)]
+struct HoldingGateway {
+    /// Requests it still answers at once.
+    free: Arc<Mutex<usize>>,
+    open: tokio::sync::watch::Sender<bool>,
+    /// `(pushkey, event_id)` in the order they arrived.
+    arrived: Arc<Mutex<Vec<(String, String)>>>,
+    waiting: Arc<Mutex<Vec<String>>>,
+    /// The most requests that waited at once for one device.
+    most_for_one: Arc<Mutex<usize>>,
+}
+
+impl HoldingGateway {
+    async fn serve(free: usize) -> (Self, String) {
+        let gateway = Self {
+            free: Arc::new(Mutex::new(free)),
+            open: tokio::sync::watch::Sender::new(false),
+            arrived: Arc::default(),
+            waiting: Arc::default(),
+            most_for_one: Arc::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/_matrix/push/v1/notify",
+            listener.local_addr().unwrap().port()
+        );
+        let app = axum::Router::new()
+            .route("/_matrix/push/v1/notify", axum::routing::post(Self::answer))
+            .with_state(gateway.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (gateway, url)
+    }
+
+    async fn answer(
+        axum::extract::State(gateway): axum::extract::State<HoldingGateway>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        let notification = &body["notification"];
+        let pushkey = text(&notification["devices"][0]["pushkey"]);
+        gateway
+            .arrived
+            .lock()
+            .unwrap()
+            .push((pushkey.clone(), text(&notification["event_id"])));
+        let answer_now = {
+            let mut free = gateway.free.lock().unwrap();
+            let answer_now = *free > 0;
+            *free = free.saturating_sub(1);
+            answer_now
+        };
+        if !answer_now {
+            {
+                let mut waiting = gateway.waiting.lock().unwrap();
+                waiting.push(pushkey.clone());
+                let same = waiting.iter().filter(|key| **key == pushkey).count();
+                let mut most = gateway.most_for_one.lock().unwrap();
+                *most = (*most).max(same);
+            }
+            let _ = gateway.open.subscribe().wait_for(|open| *open).await;
+            let mut waiting = gateway.waiting.lock().unwrap();
+            let at = waiting.iter().position(|key| *key == pushkey).unwrap();
+            waiting.remove(at);
+        }
+        axum::Json(json!({ "rejected": [] }))
+    }
+
+    async fn wait_until(&self, what: &str, reached: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reached(self) {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: arrived {:?}, waiting for an answer {:?}",
+                self.arrived.lock().unwrap(),
+                self.waiting.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Alice's room with each of `names` joined, and a pusher for each at `url`.
+/// Their invites are not pushed.
+async fn room_with_phones(hs: &Instance, names: &[&str], url: &str) -> (String, String) {
+    let (alice, _) = hs.register("alice").await;
+    let mut phones = Vec::new();
+    for name in names {
+        phones.push((*name, hs.register(name).await));
+    }
+    let ids: Vec<&str> = phones.iter().map(|(_, (_, id))| id.as_str()).collect();
+    let room = hs.create_room(&alice, &ids).await;
+    for (_, (token, _)) in &phones {
+        hs.join(token, &room).await;
+    }
+    // Past the tick that judges the invites, before anyone has a pusher.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (name, (token, _)) in &phones {
+        let (status, body) = hs.set_pusher(token, name, json!({ "url": url })).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    (alice, room)
+}
+
+/// The phones behind one gateway do not wait for each other's answers, and
+/// one phone does wait for its own: its notifications arrive one at a time
+/// and in order, which is what makes its last badge the right one.
+#[tokio::test]
+async fn phones_behind_one_gateway_are_told_together_and_each_one_in_order() {
+    let (gateway, url) = HoldingGateway::serve(3).await;
+    let hs = Instance::start().await;
+    let names = ["bob", "carol", "dave", "erin"];
+    let (alice, room) = room_with_phones(&hs, &names, &url).await;
+    let mut said = Vec::new();
+    for text in ["one", "two", "three"] {
+        said.push(hs.say(&alice, &room, text).await);
+    }
+
+    // Three answers earn this gateway four at once: one for each phone.
+    gateway
+        .wait_until("four phones told at once", |gateway| {
+            gateway.waiting.lock().unwrap().len() == names.len()
+        })
+        .await;
+    gateway.open.send_replace(true);
+    gateway
+        .wait_until("every notification", |gateway| {
+            gateway.arrived.lock().unwrap().len() == names.len() * said.len()
+        })
+        .await;
+    assert_eq!(*gateway.most_for_one.lock().unwrap(), 1);
+    let arrived = gateway.arrived.lock().unwrap().clone();
+    for name in names {
+        let order: Vec<&String> = arrived
+            .iter()
+            .filter(|(pushkey, _)| pushkey == name)
+            .map(|(_, event_id)| event_id)
+            .collect();
+        assert_eq!(order, said.iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+/// A gateway that has not answered yet delays its own devices only.
+#[tokio::test]
+async fn a_gateway_that_does_not_answer_does_not_delay_another() {
+    let (silent, silent_url) = HoldingGateway::serve(0).await;
+    let (healthy, healthy_url) = Gateway::serve().await;
+    let hs = Instance::start().await;
+    let (alice, room) = room_with_phones(&hs, &["bob"], &silent_url).await;
+    let (carol, carol_id) = hs.register("carol").await;
+    let (status, body) = hs
+        .set_pusher(&carol, "carol", json!({ "url": healthy_url }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = hs
+        .request(
+            reqwest::Method::POST,
+            &format!("/_matrix/client/v3/rooms/{room}/invite"),
+            &alice,
+            Some(&json!({ "user_id": carol_id })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    hs.join(&carol, &room).await;
+    healthy.wait_for(1).await;
+
+    // The first message may reach either gateway first; by the second, the
+    // silent one is holding a request.
+    hs.say(&alice, &room, "one").await;
+    silent
+        .wait_until("a request the gateway does not answer", |gateway| {
+            gateway.waiting.lock().unwrap().len() == 1
+        })
+        .await;
+    let second = hs.say(&alice, &room, "two").await;
+    let delivered = healthy.wait_for(3).await;
+    assert_eq!(delivered[2]["notification"]["event_id"], second);
+    assert_eq!(silent.waiting.lock().unwrap().len(), 1, "still unanswered");
+}
