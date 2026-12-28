@@ -228,6 +228,59 @@ mod tests {
         waiter.await.expect("the wait ends");
     }
 
+    /// The settle pattern: a room wakes a waiter who is not filed under
+    /// it yet, so the wait sleeps on; the writer files them and wakes
+    /// the same room again. The second wake shares the first's entry
+    /// when nothing intervenes, and must still end the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_wake_for_a_room_slept_through_still_ends_the_wait() {
+        let wakes = Arc::new(Wakes::default());
+        let filed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = wakes.cursor();
+        let waiter = tokio::spawn({
+            let wakes = Arc::clone(&wakes);
+            let filed = Arc::clone(&filed);
+            async move {
+                wakes
+                    .wait(seen, |room| {
+                        room == "!mine" && filed.load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                    .await
+            }
+        });
+        wakes.room("!mine");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!waiter.is_finished(), "not filed under the room yet");
+        filed.store(true, std::sync::atomic::Ordering::Relaxed);
+        wakes.room("!mine");
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the second wake ends the wait")
+            .expect("the wait ends");
+    }
+
+    /// A wake for everyone after room wakes a waiter slept through is
+    /// not hidden behind them.
+    #[tokio::test(start_paused = true)]
+    async fn an_everyone_wake_after_slept_through_rooms_ends_the_wait() {
+        let wakes = Arc::new(Wakes::default());
+        let seen = wakes.cursor();
+        let waiter = tokio::spawn({
+            let wakes = Arc::clone(&wakes);
+            async move { wakes.wait(seen, |room| room == "!mine").await }
+        });
+        for room in ["!a", "!b", "!a"] {
+            wakes.room(room);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!waiter.is_finished());
+        }
+        wakes.everyone();
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the everyone wake ends the wait")
+            .expect("the wait ends");
+    }
+
     /// A wake between the read and the wait is in the record, though no
     /// one was asleep to hear the signal.
     #[tokio::test(start_paused = true)]

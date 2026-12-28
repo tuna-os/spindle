@@ -260,6 +260,20 @@ mod tests {
         assert_eq!(stream.finish(third), Released::Nothing, "already visible");
     }
 
+    /// Abandoning is a release like any other: whoever abandons the id
+    /// others wait for is told it released them, so their news is woken
+    /// by the one writer left to say so.
+    #[test]
+    fn abandoning_says_whether_it_released_the_ids_above() {
+        let stream = Stream::resuming_at(0);
+        let (first, second) = (stream.allocate(), stream.allocate());
+        assert_eq!(stream.finish(second), Released::Nothing);
+        assert_eq!(stream.finish(second), Released::Nothing, "twice, ahead");
+        assert_eq!(stream.abandon(first), Released::Others);
+        assert_eq!(stream.position(), 2);
+        assert_eq!(stream.in_flight(), 0);
+    }
+
     #[test]
     fn the_position_only_ever_moves_forward() {
         for seed in 1..=50 {
