@@ -35,6 +35,9 @@ pub struct Devices {
     /// memory on purpose: a restart closes every window, which is the safe
     /// way for an approval to fail.
     reset_approvals: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// The newest rows of [`Keyspace::DeviceListChange`], in stream order.
+    /// Every write of one goes through [`Self::mark_device_list_changed`].
+    recent_changes: std::sync::Mutex<crate::device_changes::RecentChanges>,
 }
 
 /// The most device-list fetches that wait at once, over all remote users:
@@ -54,6 +57,7 @@ impl Devices {
             turns: std::sync::Mutex::new(HashMap::new()),
             refetches: std::sync::Mutex::new(HashMap::new()),
             reset_approvals: std::sync::Mutex::new(HashMap::new()),
+            recent_changes: std::sync::Mutex::default(),
         }
     }
 
@@ -494,11 +498,38 @@ impl Devices {
     ///
     /// Returns [`StoreError`] if the write fails.
     pub fn mark_device_list_changed(&self, user_id: &str, seq: u64) -> Result<(), StoreError> {
+        // Held across the row and the copy, as the load holds it across
+        // its scan: a mark and a load then cannot interleave into a copy
+        // that misses a row the scan was too early for and the mark too
+        // late to add.
+        let mut recent = self.recent_changes();
+        // Writers reserve their positions before they write, so two marks
+        // for one user can finish out of order. The row only ever moves
+        // forward: an older mark landing last would otherwise move it
+        // back, the copy would keep the newer position, and after a
+        // restart the change would be one no sync is told of.
+        if self
+            .read_u64(&keys::device_list_change(user_id))?
+            .is_some_and(|held| held >= seq)
+        {
+            return Ok(());
+        }
         Store::put(
             self.store.as_ref(),
             &keys::device_list_change(user_id),
             &seq.to_be_bytes(),
-        )
+        )?;
+        // After the row, which a load that runs in between then finds. The
+        // caller still holds `seq` back from the stream position, so no
+        // sync asks about it before this returns.
+        recent.note(user_id, seq);
+        Ok(())
+    }
+
+    fn recent_changes(&self) -> std::sync::MutexGuard<'_, crate::device_changes::RecentChanges> {
+        self.recent_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The `stream_id` of the newest device-list update for local `user_id`,
@@ -642,10 +673,14 @@ impl Devices {
 
     /// Every user whose device list changed in `(since, until]`.
     ///
-    /// A scan over one watermark row per key-holding user, not a change log:
-    /// the caller only needs names, and a name that changed twice is still
+    /// One watermark for each key-holding user, not a change log: the
+    /// caller only needs names, and a name that changed twice is still
     /// one name. Callers narrow this to users the asker shares a room with —
     /// that is an access decision, and it belongs beside the room data.
+    ///
+    /// Answered from memory for a reader who is keeping up
+    /// ([`crate::device_changes`]), and by a scan of every row for one who
+    /// has been away for longer than that reaches back.
     ///
     /// # Errors
     ///
@@ -655,25 +690,42 @@ impl Devices {
         since: u64,
         until: Option<u64>,
     ) -> Result<Vec<String>, StoreError> {
-        let mut changed = Vec::new();
-        for (key, bytes) in
-            ReadView::scan_prefix(self.store.as_ref(), &keys::device_list_change_prefix())?
         {
-            let seq = bytes
-                .as_slice()
-                .try_into()
-                .map(u64::from_be_bytes)
-                .unwrap_or(0);
+            // Held across the first read, so that the syncs waiting for it
+            // do not each make their own.
+            let mut recent = self.recent_changes();
+            if !recent.is_loaded() {
+                recent.load(self.device_list_changes()?);
+            }
             // Exclusive below, inclusive above — the same convention as sync
             // tokens, so a change lands in exactly one (from, to] window.
-            if seq > since
-                && until.is_none_or(|until| seq <= until)
-                && let Some(user_id) = keys::device_list_change_user(&key)
-            {
-                changed.push(user_id);
+            if let Some(changed) = recent.between(since, until) {
+                return Ok(changed);
             }
         }
-        Ok(changed)
+        Ok(self
+            .device_list_changes()?
+            .into_iter()
+            .filter(|(_, seq)| *seq > since && until.is_none_or(|until| *seq <= until))
+            .map(|(user_id, _)| user_id)
+            .collect())
+    }
+
+    /// Every user whose device list ever changed, and when it last did.
+    fn device_list_changes(&self) -> Result<Vec<(String, u64)>, StoreError> {
+        Ok(
+            ReadView::scan_prefix(self.store.as_ref(), &keys::device_list_change_prefix())?
+                .into_iter()
+                .filter_map(|(key, bytes)| {
+                    let seq = bytes
+                        .as_slice()
+                        .try_into()
+                        .map(u64::from_be_bytes)
+                        .unwrap_or(0);
+                    Some((keys::device_list_change_user(&key)?, seq))
+                })
+                .collect(),
+        )
     }
 
     /// Queue a to-device message under `seq`.
@@ -953,6 +1005,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         (dir, Devices::new(store))
+    }
+
+    /// Two marks for one user finishing out of order leave the newer
+    /// position in the row and the copy alike, so a restart does not
+    /// lose the change.
+    #[test]
+    fn a_device_list_change_never_moves_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let devices = Devices::new(Arc::clone(&store));
+        devices
+            .mark_device_list_changed("@a:example.org", 9)
+            .unwrap();
+        devices
+            .mark_device_list_changed("@a:example.org", 7)
+            .unwrap();
+        assert_eq!(
+            devices.device_lists_changed(8, None).unwrap(),
+            ["@a:example.org"]
+        );
+        // A fresh process over the same store: the row is the record.
+        let restarted = Devices::new(store);
+        assert_eq!(
+            restarted.device_lists_changed(8, None).unwrap(),
+            ["@a:example.org"]
+        );
+        assert!(restarted.device_lists_changed(9, None).unwrap().is_empty());
     }
 
     #[test]

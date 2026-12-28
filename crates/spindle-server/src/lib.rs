@@ -47,6 +47,7 @@ pub mod dehydrated;
 pub mod delayed;
 pub mod delayed_routes;
 pub mod delegated;
+pub mod device_changes;
 pub mod device_routes;
 pub mod devices;
 pub mod directory;

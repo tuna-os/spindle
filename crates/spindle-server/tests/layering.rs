@@ -28,6 +28,7 @@ const LAYERED: &[&str] = &[
     "compress",
     "config",
     "delayed",
+    "device_changes",
     "devices",
     "directory",
     "disk_watchdog",
