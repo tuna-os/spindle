@@ -702,6 +702,8 @@ text = "A request with no account adds to it."
 "delayed.rs Delayed.restarts" = { none = "follows" }
 "delegated.rs Delegated.unknown" = { caps = ["MAX_UNKNOWN_TOKENS"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "A cache that only saves requests. A token that is not remembered costs one more check, and a live entry is never evicted." }
 "delegated.rs Delegated.verdicts" = { none = "account" }
+"device_changes.rs RecentChanges.in_order" = { caps = ["MAX_RECENT_CHANGES"], test = "it_answers_as_the_store_does_or_not_at_all", shared_by = "all", at_cap = "evict", accepted = "A copy of the newest rows of `Keyspace::DeviceListChange`. A sync whose token is older than the oldest row held reads the rows of the store." }
+"device_changes.rs RecentChanges.latest" = { none = "follows" }
 "devices.rs Devices.refetches" = { caps = ["MAX_WAITING_REFETCHES"], test = "waiting_device_list_fetches_are_capped", shared_by = "all", at_cap = "refuse", accepted = "A row lasts only until its fetch starts. When an update is let go the position of the user does not move, so the next update asks again." }
 "devices.rs Devices.reset_approvals" = { sweep = "approve_cross_signing_reset", untested = true, shared_by = "account", at_cap = "expire" }
 "devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true, shared_by = "account", at_cap = "expire" }

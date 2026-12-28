@@ -27,6 +27,7 @@ const LAYERED: &[&str] = &[
     "client_addr",
     "config",
     "delayed",
+    "device_changes",
     "devices",
     "directory",
     "disk_watchdog",
