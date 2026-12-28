@@ -4544,9 +4544,8 @@ impl Rooms {
         if self.stream_position() > seen {
             return;
         }
-        self.metrics.sync_waiter_started();
+        let _waiting = self.metrics.sync_waiting();
         let _ = tokio::time::timeout(timeout, notified).await;
-        self.metrics.sync_waiter_finished();
     }
 
     /// Everything that happened after `since`, grouped by room.
