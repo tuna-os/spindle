@@ -40,6 +40,7 @@ use crate::account_data::AccountData;
 use crate::metrics::{Metrics, PushKind};
 use crate::netguard::{Cidr, VettingResolver, parse_allow_list, permits, redirect_policy};
 use crate::profiles::Profiles;
+use crate::push_badge::Badges;
 use crate::pushers::Pushers;
 use crate::rooms::Rooms;
 
@@ -295,6 +296,7 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
         return;
     };
     let mut backoff: HashMap<String, (u32, Instant)> = HashMap::new();
+    let mut badges = Badges::default();
     loop {
         tokio::time::sleep(TICK).await;
         // Plan under the strong references, send under none: a request in
@@ -324,9 +326,15 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
                 pushers_of: HashMap::new(),
                 rulesets: HashMap::new(),
                 facts: HashMap::new(),
+                badges: &mut badges,
             };
             match rooms.stream_events(cursor, position, BATCH_LIMIT) {
                 Ok((records, advance_to)) => {
+                    // Before any badge is counted: the first event's badge
+                    // covers what came after it too.
+                    for (room_id, _) in &records {
+                        pass.badges.forget_room(room_id);
+                    }
                     let judged = records
                         .iter()
                         .flat_map(|(room_id, event)| {
@@ -583,6 +591,7 @@ struct Pass<'a> {
     pushers_of: HashMap<String, Vec<Value>>,
     rulesets: HashMap<String, std::sync::Arc<Value>>,
     facts: HashMap<String, RoomFacts>,
+    badges: &'a mut Badges,
 }
 
 impl Pass<'_> {
@@ -643,7 +652,7 @@ impl Pass<'_> {
                 continue;
             };
             let tweaks = tweaks_of(&actions);
-            let unread = self.unread_of(&reader);
+            let unread = self.badges.unread(self.rooms, &reader);
 
             // One body per gateway per format: the spec lets devices on
             // the same gateway share a request, and the two formats say
@@ -787,21 +796,6 @@ impl Pass<'_> {
             .ok()
             .and_then(|content| content["displayname"].as_str().map(str::to_owned))
             .or_else(|| self.profiles.get(user_id).ok().and_then(|p| p.displayname))
-    }
-
-    /// The badge: what the reader has not read across every room they are
-    /// in, the same number `/sync` reports.
-    fn unread_of(&self, user_id: &str) -> usize {
-        self.rooms
-            .joined(user_id)
-            .unwrap_or_default()
-            .iter()
-            .map(|room_id| {
-                self.rooms
-                    .unread(room_id, user_id)
-                    .map_or(0, |unread| unread.notification_count)
-            })
-            .sum()
     }
 }
 
