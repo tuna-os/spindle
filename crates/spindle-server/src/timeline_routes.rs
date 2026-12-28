@@ -4,6 +4,7 @@
 use crate::AppState;
 use crate::account_data::IgnoredUsers;
 use crate::auth::Authenticated;
+use crate::compress;
 use crate::errors::MatrixError;
 use crate::ratelimit::{Budget, limit_write};
 use crate::rooms::{ClientTransaction, Direction, SynapseGap, TimelineEvent};
@@ -25,7 +26,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/_matrix/client/v3/rooms/{room_id}/messages",
-            get(room_messages),
+            compress::large_answers(get(room_messages)),
         )
         .route(
             "/_matrix/client/v3/rooms/{room_id}/initialSync",

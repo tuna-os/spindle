@@ -25,8 +25,10 @@ const LAYERED: &[&str] = &[
     "branding",
     "captcha",
     "client_addr",
+    "compress",
     "config",
     "delayed",
+    "device_changes",
     "devices",
     "directory",
     "disk_watchdog",
@@ -63,6 +65,7 @@ const LAYERED: &[&str] = &[
     "txn_replay",
     "typing",
     "user_ids",
+    "wakes",
     "write_watchdog",
 ];
 

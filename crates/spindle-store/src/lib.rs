@@ -23,6 +23,7 @@
 )]
 
 pub mod backup;
+pub mod cache_size;
 pub mod codec;
 pub mod disk_guard;
 pub mod gc;

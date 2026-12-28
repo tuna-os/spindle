@@ -1,0 +1,111 @@
+//! How often a room's roster is built when many ask for it at once.
+//!
+//! The roster is cached against the room's state, so any state event makes
+//! the held one stale, and right after the event is when every waiting
+//! `/sync` in the room asks for it. Building it reads each member's event.
+//! Counted in reads, not timed.
+
+use std::sync::{Arc, Barrier};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{Value, json};
+use spindle_server::metrics::Metrics;
+use spindle_store::FjallStore;
+use tower::ServiceExt;
+
+const MEMBERS: usize = 30;
+const ASKERS: usize = 16;
+
+async fn call(app: &axum::Router, method: &str, path: &str, token: &str, body: Value) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{method} {path}: {bytes:?}");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn register(app: &axum::Router, name: &str) -> String {
+    let body = json!({
+        "username": name,
+        "password": "hunter2",
+        "auth": { "type": "m.login.dummy", "session": "register" },
+    });
+    call(app, "POST", "/_matrix/client/v3/register", "", body).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_who_ask_at_once_share_one_build() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let config = spindle_server::Config::parse(
+        "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
+    )
+    .unwrap();
+    let (app, state) =
+        spindle_server::app_with_state(config, Arc::clone(&store), Arc::new(Metrics::new()))
+            .unwrap();
+
+    let owner = register(&app, "owner").await;
+    let public = json!({ "preset": "public_chat" });
+    let created = call(
+        &app,
+        "POST",
+        "/_matrix/client/v3/createRoom",
+        &owner,
+        public,
+    )
+    .await;
+    let room = created["room_id"].as_str().unwrap().to_owned();
+    for index in 1..MEMBERS {
+        let token = register(&app, &format!("member{index}")).await;
+        let path = format!("/_matrix/client/v3/rooms/{room}/join");
+        call(&app, "POST", &path, &token, json!({})).await;
+    }
+
+    for round in 0..5 {
+        assert_eq!(state.rooms.roster(&room).unwrap().joined.len(), MEMBERS);
+        let path = format!("/_matrix/client/v3/rooms/{room}/state/m.room.topic");
+        let topic = json!({ "topic": format!("round {round}") });
+        call(&app, "PUT", &path, &owner, topic).await;
+
+        let before = store.reads();
+        let start = Arc::new(Barrier::new(ASKERS));
+        let askers: Vec<_> = (0..ASKERS)
+            .map(|_| {
+                let (rooms, room, start) =
+                    (Arc::clone(&state.rooms), room.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    rooms.roster(&room).unwrap().joined.len()
+                })
+            })
+            .collect();
+        for asker in askers {
+            assert_eq!(asker.join().unwrap(), MEMBERS, "everyone has the roster");
+        }
+        let reads = store.reads() - before;
+        // One build, and room for whatever else the server reads meanwhile.
+        assert!(
+            reads < 2 * MEMBERS as u64,
+            "round {round}: {ASKERS} at once read {reads} events for a roster of {MEMBERS}"
+        );
+    }
+}

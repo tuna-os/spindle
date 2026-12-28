@@ -20,6 +20,7 @@ use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::authorize::StoredEvent;
+use crate::stream::Released;
 use ruma::room_version_rules::RoomVersionRules;
 use ruma::signatures::Ed25519KeyPair;
 use ruma::{CanonicalJsonObject, CanonicalJsonValue, RoomVersionId};
@@ -316,6 +317,13 @@ pub struct Rooms {
     /// stored-body read and a JSON parse per member, per ask. The root is
     /// the answer's identity, so a hit is provably current.
     member_ids: Mutex<HashMap<String, MemberIds>>,
+    /// One turn for each room whose entry in `member_ids` is being built.
+    ///
+    /// Everyone who waits on a `/sync` in a room asks for its roster at
+    /// the same moment, right after the state event that made the held one
+    /// stale, and each of them read every member to build the same thing.
+    /// Weak, so a room nobody is building for holds no entry.
+    roster_turns: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     /// For each room, what [`Rooms::has_joined_member_of`] last found, by
     /// server name.
     server_witnesses: Mutex<HashMap<(String, String), ServerWitness>>,
@@ -404,9 +412,9 @@ pub struct Rooms {
     /// below it is safe. See [`Rooms::checkpoint_stream_position`].
     checkpointed_position: Mutex<u64>,
     /// Woken whenever an event lands, so a long-polling `/sync` does not have
-    /// to spin. SPEC §10.3 wants per-room subscriber lists; this is the same
-    /// shape at server granularity, which is enough while there is one lock.
-    appended: tokio::sync::Notify,
+    /// to spin. SPEC §10.3 wants per-room subscriber lists; this is one signal
+    /// for the server, with a record of which room each wake was for.
+    wakes: crate::wakes::Wakes,
     /// Rooms joined with `members_omitted` and still resyncing their full
     /// state (`partial`, MSC3706).
     partial: partial::PartialRooms,
@@ -612,7 +620,19 @@ pub struct TimelineEvent {
 pub struct SideStreamWrite<'a> {
     stream: &'a crate::stream::Stream,
     id: u64,
-    wake: &'a tokio::sync::Notify,
+    wakes: &'a crate::wakes::Wakes,
+    news: SideNews<'a>,
+}
+
+/// Whom a side-stream write is news for.
+#[derive(Clone, Copy, Debug)]
+enum SideNews<'a> {
+    /// Anybody, as far as the writer says.
+    Everyone,
+    /// Only those the room is filed under in the membership index.
+    Room(&'a str),
+    /// No client: the write is the server's own bookkeeping.
+    Nobody,
 }
 
 impl SideStreamWrite<'_> {
@@ -625,8 +645,13 @@ impl SideStreamWrite<'_> {
 impl Drop for SideStreamWrite<'_> {
     fn drop(&mut self) {
         // A failed write leaves a hole, not a permanently stalled watermark.
-        if self.stream.finish(self.id) {
-            self.wake.notify_waiters();
+        match (self.stream.finish(self.id), self.news) {
+            (Released::Nothing, _) | (Released::Itself, SideNews::Nobody) => {}
+            (Released::Itself, SideNews::Room(room_id)) => self.wakes.room(room_id),
+            // What waited for this position is some other writer's news.
+            (Released::Others, _) | (Released::Itself, SideNews::Everyone) => {
+                self.wakes.everyone();
+            }
         }
     }
 }
@@ -709,6 +734,7 @@ impl Rooms {
             receipt_marks: Mutex::new(HashMap::new()),
             state_render: Mutex::new(HashMap::new()),
             member_ids: Mutex::new(HashMap::new()),
+            roster_turns: Mutex::new(HashMap::new()),
             server_witnesses: Mutex::new(HashMap::new()),
             erased: Mutex::new(erasure::ErasedCache::default()),
             destinations: Mutex::new(HashMap::new()),
@@ -725,7 +751,7 @@ impl Rooms {
             // rather than merely forgets.
             checkpointed_position: Mutex::new(checkpointed),
             stream: crate::stream::Stream::resuming_at(resume_at),
-            appended: tokio::sync::Notify::new(),
+            wakes: crate::wakes::Wakes::default(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
             recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
             commit_times: commit_times::CommitTimes::default(),
@@ -1039,7 +1065,6 @@ impl Rooms {
                 recovery: recovery.as_ref(),
             },
         )
-        .map(|_| ())
     }
 
     /// Store the bodies of the state a seed names, and index its memberships
@@ -1460,6 +1485,11 @@ impl Rooms {
         let (create_id, create_json, room_id) = self.birth(creator, key, &create_content)?;
         let mut log = RoomLog::new(spindle_store::ReadView::key_table(self.store.as_ref()));
         self.authorize(&log, &room_id, &create_id, &create_json, None)?;
+        // Held until the room is registered, so no position covers a part of
+        // it. A sync that saw one loaded the room as it stood on disk, and
+        // went on reading that copy while later events landed: their
+        // positions were in its token, and the events were in no answer.
+        let birth = self.reserve_stream_id();
         self.commit_event(
             &mut log,
             &room_id,
@@ -1533,6 +1563,7 @@ impl Rooms {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(room_id.clone(), self.slot(Arc::new(RwLock::new(log))));
+        drop(birth);
         self.enforce_resident_budget();
         Ok(room_id)
     }
@@ -2711,13 +2742,9 @@ impl Rooms {
         Ok(joined)
     }
 
-    /// Who is joined, who is invited, and the first few of them with a
-    /// name and an avatar -- see [`Roster`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
-    pub fn roster(&self, room_id: &str) -> Result<Arc<Roster>, RoomError> {
+    /// The roster held for the room's state as it is now, if one is. A room
+    /// with no state has nobody in it.
+    fn held_roster(&self, room_id: &str) -> Result<Option<Arc<Roster>>, RoomError> {
         // The cache is asked with the root alone. Collecting the member keys
         // first, as this did, copied out every member's user ID on every
         // call -- a per-member cost on the warm path that the cache exists
@@ -2726,16 +2753,51 @@ impl Rooms {
             Ok(log.current_state().map(|state| *state.root().as_bytes()))
         })?;
         let Some(root) = root else {
-            return Ok(Arc::new(Roster::default()));
+            return Ok(Some(Arc::new(Roster::default())));
         };
-        if let Some((cached_root, roster)) = self
+        Ok(self
             .member_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(room_id)
-            && *cached_root == root
-        {
-            return Ok(Arc::clone(roster));
+            .filter(|(built_from, _)| *built_from == root)
+            .map(|(_, roster)| Arc::clone(roster)))
+    }
+
+    /// The turn to build `room_id`'s roster.
+    fn roster_turn(&self, room_id: &str) -> Arc<Mutex<()>> {
+        let mut turns = self
+            .roster_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(room_id).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(Mutex::new(()));
+        turns.insert(room_id.to_owned(), Arc::downgrade(&turn));
+        turn
+    }
+
+    /// Who is joined, who is invited, and the first few of them with a
+    /// name and an avatar -- see [`Roster`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
+    pub fn roster(&self, room_id: &str) -> Result<Arc<Roster>, RoomError> {
+        if let Some(held) = self.held_roster(room_id)? {
+            return Ok(held);
+        }
+        // One builds and the rest wait for it, then find it built. Asked
+        // again with the root as it is now: whoever waited through another
+        // change of state is served, or builds, for the newest.
+        let turn = self.roster_turn(room_id);
+        let _turn = turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = self.held_roster(room_id)? {
+            return Ok(held);
         }
         // Root and members again, under one lock, so the roster is cached
         // against the state it was built from even if the state moved since.
@@ -2972,7 +3034,7 @@ impl Rooms {
             if !local {
                 continue;
             }
-            let stream_write = self.reserve_stream_id();
+            let stream_write = self.reserve_stream_id_for(SideNews::Nobody);
             let seq = stream_write.id();
             self.outbox.enqueue(
                 self.store.as_ref(),
@@ -4350,6 +4412,9 @@ impl Rooms {
             ),
             &[],
         )?;
+        // The user's other clients list the room until their next sync, and
+        // no append says that it is gone.
+        self.wake_sync_waiters();
         Ok(())
     }
 
@@ -4370,13 +4435,13 @@ impl Rooms {
         .is_some())
     }
 
-    /// Wake everything blocked in [`Self::wait_past`].
+    /// Wake everything blocked in [`Self::wait_for_news`].
     ///
     /// For appends the append itself notifies; this is for the other thing a
     /// waiting `/sync` can be waiting on — a to-device message, which lands
     /// outside any room and would otherwise wait out the full timeout.
     pub fn wake_sync_waiters(&self) {
-        self.appended.notify_waiters();
+        self.wakes.everyone();
     }
 
     /// Reserve a side-stream position until its writer finishes.
@@ -4387,10 +4452,16 @@ impl Rooms {
     /// before it exists, then delete it unseen when the write finally lands.
     #[must_use]
     pub fn reserve_stream_id(&self) -> SideStreamWrite<'_> {
+        self.reserve_stream_id_for(SideNews::Everyone)
+    }
+
+    /// [`Self::reserve_stream_id`], saying whom the write is news for.
+    fn reserve_stream_id_for<'a>(&'a self, news: SideNews<'a>) -> SideStreamWrite<'a> {
         SideStreamWrite {
             stream: &self.stream,
             id: self.stream.allocate(),
-            wake: &self.appended,
+            wakes: &self.wakes,
+            news,
         }
     }
 
@@ -4454,7 +4525,8 @@ impl Rooms {
     /// reader's own next sync answers now and carries the counts the
     /// receipt changed.
     pub fn mark_receipt(&self, room_id: &str, user_id: &str) {
-        let stream_write = self.reserve_stream_id();
+        // Dropped after the mark is made, which is what wakes the room.
+        let stream_write = self.reserve_stream_id_for(SideNews::Room(room_id));
         let position = stream_write.id();
         self.receipt_marks
             .lock()
@@ -4462,7 +4534,6 @@ impl Rooms {
             .entry(room_id.to_owned())
             .or_default()
             .insert(user_id.to_owned(), position);
-        self.wake_sync_waiters();
     }
 
     /// Of `rooms`, the readers in each whose receipt moved at a position in
@@ -4522,31 +4593,62 @@ impl Rooms {
             .collect()
     }
 
-    /// Wait until the stream moves past `seen`, or the deadline passes.
+    /// Where the wakes stand, for [`Self::wait_for_news`]. Take it before
+    /// the read whose empty answer is the reason to wait.
+    #[must_use]
+    pub fn wake_cursor(&self) -> crate::wakes::Cursor {
+        self.wakes.cursor()
+    }
+
+    /// Wait until something lands after `seen` that may be news for
+    /// `user_id`, or `timeout` passes.
     ///
     /// SPEC §10.3 wants `/sync` to be push rather than poll, and this is the
     /// smallest thing that is: a waiter is woken by the append itself, so a
-    /// client blocked here costs nothing until there is something to send. It
-    /// is server-wide rather than per-room, which wakes more clients than
-    /// strictly needed -- correct, and coarser than §10.3's per-room
-    /// subscriber lists, which is the shape to reach for when rooms stop
-    /// sharing one lock.
+    /// client blocked here costs nothing until there is something to send.
+    /// The signal is server-wide, and a wake that was only for rooms the
+    /// user is not filed under ends here, at one index read for each room,
+    /// rather than in a read of everything the user has. A per-room
+    /// subscriber list (§10.3) would spare the waiter that wake too.
     ///
-    /// Returns at once if the stream has already moved past `seen`, rather
-    /// than waiting for the next wake. A long-poll reads, finds nothing for
-    /// its connection and waits again, so a move landing between that read
-    /// and this wait would otherwise be missed until the one after it.
-    pub async fn wait_past(&self, seen: u64, timeout: std::time::Duration) {
-        // `notified()` must be created *before* the position is checked, or
-        // an append landing in between is missed and the client waits out
-        // the full timeout for news that already arrived.
-        let notified = self.appended.notified();
-        if self.stream_position() > seen {
-            return;
-        }
-        self.metrics.sync_waiter_started();
-        let _ = tokio::time::timeout(timeout, notified).await;
-        self.metrics.sync_waiter_finished();
+    /// "May be" is meant: a wake whose writer did not say whom it is for
+    /// ends the wait for everybody, and so does one in a room the user once
+    /// left. The caller reads and, finding nothing, waits again.
+    ///
+    /// Returns at once if such a wake came after `seen` was taken, rather
+    /// than waiting for the next one. A long-poll reads, finds nothing for
+    /// its connection and waits again, so an event landing between that
+    /// read and this wait would otherwise be missed until the one after it.
+    pub async fn wait_for_news(
+        &self,
+        user_id: &str,
+        seen: crate::wakes::Cursor,
+        timeout: std::time::Duration,
+    ) {
+        let _waiting = self.metrics.sync_waiting();
+        let wait = self
+            .wakes
+            .wait(seen, |room_id| self.may_concern(user_id, room_id));
+        let _ = tokio::time::timeout(timeout, wait).await;
+    }
+
+    /// Whether `/sync` could have anything to tell `user_id` about
+    /// `room_id`: whether the membership index, which is where every part
+    /// of a sync gets its rooms from, files the room under them, whatever
+    /// the membership. A row that cannot be read is no reason to stay
+    /// silent.
+    pub(crate) fn may_concern(&self, user_id: &str, room_id: &str) -> bool {
+        !matches!(
+            spindle_store::ReadView::get(
+                self.store.as_ref(),
+                &spindle_core::keys::user_room(
+                    spindle_core::keys::Keyspace::Membership,
+                    user_id,
+                    room_id,
+                ),
+            ),
+            Ok(None)
+        )
     }
 
     /// Everything that happened after `since`, grouped by room.
@@ -7726,7 +7828,7 @@ impl Rooms {
             case_of(state_key.is_some(), resolved),
         );
 
-        let settling = self.persist_entry(
+        self.persist_entry(
             log,
             room_id,
             &entry,
@@ -7745,7 +7847,6 @@ impl Rooms {
                 recovery: None,
             },
         )?;
-        self.settle(log, room_id, &entry, &settling)?;
         self.prune_stuck_extremities(log, room_id, &entry.event_id, &json);
         self.enqueue_outbound(log, room_id, &event_id, &json)?;
         Ok(event_id)
@@ -7832,7 +7933,7 @@ impl Rooms {
         // not there yet.
         let writes: Vec<_> = destinations
             .iter()
-            .map(|_| self.reserve_stream_id())
+            .map(|_| self.reserve_stream_id_for(SideNews::Nobody))
             .collect();
         let queued: Vec<(&str, u64)> = destinations
             .iter()
@@ -8154,7 +8255,7 @@ impl Rooms {
         );
 
         let content = json["content"].clone();
-        let settling = self.persist_entry(
+        self.persist_entry(
             log,
             room_id,
             &entry,
@@ -8173,7 +8274,6 @@ impl Rooms {
                 recovery: None,
             },
         )?;
-        self.settle(log, room_id, &entry, &settling)?;
         self.prune_stuck_extremities(log, room_id, &entry.event_id, json);
         // A federated redaction has the same effect as one authored here.
         // The target's location changed in v11, so it was resolved above
@@ -8401,7 +8501,7 @@ impl Rooms {
         entry: &LogEntry,
         event_id: &str,
         input: &PersistInput<'_>,
-    ) -> Result<Settling, RoomError> {
+    ) -> Result<(), RoomError> {
         // Keep the unread index current while it is warm. Only if cached:
         // a cold room's index is built from the log on first use, so there
         // is nothing to maintain until someone asks.
@@ -8563,30 +8663,91 @@ impl Rooms {
         // a number the target does not describe.
         let started = std::time::Instant::now();
         let landed = room_store.journal_entry_with(entry, log, &extra);
-        // The id is released on *both* outcomes, before the `?`. An
-        // allocated id that is never resolved holds the watermark forever,
-        // which does not lose this event -- it makes every later event
-        // invisible to every client.
-        match &landed {
-            Ok(()) => {
-                // Before the id is released: push may read the event as
-                // soon as the stream position covers it.
-                self.commit_times.record(event_id);
-                self.stream.commit(stream_id);
-            }
-            Err(_) => self.stream.abandon(stream_id),
-        }
-        landed?;
-        self.metrics.observe_append("group", started.elapsed());
+        let took = started.elapsed();
+        let published = self.publish_entry(
+            log,
+            room_id,
+            entry,
+            event_id,
+            stream_id,
+            input,
+            &settling,
+            landed.map_err(Into::into),
+        );
+        self.metrics.observe_append("group", took);
+        published
+    }
 
-        // The index is derived from the event that just landed, and only from
-        // an event that landed: writing it before the commit would leave a
-        // user joined to a room whose membership event was never stored.
-        if input.event_type == "m.room.member" {
-            self.index_membership(room_id, input.state_key, input.content, entry.li.get())?;
+    /// Release an append's stream position, once everything a sync reads
+    /// for it is in place, and wake the waiters it is news for.
+    ///
+    /// The membership index is derived from the event that just landed, and
+    /// only from an event that landed: writing it before the entry would
+    /// leave a user joined to a room whose membership event was never
+    /// stored. It is written before the position is released, because a
+    /// sync reads the rooms it is to describe from the index and hands out
+    /// the position as its token. One that saw the position and not the row
+    /// would skip the join, and no later sync would go back for it.
+    ///
+    /// Settling is inside the same gate, for the same reason: state
+    /// resolution can move a membership other than this event's own, and
+    /// re-indexing that after the position was released left the same gap
+    /// one step removed -- a sync could hand out a token covering the
+    /// resolution while the index still described the membership it
+    /// replaced. Only the live append paths settle (`before` is set);
+    /// import and seeding keep the behaviour they had.
+    ///
+    /// The position is released on *every* outcome, including an index or
+    /// settle failure after the entry landed. An allocated id that is
+    /// never resolved holds the watermark forever, which does not lose this
+    /// event -- it makes every later event invisible to every client. The
+    /// commit time is likewise recorded before the release even then:
+    /// push may read the event as soon as the position covers it.
+    ///
+    /// The wake comes after all of it, so a waiter that looks to see
+    /// whether the room is any business of its user's finds the index
+    /// already saying so, someone this very event brings in included.
+    /// It is for everyone when the release also made other writers' ids
+    /// visible -- their wakes came too early to show their news, and this
+    /// writer is the only one left to say so -- and on a failure after
+    /// the entry landed, because the event itself is news however the
+    /// indexing went. Abandoning an id that releases others wakes
+    /// everyone for the same reason; abandoning one that releases only
+    /// itself is no news at all.
+    #[allow(clippy::too_many_arguments, reason = "an append is what it is")]
+    fn publish_entry(
+        &self,
+        log: &RoomLog,
+        room_id: &str,
+        entry: &LogEntry,
+        event_id: &str,
+        stream_id: u64,
+        input: &PersistInput<'_>,
+        settling: &Settling,
+        landed: Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        if let Err(error) = landed {
+            if self.stream.abandon(stream_id) == Released::Others {
+                self.wakes.everyone();
+            }
+            return Err(error);
         }
-        self.appended.notify_waiters();
-        Ok(settling)
+        let mut outcome = if input.event_type == "m.room.member" {
+            self.index_membership(room_id, input.state_key, input.content, entry.li.get())
+        } else {
+            Ok(())
+        };
+        if outcome.is_ok() && input.before.is_some() {
+            outcome = self.settle(log, room_id, entry, settling);
+        }
+        self.commit_times.record(event_id);
+        let released = self.stream.commit(stream_id);
+        if released == Released::Others || outcome.is_err() {
+            self.wakes.everyone();
+        } else {
+            self.wakes.room(room_id);
+        }
+        outcome
     }
 
     /// Record `(user, room) -> membership` so `/joined_rooms` need not open
@@ -9725,8 +9886,12 @@ fn highest_stream_row(
 /// not, and report how many were written.
 ///
 /// Every append writes both rows in one batch, so in the steady state there
-/// is nothing to do and this costs one pass over a keyspace holding eight bytes
-/// per event. It is not dead code, though: a store written before the reverse
+/// is nothing to do, and [`newest_is_indexed`] finds that out with two point
+/// reads. The index sorts by room and not by id, so its highest id has no key
+/// to seek to, and asking for it instead reads a row for every event the
+/// server has ever stored, on every start, before anything is served.
+///
+/// It is not dead code, though: a store written before the reverse
 /// index existed has a forward stream and no index at all, and reading it
 /// with this binary must not silently answer `/sync` from an index that stops
 /// short. That is the whole migration -- no marker, no version gate, no
@@ -9735,11 +9900,15 @@ fn highest_stream_row(
 ///
 /// The comparison is `max` against `max` rather than a count, because the two
 /// keyspaces are written together: any id the index is missing is above the
-/// highest id it holds.
+/// highest id it holds. That is also why the point reads settle it: an index
+/// that holds the newest id has a highest id of at least that one.
 fn backfill_room_stream_index(
     store: &FjallStore,
     through: u64,
 ) -> Result<usize, spindle_store::StoreError> {
+    if through == 0 || newest_is_indexed(store, through)? {
+        return Ok(0);
+    }
     let indexed = max_over(
         store,
         &[
@@ -9774,6 +9943,24 @@ fn backfill_room_stream_index(
         written += 1;
     }
     Ok(written)
+}
+
+/// Whether the reverse index holds the row of the newest forward stream row,
+/// `newest`.
+///
+/// `false` for a forward row that cannot be read back as a record: the scan
+/// in [`backfill_room_stream_index`] then decides, as it always did.
+fn newest_is_indexed(
+    store: &dyn spindle_store::ReadView,
+    newest: u64,
+) -> Result<bool, spindle_store::StoreError> {
+    let Some(record) = spindle_store::ReadView::get(store, &spindle_core::keys::stream(newest))?
+        .and_then(|raw| StreamRecord::decode(&raw))
+    else {
+        return Ok(false);
+    };
+    let row = spindle_core::keys::room_stream(&record.room_id, newest);
+    Ok(spindle_store::ReadView::get(store, &row)?.is_some())
 }
 
 /// How many positions past an issued token the stream checkpoint reaches.
@@ -9913,7 +10100,7 @@ fn highest_stream_id(
 
 #[cfg(test)]
 mod stream_index_tests {
-    use spindle_store::{FjallStore, Store};
+    use spindle_store::{FjallStore, ReadView, Store};
     use tempfile::TempDir;
 
     use super::{StreamRecord, backfill_room_stream_index, highest_stream_id, highest_stream_row};
@@ -9966,28 +10153,52 @@ mod stream_index_tests {
     ///
     /// Two separate claims, and the cheap one is not the interesting one:
     /// the per-row `stream_id <= indexed` skip already keeps a second pass
-    /// from rewriting anything, so a count of zero would hold even with the
-    /// early return deleted. What the early return buys is the *scan* -- the
-    /// forward stream is one row per event the server has ever accepted, and
-    /// walking it on every restart to discover there is nothing to do is a
-    /// cost that grows with the server's whole history. So the rows read are
-    /// asserted too, which is the only counter that tells the two apart.
+    /// from rewriting anything, so a count of zero would hold even if every
+    /// row were read to reach it. Both indexes hold one row per event the
+    /// server has ever accepted, and walking either on every restart to
+    /// discover there is nothing to do is a cost that grows with the
+    /// server's whole history. So the rows read are asserted too, at two
+    /// sizes.
     #[test]
-    fn a_second_pass_writes_nothing_and_reads_only_the_index() {
+    fn a_second_pass_writes_nothing_and_walks_neither_index() {
+        for events in [2_usize, 3_000] {
+            let dir = TempDir::new().unwrap();
+            let store = FjallStore::open(dir.path()).unwrap();
+            let rooms = ["!a:example.org", "!b:example.org"];
+            unindexed(&store, 1, &rooms.repeat(events / 2));
+
+            let through = highest_stream_row(&store).unwrap();
+            assert_eq!(backfill_room_stream_index(&store, through).unwrap(), events);
+
+            let (scanned, reads) = (store.scanned(), store.reads());
+            assert_eq!(backfill_room_stream_index(&store, through).unwrap(), 0);
+            assert_eq!(
+                store.scanned() - scanned,
+                0,
+                "a complete index of {events} events was walked to learn it is complete"
+            );
+            assert_eq!(store.reads() - reads, 2, "the newest row and its index row");
+        }
+    }
+
+    /// A backfill the process died in is finished by the next start: it
+    /// writes in id order, so the newest row is the last one it reaches.
+    #[test]
+    fn a_backfill_that_stopped_half_way_is_finished() {
         let dir = TempDir::new().unwrap();
         let store = FjallStore::open(dir.path()).unwrap();
-        unindexed(&store, 1, &["!a:example.org", "!b:example.org"]);
-
-        let through = highest_stream_row(&store).unwrap();
-        assert_eq!(backfill_room_stream_index(&store, through).unwrap(), 2);
-
-        let before = store.scanned();
-        assert_eq!(backfill_room_stream_index(&store, through).unwrap(), 0);
+        unindexed(&store, 1, &["!a:example.org"; 4]);
+        for stream_id in [1_u64, 2] {
+            store
+                .put(
+                    &spindle_core::keys::room_stream("!a:example.org", stream_id),
+                    &0_i64.to_be_bytes(),
+                )
+                .unwrap();
+        }
         assert_eq!(
-            store.scanned() - before,
-            2,
-            "a complete index should cost one scan of the index itself; \
-             anything more means the forward stream was walked again"
+            backfill_room_stream_index(&store, highest_stream_row(&store).unwrap()).unwrap(),
+            2
         );
     }
 
@@ -10025,6 +10236,189 @@ mod stream_index_tests {
             "the third row is above the position this sync may describe"
         );
         assert_eq!(rooms.room_slice(room, 1, 2).unwrap(), vec![11]);
+    }
+
+    /// Run `write` and stop it as it starts to index the membership it has
+    /// just stored, then say what position a sync would answer with there.
+    ///
+    /// Indexing a membership starts by taking the `departures` lock, so
+    /// holding it stops the writer at that point, with no race to win.
+    fn position_while_indexing(
+        rooms: &super::Rooms,
+        store: &FjallStore,
+        stream_id: u64,
+        write: impl FnOnce() + Send,
+    ) -> u64 {
+        std::thread::scope(|scope| {
+            let held = rooms.departures.lock().unwrap();
+            let writer = scope.spawn(write);
+            let waiting = std::time::Instant::now();
+            while store
+                .get(&spindle_core::keys::stream(stream_id))
+                .unwrap()
+                .is_none()
+            {
+                assert!(waiting.elapsed().as_secs() < 30, "nothing was stored");
+                std::thread::yield_now();
+            }
+            // Stored. Time for a writer that would publish it already.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let position = rooms.stream_position();
+            drop(held);
+            writer.join().unwrap();
+            position
+        })
+    }
+
+    fn signing_key() -> ruma::signatures::Ed25519KeyPair {
+        let document = ruma::signatures::Ed25519KeyPair::generate();
+        ruma::signatures::Ed25519KeyPair::from_der(&document, "0".to_owned()).unwrap()
+    }
+
+    fn create_public(rooms: &super::Rooms, key: &ruma::signatures::Ed25519KeyPair) -> String {
+        rooms
+            .create(
+                "@alice:example.org",
+                key,
+                None,
+                None,
+                Some("public_chat"),
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &serde_json::Map::new(),
+            )
+            .unwrap()
+    }
+
+    /// A position covers no part of a room that is still being created. A
+    /// sync given one loaded the room half made, went on reading that copy,
+    /// and answered with a token past events it had not sent: the client got
+    /// the room without its create event and its own join.
+    #[test]
+    fn a_position_covers_none_of_a_room_still_being_created() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let key = signing_key();
+        // Whether or not a position is set aside for the birth, the first
+        // stored event of the room is at one of these two.
+        let before = rooms.stream_position();
+        let during = position_while_indexing(&rooms, &store, before + 2, || {
+            create_public(&rooms, &key);
+        });
+        assert_eq!(during, before, "a sync was shown part of the room");
+        assert!(rooms.stream_position() > before + 2);
+    }
+
+    /// A position covers a join only once the index a sync reads its rooms
+    /// from has it. A token handed out in between skips the room.
+    #[test]
+    fn a_position_covers_no_join_the_index_lacks() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let (bob, key) = ("@bob:example.org", signing_key());
+        let room_id = create_public(&rooms, &key);
+        let before = rooms.stream_position();
+        let during = position_while_indexing(&rooms, &store, before + 1, || {
+            rooms
+                .set_membership(&room_id, bob, bob, "join", None, &key)
+                .unwrap();
+        });
+        assert_eq!(during, before, "the position covers an unindexed join");
+        assert_eq!(rooms.stream_position(), before + 1);
+        assert_eq!(rooms.joined(bob).unwrap(), vec![room_id]);
+    }
+
+    /// Settling is inside the same gate. State resolution can move a
+    /// membership other than the appended event's own; publishing the
+    /// position before re-indexing it would hand out a token covering
+    /// the resolution while the index still described the membership it
+    /// replaced. Driven through `publish_entry` directly, with the index
+    /// first made to disagree with the room's state, so the only writer
+    /// that can put it right is the settle under test.
+    #[test]
+    fn a_position_covers_no_membership_settling_has_not_indexed() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let (bob, key) = ("@bob:example.org", signing_key());
+        let room_id = create_public(&rooms, &key);
+        rooms
+            .set_membership(&room_id, bob, bob, "join", None, &key)
+            .unwrap();
+        // The index now disagrees with the state settling reads.
+        rooms
+            .index_membership(
+                &room_id,
+                Some(bob),
+                &serde_json::json!({ "membership": "leave" }),
+                0,
+            )
+            .unwrap();
+        assert!(rooms.joined(bob).unwrap().is_empty());
+
+        let before = rooms.stream_position();
+        let stream_id = rooms.stream.allocate();
+        assert_eq!(stream_id, before + 1);
+        rooms
+            .with_room_read(&room_id, |rooms, log| {
+                let entry = log.entries().next_back().unwrap();
+                let content = serde_json::json!({ "body": "hi" });
+                let json = serde_json::json!({ "type": "m.room.message" });
+                let tips = std::collections::BTreeSet::new();
+                let input = super::PersistInput {
+                    event_type: "m.room.message",
+                    state_key: None,
+                    sender: bob,
+                    content: &content,
+                    json: &json,
+                    transaction: None,
+                    before: Some(super::Before {
+                        current: None,
+                        tips: &tips,
+                    }),
+                    recovery: None,
+                };
+                let settling = super::Settling {
+                    moved: [super::StateKey::new("m.room.member", bob)]
+                        .into_iter()
+                        .collect(),
+                    changes: Vec::new(),
+                    resolved: true,
+                };
+                std::thread::scope(|scope| {
+                    // Indexing starts by taking this lock, so holding it
+                    // stops the settle at that point, with no race to win.
+                    let held = rooms.departures.lock().unwrap();
+                    let writer = scope.spawn(|| {
+                        rooms.publish_entry(
+                            log,
+                            &room_id,
+                            &entry,
+                            entry.event_id.as_str(),
+                            stream_id,
+                            &input,
+                            &settling,
+                            Ok(()),
+                        )
+                    });
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    assert_eq!(
+                        rooms.stream_position(),
+                        before,
+                        "the position covers a membership settling has not indexed"
+                    );
+                    drop(held);
+                    writer.join().unwrap()
+                })
+            })
+            .unwrap();
+        assert_eq!(rooms.stream_position(), before + 1);
+        assert_eq!(rooms.joined(bob).unwrap(), vec![room_id]);
     }
 
     /// A hole above the highest indexed id is filled; the rows below it are

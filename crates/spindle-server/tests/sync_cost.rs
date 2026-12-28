@@ -310,6 +310,69 @@ async fn a_sync_does_not_pay_for_other_rooms() {
     );
 }
 
+/// Nor because the server knows many users.
+///
+/// Every sync asks whose device list changed since its token. The store
+/// holds the answer as one row for each user whose list ever changed, a
+/// remote user's included, and a quiet sync read them all to learn that
+/// nobody's had:
+///
+/// ```text
+/// users known   0     2000
+/// rows          5     2005
+/// ```
+#[tokio::test]
+async fn a_sync_does_not_pay_for_the_users_the_server_knows() {
+    let mut measured = Vec::new();
+    for known in [0_usize, 2_000] {
+        let harness = Harness::new();
+        let alice = harness.register("alice").await;
+        let bob = harness.register("bob").await;
+        let room = harness.room(&alice).await;
+        harness.invite_and_join(&room, &alice, &bob).await;
+        // As a store written before this process started holds them.
+        let devices = spindle_server::devices::Devices::new(Arc::clone(&harness.store));
+        for index in 0..known {
+            devices
+                .mark_device_list_changed(&format!("@user{index}:remote.example"), 1)
+                .unwrap();
+        }
+        let next = |body: Value| body["next_batch"].as_str().unwrap().to_owned();
+        let batch = next(harness.sync(&alice, None).await);
+        // The first one after a start reads the rows, once for everybody.
+        let batch = next(harness.sync(&alice, Some(&batch)).await);
+
+        let before = harness.store.reads() + harness.store.scanned();
+        let quiet = harness.sync(&alice, Some(&batch)).await;
+        measured.push(harness.store.reads() + harness.store.scanned() - before);
+
+        // And it still hears of the next change.
+        assert_eq!(quiet["device_lists"]["changed"], json!([]), "{quiet}");
+        harness
+            .post(
+                "/_matrix/client/v3/keys/device_signing/upload",
+                &bob,
+                &json!({ "master_key": {
+                    "user_id": "@bob:example.org",
+                    "usage": ["master"],
+                    "keys": { "ed25519:bobsmasterkey": "bobsmasterkey" },
+                }}),
+            )
+            .await;
+        let changed = harness.sync(&alice, Some(&next(quiet))).await;
+        assert_eq!(
+            changed["device_lists"]["changed"],
+            json!(["@bob:example.org"]),
+            "{changed}"
+        );
+    }
+    assert_eq!(
+        measured[0], measured[1],
+        "a quiet sync touched {} rows, and {} on a server that knows 2,000 more users",
+        measured[0], measured[1]
+    );
+}
+
 /// Nor for its own room's history before the token.
 ///
 /// The reverse index is keyed `(room_id, stream_id)`, so a scan that

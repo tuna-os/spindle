@@ -2,6 +2,7 @@
 
 use crate::AppState;
 use crate::auth::Authenticated;
+use crate::compress;
 use crate::errors::MatrixError;
 use crate::routes::{
     DeviceListUpdates, RoomRuleContext, account_data_error, device_list_updates, raw, room_error,
@@ -19,11 +20,14 @@ use std::collections::BTreeMap;
 /// `/sync` and sliding sync.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/_matrix/client/v3/sync", get(sync))
+        .route(
+            "/_matrix/client/v3/sync",
+            compress::large_answers(get(sync)),
+        )
         // Element X speaks the unstable path; MSC4186 has no stable one yet.
         .route(
             "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
-            post(sliding_sync),
+            compress::large_answers(post(sliding_sync)),
         )
 }
 
@@ -407,6 +411,10 @@ async fn sliding_sync(
     // move hands the client an empty response. matrix-rust-sdk then sleeps a
     // second before its next request, and a room key sent in that second
     // waits it out -- what #781 fixed for classic `/sync` (#705).
+    //
+    // Before the position: what lands after this and is not in the answer
+    // is still there for the wait to find.
+    let mut ears = Listening::from_now(&state);
     let mut position = state.rooms.stream_position();
     // Typing moves no position, so a typist who stopped (or whose notice
     // ran out) between the previous answer and this request is not seen by
@@ -432,15 +440,12 @@ async fn sliding_sync(
             }
         }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        typing_moved = if typing_wakes {
-            tokio::select! {
-                () = state.rooms.wait_past(position, left) => false,
-                () = state.typing.wait_or_expiry(left) => true,
-            }
+        let typing = if typing_wakes {
+            TypingWakes::ChangesAndExpiry
         } else {
-            state.rooms.wait_past(position, left).await;
-            false
+            TypingWakes::Off
         };
+        typing_moved = ears.wait(&state, &identity.user_id, typing, left).await;
         position = state.rooms.stream_position();
     };
 
@@ -458,6 +463,69 @@ async fn sliding_sync(
         Json(Value::Object(body)).into_response(),
         long_poll,
     ))
+}
+
+/// Which typing changes end a long poll's wait.
+#[derive(Clone, Copy, Debug)]
+enum TypingWakes {
+    /// None: the client did not ask who is typing.
+    Off,
+    /// Somebody starts or stops.
+    Changes,
+    /// That, and a notice that runs out.
+    ChangesAndExpiry,
+}
+
+/// How far a long poll has heard: what it takes before each read, and
+/// waits from when the read found nothing.
+struct Listening {
+    rooms: crate::wakes::Cursor,
+    typing: crate::wakes::Cursor,
+}
+
+impl Listening {
+    fn from_now(state: &AppState) -> Self {
+        Self {
+            rooms: state.rooms.wake_cursor(),
+            typing: state.typing.cursor(),
+        }
+    }
+
+    /// Wait for what may be news to `user_id`, or `left`. Returns whether
+    /// it was typing that ended the wait. The caller reads after this, and
+    /// a further wait starts from here.
+    async fn wait(
+        &mut self,
+        state: &AppState,
+        user_id: &str,
+        typing: TypingWakes,
+        left: std::time::Duration,
+    ) -> bool {
+        let concerns = |room_id: &str| state.rooms.may_concern(user_id, room_id);
+        let typed = async {
+            match typing {
+                TypingWakes::Off => std::future::pending().await,
+                TypingWakes::Changes => state.typing.wait(self.typing, left, concerns).await,
+                TypingWakes::ChangesAndExpiry => {
+                    state
+                        .typing
+                        .wait_or_expiry(self.typing, left, concerns)
+                        .await;
+                }
+            }
+        };
+        let typing_moved = tokio::select! {
+            () = state.rooms.wait_for_news(user_id, self.rooms, left) => false,
+            () = typed => true,
+        };
+        self.rooms = state.rooms.wake_cursor();
+        // Kept when it was the stream that moved: that alone may be no
+        // reason to assemble, and typing that changed meanwhile is.
+        if typing_moved {
+            self.typing = state.typing.cursor();
+        }
+        typing_moved
+    }
 }
 
 /// Tag a sync response that was allowed to long-poll, so the request
@@ -2296,6 +2364,9 @@ async fn sync(
             },
         )
     };
+    // Before the read: what lands after this and is not in what was read
+    // is still there for the wait to find.
+    let mut ears = Listening::from_now(&state);
     let mut result = read(since).await?;
 
     // Long-poll, but only for an incremental sync: an initial sync always has
@@ -2363,10 +2434,9 @@ async fn sync(
         // would learn that someone started typing only when they stopped
         // and sent the message.
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        typing_moved = tokio::select! {
-            () = state.rooms.wait_past(seen, left) => false,
-            () = state.typing.wait(left) => true,
-        };
+        typing_moved = ears
+            .wait(&state, &identity.user_id, TypingWakes::Changes, left)
+            .await;
         result = read(since).await?;
     }
 }

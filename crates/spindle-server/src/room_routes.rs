@@ -3,6 +3,7 @@
 
 use crate::AppState;
 use crate::auth::Authenticated;
+use crate::compress;
 use crate::errors::MatrixError;
 use crate::inbound::{
     MembershipAsked, join_candidates, merge_returned_signatures, sign_membership_template,
@@ -51,11 +52,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/_matrix/client/v3/rooms/{room_id}/joined_members",
-            get(room_joined_members),
+            compress::large_answers(get(room_joined_members)),
         )
         .route(
             "/_matrix/client/v3/rooms/{room_id}/members",
-            get(room_members),
+            compress::large_answers(get(room_members)),
         )
         .route(
             "/_matrix/client/v3/join/{room_id_or_alias}",
@@ -89,7 +90,10 @@ pub fn routes() -> Router<AppState> {
             "/_matrix/client/v3/rooms/{room_id}/upgrade",
             post(upgrade_room),
         )
-        .route("/_matrix/client/v3/rooms/{room_id}/state", get(room_state))
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/state",
+            compress::large_answers(get(room_state)),
+        )
         // Two routes, because the spec has two forms and a router cannot
         // match an empty trailing segment: `/state/m.room.topic` means the
         // same as `/state/m.room.topic/""`, and a client may send either.

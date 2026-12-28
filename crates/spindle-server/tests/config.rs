@@ -865,3 +865,29 @@ fn password_login_is_on_by_default() {
     }
     assert!(spindle_server::config::AuthConfig::default().password_login);
 }
+
+#[test]
+fn the_block_cache_is_sized_automatically_unless_the_operator_says() {
+    let config = parse("[server]\nname='example.org'\n").unwrap();
+    assert_eq!(config.storage.block_cache_bytes, 0);
+    assert_eq!(
+        config.storage.cache_bytes(),
+        spindle_store::cache_size::automatic()
+    );
+    assert!(config.storage.cache_bytes() >= spindle_store::cache_size::MIN_CACHE_BYTES);
+
+    let config =
+        parse("[server]\nname='example.org'\n[storage]\nblock_cache_bytes=268435456\n").unwrap();
+    assert_eq!(config.storage.cache_bytes(), 268_435_456);
+
+    // "256", meant as mebibytes.
+    let error =
+        parse("[server]\nname='example.org'\n[storage]\nblock_cache_bytes=256\n").unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Invalid {
+            field: "storage.block_cache_bytes",
+            ..
+        }
+    ));
+}
