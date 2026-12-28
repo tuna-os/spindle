@@ -65,6 +65,7 @@ number = 4354
 title = "Sticky events"
 status = "served"
 merged = true
+stable = "1.20"
 unstable = ["org.matrix.msc4354"]
 evidence = ["crates/spindle-server/tests/sticky_events.rs", "crates/spindle-server/tests/rtc_membership.rs"]
 notes = "sticky_duration_ms on a send, the key on the event, the sync section, federation push, and delayed+sticky. What MatrixRTC 2.0 makes m.rtc.member. Both spellings are written and served: v1.20's `sticky` key and section with `unsigned.sticky_duration_remaining_ms`, and the unstable names that shipping clients read."
@@ -74,6 +75,7 @@ number = 4143
 title = "MatrixRTC transport discovery (rtc/transports)"
 status = "served"
 merged = true
+stable = "1.20"
 unstable = ["org.matrix.msc4143"]
 evidence = ["crates/spindle-server/tests/rtc_transports.rs", "docs/matrix-rtc.md"]
 notes = "Served under the unstable and the v1 path; answers an empty list when no backend is configured. Absorbed MSC4158."
@@ -98,6 +100,7 @@ number = 4140
 title = "Delayed events"
 status = "served"
 merged = true
+stable = "1.20"
 unstable = ["org.matrix.msc4140", "org.matrix.msc4140.stable"]
 evidence = ["crates/spindle-server/tests/delayed_events.rs", "crates/spindle-server/tests/delayed_events_merged.rs", "crates/spindle-server/tests/rtc_membership.rs"]
 notes = "Merged 2026-10-06 and served in the merged shape -- the `delayed_event` scheduling endpoint with its transaction, lookup by id after a delay has finished, 409 for an action that contradicts how it ended, both limits as `m.delayed_events` capabilities, 429 with Retry-After, the delay id in the sent event's `unsigned`, stable paths and `org.matrix.msc4140.stable` -- beside the unstable query-parameter form shipping clients call, and the token-less `/delayed_events/{delay_id}/{action}` older lk-jwt-service releases use."
@@ -257,6 +260,7 @@ number = 4190
 title = "Appservice device management"
 status = "served"
 merged = true
+stable = "1.17"
 evidence = ["crates/spindle-server/tests/appservice_devices.rs", "crates/spindle-server/tests/appservice_transactions.rs"]
 
 [[msc]]
@@ -576,6 +580,7 @@ notes = "Room version 12 resolves with state resolution v2.1: the first phase of
 number = 4267
 title = "Automatically forgetting rooms on leave"
 status = "served"
+stable = "1.18"
 evidence = ["crates/spindle-server/tests/auto_forget.rs"]
 notes = "`/capabilities` always reports `m.forget_forced_upon_leave` and its unstable twin; both follow `[rooms] forget_on_leave`, off by default. When on, the `Forgotten` marker `/forget` writes is set by the membership index on a local user's leave, kick or ban, so `/sync`'s leave section drops the room and history reads are refused. Joining or being invited clears the marker through the same path as a manual forget."
 
@@ -584,6 +589,7 @@ number = 4452
 title = "Preview URL capabilities API"
 status = "served"
 merged = true
+stable = "1.20"
 evidence = ["crates/spindle-server/tests/preview_url_capability.rs"]
 notes = "`m.preview_url.enabled` in `/capabilities`, and its unstable twin, follow the `[previews] enabled` setting for every user. A disabled `preview_url` endpoint answers 403 `M_FORBIDDEN`. No `/versions` flag: the capability is the advertisement."
 
