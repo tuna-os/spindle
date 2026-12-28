@@ -7,7 +7,10 @@
 use crate::AppState;
 use crate::accounts::{AccountError, Accounts};
 use crate::errors::MatrixError;
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{HeaderValue, header};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -87,6 +90,7 @@ pub const MOUNTED: &[&str] = &[
     "/_matrix/client/v3/account/password/email/requestToken",
     "/_matrix/client/v3/account/whoami",
     "/_matrix/client/v3/admin/whois/{user_id}",
+    "/_matrix/client/v3/auth/{auth_type}/fallback/web",
     "/_matrix/client/v3/capabilities",
     "/_matrix/client/v3/createRoom",
     "/_matrix/client/v3/delete_devices",
@@ -116,6 +120,7 @@ pub const MOUNTED: &[&str] = &[
     "/_matrix/client/v3/pushers",
     "/_matrix/client/v3/pushers/set",
     "/_matrix/client/v3/pushrules/",
+    "/_matrix/client/v3/pushrules/global/",
     "/_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}",
     "/_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}/actions",
     "/_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}/enabled",
@@ -134,6 +139,7 @@ pub const MOUNTED: &[&str] = &[
     "/_matrix/client/v3/rooms/{room_id}/delayed_event/{event_type}/{txn_id}",
     "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
     "/_matrix/client/v3/rooms/{room_id}/forget",
+    "/_matrix/client/v3/rooms/{room_id}/initialSync",
     "/_matrix/client/v3/rooms/{room_id}/invite",
     "/_matrix/client/v3/rooms/{room_id}/is_joined",
     "/_matrix/client/v3/rooms/{room_id}/join",
@@ -408,6 +414,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::email::routes())
         .merge(crate::threepid::routes())
         .merge(crate::upstream::routes())
+        .merge(crate::reauth::routes())
         .merge(crate::recovery::routes())
         .merge(crate::openid::routes())
         .merge(crate::rendezvous::routes())
@@ -434,6 +441,10 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             federation_gate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            allow_inline_assets,
         ))
         .layer(axum::middleware::from_fn(cors))
         .layer(axum::middleware::from_fn(key_fetch_budget))
@@ -758,6 +769,37 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientAddr {
             .cloned()
             .unwrap_or_else(|| Self("unknown".to_owned())))
     }
+}
+
+/// The policy every built-in page starts with; see [`crate::web`].
+const PAGE_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline';";
+
+/// On a branded server, let the built-in pages use inline (`data:`)
+/// images and fonts, which is what the logo and a stylesheet's own assets
+/// are. Nothing may still be fetched from a URL.
+async fn allow_inline_assets(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if state.branding.is_none() {
+        return response;
+    }
+    let widened = response
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .filter(|policy| policy.starts_with(PAGE_POLICY))
+        .and_then(|policy| {
+            HeaderValue::from_str(&format!("{policy}; img-src data:; font-src data:")).ok()
+        });
+    if let Some(policy) = widened {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    response
 }
 
 /// Charge the key fetches a federation request starts to its source (#943).
@@ -1844,6 +1886,13 @@ impl RoomRuleContext {
     }
 }
 
+/// The two callers no user-interactive stage applies to: see
+/// [`password_uia`].
+pub(crate) fn uia_exempt(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    state.delegated.is_some()
+        || appservice_of(state, headers).is_some_and(|registration| registration.device_management)
+}
+
 /// Re-prove the password before a change a stolen access token must not be
 /// enough to make.
 ///
@@ -1853,6 +1902,16 @@ impl RoomRuleContext {
 /// acting for the user by a stronger credential than their password, and a
 /// server delegating auth (MSC3861) has no password to check -- the identity
 /// provider owns that stage.
+///
+/// With `password_login = false` this function has no stage to offer: the
+/// change is refused, never waved through. [`crate::reauth::uia`] comes
+/// first for the changes that a new sign-in at the upstream provider can
+/// confirm, and falls back to this one. The callers that still come here
+/// directly are refused on purpose.
+///
+/// # Errors
+///
+/// A wrong password, a spent budget, or passwords turned off.
 pub(crate) fn password_uia(
     state: &AppState,
     localpart: &str,
@@ -1860,11 +1919,10 @@ pub(crate) fn password_uia(
     auth: Option<&Value>,
     session: &'static str,
 ) -> Result<Option<Json<Value>>, MatrixError> {
-    let manages =
-        appservice_of(state, headers).is_some_and(|registration| registration.device_management);
-    if manages || state.delegated.is_some() {
+    if uia_exempt(state, headers) {
         return Ok(None);
     }
+    state.require_password_login()?;
     // `session` is optional in the Matrix UIA auth dict for a single-stage
     // flow (and clients such as matrix-rust-sdk omit it when answering a
     // password challenge directly).

@@ -31,6 +31,7 @@ the incident it was supposed to explain.
 | `spindle_append_duration_seconds` | histogram | `durability` | Time to commit one event, timed around the commit itself. |
 | `spindle_http_requests_total` | counter | `route`, `method`, `status` | Requests served. |
 | `spindle_http_request_duration_seconds` | histogram | `route` | Time to serve one request, in the wide buckets (0.1 ms to 120 s). A sync that was allowed to long-poll -- classic `/sync` or sliding sync with a `since`/`pos` and a non-zero `timeout` -- is timed under its route with ` (long-poll)` appended (for example `route="/_matrix/client/v3/sync (long-poll)"`), so its intentional wait does not become the route's p95. An initial sync, or one with `timeout=0`, stays under the plain template. `spindle_http_requests_total` keeps the plain template for both. |
+| `spindle_push_dispatch_duration_seconds` | histogram | `kind` = `ring`\|`other` | Time from an event's commit to a push gateway accepting its notification, one observation for each request (one reader on one gateway). It includes the wait for the delivery loop's 100 ms tick, the queue behind other notifications and any retries. `ring` is a `MatrixRTC` ring sent in the clear; an encrypted event is `other`. Not timed: failed and dropped notifications; those restored after a restart, or for events committed before it; and those judged after their event has left the last 4096 appended, which happens when push is far behind or after a burst of appends. The slowest deliveries are thus missing, and the histogram can read low. |
 | `spindle_federation_queue_depth` | gauge | `destination` | Events waiting to go out, per peer. |
 | `spindle_federation_destinations_backing_off` | gauge | `backoff` = `short`\|`long` | Destinations whose last delivery failed. `short` ones are retried at least once a minute. `long` ones have failed for ten minutes or more: each waits as long as it has been down, up to a day, or until it sends this server a request. Many `long` destinations is normal on a server in large public rooms; it is the dead servers in them. |
 | `spindle_federation_catch_up_dropped_total` | counter | — | Queued events that a destination down for ten minutes or more will not get: its queue is cut to the newest ten events of each room, and the peer fetches older ones if it wants them. To-device messages and device-list updates are never dropped. |
@@ -66,6 +67,8 @@ the incident it was supposed to explain.
 | `spindle_rooms_resident` | gauge | — | Rooms held open in memory. Each one keeps its whole log index until it is evicted, so this is the number that bounds resident memory. |
 | `spindle_rooms_evicted_total` | counter | — | Rooms dropped from memory because more than `[storage] max_resident_rooms` were open. An evicted room loads from the store the next time anything asks for it. A fast climb means the budget is below the working set and rooms reload often (see `spindle_room_cold_loads_total`). |
 | `spindle_reset_links_issued_total` | counter | — | Reset links issued through the admin API (the offline CLI cannot count into a running server). |
+| `process_resident_memory_bytes` | gauge | — | Resident memory of the process (`VmRSS`). Read from `/proc/self/status` at each scrape; absent where that file or field is (any system but Linux). |
+| `spindle_process_memory_bytes` | gauge | `kind` = `anon`\|`file`\|`shmem` | The same memory by kind (`RssAnon`, `RssFile`, `RssShmem`), absent in the same way. `anon` holds both live heap and memory the allocator has kept. |
 
 ## Alert rules, a scrape target and a dashboard
 
@@ -209,6 +212,22 @@ client keeping up sees milliseconds; a server falling behind sees this
 climb. Syncs that deliver nothing are not counted — an empty sync is a
 client that is up to date, not a lagging one, and scoring it zero would
 flatten the average that matters.
+
+## Soaking for memory growth
+
+To see whether memory levels off (#1313):
+
+1. Record `process_resident_memory_bytes`,
+   `spindle_process_memory_bytes{kind="anon"}` and `{kind="file"}`, and
+   `spindle_rooms_resident` over several hours.
+2. Restart with `MALLOC_ARENA_MAX=2` in the container environment and
+   record the same under similar load. A clearly lower `anon` plateau
+   points to glibc arena retention. Similar values do not rule out other
+   forms of retention.
+3. Re-enable presence only after memory holds.
+
+Anonymous memory includes both live heap and memory the allocator has
+freed but kept, so these gauges alone cannot separate the two.
 
 ## What is not here yet
 

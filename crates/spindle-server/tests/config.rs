@@ -825,3 +825,43 @@ fn storage_disk_guard_levels_default_and_validate() {
         }
     ));
 }
+
+/// #1272: without passwords the upstream provider is the only way in, so a
+/// configuration that has neither would lock everybody out.
+#[test]
+fn password_login_off_needs_the_builtin_provider_and_an_upstream() {
+    let upstream = "[[auth.upstream_oidc]]\nid = \"sso\"\nissuer = \"https://sso.example.org\"\n\
+                    client_id = \"c\"\nclient_secret = \"s\"\n";
+    let auth = |body: &str| {
+        parse(&format!(
+            "[server]\nname = \"example.org\"\n[auth]\npassword_login = false\n{body}"
+        ))
+    };
+    let delegated = "[auth.delegated]\nissuer = \"https://mas.example.org\"\n\
+                     introspection_endpoint = \"https://mas.example.org/introspect\"\n\
+                     client_id = \"c\"\nclient_secret = \"s\"\n";
+    for (body, missing) in [
+        ("", "auth.builtin_oidc = true"),
+        (upstream, "auth.builtin_oidc = true"),
+        (delegated, "auth.builtin_oidc = true"),
+        ("builtin_oidc = true\n", "[[auth.upstream_oidc]]"),
+    ] {
+        match auth(body) {
+            Err(ConfigError::Invalid { field, message }) => {
+                assert_eq!(field, "auth.password_login", "{body}: {message}");
+                assert!(message.contains(missing), "{body}: {message}");
+            }
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+    let config = auth(&format!("builtin_oidc = true\n{upstream}")).unwrap();
+    assert!(!config.auth.password_login);
+}
+
+#[test]
+fn password_login_is_on_by_default() {
+    for text in ["[server]\nname = \"example.org\"\n", BUILTIN] {
+        assert!(parse(text).unwrap().auth.password_login, "{text}");
+    }
+    assert!(spindle_server::config::AuthConfig::default().password_login);
+}

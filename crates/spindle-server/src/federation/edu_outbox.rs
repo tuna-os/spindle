@@ -13,12 +13,14 @@
 //! the destination's ordinary backoff, and deleted only once the
 //! destination acknowledged the transaction that carried it.
 
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::sync::Mutex;
 
 use serde_json::Value;
 use spindle_core::keys;
 use spindle_store::{FjallStore, ReadView, Store, StoreError};
+
+use super::outbox::PAGE_FULL;
 
 /// Durable EDUs one transaction carries at most: half the spec's hundred,
 /// so typing and receipts riding along always have room, and a fixed
@@ -128,6 +130,9 @@ impl Queue {
 #[derive(Default)]
 pub(super) struct EduOutbox {
     queues: Mutex<HashMap<String, Queue>>,
+    /// Rows whose bodies were decoded for a transaction, for tests to count.
+    #[cfg(test)]
+    pub(super) decoded: std::sync::atomic::AtomicU64,
 }
 
 /// One durable EDU a transaction carries: its row, and the identity to
@@ -189,31 +194,55 @@ impl EduOutbox {
         Ok(())
     }
 
-    /// The first [`PER_TRANSACTION`] rows waiting for each destination, in
-    /// the order they were queued.
+    /// The destinations with rows waiting, from the keys alone. A sequence
+    /// mark is not a row, so a drained queue is not listed.
     ///
-    /// The whole keyspace, every pass, for the reason the PDU outbox scan
-    /// gives: it holds only what is undelivered, so an idle server reads an
-    /// empty prefix. Rows past a destination's batch are visited but not
-    /// copied.
-    pub(super) fn waiting(store: &FjallStore) -> BTreeMap<String, Vec<(u64, Value)>> {
-        let mut waiting: BTreeMap<String, Vec<(u64, Value)>> = BTreeMap::new();
-        let scanned = ReadView::visit_prefix(store, &keys::edu_outbox_all(), &mut |key, value| {
-            let Some((destination, seq)) = keys::edu_outbox_parts(key) else {
-                return Ok(());
-            };
-            let rows = waiting.entry(destination).or_default();
-            if rows.len() < PER_TRANSACTION
-                && let Ok(edu) = serde_json::from_slice(value)
-            {
-                rows.push((seq, edu));
+    /// The whole keyspace, every pass: it holds only what is undelivered
+    /// and one mark per destination ever queued for.
+    pub(super) fn destinations(store: &FjallStore) -> BTreeSet<String> {
+        let mut destinations = BTreeSet::new();
+        let scanned = ReadView::visit_prefix(store, &keys::edu_outbox_all(), &mut |key, _| {
+            if let Some((destination, _)) = keys::edu_outbox_parts(key) {
+                destinations.insert(destination);
             }
             Ok(())
         });
         if let Err(error) = scanned {
             tracing::warn!("durable EDU outbox scan: {error}");
         }
-        waiting
+        destinations
+    }
+
+    /// The first [`PER_TRANSACTION`] rows waiting for `destination`, in the
+    /// order they were queued. Stops there, however long the queue is.
+    // `self` is only the decode counter, which test builds alone have.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    pub(super) fn head(&self, store: &FjallStore, destination: &str) -> Vec<(u64, Value)> {
+        let mut rows = Vec::new();
+        let read = ReadView::visit_prefix(
+            store,
+            &keys::edu_outbox_prefix(destination),
+            &mut |key, value| {
+                if let Some((_, seq)) = keys::edu_outbox_parts(key)
+                    && let Ok(edu) = serde_json::from_slice(value)
+                {
+                    #[cfg(test)]
+                    self.decoded
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    rows.push((seq, edu));
+                    if rows.len() >= PER_TRANSACTION {
+                        return Err(StoreError::Backend(PAGE_FULL.to_owned()));
+                    }
+                }
+                Ok(())
+            },
+        );
+        match read {
+            Ok(()) => {}
+            Err(StoreError::Backend(reason)) if reason == PAGE_FULL => {}
+            Err(error) => tracing::warn!(destination, "cannot read the EDU outbox: {error}"),
+        }
+        rows
     }
 
     /// `destination` acknowledged a transaction carrying `carried`: delete
@@ -259,9 +288,8 @@ mod tests {
     }
 
     fn bodies(store: &FjallStore) -> Vec<Value> {
-        EduOutbox::waiting(store)
-            .remove("peer")
-            .unwrap_or_default()
+        EduOutbox::default()
+            .head(store, "peer")
             .into_iter()
             .map(|(_, edu)| edu)
             .collect()
@@ -320,7 +348,7 @@ mod tests {
         let outbox = EduOutbox::default();
         outbox.push(&store, "peer", &to_device("m1")).unwrap();
         outbox.push(&store, "peer", &to_device("m2")).unwrap();
-        let waiting = EduOutbox::waiting(&store).remove("peer").unwrap();
+        let waiting = EduOutbox::default().head(&store, "peer");
         let ids: Vec<_> = waiting
             .iter()
             .map(|(_, edu)| edu["content"]["message_id"].clone())
@@ -344,7 +372,7 @@ mod tests {
         let store = FjallStore::open(dir.path()).unwrap();
         let outbox = EduOutbox::default();
         outbox.push(&store, "peer", &to_device("m1")).unwrap();
-        let first = EduOutbox::waiting(&store).remove("peer").unwrap();
+        let first = EduOutbox::default().head(&store, "peer");
         let carried: Vec<Carried> = first.iter().map(|(seq, _)| (*seq, None)).collect();
         outbox.acknowledge(&store, "peer", &carried);
         // Nothing waits, and a fresh process queues the next one: its
@@ -353,7 +381,7 @@ mod tests {
         EduOutbox::default()
             .push(&store, "peer", &to_device("m2"))
             .unwrap();
-        let second = EduOutbox::waiting(&store).remove("peer").unwrap();
+        let second = EduOutbox::default().head(&store, "peer");
         assert!(second[0].0 > first[0].0, "{second:?} after {first:?}");
     }
 }

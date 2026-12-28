@@ -48,7 +48,7 @@ pub fn position(value: &[u8]) -> Option<i64> {
 /// # Errors
 ///
 /// Returns [`StoreError`] if the read fails.
-pub fn marker<S: ReadView>(store: &S, room_id: &str) -> Result<Option<i64>, StoreError> {
+pub fn marker<S: ReadView + ?Sized>(store: &S, room_id: &str) -> Result<Option<i64>, StoreError> {
     Ok(store
         .get(&keys::position_marker(room_id))?
         .and_then(|bytes| position(&bytes)))

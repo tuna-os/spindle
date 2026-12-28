@@ -24,6 +24,8 @@ Use `deploy/compose/`. It runs Spindle and Caddy. Caddy gets the TLS certificate
 
 Only Caddy publishes ports 80 and 443. Spindle has no published port.
 
+The Compose network has a fixed address range, and `trusted_proxies` in `spindle.toml` names it. Spindle then counts login attempts for each client. If you change the range, change it in both files. If your files are from an earlier version, add both parts, then run `docker compose down` and `docker compose up -d`.
+
 The first account needs a local step. Follow the admin steps in [operations.md](operations.md). Then keep `require_token = true`.
 
 ### Element Call
@@ -101,6 +103,8 @@ Do not scale the StatefulSet. Two processes must not open one store.
 
 If the config holds secrets, put it in a Secret and set `config.existingSecret`. The key must be `spindle.toml`.
 
+If you use an ingress, set `config.trustedProxies` to the addresses of the ingress controller's pods. Without it all clients share one login limit.
+
 Set `metrics.enabled` for the metrics port, and `metrics.serviceMonitor.enabled` if you run the Prometheus Operator. The plain manifests are in `deploy/kubernetes/`.
 
 ## Reverse proxies
@@ -113,6 +117,8 @@ Both do four things:
 - They set no short timeout on `/sync`. It is a long poll.
 - They allow uploads up to `[media] max_upload_bytes`.
 - They pass events on and do not buffer them.
+
+Neither file turns compression on. Spindle sends its large room reads (`/sync`, `/messages`, `/members`, `/joined_members` and `/state`) in gzip to a client that accepts it, and nothing else, so leave `encode` and `gzip` out of the proxy.
 
 Federation also needs a valid certificate on the public host name.
 

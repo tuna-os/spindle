@@ -317,20 +317,23 @@ async fn create_connection(
             return Err(ApiError::invalid("base_url must be an http or https URL"));
         }
         let credential = match &input.credential {
-            Some(name) => Some(app.credentials.get(name).cloned().ok_or_else(|| {
-                ApiError::invalid(format!(
-                    "credential `{name}` is not declared in the operator configuration"
-                ))
-            })?),
+            Some(name) => {
+                let declared = app.credentials.get(name).ok_or_else(|| {
+                    ApiError::invalid(format!(
+                        "credential `{name}` is not declared in the operator configuration"
+                    ))
+                })?;
+                // Refused here so the caller hears of it. What keeps the
+                // token at home is the same check in `homeserver::call`.
+                if !declared.is_for(&base_url) {
+                    return Err(ApiError::invalid(format!(
+                        "credential `{name}` is declared for another homeserver address"
+                    )));
+                }
+                Some(declared.reference.clone())
+            }
             None => None,
         };
-        // A credential is bound to the connection it was declared for:
-        // it is only ever sent over https, or to loopback, never in the
-        // clear to an address a session holder chose.
-        if credential.is_some() {
-            crate::config::secure_or_loopback("connection base_url", &base_url)
-                .map_err(ApiError::invalid)?;
-        }
         let connection = Connection {
             id: new_id("conn"),
             version: 1,

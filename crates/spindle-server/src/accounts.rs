@@ -1195,6 +1195,18 @@ impl<'a, S: Store> Accounts<'a, S> {
                 }
             }
         }
+        // A login token is a session not yet begun. One that a stolen session
+        // asked for must not begin after that session is ended.
+        let prefix = [
+            spindle_core::keys::KEY_SCHEMA_VERSION,
+            Keyspace::LoginToken as u8,
+        ];
+        for (key, raw) in self.store.scan_prefix(&prefix)? {
+            let row: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            if row["localpart"].as_str() == Some(localpart) {
+                self.store.delete(&key)?;
+            }
+        }
         // A pusher is a standing delivery of the user's events to a URL a
         // session chose. With its session gone, no session that still
         // exists vouches for it, and one registered with a stolen token

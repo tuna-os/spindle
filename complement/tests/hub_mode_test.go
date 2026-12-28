@@ -6,7 +6,7 @@
 // image in the homogeneous run -- so its user's events are submitted to
 // hs1, the hub -- and Element's Synapse image in the interop run, which
 // knows nothing of hub mode. Either way the room must stay an ordinary
-// Matrix room: hs2 accepts the hub's `m.room.hub` as ordinary state, both
+// Matrix room: hs2 accepts the hub's `org.spindle.msc3995.hub` as ordinary state, both
 // servers hold every event from both users, and they agree on the room's
 // state, slot for slot.
 //
@@ -52,7 +52,7 @@ func TestHubModeRoomStaysOrdinary(t *testing.T) {
 		},
 	})
 	hubEvent := alice.SendEventSynced(t, roomID, b.Event{
-		Type:     "m.room.hub",
+		Type:     "org.spindle.msc3995.hub",
 		StateKey: b.Ptr(""),
 		Content:  map[string]interface{}{},
 	})
@@ -99,8 +99,8 @@ func TestHubModeRoomStaysOrdinary(t *testing.T) {
 		if !equal(left, right) {
 			t.Fatalf("hs1 and hs2 disagree on the hub room's state:\n%s", diff(left, right))
 		}
-		if left["m.room.hub|"] != hubEvent {
-			t.Fatalf("m.room.hub is %q on both, not %q", left["m.room.hub|"], hubEvent)
+		if left["org.spindle.msc3995.hub|"] != hubEvent {
+			t.Fatalf("org.spindle.msc3995.hub is %q on both, not %q", left["org.spindle.msc3995.hub|"], hubEvent)
 		}
 		if left["m.room.topic|"] == "" {
 			t.Fatalf("hs2's state event is not in the room's state:\n%s", diff(left, right))
@@ -132,11 +132,11 @@ func TestHubModeFailoverWithSynapse(t *testing.T) {
 	roomID := alice.MustCreateRoom(t, map[string]interface{}{
 		"preset": "public_chat",
 		"power_level_content_override": map[string]interface{}{
-			"events": map[string]interface{}{"m.room.hub": 0},
+			"events": map[string]interface{}{"org.spindle.msc3995.hub": 0},
 		},
 	})
 	firstHub := alice.SendEventSynced(t, roomID, b.Event{
-		Type:     "m.room.hub",
+		Type:     "org.spindle.msc3995.hub",
 		StateKey: b.Ptr(""),
 		Content: map[string]interface{}{
 			"org.spindle.backups": []string{string(hs2)},
@@ -168,7 +168,7 @@ func TestHubModeFailoverWithSynapse(t *testing.T) {
 		Type:    "m.room.message",
 		Content: map[string]interface{}{"msgtype": "m.text", "body": "claim failover"},
 	})
-	claim := roomState(t, bob, roomID)["m.room.hub|"]
+	claim := roomState(t, bob, roomID)["org.spindle.msc3995.hub|"]
 	if claim == "" || claim == firstHub {
 		t.Fatalf("hs2 did not replace the paused hub: first=%q current=%q", firstHub, claim)
 	}
@@ -176,7 +176,7 @@ func TestHubModeFailoverWithSynapse(t *testing.T) {
 
 	t.Run("SynapseAcceptsTheBackupClaim", func(t *testing.T) {
 		for name, user := range map[string]*client.CSAPI{"backup": bob, "synapse": carol} {
-			content := user.MustGetStateEventContent(t, roomID, "m.room.hub", "")
+			content := user.MustGetStateEventContent(t, roomID, "org.spindle.msc3995.hub", "")
 			if !content.Get(`org\.spindle\.failover`).Bool() ||
 				content.Get(`org\.spindle\.epoch`).Uint() != 1 {
 				t.Fatalf("%s sees an invalid failover: %s", name, content.Raw)

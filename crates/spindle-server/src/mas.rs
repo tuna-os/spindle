@@ -185,6 +185,23 @@ async fn provision_user(
         .account(&request.localpart)
         .map_err(|error| MatrixError::internal(&error.to_string()))?
         .is_some();
+    let displayname = match (&request.set_displayname, request.unset_displayname) {
+        (Some(name), _) => Some(Some(name.clone())),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    let avatar_url = match (&request.set_avatar_url, request.unset_avatar_url) {
+        (Some(url), _) => Some(Some(url.clone())),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    let user_id = accounts.user_id(&request.localpart);
+    // Before the account exists, so that a refused provision creates nothing.
+    state
+        .profiles
+        .check(&user_id, displayname.clone(), avatar_url.clone())
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
     if !known {
         if crate::server_notices::is_reserved_localpart(&state, &request.localpart) {
             return Err(MatrixError::new(
@@ -200,22 +217,12 @@ async fn provision_user(
                 other => crate::routes::internal(&other),
             })?;
     }
-    let displayname = match (&request.set_displayname, request.unset_displayname) {
-        (Some(name), _) => Some(Some(name.clone())),
-        (None, true) => Some(None),
-        (None, false) => None,
-    };
-    let avatar_url = match (&request.set_avatar_url, request.unset_avatar_url) {
-        (Some(url), _) => Some(Some(url.clone())),
-        (None, true) => Some(None),
-        (None, false) => None,
-    };
     if displayname.is_some() || avatar_url.is_some() {
-        let user_id = accounts.user_id(&request.localpart);
         state
             .profiles
             .set(&user_id, displayname, avatar_url)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .map_err(crate::profile_routes::field_refusal)?;
     }
     let status = if known {
         StatusCode::OK
@@ -430,7 +437,8 @@ pub(crate) fn deactivate_user(
         state
             .profiles
             .set(&user_id, Some(None), Some(None))
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .map_err(crate::profile_routes::field_refusal)?;
     }
     device_list_changed(state, &user_id);
     Ok(())
@@ -471,7 +479,8 @@ async fn set_displayname(
             Some(Some(request.displayname)),
             None,
         )
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
     Ok(Json(json!({})))
 }
 
@@ -486,7 +495,8 @@ async fn unset_displayname(
     state
         .profiles
         .set(&accounts.user_id(&request.localpart), Some(None), None)
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .map_err(crate::profile_routes::field_refusal)?;
     Ok(Json(json!({})))
 }
 

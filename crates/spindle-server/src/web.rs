@@ -50,12 +50,31 @@ const STYLE: &str = include_str!("web.css");
 pub(crate) fn page(state: &AppState, title: &str, body: &str) -> String {
     let title = escape(title);
     let server = escape(&state.config.server.name);
+    let branding = state.branding.as_deref();
+    let brand = branding
+        .and_then(|branding| branding.name.as_deref())
+        .map_or_else(|| server.clone(), escape);
+    let logo = branding.and_then(|branding| branding.logo.as_deref());
+    let icon = logo.map_or_else(String::new, |logo| {
+        format!("<link rel=\"icon\" href=\"{logo}\">")
+    });
+    // A logo takes the mark's two places: the band, and the bar.
+    let mark = logo.map_or_else(
+        || MARK.to_owned(),
+        |logo| {
+            format!(
+                "<img class=\"mark\" src=\"{logo}\" alt=\"\">\
+                 <img class=\"mark-small\" src=\"{logo}\" alt=\"\">"
+            )
+        },
+    );
+    let extra = branding.map_or("", |branding| branding.stylesheet.as_str());
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
-         <title>{title} — {server}</title><style>{STYLE}</style></head>\
-         <body><div class=\"band\">{MARK}<header class=\"brand\">{server}</header></div>\
+         <title>{title} — {server}</title>{icon}<style>{STYLE}{extra}</style></head>\
+         <body><div class=\"band\">{mark}<header class=\"brand\">{brand}</header></div>\
          <main>{body}</main></body></html>",
     )
 }
@@ -443,9 +462,11 @@ pub(crate) fn end_browser_session(
     Ok(set_cookie(state, SESSION_COOKIE, "", 0))
 }
 
-/// End every browser session of `localpart`, except the one this request
-/// carries when `keep_current` — what a password change or reset does
-/// to the other browsers that were signed in.
+/// End every browser session of `localpart`, except the one that the
+/// headers in `keep` carry, and every sign-in it has approved that no client
+/// has collected yet. Whoever ends an account's sessions means these too: a
+/// browser session can approve a new client, and an approved sign-in turns
+/// into a session when its client next asks.
 pub(crate) fn end_browser_sessions_of(
     state: &AppState,
     localpart: &str,
@@ -467,6 +488,9 @@ pub(crate) fn end_browser_sessions_of(
         if theirs {
             Store::delete(store, &key).map_err(|e| storage(&e))?;
         }
+    }
+    if let Some(oidc) = &state.oidc {
+        oidc.forget_approvals_of(localpart);
     }
     Ok(())
 }

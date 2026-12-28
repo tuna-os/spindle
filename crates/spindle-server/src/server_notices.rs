@@ -97,10 +97,16 @@ pub async fn send(state: &AppState, notice: &Notice<'_>) -> Result<String, Matri
         accounts
             .register_service(&config.localpart)
             .map_err(|error| crate::routes::internal(&error))?;
-        state
+        // The name is decoration: a configured one over the cap must not stop
+        // the notice.
+        if state
             .profiles
             .set(&sender, Some(Some(config.display_name.clone())), None)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
+            .map_err(|error| MatrixError::internal(&error.to_string()))?
+            .is_err()
+        {
+            tracing::warn!("[server_notices] display_name is over the profile size cap; not set");
+        }
     }
 
     let room_id = notices_room(state, &sender, notice.user_id, &config.room_name).await?;

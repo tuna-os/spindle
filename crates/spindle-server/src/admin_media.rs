@@ -127,25 +127,24 @@ struct MediaQuery {
     dir: Option<String>,
 }
 
-/// `GET /users/{userId}/media?from&limit&order_by&dir`
-async fn list_user_media(
-    State(state): State<AppState>,
-    _actor: AdminActor,
-    Path(user_id): Path<String>,
-    Query(query): Query<MediaQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    local_user(&state, &user_id)?;
-    let from = usize::try_from(query.from.unwrap_or(0)).map_err(|_| {
+/// `from` and `limit` as an offset and a page size.
+fn page_params(from: Option<i64>, limit: Option<i64>) -> Result<(usize, usize), MatrixError> {
+    let from = usize::try_from(from.unwrap_or(0)).map_err(|_| {
         invalid("Query parameter from must be a string representing a positive integer.")
     })?;
-    let limit = usize::try_from(query.limit.unwrap_or(100)).map_err(|_| {
+    let limit = usize::try_from(limit.unwrap_or(100)).map_err(|_| {
         invalid("Query parameter limit must be a string representing a positive integer.")
     })?;
-    let mut uploads: Vec<Value> = uploads_of(&state, &user_id)?
-        .iter()
-        .map(|(id, record)| upload_json(id, record))
-        .collect();
-    let order_by = query.order_by.as_deref().unwrap_or("created_ts");
+    Ok((from, limit))
+}
+
+/// Order uploads, given by media ID, as `order_by` and `dir` ask.
+fn order_uploads(
+    uploads: &mut [Value],
+    order_by: Option<&str>,
+    dir: Option<&str>,
+) -> Result<(), MatrixError> {
+    let order_by = order_by.unwrap_or("created_ts");
     match order_by {
         // Not recorded: every value is null, so the media ID decides.
         "created_ts"
@@ -162,18 +161,44 @@ async fn list_user_media(
         "media_length" => uploads.sort_by_key(|upload| upload["media_length"].as_u64()),
         other => return Err(invalid(format!("Unknown value for order_by: {other}"))),
     }
-    match query.dir.as_deref().unwrap_or("f") {
+    match dir.unwrap_or("f") {
         "f" => {}
         "b" => uploads.reverse(),
         other => return Err(invalid(format!("Unknown direction: {other}"))),
     }
+    Ok(())
+}
+
+/// One page of the listing, with the count of all uploads.
+fn uploads_page(uploads: Vec<Value>, from: usize, limit: usize) -> Value {
     let total = uploads.len();
     let page: Vec<Value> = uploads.into_iter().skip(from).take(limit).collect();
     let mut body = json!({ "media": page, "total": total });
     if from + limit < total && limit > 0 {
         body["next_token"] = json!(from + limit);
     }
-    Ok(Json(body))
+    body
+}
+
+/// `GET /users/{userId}/media?from&limit&order_by&dir`
+async fn list_user_media(
+    State(state): State<AppState>,
+    _actor: AdminActor,
+    Path(user_id): Path<String>,
+    Query(query): Query<MediaQuery>,
+) -> Result<Json<Value>, MatrixError> {
+    local_user(&state, &user_id)?;
+    let (from, limit) = page_params(query.from, query.limit)?;
+    let mut uploads: Vec<Value> = uploads_of(&state, &user_id)?
+        .iter()
+        .map(|(id, record)| upload_json(id, record))
+        .collect();
+    order_uploads(
+        &mut uploads,
+        query.order_by.as_deref(),
+        query.dir.as_deref(),
+    )?;
+    Ok(Json(uploads_page(uploads, from, limit)))
 }
 
 /// `DELETE /users/{userId}/media` — every upload the user made.
@@ -561,4 +586,108 @@ async fn purge_media_cache(
         &json!({ "before_ts": before_ts, "deleted": purged.len() }),
     )?;
     Ok(Json(json!({ "deleted": purged.len() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal<T: std::fmt::Debug>(result: Result<T, MatrixError>) -> (StatusCode, String, String) {
+        let error = result.expect_err("refused");
+        (error.status, error.errcode.to_string(), error.error)
+    }
+
+    fn refused(message: &str) -> (StatusCode, String, String) {
+        (
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM".to_owned(),
+            message.to_owned(),
+        )
+    }
+
+    /// Three uploads in media ID order, as `uploads_of` returns them.
+    fn uploads() -> Vec<Value> {
+        vec![
+            json!({ "media_id": "a", "upload_name": "z", "media_type": "b/b", "media_length": 2 }),
+            json!({ "media_id": "b", "upload_name": null, "media_type": "c/c", "media_length": 3 }),
+            json!({ "media_id": "c", "upload_name": "m", "media_type": "a/a", "media_length": 1 }),
+        ]
+    }
+
+    fn ids(media: &[Value]) -> String {
+        media
+            .iter()
+            .filter_map(|m| m["media_id"].as_str())
+            .collect()
+    }
+
+    fn sorted(order_by: Option<&str>, dir: Option<&str>) -> String {
+        let mut media = uploads();
+        order_uploads(&mut media, order_by, dir).unwrap();
+        ids(&media)
+    }
+
+    #[test]
+    fn page_parameters() {
+        assert_eq!(page_params(None, None).unwrap(), (0, 100));
+        assert_eq!(page_params(Some(0), Some(0)).unwrap(), (0, 0));
+        assert_eq!(page_params(Some(2), Some(5)).unwrap(), (2, 5));
+        assert_eq!(
+            refusal(page_params(Some(-1), Some(-1))),
+            refused("Query parameter from must be a string representing a positive integer.")
+        );
+        assert_eq!(
+            refusal(page_params(None, Some(-1))),
+            refused("Query parameter limit must be a string representing a positive integer.")
+        );
+    }
+
+    #[test]
+    fn ordering_and_direction() {
+        for unsorted in [
+            "created_ts",
+            "last_access_ts",
+            "quarantined_by",
+            "safe_from_quarantine",
+            "media_id",
+        ] {
+            assert_eq!(sorted(Some(unsorted), None), "abc");
+            assert_eq!(sorted(Some(unsorted), Some("b")), "cba");
+        }
+        assert_eq!(sorted(None, Some("f")), "abc");
+        assert_eq!(sorted(Some("upload_name"), None), "bca");
+        assert_eq!(sorted(Some("upload_name"), Some("b")), "acb");
+        assert_eq!(sorted(Some("media_type"), None), "cab");
+        assert_eq!(sorted(Some("media_length"), None), "cab");
+        assert_eq!(sorted(Some("media_length"), Some("b")), "bac");
+    }
+
+    #[test]
+    fn unknown_ordering_is_refused_before_unknown_direction() {
+        assert_eq!(
+            refusal(order_uploads(&mut uploads(), Some("size"), Some("x"))),
+            refused("Unknown value for order_by: size")
+        );
+        assert_eq!(
+            refusal(order_uploads(&mut uploads(), None, Some("x"))),
+            refused("Unknown direction: x")
+        );
+    }
+
+    #[test]
+    fn page_boundaries() {
+        let page = |from, limit| {
+            let body = uploads_page(uploads(), from, limit);
+            assert_eq!(body["total"], 3);
+            (
+                ids(body["media"].as_array().unwrap()),
+                body.get("next_token").cloned(),
+            )
+        };
+        assert_eq!(page(0, 2), ("ab".to_owned(), Some(json!(2))));
+        assert_eq!(page(1, 2), ("bc".to_owned(), None));
+        assert_eq!(page(0, 3), ("abc".to_owned(), None));
+        assert_eq!(page(3, 2), (String::new(), None));
+        assert_eq!(page(0, 0), (String::new(), None));
+    }
 }

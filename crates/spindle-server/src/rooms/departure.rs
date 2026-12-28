@@ -214,9 +214,8 @@ impl Rooms {
             }
             None => self.with_room_read(room_id, |_, log| {
                 Ok(log
-                    .entries()
+                    .entries_in(..=departure.li)
                     .rev()
-                    .skip_while(|entry| entry.li.get() > departure.li)
                     .filter(|entry| readable(entry.li.get()))
                     // Enough to fill the window past the dummy events it
                     // leaves out, and one more to say it was limited.

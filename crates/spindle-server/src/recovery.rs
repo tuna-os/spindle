@@ -214,8 +214,12 @@ pub(crate) fn forget_account(state: &AppState, localpart: &str) -> Result<(), Ma
 }
 
 /// The links under a sign-in form: the recovery-code page always, the
-/// forgotten-password mail only when this server sends mail.
+/// forgotten-password mail only when this server sends mail, and neither
+/// when there is no password login to recover.
 pub(crate) fn recovery_links(state: &AppState) -> String {
+    if !state.password_login_enabled() {
+        return String::new();
+    }
     let mut links = String::from("<p><a href=\"/account/recover\">Use a recovery code</a></p>");
     if crate::email::configured(state) {
         links.push_str("<p><a href=\"/account/password/forgot\">Forgot your password?</a></p>");
@@ -234,6 +238,9 @@ pub(crate) fn recovery_view(
     state: &AppState,
     session: &BrowserSession,
 ) -> Result<String, MatrixError> {
+    if !state.password_login_enabled() {
+        return Ok(crate::account::password_login_notice());
+    }
     let left = remaining(state.store.as_ref(), &session.localpart)?;
     let status = if left == 0 {
         "<p>You have no recovery codes. Generate a set and keep it somewhere safe: \
@@ -347,6 +354,9 @@ async fn recover_page(
     headers: HeaderMap,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
+    if let Some(refusal) = crate::account::password_login_refusal(&state) {
+        return Ok(refusal);
+    }
     Ok(recover_form(&state, &headers, StatusCode::OK, None))
 }
 
@@ -369,6 +379,9 @@ async fn recover(
     Form(form): Form<RecoverForm>,
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
+    if let Some(refusal) = crate::account::password_login_refusal(&state) {
+        return Ok(refusal);
+    }
     if !web::signed_out_csrf_ok(&headers, form.csrf.as_deref()) {
         return Ok(recover_form(
             &state,

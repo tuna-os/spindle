@@ -9,12 +9,11 @@
 //! log gives.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
 use spindle_core::{
-    EventId, EventInput, LogEntry, LogReader, MemStateKeyTable, RoomLog, StateKey, StateKeyTable,
-    StateRoot,
+    EventId, EventInput, LinearIndex, LogEntry, LogReader, LogRestore, MemStateKeyTable,
+    RestoreError, RestoredEntry, RoomLog, StateKey, StateKeyTable, StateRoot,
 };
 
 /// A room's persisted rows, in memory: what was committed to it, it
@@ -58,8 +57,17 @@ impl LogReader for FakeStore {
         self.rows.range(..=li).next_back().map(|(_, e)| e.clone())
     }
 
-    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry> {
-        let entries: Vec<LogEntry> = self.rows.range(range).map(|(_, e)| e.clone()).collect();
+    fn first_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry> {
+        let rows = self.rows.range(start..=end).take(limit);
+        let entries: Vec<LogEntry> = rows.map(|(_, e)| e.clone()).collect();
+        *self.scanned_rows.lock().unwrap() += entries.len();
+        entries
+    }
+
+    fn last_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry> {
+        let rows = self.rows.range(start..=end).rev().take(limit);
+        let mut entries: Vec<LogEntry> = rows.map(|(_, e)| e.clone()).collect();
+        entries.reverse();
         *self.scanned_rows.lock().unwrap() += entries.len();
         entries
     }
@@ -747,4 +755,77 @@ fn truncated_positions_stop_resolving_once_the_store_drops_them() {
             entry.event_id.as_str()
         );
     }
+}
+
+/// A cold walk reads in batches: a page from either end of a long cold
+/// range costs about the page (#1313), and a walk that takes from both
+/// ends across batches still sees every entry once.
+#[test]
+fn a_cold_walk_reads_no_further_than_it_is_taken() {
+    let (mut log, store) = room(5_000, MemStateKeyTable::shared());
+    log.attach_reader(Arc::clone(&store) as Arc<dyn LogReader>, 32);
+
+    assert_eq!(log.entries_in(100..4_000).take(10).count(), 10);
+    assert_eq!(log.entries_in(100..4_000).rev().take(10).count(), 10);
+    assert!(
+        store.scanned_rows() <= 64,
+        "two pages of ten scanned {} rows",
+        store.scanned_rows()
+    );
+
+    let mut walk = log.entries();
+    let (mut front, mut back) = (Vec::new(), Vec::new());
+    loop {
+        let Some(entry) = walk.next() else { break };
+        front.push(entry.li.get());
+        back.extend(walk.by_ref().rev().take(3).map(|entry| entry.li.get()));
+    }
+    front.extend(back.into_iter().rev());
+    assert_eq!(front, (1..=5_001).collect::<Vec<_>>());
+}
+
+/// A windowed restore fed `ids` in order, with a `window` it overflows.
+fn windowed_restore(ids: impl Iterator<Item = String>) -> Result<LogRestore, RestoreError> {
+    let table = MemStateKeyTable::shared();
+    let mut restore = LogRestore::new(i64::MAX, i64::MIN, [], 0, table)
+        .with_window(Arc::new(FakeStore::default()), 1);
+    for (li, id) in (1..).zip(ids) {
+        restore.push(RestoredEntry {
+            li: LinearIndex::from_raw(li),
+            event_id: EventId::new(id),
+            prev_events: Vec::new(),
+            depth: 1,
+            state_key: None,
+            expected_state_root: [0; 32],
+            chain: None,
+        })?;
+    }
+    Ok(restore)
+}
+
+/// More entries than a restore holds, whatever window it was asked for.
+const OVERFLOW: usize = spindle_core::DEFAULT_RESIDENT_WINDOW + 8;
+
+/// An exhaustive restoration verifies every root, so one that has let
+/// entries go must say so rather than report the rest as verified.
+#[test]
+fn an_exhaustive_restore_refuses_a_window_that_let_entries_go() {
+    let restore = windowed_restore((0..OVERFLOW).map(|n| format!("$e{n}"))).unwrap();
+    assert_eq!(
+        restore.finish_exhaustive(&mut |_| None).unwrap_err(),
+        RestoreError::WindowTooNarrow
+    );
+}
+
+/// The position of an entry the window let go is forgotten, and a repeat
+/// of that event is still refused.
+#[test]
+fn a_windowed_restore_refuses_an_event_repeated_past_the_window() {
+    let ids = (0..OVERFLOW)
+        .map(|n| format!("$e{n}"))
+        .chain(["$e0".to_owned()]);
+    assert_eq!(
+        windowed_restore(ids).unwrap_err(),
+        RestoreError::DuplicateEvent(EventId::new("$e0"))
+    );
 }

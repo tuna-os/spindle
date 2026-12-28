@@ -26,7 +26,7 @@ Roadmap: #4. Statuses here are the current standing, not the plan.
 
 ## Endpoint coverage
 
-**357 routes implemented; 0 known gaps in scope.**
+**360 routes implemented; 0 known gaps in scope.**
 Deprecated surfaces and deliberately-unbundled services (TURN, push
 gateway, identity server — see #4's *what not to build early*) are
 neither implemented nor counted.
@@ -258,9 +258,10 @@ neither implemented nor counted.
 - `POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync`
 - `GET /_matrix/client/v3/sync`
 
-### Account data, filters & push — 10 implemented, 0 planned
+### Account data, filters & push — 11 implemented, 0 planned
 
 - `GET /_matrix/client/v3/pushrules/`
+- `GET /_matrix/client/v3/pushrules/global/`
 - `GET/PUT/DELETE /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}`
 - `GET/PUT /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}/actions`
 - `GET/PUT /_matrix/client/v3/pushrules/{scope}/{kind}/{rule_id}/enabled`
@@ -301,7 +302,7 @@ neither implemented nor counted.
 - `PUT /_matrix/client/v3/rooms/{room_id}/typing/{user_id}`
 - `POST /_matrix/client/v3/search`
 
-### Rooms & membership — 27 implemented, 0 planned
+### Rooms & membership — 28 implemented, 0 planned
 
 - `GET /_matrix/client/unstable/im.nheko.summary/rooms/{room_id_or_alias}/summary`
 - `GET /_matrix/client/v1/room_summary/{room_id_or_alias}`
@@ -315,6 +316,7 @@ neither implemented nor counted.
 - `POST /_matrix/client/v3/rooms/{room_id}/ban`
 - `PUT /_matrix/client/v3/rooms/{room_id}/delayed_event/{event_type}/{txn_id}`
 - `POST /_matrix/client/v3/rooms/{room_id}/forget`
+- `GET /_matrix/client/v3/rooms/{room_id}/initialSync`
 - `POST /_matrix/client/v3/rooms/{room_id}/invite`
 - `GET /_matrix/client/v3/rooms/{room_id}/is_joined`
 - `POST /_matrix/client/v3/rooms/{room_id}/join`
@@ -362,7 +364,7 @@ neither implemented nor counted.
 - `GET /_matrix/client/v3/register/available`
 - `POST /_matrix/client/v3/register/email/requestToken`
 
-### Server, discovery & operations — 68 implemented, 0 planned
+### Server, discovery & operations — 69 implemented, 0 planned
 
 - `GET /.well-known/matrix/client`
 - `GET /.well-known/matrix/server`
@@ -397,6 +399,7 @@ neither implemented nor counted.
 - `GET /_matrix/client/v1/rooms/{room_id}/threads`
 - `GET /_matrix/client/v1/rooms/{room_id}/timestamp_to_event`
 - `GET /_matrix/client/v3/admin/whois/{user_id}`
+- `GET/POST /_matrix/client/v3/auth/{auth_type}/fallback/web`
 - `GET /_matrix/client/v3/capabilities`
 - `GET/POST /_matrix/client/v3/publicRooms`
 - `GET /_matrix/client/v3/pushers`

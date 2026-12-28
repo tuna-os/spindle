@@ -9,7 +9,6 @@
 //! the row, because a skipped row would invent a hole in the room's
 //! history that the log would then answer around.
 
-use std::ops::Bound;
 use std::sync::Arc;
 
 use spindle_core::{
@@ -19,6 +18,8 @@ use spindle_core::{
 
 use crate::FjallStore;
 use crate::ReadView;
+use crate::Record;
+use crate::StoreError;
 use crate::codec::EntryRecord;
 
 /// One room's persisted log rows, read on demand.
@@ -46,6 +47,22 @@ impl StoreLogReader {
 
     fn key(&self, li: i64) -> Vec<u8> {
         room_li(Keyspace::Log, &self.room_id, LinearIndex::from_raw(li))
+    }
+
+    /// Up to `limit` rows with indices in `start..=end`, from the oldest
+    /// or, `reverse`d, from the newest.
+    fn range(
+        &self,
+        start: i64,
+        end: i64,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<Record>, StoreError> {
+        if start > end {
+            return Ok(Vec::new());
+        }
+        self.store
+            .scan_limited(&self.key(start), &self.key(end), limit, reverse)
     }
 
     fn prefix(&self) -> Vec<u8> {
@@ -84,34 +101,25 @@ impl LogReader for StoreLogReader {
         Self::decode(&record.1)
     }
 
-    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry> {
-        let prefix = self.prefix();
-        let start = match range.0 {
-            Bound::Included(li) => self.key(li),
-            Bound::Excluded(li) => match li.checked_add(1) {
-                Some(next) => self.key(next),
-                None => return Vec::new(),
-            },
-            Bound::Unbounded => prefix.clone(),
-        };
-        let records = match range.1 {
-            Bound::Included(li) => match li.checked_add(1) {
-                Some(next) => self.store.scan_until(&prefix, &start, &self.key(next)),
-                None => self.store.scan_from(&prefix, &start),
-            },
-            Bound::Excluded(li) => self.store.scan_until(&prefix, &start, &self.key(li)),
-            Bound::Unbounded => self.store.scan_from(&prefix, &start),
-        };
-        let Ok(records) = records else {
+    fn first_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry> {
+        let Ok(rows) = self.range(start, end, limit, false) else {
             return Vec::new();
         };
-        let mut entries = Vec::with_capacity(records.len());
-        for (_, bytes) in records {
-            let Some(entry) = Self::decode(&bytes) else {
-                break;
-            };
-            entries.push(entry);
-        }
+        rows.iter()
+            .map_while(|(_, bytes)| Self::decode(bytes))
+            .collect()
+    }
+
+    fn last_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry> {
+        let Ok(rows) = self.range(start, end, limit, true) else {
+            return Vec::new();
+        };
+        // Newest first here, so a bad row ends the walk the same way.
+        let mut entries: Vec<LogEntry> = rows
+            .iter()
+            .map_while(|(_, bytes)| Self::decode(bytes))
+            .collect();
+        entries.reverse();
         entries
     }
 

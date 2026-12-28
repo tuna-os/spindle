@@ -144,6 +144,7 @@ function failurePanel(error, what) {
     homeserver_refused: "The homeserver refused the admin credential this connection names. Check that the credential is current and carries admin rights.",
     homeserver_error: "The homeserver answered with an error. Its logs will say more.",
     no_credential: "Give the connection a credential reference (for example env:SPINDLE_ADMIN_TOKEN) to browse it here.",
+    credential_not_declared: "The operator's config does not declare this credential for this homeserver address. Check ref and base_url under [credentials] in the config, then start the operator again.",
     credential_unavailable: "The operator could not read the secret the connection refers to. Check the operator's environment or mounted secret.",
     operator_unreachable: "Nothing on this page can be trusted until the operator answers again.",
     forbidden: "Your roles do not allow this.",

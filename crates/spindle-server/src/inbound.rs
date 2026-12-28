@@ -28,6 +28,7 @@ mod backfill;
 mod gap;
 mod recovery;
 mod resync;
+mod seed;
 
 pub(crate) use backfill::run as run_backfill;
 pub use backfill::{GapBackfill, Settings as BackfillSettings, Sources as BackfillSources};
@@ -35,6 +36,7 @@ pub use recovery::RecoveryGate;
 pub(crate) use recovery::verify_join_answer;
 pub use resync::Sources as ResyncSources;
 pub(crate) use resync::run as run_resync;
+pub(crate) use seed::verify_seed;
 
 /// How many inbound transactions do their room work at once (#614).
 ///
@@ -658,6 +660,8 @@ pub(crate) async fn send_transaction(
             )
         })?)
     };
+
+    recovery::gather_keys(&state, &origin, &pdus).await;
 
     // A turn before any room work, held until the EDUs are applied too:
     // receipts and presence touch rooms as PDUs do.

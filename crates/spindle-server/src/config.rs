@@ -61,6 +61,25 @@ pub struct Config {
     /// link.
     #[serde(default)]
     pub email: Option<EmailConfig>,
+    /// An operator's name, logo and stylesheet on the built-in pages.
+    /// Absent, they look as shipped.
+    #[serde(default)]
+    pub branding: Option<BrandingConfig>,
+}
+
+/// `[branding]`: see [`crate::branding`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrandingConfig {
+    /// The header on each page, in place of `server.name`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// A PNG, JPEG, WebP or SVG shown beside the name, and the favicon.
+    #[serde(default)]
+    pub logo_file: Option<PathBuf>,
+    /// CSS added after the built-in stylesheet.
+    #[serde(default)]
+    pub stylesheet_file: Option<PathBuf>,
 }
 
 /// `/search` (#830).
@@ -1009,8 +1028,16 @@ pub struct RtcFocus {
 }
 
 /// How callers prove who they are.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthConfig {
+    /// Whether local passwords sign anyone in (#1272). `false` leaves the
+    /// built-in provider issuing Matrix tokens with the upstream providers
+    /// as the only way to authenticate: no password, recovery code, reset
+    /// link or registration makes a session or changes a credential.
+    /// Needs `builtin_oidc` and at least one `[[auth.upstream_oidc]]`.
+    /// Stored password hashes stay, so `true` brings password login back.
+    #[serde(default = "default_password_login")]
+    pub password_login: bool,
     /// MSC3861 delegation: when set, an OIDC provider (typically the
     /// Matrix Authentication Service) owns identity, and this server
     /// validates its access tokens by introspection. Local password
@@ -1045,6 +1072,24 @@ pub struct AuthConfig {
     /// Never beside `[auth.delegated]`, whose provider owns sign-in.
     #[serde(default)]
     pub upstream_oidc: Vec<UpstreamOidcConfig>,
+}
+
+const fn default_password_login() -> bool {
+    true
+}
+
+/// Written out because an absent `[auth]` table must leave password login
+/// on, which a derived `false` would not.
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            password_login: default_password_login(),
+            delegated: None,
+            builtin_oidc: false,
+            oidc_issuer: None,
+            upstream_oidc: Vec::new(),
+        }
+    }
 }
 
 /// One upstream identity provider.
@@ -1667,7 +1712,7 @@ pub struct FederationConfig {
 ///
 /// Off by default. With it off -- or in a build without the `hub-mode`
 /// feature -- the server mounts no hub route, sends no hub EDU, and treats
-/// an `m.room.hub` event as the ordinary state event it is to every other
+/// an `org.spindle.msc3995.hub` event as the ordinary state event it is to every other
 /// server.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2625,6 +2670,7 @@ impl Config {
         }
         self.validate_builtin_oidc()?;
         self.validate_upstream_oidc()?;
+        self.validate_password_login()?;
         if let Some(email) = &self.email {
             email.validate(self.auth.builtin_oidc)?;
         }
@@ -2872,6 +2918,25 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// `auth.password_login = false` only where another way in exists: a
+    /// server without one would start and lock everybody out.
+    fn validate_password_login(&self) -> Result<(), ConfigError> {
+        if self.auth.password_login {
+            return Ok(());
+        }
+        let missing = if !self.auth.builtin_oidc {
+            "auth.builtin_oidc = true (auth.delegated turns local passwords off by itself)"
+        } else if self.auth.upstream_oidc.is_empty() {
+            "at least one [[auth.upstream_oidc]] provider"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::Invalid {
+            field: "auth.password_login",
+            message: format!("false needs {missing}, or nobody could sign in"),
+        })
     }
 
     /// The built-in provider's settings: never beside delegation, and

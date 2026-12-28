@@ -1871,6 +1871,26 @@ impl Federation {
         Vec::new()
     }
 
+    /// The part of `wanted` (origin to key IDs) whose keys are not held.
+    pub(crate) fn keys_not_held(
+        &self,
+        wanted: BTreeMap<String, Vec<String>>,
+    ) -> BTreeMap<String, Vec<String>> {
+        wanted
+            .into_iter()
+            .filter(|(origin, key_ids)| {
+                origin != &self.server_name
+                    && !self
+                        .key_record(origin)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|record| {
+                            PeerKeys::from_record(origin, &record).knows_any(key_ids)
+                        })
+            })
+            .collect()
+    }
+
     /// Gather the keys of every server in `wanted` (origin to the key IDs
     /// its signatures name) before a batch of events is checked one at a
     /// time. Returns the origins that are settled: their keys are held, or
@@ -3455,12 +3475,13 @@ struct Delivered {
 
 /// Drain the outbound queue, forever.
 ///
-/// A polling loop rather than a wakeup protocol: the scan of an empty
-/// keyspace is a bounded prefix read, and the poll interval doubles as the
-/// floor of the retry backoff. Rows are deleted only after the destination
-/// acknowledged the transaction carrying them — a crash between send and
-/// delete re-sends, and the transaction ID being derived from the rows it
-/// carries lets the peer's replay table absorb the duplicate.
+/// A polling loop that an enqueue of a PDU also wakes. The poll stays for
+/// retries that fall due, for EDUs, and for rows the index was not told
+/// about: the scan of an empty keyspace is a bounded prefix read. Rows are
+/// deleted only after the destination acknowledged the transaction carrying
+/// them — a crash between send and delete re-sends, and the transaction ID
+/// being derived from the rows it carries lets the peer's replay table absorb
+/// the duplicate.
 ///
 /// A destination that fails is backed off, the wait growing with the
 /// outage up to a day and ending early when it sends us a request; one
@@ -3505,12 +3526,7 @@ pub async fn drain_outbox(
         .min(Duration::from_millis(500))
         .max(Duration::from_millis(25));
     loop {
-        // Wake on the poll interval, or as soon as a delivery ends so its
-        // destination's next transaction need not wait for the tick.
-        let finished = tokio::select! {
-            () = tokio::time::sleep(poll) => None,
-            done = in_flight.join_next_with_id(), if !in_flight.is_empty() => done,
-        };
+        let finished = next_pass(&outbox, poll, &mut in_flight).await;
         let mut outcomes: Vec<Delivered> = Vec::new();
         let mut collect = |done: Result<(tokio::task::Id, Delivered), tokio::task::JoinError>,
                            busy: &mut HashMap<tokio::task::Id, String>| {
@@ -3584,6 +3600,25 @@ pub async fn drain_outbox(
             let handle = in_flight.spawn(send_transaction(transaction, Arc::clone(&metrics)));
             busy.insert(handle.id(), name);
         }
+    }
+}
+
+/// Wait for the next pass of [`drain_outbox`], and return the delivery that
+/// ended the wait, if one did.
+///
+/// Waits for the poll interval, or less: a delivery that ends frees its
+/// destination's next transaction without waiting for the tick, and a newly
+/// queued event is planned at once. Waking early only brings the pass
+/// forward: a destination that is busy or backing off still waits.
+async fn next_pass(
+    outbox: &outbox::OutboxIndex,
+    poll: Duration,
+    in_flight: &mut tokio::task::JoinSet<Delivered>,
+) -> Option<Result<(tokio::task::Id, Delivered), tokio::task::JoinError>> {
+    tokio::select! {
+        () = tokio::time::sleep(poll) => None,
+        () = outbox.enqueued() => None,
+        done = in_flight.join_next_with_id(), if !in_flight.is_empty() => done,
     }
 }
 
@@ -3788,7 +3823,9 @@ fn plan_transactions(
     // the outbox: a destination backing off costs nothing here however
     // long its queue is (#821).
     let queues = outbox.snapshot();
-    let mut durable = edu_outbox::EduOutbox::waiting(store);
+    // Durable EDUs likewise: who has some from the keys, the rows only for
+    // the destinations chosen below.
+    let durable = edu_outbox::EduOutbox::destinations(store);
     let mut owed: std::collections::BTreeSet<String> = queues.keys().cloned().collect();
     // A destination with only EDUs waiting still gets a transaction:
     // typing must not wait for the next event, nor a to-device message.
@@ -3796,7 +3833,7 @@ fn plan_transactions(
         federation
             .edu_destinations()
             .into_iter()
-            .chain(durable.keys().cloned()),
+            .chain(durable.iter().cloned()),
     );
     // A destination `[federation] allow`/`deny` refuses is not planned at
     // all: its rows wait, unsent and without backoff, so removing it from
@@ -3822,7 +3859,11 @@ fn plan_transactions(
         // ephemeral ones fill the transaction, taken from memory and so
         // dropped if it fails -- a stale ephemeral redelivered late is a
         // lie about the present.
-        let carried = durable.remove(&destination).unwrap_or_default();
+        let carried = if durable.contains(&destination) {
+            federation.durable_edus.head(store, &destination)
+        } else {
+            Vec::new()
+        };
         let edus: Vec<Value> = carried
             .iter()
             .map(|(_, edu)| edu.clone())
@@ -4775,6 +4816,45 @@ mod untouchable_origin_tests {
 }
 
 #[cfg(test)]
+mod outbox_wake_tests {
+    use super::*;
+
+    /// A newly queued event must not wait for the poll (#1314). The clock
+    /// is paused, so it moves only when the wait sleeps to its timer.
+    #[tokio::test(start_paused = true)]
+    async fn an_enqueue_ends_the_wait_without_waiting_for_the_poll() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = FjallStore::open(directory.path()).unwrap();
+        let metrics = crate::metrics::Metrics::default();
+        let index = outbox::OutboxIndex::load(&store);
+        let poll = Duration::from_millis(500);
+        let mut in_flight = tokio::task::JoinSet::new();
+
+        // Queued before the wait began, as while the loop is planning.
+        index
+            .enqueue(&store, &metrics, &[("a.example", 1)], b"{}")
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(next_pass(&index, poll, &mut in_flight).await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // Queued while the loop waits.
+        let start = tokio::time::Instant::now();
+        let (finished, queued) = tokio::join!(next_pass(&index, poll, &mut in_flight), async {
+            index.enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+        });
+        queued.unwrap();
+        assert!(finished.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // With nothing new queued, the poll still ends the wait.
+        let start = tokio::time::Instant::now();
+        assert!(next_pass(&index, poll, &mut in_flight).await.is_none());
+        assert_eq!(start.elapsed(), poll);
+    }
+}
+
+#[cfg(test)]
 mod outbox_planning_tests {
     use super::*;
 
@@ -4812,6 +4892,31 @@ mod outbox_planning_tests {
                 .unwrap();
                 self.next_seq += 1;
             }
+        }
+
+        fn queue_to_device(&self, destination: &str, rows: usize) {
+            for number in 0..rows {
+                let edu = json!({
+                    "edu_type": "m.direct_to_device",
+                    "content": {
+                        "sender": "@a:example.org",
+                        "type": "m.room_key",
+                        "message_id": format!("m{number}"),
+                        "messages": {},
+                    },
+                });
+                self.federation
+                    .durable_edus
+                    .push(&self.store, destination, &edu)
+                    .unwrap();
+            }
+        }
+
+        fn decoded(&self) -> u64 {
+            self.federation
+                .durable_edus
+                .decoded
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn plan(
@@ -4864,6 +4969,48 @@ mod outbox_planning_tests {
             scanned, 5,
             "rows read for 4,000 queued for backed-off destinations"
         );
+    }
+
+    #[test]
+    fn a_pass_decodes_durable_edus_only_for_the_destinations_it_chose() {
+        let rig = Rig::new();
+        let mut backoff = HashMap::new();
+        for number in 0..3 {
+            let dead = format!("dead{number}.example");
+            rig.queue_to_device(&dead, 10);
+            backoff.insert(dead, backing_off());
+            rig.queue_to_device(&format!("peer{number}.example"), 10);
+        }
+        let outbox = outbox::OutboxIndex::load(&rig.store);
+
+        // One slot: one healthy destination is chosen, two have to wait.
+        let planned = rig.plan(&outbox, &backoff, 1);
+
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].edus.len(), 10);
+        assert_eq!(
+            rig.decoded(),
+            10,
+            "durable EDUs decoded for one chosen destination of six"
+        );
+    }
+
+    #[test]
+    fn a_destination_with_only_its_sequence_mark_is_owed_nothing() {
+        let rig = Rig::new();
+        rig.queue_to_device("peer.example", 2);
+        let outbox = outbox::OutboxIndex::load(&rig.store);
+        let planned = rig.plan(&outbox, &HashMap::new(), 8);
+        rig.federation
+            .durable_edus
+            .acknowledge(&rig.store, "peer.example", &planned[0].edus);
+        assert!(
+            ReadView::get(rig.store.as_ref(), &keys::edu_outbox_next("peer.example"))
+                .unwrap()
+                .is_some(),
+            "the mark outlives the rows"
+        );
+        assert!(rig.plan(&outbox, &HashMap::new(), 8).is_empty());
     }
 
     #[test]

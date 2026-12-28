@@ -13,6 +13,9 @@ data:
     {{- if .Values.config.publicBaseUrl }}
     public_base_url = {{ .Values.config.publicBaseUrl | quote }}
     {{- end }}
+    {{- with .Values.config.trustedProxies }}
+    trusted_proxies = {{ toJson . }}
+    {{- end }}
 
     [storage]
     path = "/var/lib/spindle"

@@ -1568,3 +1568,150 @@ async fn a_browser_cannot_be_signed_in_by_another_site() {
             .is_none_or(|cookie| { !cookie.to_str().unwrap_or_default().contains("session") })
     );
 }
+
+/// The sign-in page for a request with these extra query parameters, with
+/// the double-submit token, which is new on each page, taken out.
+async fn page_with(server: &Instance, client_id: &str, extra: &str) -> String {
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let response = server
+        .client
+        .get(format!(
+            "http://{}/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={}&scope={}&code_challenge_method=S256&code_challenge={challenge}{extra}",
+            server.name,
+            urlencode(REDIRECT),
+            urlencode(STABLE_SCOPE),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "{extra}");
+    let html = response.text().await.unwrap();
+    let csrf = hidden_value(&html, "login_csrf").expect("a csrf token");
+    html.replace(&csrf, "")
+}
+
+/// MSC4198: a Matrix ID of this server fills in the username, whether or not
+/// there is such an account, and it still does after a wrong password.
+#[tokio::test]
+async fn a_login_hint_prefills_the_username_and_reveals_nothing() {
+    let server = Instance::start(true).await;
+    server.register_user("alice").await;
+    let client_id = server.register_client(REDIRECT).await;
+    let hint = |name: &str| {
+        let hint = format!("mxid:@{name}:{}", server.name);
+        format!("&login_hint={}", urlencode(&hint))
+    };
+
+    let known = page_with(&server, &client_id, &hint("alice")).await;
+    assert!(
+        known.contains("name=\"username\" value=\"alice\""),
+        "{known}"
+    );
+    let unknown = page_with(&server, &client_id, &hint("nobody")).await;
+    assert_eq!(
+        known.replace("alice", "nobody"),
+        unknown,
+        "the page does not say which account exists"
+    );
+
+    let carried = hidden_value(&known, "login_hint").expect("the form carries the hint");
+    let challenge = pkce("a-code-verifier-of-sufficient-length-for-rfc7636");
+    let response = server
+        .client
+        .post(format!("http://{}/oauth2/authorize", server.name))
+        .form(&[
+            ("username", "alice"),
+            ("password", "wrong"),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("scope", STABLE_SCOPE),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("response_type", "code"),
+            ("login_hint", &carried),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        401,
+        "a hint is not a credential"
+    );
+    let again = response.text().await.unwrap();
+    assert!(
+        again.contains("name=\"username\" value=\"alice\""),
+        "{again}"
+    );
+}
+
+/// MSC4198: a hint this server cannot use gets the page that no hint gets.
+#[tokio::test]
+async fn an_unusable_login_hint_is_ignored() {
+    let server = Instance::start(true).await;
+    let client_id = server.register_client(REDIRECT).await;
+    let plain = page_with(&server, &client_id, "").await;
+    let name = &server.name;
+    for hint in [
+        String::new(),
+        "alice".to_owned(),
+        "mxid:".to_owned(),
+        "mxid:alice".to_owned(),
+        "mxid:@alice".to_owned(),
+        format!("mxid:@:{name}"),
+        format!("mxid:alice:{name}"),
+        format!("MXID:@alice:{name}"),
+        format!("@alice:{name}"),
+        format!("mxid:@al ice:{name}"),
+        format!("mxid:@alice\n:{name}"),
+        // Localparts outside the user ID grammar.
+        format!("mxid:@<script>:{name}"),
+        format!("mxid:@al\"ice:{name}"),
+        format!("mxid:@alice@example.org:{name}"),
+        format!("mxid:@Alice:{name}"),
+        // Server parts outside the server name grammar.
+        "mxid:@alice:".to_owned(),
+        "mxid:@alice:<script>".to_owned(),
+        "mxid:@alice:example.org:port".to_owned(),
+        "mxid:@alice:example.org/path".to_owned(),
+        format!("mxid:@{}:{name}", "a".repeat(300)),
+        format!("{}@example.org", "a".repeat(300)),
+        "phone:123@example.org".to_owned(),
+        "a@b@example.org".to_owned(),
+        "@example.org".to_owned(),
+        "alice@".to_owned(),
+        "<script>@example.org".to_owned(),
+        // Names and domains outside the RFC 5322 and hostname grammars.
+        ".alice@example.org".to_owned(),
+        "alice.@example.org".to_owned(),
+        "al..ice@example.org".to_owned(),
+        "alice@example..org".to_owned(),
+        "alice@.example.org".to_owned(),
+        "alice@example.org.".to_owned(),
+        "alice@-example.org".to_owned(),
+        "alice@example-.org".to_owned(),
+        "alice@example.org/path?a=b&c".to_owned(),
+        format!("alice@{}.org", "a".repeat(64)),
+    ] {
+        let extra = format!("&login_hint={}", urlencode(&hint));
+        assert_eq!(
+            page_with(&server, &client_id, &extra).await,
+            plain,
+            "{hint:?}"
+        );
+    }
+    // Bytes that are not UTF-8.
+    assert_eq!(
+        page_with(&server, &client_id, "&login_hint=%ff%40example.org").await,
+        plain
+    );
+
+    // A user of another server is not a user of the same name here.
+    let foreign = page_with(
+        &server,
+        &client_id,
+        &format!("&login_hint={}", urlencode("mxid:@alice:elsewhere.example")),
+    )
+    .await;
+    assert!(!foreign.contains("value=\"alice\""), "{foreign}");
+}

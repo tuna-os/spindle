@@ -134,12 +134,12 @@ struct PutRequest {
     fallback_keys: Option<Map<String, Value>>,
 }
 
-/// `PUT /dehydrated_device`
-async fn put_device(
-    State(state): State<AppState>,
-    Authenticated(identity): Authenticated,
-    Json(request): Json<PutRequest>,
-) -> Result<Json<Value>, MatrixError> {
+/// What `PUT /dehydrated_device` refuses before it reads or writes anything.
+fn check_put(
+    request: &PutRequest,
+    user_id: &str,
+    requesting_device: &str,
+) -> Result<(), MatrixError> {
     // A slash is allowed. matrix-rust-sdk names a dehydrated device after
     // its Curve25519 key in unpadded standard base64, so about half of them
     // contain a '/'. Refusing those failed Element Web's dehydration setup
@@ -165,7 +165,7 @@ async fn put_device(
     // The keys, if any, must be the dehydrated device's own: the same
     // rule `/keys/upload` applies to a session, for the same reason.
     if let Some(device_keys) = &request.device_keys
-        && (device_keys["user_id"].as_str() != Some(identity.user_id.as_str())
+        && (device_keys["user_id"].as_str() != Some(user_id)
             || device_keys["device_id"].as_str() != Some(request.device_id.as_str()))
     {
         return Err(MatrixError::bad_json(
@@ -174,11 +174,32 @@ async fn put_device(
     }
     // A device that already has a session is somebody's live device;
     // dehydrating over it would hand its queue to whoever rehydrates.
-    if identity.device_id == request.device_id {
+    if requesting_device == request.device_id {
         return Err(MatrixError::bad_json(
             "the dehydrated device cannot be the requesting device",
         ));
     }
+    Ok(())
+}
+
+fn check_one_time_key_count(count: usize, cap: usize) -> Result<(), MatrixError> {
+    if count > cap {
+        return Err(MatrixError::new(
+            StatusCode::BAD_REQUEST,
+            "M_LIMIT_EXCEEDED",
+            format!("at most {cap} one-time keys per device"),
+        ));
+    }
+    Ok(())
+}
+
+/// `PUT /dehydrated_device`
+async fn put_device(
+    State(state): State<AppState>,
+    Authenticated(identity): Authenticated,
+    Json(request): Json<PutRequest>,
+) -> Result<Json<Value>, MatrixError> {
+    check_put(&request, &identity.user_id, &identity.device_id)?;
 
     if let Some(previous) = read_record(&state, &identity.user_id)? {
         discard(&state, &identity.user_id, &previous.device_id)?;
@@ -212,14 +233,10 @@ async fn put_device(
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
     }
     if let Some(one_time_keys) = &request.one_time_keys {
-        let cap = state.config.limits.one_time_keys_per_device;
-        if one_time_keys.len() > cap {
-            return Err(MatrixError::new(
-                StatusCode::BAD_REQUEST,
-                "M_LIMIT_EXCEEDED",
-                format!("at most {cap} one-time keys per device"),
-            ));
-        }
+        check_one_time_key_count(
+            one_time_keys.len(),
+            state.config.limits.one_time_keys_per_device,
+        )?;
         state
             .devices
             .upload_one_time_keys(user_id, device_id, one_time_keys)
@@ -303,4 +320,88 @@ async fn events(
         "events": events,
         "next_batch": crate::tokens::Sync(position).to_string(),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(device_id: &str, device_data: &Value, device_keys: Option<&Value>) -> PutRequest {
+        serde_json::from_value(json!({
+            "device_id": device_id,
+            "device_data": device_data,
+            "device_keys": device_keys,
+        }))
+        .expect("a request")
+    }
+
+    fn refusal(request: &PutRequest) -> String {
+        check_put(request, "@a:here", "LIVE")
+            .expect_err("refused")
+            .error
+    }
+
+    #[test]
+    fn a_device_id_is_non_empty_without_nul_and_may_hold_a_slash() {
+        let data = json!({ "algorithm": "a" });
+        assert!(check_put(&put("a/b", &data, None), "@a:here", "LIVE").is_ok());
+        for id in ["", "a\0b"] {
+            assert_eq!(
+                refusal(&put(id, &data, None)),
+                "device_id must be a device ID"
+            );
+        }
+    }
+
+    #[test]
+    fn device_data_is_an_object_naming_its_algorithm() {
+        for data in [json!("x"), json!({}), json!({ "algorithm": 1 })] {
+            assert_eq!(
+                refusal(&put("D", &data, None)),
+                "device_data must be an object naming its algorithm"
+            );
+        }
+    }
+
+    #[test]
+    fn device_keys_belong_to_the_caller_and_the_dehydrated_device() {
+        let data = json!({ "algorithm": "a" });
+        let keys = |user: &str, device: &str| Some(json!({ "user_id": user, "device_id": device }));
+        assert!(
+            check_put(
+                &put("D", &data, keys("@a:here", "D").as_ref()),
+                "@a:here",
+                "LIVE"
+            )
+            .is_ok()
+        );
+        for keys in [keys("@b:here", "D"), keys("@a:here", "E"), Some(json!({}))] {
+            assert_eq!(
+                refusal(&put("D", &data, keys.as_ref())),
+                "device_keys must belong to the dehydrated device"
+            );
+        }
+    }
+
+    #[test]
+    fn the_requesting_device_is_refused_after_the_key_check() {
+        let data = json!({ "algorithm": "a" });
+        assert_eq!(
+            refusal(&put("LIVE", &data, None)),
+            "the dehydrated device cannot be the requesting device"
+        );
+        assert_eq!(
+            refusal(&put("LIVE", &data, Some(&json!({})))),
+            "device_keys must belong to the dehydrated device"
+        );
+    }
+
+    #[test]
+    fn one_time_keys_are_capped() {
+        assert!(check_one_time_key_count(2, 2).is_ok());
+        let error = check_one_time_key_count(3, 2).expect_err("over the cap");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.errcode, "M_LIMIT_EXCEEDED");
+        assert_eq!(error.error, "at most 2 one-time keys per device");
+    }
 }

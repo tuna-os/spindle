@@ -394,6 +394,9 @@ pub struct Metrics {
     /// durations.
     outbound_txns: [AtomicU64; TxnResult::ALL.len()],
     outbound_txn_latency: [Histogram; TxnResult::ALL.len()],
+    /// Commit to gateway answer for delivered notifications, by
+    /// [`PushKind`].
+    push_dispatch: [Histogram; PushKind::ALL.len()],
     /// Rooms the startup warm-up has still to load, and has loaded.
     warmup_pending: AtomicU64,
     warmup_loaded: AtomicU64,
@@ -503,6 +506,7 @@ impl Default for Metrics {
             blocking_in_flight: Default::default(),
             outbound_txns: Default::default(),
             outbound_txn_latency: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
+            push_dispatch: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
             warmup_pending: AtomicU64::new(0),
             warmup_loaded: AtomicU64::new(0),
             backfill_chunks: Default::default(),
@@ -695,6 +699,26 @@ impl TxnResult {
     }
 }
 
+/// What a push notification was for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PushKind {
+    /// A `MatrixRTC` ring (MSC4075) sent in the clear.
+    Ring,
+    /// Anything else, every encrypted event included.
+    Other,
+}
+
+impl PushKind {
+    pub const ALL: [Self; 2] = [Self::Ring, Self::Other];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Which lock a wait was for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockKind {
@@ -840,6 +864,11 @@ impl Metrics {
     #[must_use]
     pub fn outbound_txns(&self, result: TxnResult) -> u64 {
         self.outbound_txns[result.index()].load(Ordering::Relaxed)
+    }
+
+    /// Record one delivered notification, timed from its event's commit.
+    pub fn observe_push_dispatch(&self, kind: PushKind, elapsed: Duration) {
+        self.push_dispatch[slot(&PushKind::ALL, kind)].observe(elapsed);
     }
 
     /// Set how many destinations the outbox is backing off from: `short`
@@ -1169,6 +1198,7 @@ impl Metrics {
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(2048);
         render_build_info(&mut out);
+        render_process_memory(&mut out);
         self.render_appends(&mut out);
         self.render_state_res(&mut out);
         self.render_retention(&mut out);
@@ -1204,6 +1234,69 @@ fn render_build_info(out: &mut String) {
         "spindle_build_info{{version=\"{}\"}} 1",
         crate::VERSION
     );
+}
+
+/// Memory the kernel charges to this process, in bytes (#1313). A field is
+/// `None` when the status file does not give it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ProcessMemory {
+    resident: Option<u64>,
+    anon: Option<u64>,
+    file: Option<u64>,
+    shmem: Option<u64>,
+}
+
+/// Parse the text of `/proc/self/status`, whose sizes are in kB.
+fn parse_process_memory(status: &str) -> ProcessMemory {
+    let bytes = |field: &str| {
+        status.lines().find_map(|line| {
+            let value = line.strip_prefix(field)?.strip_prefix(':')?;
+            let kib: u64 = value.trim().strip_suffix("kB")?.trim().parse().ok()?;
+            kib.checked_mul(1024)
+        })
+    };
+    ProcessMemory {
+        resident: bytes("VmRSS"),
+        anon: bytes("RssAnon"),
+        file: bytes("RssFile"),
+        shmem: bytes("RssShmem"),
+    }
+}
+
+/// Read at scrape time, so nothing samples between scrapes. A series that
+/// cannot be read is left out: zero would look like a measurement.
+fn render_process_memory(out: &mut String) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return;
+    };
+    let memory = parse_process_memory(&status);
+    if let Some(resident) = memory.resident {
+        out.push_str(
+            "# HELP process_resident_memory_bytes Resident memory size in bytes.\n\
+             # TYPE process_resident_memory_bytes gauge\n",
+        );
+        let _ = writeln!(out, "process_resident_memory_bytes {resident}");
+    }
+    let kinds = [
+        ("anon", memory.anon),
+        ("file", memory.file),
+        ("shmem", memory.shmem),
+    ];
+    if kinds.iter().any(|(_, value)| value.is_some()) {
+        out.push_str(
+            "# HELP spindle_process_memory_bytes Resident memory by kind. anon holds \
+             both live heap and memory the allocator has kept.\n\
+             # TYPE spindle_process_memory_bytes gauge\n",
+        );
+    }
+    for (kind, value) in kinds {
+        if let Some(value) = value {
+            let _ = writeln!(
+                out,
+                "spindle_process_memory_bytes{{kind=\"{kind}\"}} {value}"
+            );
+        }
+    }
 }
 
 impl Metrics {
@@ -1592,6 +1685,19 @@ impl Metrics {
                 out,
                 "spindle_federation_outbound_transaction_duration_seconds",
                 &format!("result=\"{}\"", result.label()),
+            );
+        }
+
+        out.push_str(
+            "# HELP spindle_push_dispatch_duration_seconds Time from an event's commit to \
+             the push gateway accepting its notification, by kind.\n\
+             # TYPE spindle_push_dispatch_duration_seconds histogram\n",
+        );
+        for kind in PushKind::ALL {
+            self.push_dispatch[slot(&PushKind::ALL, kind)].render_into(
+                out,
+                "spindle_push_dispatch_duration_seconds",
+                &format!("kind=\"{}\"", kind.label()),
             );
         }
 
@@ -3497,6 +3603,33 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
         }
+    }
+
+    #[test]
+    fn process_memory_is_read_from_status_text_in_bytes() {
+        let status = "Name:\tspindle\nVmHWM:\t    9000 kB\nVmRSS:\t    4096 kB\n\
+                      RssAnon:\t    3000 kB\nRssFile:\t    1095 kB\nRssShmem:\t       1 kB\n";
+        assert_eq!(
+            parse_process_memory(status),
+            ProcessMemory {
+                resident: Some(4_194_304),
+                anon: Some(3_072_000),
+                file: Some(1_121_280),
+                shmem: Some(1_024),
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_memory_field_has_no_value() {
+        assert_eq!(
+            parse_process_memory("VmRSS:\t 2 kB\n"),
+            ProcessMemory {
+                resident: Some(2_048),
+                ..ProcessMemory::default()
+            }
+        );
+        assert_eq!(parse_process_memory(""), ProcessMemory::default());
     }
 
     /// The exposition is the contract, so it is asserted rather than eyeballed.

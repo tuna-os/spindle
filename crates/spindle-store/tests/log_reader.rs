@@ -3,7 +3,6 @@
 //! and a log restored from this store answers for entries outside its
 //! resident window through it.
 
-use std::ops::Bound;
 use std::sync::Arc;
 
 use spindle_core::{EventId, LogEntry, RoomLog, StateKey};
@@ -73,24 +72,23 @@ fn the_reader_serves_the_rows_that_were_saved() {
     assert_eq!(head.li, expected.last().unwrap().li);
     assert!(reader.entry_at_or_before(0).is_none());
 
-    // Ranges: the whole room, a bounded stretch, an exclusive end.
-    let all = reader.entries_in((Bound::Unbounded, Bound::Unbounded));
+    // Ranges: the whole room, a bounded stretch, and a limit from each end.
+    let all = reader.first_in(i64::MIN, i64::MAX, usize::MAX);
     same_all(&all, &expected);
-    let stretch = reader.entries_in((Bound::Included(5), Bound::Included(9)));
-    assert_eq!(stretch.len(), 5);
-    assert_eq!(stretch[0].li.get(), 5);
-    assert_eq!(stretch[4].li.get(), 9);
-    let exclusive = reader.entries_in((Bound::Included(5), Bound::Excluded(9)));
-    assert_eq!(exclusive.len(), 4);
+    same_all(&reader.last_in(i64::MIN, i64::MAX, usize::MAX), &expected);
+    let indices = |entries: Vec<spindle_core::LogEntry>| -> Vec<i64> {
+        entries.iter().map(|entry| entry.li.get()).collect()
+    };
+    assert_eq!(indices(reader.first_in(5, 9, 100)), [5, 6, 7, 8, 9]);
+    assert_eq!(indices(reader.first_in(5, 9, 2)), [5, 6]);
+    assert_eq!(indices(reader.last_in(5, 9, 2)), [8, 9]);
+    assert!(reader.first_in(9, 5, 100).is_empty());
 
     // Another room's reader serves nothing: the rows are keyed by room.
     let other = store.log_reader("!other:example.org");
     assert!(other.entry_at(1).is_none());
-    assert!(
-        other
-            .entries_in((Bound::Unbounded, Bound::Unbounded))
-            .is_empty()
-    );
+    assert!(other.first_in(i64::MIN, i64::MAX, usize::MAX).is_empty());
+    assert!(other.last_in(i64::MIN, i64::MAX, usize::MAX).is_empty());
 }
 
 #[test]

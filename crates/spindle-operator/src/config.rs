@@ -33,7 +33,32 @@ pub struct Config {
     /// trusted to write it — not a set any operator-role session can
     /// extend by creating a connection.
     #[serde(default)]
-    pub credentials: BTreeMap<String, SecretRef>,
+    pub credentials: BTreeMap<String, Credential>,
+}
+
+/// A homeserver admin token, and the one homeserver it is for.
+///
+/// The address is part of the declaration because the token is worth more
+/// than any role here. If a connection could pair the token with an
+/// address of its own, whoever may create a connection could have the
+/// token sent to them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a table with `ref`, the secret, and `base_url`, the homeserver it is for"
+)]
+pub struct Credential {
+    #[serde(rename = "ref")]
+    pub reference: SecretRef,
+    pub base_url: String,
+}
+
+impl Credential {
+    /// Whether this credential may be sent to `base_url`.
+    pub(crate) fn is_for(&self, base_url: &str) -> bool {
+        let read = |url: &str| reqwest::Url::parse(url.trim_end_matches('/')).ok();
+        read(base_url).is_some_and(|url| Some(url) == read(&self.base_url))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -104,24 +129,37 @@ fn default_roles_claim() -> String {
     "groups".to_owned()
 }
 
+/// [`secure_or_loopback`] for an endpoint a provider names, which may
+/// have a query of its own.
+pub(crate) fn secure_endpoint(what: &str, url: &str) -> Result<(), String> {
+    secure_or_loopback(what, url.split('?').next().unwrap_or_default())
+}
+
 /// Plain HTTP is accepted only for loopback, where tests and a local
-/// tunnel live. Anywhere else a session cookie or an authorization code
-/// would cross the network in the clear.
+/// tunnel live. Anywhere else a session cookie, an authorization code or
+/// an admin token would cross the network in the clear.
+///
+/// The host is the one the URL parser reads, since that is where the
+/// request goes: in `http://127.0.0.1:80@other.example` the address is a
+/// user name. A URL that carries one, or a query or a fragment, is refused.
 pub(crate) fn secure_or_loopback(what: &str, url: &str) -> Result<(), String> {
-    if url.starts_with("https://") {
-        return Ok(());
+    let parsed =
+        reqwest::Url::parse(url).map_err(|error| format!("{what} is not a URL: {error}"))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "{what} must have no user name, password, query or fragment"
+        ));
     }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err(format!("{what} `{url}` must be an https URL"));
-    };
-    let host = rest.split(['/', '?']).next().unwrap_or_default();
-    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
-    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-        Ok(())
-    } else {
-        Err(format!(
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) => Ok(()),
+        _ => Err(format!(
             "{what} `{url}` must be https (plain http only on loopback)"
-        ))
+        )),
     }
 }
 
@@ -161,6 +199,12 @@ impl Config {
         }
         if roles.viewer.is_empty() && roles.operator.is_empty() && roles.approver.is_empty() {
             return Err("oidc.roles grants no role to anyone".to_owned());
+        }
+        for (name, credential) in &config.credentials {
+            secure_or_loopback(
+                &format!("credentials.{name}.base_url"),
+                &credential.base_url,
+            )?;
         }
         for (name, driver) in &config.drivers {
             if driver.command.is_empty() {
@@ -221,7 +265,45 @@ viewer = ["group:ops"]
                 .unwrap_err()
                 .contains("session_ttl_secs")
         );
+        // The address before the `@` is a user name; the host is after it.
+        let disguised = BASE.replace(
+            "https://auth.example.org/",
+            "http://127.0.0.1:80@auth.example.org/",
+        );
+        assert!(Config::parse(&disguised).is_err());
         let path = BASE.replace("operator.example.org/", "operator.example.org/console");
         assert!(Config::parse(&path).is_err());
+    }
+
+    /// A token with no homeserver could be sent anywhere, so the older
+    /// form, a bare reference, stops the operator and says what it needs.
+    #[test]
+    fn a_credential_names_the_homeserver_it_is_for() {
+        let with =
+            |credential: &str| Config::parse(&format!("{BASE}\n[credentials]\n{credential}"));
+        let refusal = with("admin = \"env:ADMIN\"").unwrap_err();
+        assert!(refusal.contains("base_url"), "{refusal}");
+        assert!(with("admin = { ref = \"env:A\", base_url = \"http://hs.example\" }").is_err());
+        let config =
+            with("admin = { ref = \"env:A\", base_url = \"https://hs.example\" }").unwrap();
+        let admin = &config.credentials["admin"];
+        for same in [
+            "https://hs.example",
+            "https://hs.example/",
+            "https://HS.example:443",
+        ] {
+            assert!(admin.is_for(same), "{same}");
+        }
+        for other in [
+            "https://hs.example.evil.example",
+            "https://hs.example:8448",
+            "http://hs.example",
+            "https://hs.example/elsewhere",
+            "https://hs.example@evil.example",
+            "https://x@hs.example",
+            "hs.example",
+        ] {
+            assert!(!admin.is_for(other), "{other}");
+        }
     }
 }

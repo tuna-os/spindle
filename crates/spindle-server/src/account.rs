@@ -29,7 +29,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::accounts::{AccountError, Accounts};
-use crate::errors::MatrixError;
+use crate::errors::{MatrixError, PASSWORD_LOGIN_DISABLED};
 use crate::metrics::{AccountAction, LoginMethod, LoginResult};
 use crate::routes::ClientAddr;
 use crate::web::{self, BrowserSession, FormTargets, escape, hidden, urlencode};
@@ -116,6 +116,10 @@ pub(crate) fn signed_in_page(
         if action == "emails" && !crate::email::configured(state) {
             continue;
         }
+        let needs_password = ["password", "recovery", "org.matrix.account_deactivate"];
+        if needs_password.contains(&action) && !state.password_login_enabled() {
+            continue;
+        }
         let current = if title.starts_with(label) {
             " aria-current=\"page\""
         } else {
@@ -188,6 +192,29 @@ pub(crate) fn refusal_page(
     )
 }
 
+/// Stands where a form that asks for the password would be, under
+/// `password_login = false`.
+pub(crate) fn password_login_notice() -> String {
+    format!(
+        "<p>This is not available here: {}.</p>",
+        escape(PASSWORD_LOGIN_DISABLED)
+    )
+}
+
+/// The answer of a page that exists only for passwords (sign-up, recovery
+/// codes, reset links) under `password_login = false`; `None` while
+/// passwords are on.
+pub(crate) fn password_login_refusal(state: &AppState) -> Option<Response> {
+    (!state.password_login_enabled()).then(|| {
+        message_page(
+            state,
+            StatusCode::FORBIDDEN,
+            "Not available",
+            PASSWORD_LOGIN_DISABLED,
+        )
+    })
+}
+
 fn expired_form(state: &AppState) -> Response {
     message_page(
         state,
@@ -251,7 +278,7 @@ async fn home(
             device_view(&state, &session, device, true)?,
         ),
         (Some("org.matrix.account_deactivate"), _) => {
-            ("Deactivate account", deactivate_view(&session))
+            ("Deactivate account", deactivate_view(&state, &session))
         }
         (Some("org.matrix.cross_signing_reset"), _) => {
             state
@@ -259,7 +286,7 @@ async fn home(
                 .record_account_action(AccountAction::CrossSigningReset);
             ("Reset your identity", cross_signing_view(&session))
         }
-        (Some("password"), _) => ("Password", password_view(&session)),
+        (Some("password"), _) => ("Password", password_view(&state, &session)),
         (Some("recovery"), _) => (
             "Recovery codes",
             crate::recovery::recovery_view(&state, &session)?,
@@ -295,7 +322,10 @@ fn profile_view(state: &AppState, session: &BrowserSession) -> Result<String, Ma
     ))
 }
 
-fn password_view(session: &BrowserSession) -> String {
+fn password_view(state: &AppState, session: &BrowserSession) -> String {
+    if !state.password_login_enabled() {
+        return password_login_notice();
+    }
     format!(
         "<form method=\"post\" action=\"/account/password\">{csrf}\
          <label>Current password <input name=\"current_password\" type=\"password\" \
@@ -374,7 +404,10 @@ fn device_view(
     ))
 }
 
-fn deactivate_view(session: &BrowserSession) -> String {
+fn deactivate_view(state: &AppState, session: &BrowserSession) -> String {
+    if !state.password_login_enabled() {
+        return password_login_notice();
+    }
     format!(
         "<p>Deactivating your account signs out every device, removes you from every room \
          and cannot be undone. Your username stays reserved: nobody else can take it.</p>\
@@ -467,17 +500,23 @@ fn render_login(
         format!("<p class=\"error\">{}</p>", escape(text))
     });
     let forgot = crate::recovery::recovery_links(state);
-    let upstream = crate::upstream::buttons(state, next);
-    let body = format!(
-        "<h1>Sign in to {server}</h1>{error}\
-         <form method=\"post\" action=\"/account/login\">{csrf}{next}\
+    let upstream = crate::upstream::buttons(state, next, None);
+    let form = if state.password_login_enabled() {
+        format!(
+            "<form method=\"post\" action=\"/account/login\">{csrf}{next}\
          <label>Username <input name=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autocomplete=\"username\" required></label>\
          <label>Password <input name=\"password\" type=\"password\" \
          autocomplete=\"current-password\" required></label>\
-         <button type=\"submit\">Sign in</button></form>{upstream}{forgot}",
+         <button type=\"submit\">Sign in</button></form>",
+            csrf = hidden("csrf", &csrf),
+            next = hidden("next", next),
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "<h1>Sign in to {server}</h1>{error}{form}{upstream}{forgot}",
         server = escape(&state.config.server.name),
-        csrf = hidden("csrf", &csrf),
-        next = hidden("next", next),
     );
     let response = web::html(
         status,
@@ -507,6 +546,15 @@ async fn login(
 ) -> Result<Response, MatrixError> {
     crate::oidc::provider(&state)?;
     let next = web::safe_next(form.next.as_deref());
+    if !state.password_login_enabled() {
+        return Ok(render_login(
+            &state,
+            &headers,
+            StatusCode::FORBIDDEN,
+            &next,
+            Some(PASSWORD_LOGIN_DISABLED),
+        ));
+    }
     if !web::signed_out_csrf_ok(&headers, form.csrf.as_deref()) {
         return Ok(render_login(
             &state,
@@ -669,21 +717,30 @@ async fn save_profile(
     }
     let displayname = form.displayname.trim();
     let avatar_url = form.avatar_url.trim();
-    if let Some(problem) = profile_problem(displayname, avatar_url) {
+    let refused = |problem: &str| -> Result<Response, MatrixError> {
         let body = profile_view(&state, &session)?;
-        return Ok(web::html(
+        Ok(web::html(
             StatusCode::BAD_REQUEST,
             FormTargets::SelfOnly,
             signed_in_page(&state, &session, "Profile", None, Some(problem), &body),
-        ));
+        ))
+    };
+    if let Some(problem) = profile_problem(displayname, avatar_url) {
+        return refused(problem);
     }
     let user_id =
         Accounts::new(state.store.as_ref(), &state.config.server.name).user_id(&session.localpart);
     let field = |value: &str| Some((!value.is_empty()).then(|| value.to_owned()));
-    state
+    // Both fields are short here, but the fields an app stored beside them
+    // can have the profile almost full.
+    if state
         .profiles
         .set(&user_id, field(displayname), field(avatar_url))
-        .map_err(|error| MatrixError::internal(&error.to_string()))?;
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
+        .is_err()
+    {
+        return refused("Your profile is full. Remove a field that an app added, then try again.");
+    }
     crate::profile_routes::propagate_profile(&state, &user_id).await?;
     state.metrics.record_account_action(AccountAction::Profile);
     Ok(web::see_other(
@@ -693,13 +750,17 @@ async fn save_profile(
 
 /// Check the current password for a change the session alone must not
 /// be enough to make, against the shared attempt budget. `Ok(None)` when
-/// it is right; the message to show when it is not.
+/// it is right; the message to show when it is not. With passwords turned
+/// off nothing is right, so every form behind this fails closed.
 pub(crate) fn recheck_password(
     state: &AppState,
     localpart: &str,
     source: &str,
     password: &str,
 ) -> Result<Option<(StatusCode, &'static str)>, MatrixError> {
+    if !state.password_login_enabled() {
+        return Ok(Some((StatusCode::FORBIDDEN, PASSWORD_LOGIN_DISABLED)));
+    }
     if web::spend_password_attempt(state, localpart, source).is_err() {
         return Ok(Some((
             StatusCode::TOO_MANY_REQUESTS,
@@ -756,7 +817,7 @@ async fn change_password(
                 "Password",
                 None,
                 Some(problem),
-                &password_view(&session),
+                &password_view(&state, &session),
             ),
         )
     };
@@ -882,7 +943,7 @@ async fn deactivate(
                 "Deactivate account",
                 None,
                 Some(problem),
-                &deactivate_view(&session),
+                &deactivate_view(&state, &session),
             ),
         )
     };

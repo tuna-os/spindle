@@ -44,7 +44,8 @@ use crate::email::{self, OutgoingEmail};
 use crate::errors::MatrixError;
 use crate::metrics::EmailKind;
 use crate::ratelimit::{RESET_REQUEST_PER_ADDRESS, RESET_REQUEST_PER_SOURCE};
-use crate::routes::{ClientAddr, localpart_of, password_uia};
+use crate::reauth::{self, Operation};
+use crate::routes::{ClientAddr, localpart_of};
 use crate::web::{self, FormTargets, escape, hidden};
 
 /// How long a password-reset session lives: the reset link's hour.
@@ -84,6 +85,15 @@ struct Session {
     validated: bool,
     next_link: Option<String>,
     expires: Instant,
+}
+
+impl Session {
+    /// Whether it is live, and `client_secret` opens it for `purpose`.
+    fn opens(&self, purpose: Purpose, client_secret: &str) -> bool {
+        self.purpose == purpose
+            && self.expires > Instant::now()
+            && web::ct_eq(self.client_secret.as_bytes(), client_secret.as_bytes())
+    }
 }
 
 /// The longest `next_link` a session holds: a continuation URL, not a
@@ -161,6 +171,7 @@ async fn request_password_token(
     source: ClientAddr,
     Json(body): Json<RequestTokenBody>,
 ) -> Result<Json<Value>, MatrixError> {
+    state.require_password_login()?;
     request_token(&state, &source.to_string(), body, Purpose::Password)
 }
 
@@ -188,6 +199,7 @@ async fn request_register_token(
     source: ClientAddr,
     Json(body): Json<RequestTokenBody>,
 ) -> Result<Json<Value>, MatrixError> {
+    state.require_password_login()?;
     sessions(&state)?;
     if !registration_by_email(&state) {
         return Err(MatrixError::new(
@@ -499,6 +511,20 @@ fn creds_of(auth: &Value) -> Option<(&str, &str)> {
     Some((creds["sid"].as_str()?, creds["client_secret"].as_str()?))
 }
 
+/// The address a live session of `purpose` is for, validated or not.
+fn address_of(
+    sessions: &Sessions,
+    purpose: Purpose,
+    sid: &str,
+    client_secret: &str,
+) -> Option<String> {
+    sessions
+        .lock()
+        .get(sid)
+        .filter(|session| session.opens(purpose, client_secret))
+        .map(|session| session.address.clone())
+}
+
 /// Take a validated session of `purpose`: its address, `Ok(None)` when it
 /// exists but is not validated yet (it stays, for the client to retry),
 /// or `Err` when there is no such session.
@@ -509,15 +535,10 @@ fn take_validated(
     client_secret: &str,
 ) -> Result<Option<String>, ()> {
     let mut map = sessions.lock();
-    let Some(session) = map.get(sid) else {
-        return Err(());
-    };
-    if session.purpose != purpose
-        || session.expires <= Instant::now()
-        || !web::ct_eq(session.client_secret.as_bytes(), client_secret.as_bytes())
-    {
-        return Err(());
-    }
+    let session = map
+        .get(sid)
+        .filter(|session| session.opens(purpose, client_secret))
+        .ok_or(())?;
     if !session.validated {
         return Ok(None);
     }
@@ -609,8 +630,9 @@ struct AddBody {
     auth: Option<Value>,
 }
 
-/// `POST /_matrix/client/v3/account/3pid/add` — behind the password
-/// stage, bind the address a validated session proved.
+/// `POST /_matrix/client/v3/account/3pid/add` — behind the
+/// password stage or a new sign-in at the upstream provider, bind the
+/// address a validated session proved.
 async fn add(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
@@ -619,13 +641,12 @@ async fn add(
 ) -> Result<(StatusCode, Json<Value>), MatrixError> {
     let sessions = sessions(&state)?;
     let localpart = localpart_of(&identity.user_id);
-    if let Some(challenge) = password_uia(
-        &state,
-        &localpart,
-        &headers,
-        body.auth.as_ref(),
-        "add_threepid",
-    )? {
+    let operation = Operation::AddThreepid {
+        sid: body.sid.clone(),
+        address: address_of(sessions, Purpose::Add, &body.sid, &body.client_secret),
+    };
+    let auth = body.auth.as_ref();
+    if let Some(challenge) = reauth::uia(&state, &identity, &headers, auth, operation)? {
         return Ok((StatusCode::UNAUTHORIZED, challenge));
     }
     let address = match take_validated(sessions, Purpose::Add, &body.sid, &body.client_secret) {

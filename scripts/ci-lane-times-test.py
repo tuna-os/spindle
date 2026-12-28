@@ -410,4 +410,90 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tail[2].startswith("::error::lane ci.yml INSUFFICIENT_DATA"), tail
     assert "| Rust quality gate | Test | 9.0 | n/a |" in summary.read_text()
 
+# Concurrency report (#1215): pure aggregation over run and job dicts ---
+
+from datetime import datetime, timezone
+
+# Jobs that only touch do not overlap; a job with no timestamps is not a slot.
+touch = [job("a", 0, 10), job("b", 5, 15), job("c", 10, 20), {"name": "never", "conclusion": "cancelled"}]
+assert lane.peak_concurrent(touch) == 2, lane.peak_concurrent(touch)
+assert lane.peak_concurrent([]) == 0
+assert lane.peak_concurrent([job("a", 0, 10), job("b", 1, 9), job("c", 2, 3)]) == 3
+assert lane.job_minutes(touch) == 30.0
+
+
+def crun(i, event, conclusion, wall=None, created="2026-12-02T00:00:00Z"):
+    r = {"id": i, "event": event, "conclusion": conclusion, "created_at": created}
+    if wall is not None:
+        r.update(run_started_at=ts(0), updated_at=ts(wall))
+    return r
+
+
+cruns = [
+    crun(1, "push", "success", 10),
+    crun(2, "push", "cancelled", 3),
+    crun(3, "push", "failure", 6),
+    crun(4, "schedule", "success", 20),
+    crun(5, "push", "success", 20),
+]
+cjobs = {
+    1: [job("a", 0, 10), job("b", 0, 4)],
+    2: [job("a", 0, 3, "cancelled"), {"name": "never", "conclusion": "cancelled"}],
+    3: [job("a", 0, 6, "failure")],
+    4: [job("a", 0, 20)],
+    5: [job("a", 0, 20)],
+}
+side = lane.side_summary(cruns, cjobs, 2)
+assert side["events"] == {"push": 4, "schedule": 1}, side
+assert side["conclusions"] == {"success": 3, "failure": 1, "cancelled": 1}, side
+assert side["job_min_per_day"] == 31.5, side  # 63 job-minutes over 2 days, the cancelled run included
+assert side["jobs_per_run"] == 1.4, side
+assert side["peak_jobs"] == 6, side
+assert side["push_wall_median"] == 15.0 and side["push_wall_p90"] == 20.0, side
+assert side["failure_rate"] == 0.25, side  # cancelled runs are not failures
+empty = lane.side_summary([], {}, 7)
+assert empty["failure_rate"] is None and empty["push_wall_median"] is None, empty
+assert empty["job_min_per_day"] == 0.0 and empty["jobs_per_run"] is None, empty
+assert lane.failure_rate([crun(1, "push", "cancelled")]) is None
+
+cut = datetime(2026, 12, 10, tzinfo=timezone.utc)
+early, late = "2026-12-09T23:00:00Z", "2026-12-10T01:00:00Z"
+unattended = [
+    crun(1, "schedule", "cancelled", created=late),
+    crun(2, "workflow_dispatch", "cancelled", created=late),
+    crun(3, "workflow_dispatch", "cancelled", created=early),  # before the change
+    crun(4, "push", "cancelled", created=late),  # a superseded push is the point
+    crun(5, "schedule", "success", created=late),
+]
+assert lane.cancelled_unattended(unattended, cut) == 2
+assert lane.cancelled_unattended([], cut) == 0
+
+# main(--concurrency-report) through a stubbed _get: only GETs, both windows read.
+seen = []
+
+
+def stub(path, token):
+    seen.append(path)
+    if "/commits/" in path:
+        return {"commit": {"committer": {"date": "2026-12-10T00:00:00Z"}}}
+    if "/runs?" in path:
+        if "2026-12-03T00:00:00Z..2026-12-10T00:00:00Z" in path:
+            return {"workflow_runs": [crun(1, "push", "success", 10, early)]}
+        return {"workflow_runs": [crun(2, "push", "cancelled", 3, late),
+                                  crun(3, "schedule", "cancelled", 3, late)]}
+    return {"jobs": [job("a", 0, 5)]}
+
+
+lane._get = stub
+os.environ.pop("GITHUB_STEP_SUMMARY", None)
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    code = lane.main(["--repo", "o/r", "--workflow", "ci.yml", "--cutoff", "c",
+                      "--concurrency-report", "--days", "7"])
+text = out.getvalue()
+assert code == 1, text  # a cancelled scheduled run is a violation
+assert "::error::concurrency ci.yml cancelled schedule/dispatch runs after cutoff: 1" in text, text
+assert any("created=2026-12-10T00:00:00Z.." in p for p in seen), seen
+assert all("/jobs" in p or "/runs?" in p or "/commits/" in p for p in seen), seen
+
 print("ci-lane-times-test: ok")

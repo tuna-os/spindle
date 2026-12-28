@@ -648,13 +648,22 @@ jobs:
           pattern: complement-ledger-*
           path: tmp/ledgers
 
+      # Searched at any depth: download-artifact gives each artifact its own
+      # directory only when the pattern matches several, and extracts a single
+      # one (every run but a pull request's) straight into `path`. Not
+      # `merge-multiple`: the ledgers share a file name and would overwrite
+      # each other. No ledger is a failure, or the allowlist check below would
+      # be skipped and the job would pass with nothing checked.
       - name: Merge the shard ledgers
         if: ${{ !cancelled() }}
         run: |
-          mkdir -p tmp
-          if compgen -G 'tmp/ledgers/*/complement-results.jsonl' >/dev/null; then
-            cat tmp/ledgers/*/complement-results.jsonl > tmp/complement-results.jsonl
+          mkdir -p tmp/ledgers
+          mapfile -t ledgers < <(find tmp/ledgers -type f -name complement-results.jsonl | sort)
+          if (( ${#ledgers[@]} == 0 )); then
+            echo "::error::no Complement ledger in the complement-ledger-* artifacts, so the allowlist cannot be checked"
+            exit 1
           fi
+          cat "${ledgers[@]}" > tmp/complement-results.jsonl
 
       - name: Enforce the allowlist
         if: ${{ !cancelled() && hashFiles('tmp/complement-results.jsonl') != '' }}

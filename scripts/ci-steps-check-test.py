@@ -3,6 +3,9 @@
 import importlib.util
 import pathlib
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -141,6 +144,43 @@ class Steps(unittest.TestCase):
     def test_missing_leg_fails(self):
         out = mod.check(TEXT.replace("  rust-lint:\n", "  rust-lint-x:\n"))
         self.assertTrue(any("rust-lint: job missing" in p for p in out), out)
+
+
+class MergeLedgers(unittest.TestCase):
+    """Run the merge step's own script on each layout download-artifact makes."""
+
+    def merge(self, ledgers):
+        job = mod.workflow_jobs(COMPLIANCE_TEXT)["complement-suite"]
+        step = dict(mod.workflow_steps(job))["Merge the shard ledgers"]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            for path, text in ledgers.items():
+                file = pathlib.Path(tmp, "tmp/ledgers", path)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+            # The runner's default shell for `run`.
+            done = subprocess.run(
+                ["bash", "-e", "-c", script], cwd=tmp, capture_output=True, text=True
+            )
+            merged = pathlib.Path(tmp, "tmp/complement-results.jsonl")
+            return done, merged.read_text() if merged.exists() else None
+
+    def test_one_artifact_is_extracted_flat(self):
+        done, merged = self.merge({"complement-results.jsonl": "one\n"})
+        self.assertEqual((done.returncode, merged), (0, "one\n"), done.stderr)
+
+    def test_three_artifacts_get_a_directory_each(self):
+        done, merged = self.merge({
+            f"complement-ledger-{n}/complement-results.jsonl": f"{n}\n" for n in (1, 2, 3)
+        })
+        self.assertEqual((done.returncode, merged), (0, "1\n2\n3\n"), done.stderr)
+
+    def test_no_ledger_fails_and_says_so(self):
+        done, merged = self.merge({})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("::error::no Complement ledger", done.stdout)
+        # An empty file would be uploaded as if it were a baseline.
+        self.assertIsNone(merged)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ops::Bound,
     sync::Arc,
 };
@@ -59,12 +59,18 @@ pub trait LogReader: std::fmt::Debug + Send + Sync {
     /// The newest entry at or before `li`, as the store holds it.
     fn entry_at_or_before(&self, li: i64) -> Option<LogEntry>;
 
-    /// Every entry whose index falls in `range`, oldest first.
+    /// The oldest `limit` entries with indices in `start..=end`, oldest
+    /// first. Fewer than `limit` means there are no more.
     ///
-    /// A row that does not decode ends the scan: the entries before it
-    /// are returned and the rest are answered as absent, rather than a
-    /// hole being invented in the middle of the room's history.
-    fn entries_in(&self, range: (Bound<i64>, Bound<i64>)) -> Vec<LogEntry>;
+    /// Bounded because a walk usually stops after a page, and a read of
+    /// the whole range would cost the room's history in memory (#1313).
+    /// A row that does not decode ends the scan, rather than a hole being
+    /// invented in the middle of the room's history.
+    fn first_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry>;
+
+    /// The newest `limit` entries with indices in `start..=end`, still
+    /// oldest first: [`Self::first_in`] from the other end.
+    fn last_in(&self, start: i64, end: i64, limit: usize) -> Vec<LogEntry>;
 
     /// The position of `event_id` in this room, as the store's
     /// event-to-position index holds it.
@@ -2092,12 +2098,31 @@ fn owned_bound(bound: Bound<&i64>) -> Bound<i64> {
     }
 }
 
+/// How many cold rows a walk reads first: a `/messages` page of ten and
+/// its token fit, so the common page is one read.
+const FIRST_COLD_BATCH: usize = 16;
+
+/// Where the doubling stops, which bounds what a full walk holds at once.
+const MAX_COLD_BATCH: usize = 1024;
+
+/// The part of a walk only the reader holds, read from either end.
+struct ColdRows {
+    /// Indices, inclusive, neither end has read yet.
+    unread: Option<(i64, i64)>,
+    /// Read by the forward walk and not yet taken, oldest first.
+    front: VecDeque<LogEntry>,
+    /// Read by the backward walk and not yet taken, oldest first.
+    back: VecDeque<LogEntry>,
+    /// The next read's size.
+    batch: usize,
+}
+
 /// A walk over a [`RoomLog`]'s entries in a range, oldest first: the
 /// resident ones from the index, the rest read back through the log's
 /// reader (#816).
 ///
-/// The read-back part is taken once, when the walk first reaches it, so
-/// a walk that stays in the resident tail -- `.rev().take(..)` over
+/// The read-back part is taken in growing batches as the walk reaches it
+/// ([`ColdRows`]), and a walk that stays in the resident tail -- `.rev().take(..)` over
 /// recent history is the common one -- never pays for it: from the back,
 /// the reader is only probed for its newest index in the range, and the
 /// scan itself waits until the resident tail is drained past it. The
@@ -2114,12 +2139,8 @@ pub struct LogEntries<'a> {
     /// O(log n), the same cost the map's own range iterator pays.
     front_bound: Bound<i64>,
     back_bound: Bound<i64>,
-    /// The reader's entries in range that are not resident, oldest
-    /// first, read on first reach. `front` and `back` are the cursors
-    /// the two walk directions consume it from.
-    cold: Option<Vec<LogEntry>>,
-    front: usize,
-    back: usize,
+    /// The reader's side of the walk; `None` until the walk reaches it.
+    cold: Option<ColdRows>,
     /// The reader's newest index in range, probed once, so a backward
     /// walk knows when the resident tail stops being the whole answer.
     /// The outer `Option` is "not probed yet"; the inner is the probe's
@@ -2151,8 +2172,6 @@ impl<'a> LogEntries<'a> {
             front_bound: range.0,
             back_bound: range.1,
             cold: None,
-            front: 0,
-            back: 0,
             ceiling: None,
             bottom: None,
         }
@@ -2195,21 +2214,56 @@ impl<'a> LogEntries<'a> {
     }
 
     fn materialize(&mut self) {
-        if self.cold.is_some() {
-            return;
+        if self.cold.is_none() {
+            self.cold = Some(ColdRows {
+                unread: self.cold_range,
+                front: VecDeque::new(),
+                back: VecDeque::new(),
+                batch: FIRST_COLD_BATCH,
+            });
         }
-        let mut entries = match (&self.log.reader, self.cold_range) {
-            (Some(reader), Some((start, end))) => {
-                reader.entries_in((Bound::Included(start), Bound::Included(end)))
-            }
-            _ => Vec::new(),
+    }
+
+    /// The next batch of the unread cold range from one end.
+    ///
+    /// The reader serves rows, not the log's view of them: what is
+    /// resident is dropped, because the index's copy is the live one.
+    /// Nothing below the floor is here to drop -- the cold part starts
+    /// at it.
+    fn read_cold(&mut self, from_back: bool) {
+        let (Some(cold), Some(reader)) = (&mut self.cold, &self.log.reader) else {
+            return;
         };
-        // The reader serves rows, not the log's view of them: drop what
-        // is resident, because the index's copy is the live one. Nothing
-        // below the floor is here to drop -- the cold part starts at it.
-        entries.retain(|entry| !self.log.entries.contains_key(&entry.li.get()));
-        self.back = entries.len();
-        self.cold = Some(entries);
+        let Some((start, end)) = cold.unread else {
+            return;
+        };
+        let limit = cold.batch;
+        cold.batch = (limit * 2).min(MAX_COLD_BATCH);
+        let mut rows = if from_back {
+            reader.last_in(start, end, limit)
+        } else {
+            reader.first_in(start, end, limit)
+        };
+        // A short batch is the last one there is.
+        cold.unread = if rows.len() < limit {
+            None
+        } else if from_back {
+            rows.first()
+                .and_then(|entry| entry.li.get().checked_sub(1))
+                .map(|end| (start, end))
+                .filter(|(start, end)| start <= end)
+        } else {
+            rows.last()
+                .and_then(|entry| entry.li.get().checked_add(1))
+                .map(|start| (start, end))
+                .filter(|(start, end)| start <= end)
+        };
+        rows.retain(|entry| !self.log.entries.contains_key(&entry.li.get()));
+        if from_back {
+            cold.back = rows.into();
+        } else {
+            cold.front = rows.into();
+        }
     }
 
     fn probe_ceiling(&self) -> Option<i64> {
@@ -2255,36 +2309,45 @@ impl<'a> LogEntries<'a> {
         reader.entry_at_or_before(end).map(|entry| entry.li.get())
     }
 
-    fn cold_front_li(&self) -> Option<LinearIndex> {
-        if self.front >= self.back {
-            return None;
+    /// The oldest cold entry not yet taken, reading on as needed. Once
+    /// nothing is unread, that is the oldest of what the back end read.
+    fn cold_front_li(&mut self) -> Option<LinearIndex> {
+        loop {
+            let cold = self.cold.as_ref()?;
+            if let Some(entry) = cold.front.front() {
+                return Some(entry.li);
+            }
+            if cold.unread.is_none() {
+                return cold.back.front().map(|entry| entry.li);
+            }
+            self.read_cold(false);
         }
-        self.cold.as_ref()?.get(self.front).map(|entry| entry.li)
     }
 
-    fn cold_back_li(&self) -> Option<LinearIndex> {
-        if self.front >= self.back {
-            return None;
+    /// [`Self::cold_front_li`] from the other end.
+    fn cold_back_li(&mut self) -> Option<LinearIndex> {
+        loop {
+            let cold = self.cold.as_ref()?;
+            if let Some(entry) = cold.back.back() {
+                return Some(entry.li);
+            }
+            if cold.unread.is_none() {
+                return cold.front.back().map(|entry| entry.li);
+            }
+            self.read_cold(true);
         }
-        self.cold.as_ref()?.get(self.back - 1).map(|entry| entry.li)
     }
 
+    /// The entry [`Self::cold_front_li`] just named.
     fn take_cold_front(&mut self) -> Option<LogEntry> {
-        if self.front >= self.back {
-            return None;
-        }
-        let entry = self.cold.as_ref()?.get(self.front)?.clone();
-        self.front += 1;
-        Some(entry)
+        let cold = self.cold.as_mut()?;
+        cold.front.pop_front().or_else(|| cold.back.pop_front())
     }
 
+    /// The entry [`Self::cold_back_li`] just named.
     fn take_cold_back(&mut self) -> Option<LogEntry> {
-        if self.front >= self.back {
-            return None;
-        }
-        let entry = self.cold.as_ref()?.get(self.back - 1)?.clone();
-        self.back -= 1;
-        Some(entry)
+        let cold = self.cold.as_mut()?;
+        cold.back.pop_back().or_else(|| cold.front.pop_back())
     }
 
     fn take_resident_back(&mut self) -> Option<LogEntry> {
@@ -2449,6 +2512,10 @@ pub enum RestoreError {
     BrokenChain(i64),
     /// Metadata names a tip that is not present in the accepted log.
     MissingExtremity(EventId),
+    /// A windowed restore ([`LogRestore::with_window`]) was asked for a
+    /// check that needs entries it had already let go. Not damage: the
+    /// caller restores again without a window.
+    WindowTooNarrow,
 }
 
 /// The most entries a restore reserves index space for up front.
@@ -2457,6 +2524,20 @@ pub enum RestoreError {
 /// corrupt counter must not become a multi-gigabyte allocation, so the
 /// reservation is capped and a larger room simply grows past it.
 const MAX_RESTORE_RESERVATION: usize = 1 << 21;
+
+/// What a windowed [`LogRestore`] keeps besides the newest entries.
+#[derive(Debug)]
+struct RestoreWindow {
+    /// How many of the newest entries to hold.
+    held: usize,
+    /// A digest per event, for the duplicate check.
+    seen: HashSet<u128>,
+    /// Older entries spared from eviction, in ascending order.
+    tips: Vec<(i64, LogEntry)>,
+    /// The first position seen, for the counter check.
+    lowest: Option<i64>,
+    evicted: bool,
+}
 
 /// [`RoomLog::restore_runtime`] and [`RoomLog::restore_exhaustive`], fed
 /// one record at a time.
@@ -2479,7 +2560,9 @@ pub struct LogRestore {
     /// leaves the map half empty; building it from the sorted run packs
     /// each node full, which is most of the memory the log's index costs
     /// and a good part of the time.
-    entries: Vec<(i64, LogEntry)>,
+    entries: VecDeque<(i64, LogEntry)>,
+    /// Set for a windowed restore ([`Self::with_window`]).
+    window: Option<RestoreWindow>,
     /// A recorded chain value the restore has not reached yet (#816):
     /// entries below it are accepted without re-hashing, and the entry
     /// at it decides whether that was sound. See
@@ -2510,11 +2593,77 @@ impl LogRestore {
         log.positions.reserve(reserve);
         Self {
             log,
-            entries: Vec::with_capacity(reserve),
+            entries: VecDeque::with_capacity(reserve),
+            window: None,
             fast_forward: None,
             previous: None,
             current: None,
         }
+    }
+
+    /// Hold only the newest entries while restoring, instead of building
+    /// the whole log and trimming it at [`RoomLog::attach_reader`] (#816).
+    /// Every row is still checked. Without this a room of millions of
+    /// events costs gigabytes to load although a few thousand entries stay.
+    ///
+    /// `reader` must answer for every entry and its position, as
+    /// [`RoomLog::attach_reader`] requires. Call before the first
+    /// [`Self::push`]; a `window` of 0 changes nothing.
+    #[must_use]
+    pub fn with_window(mut self, reader: Arc<dyn LogReader>, window: usize) -> Self {
+        if window == 0 {
+            return self;
+        }
+        // At least what `finish` hydrates states for, so a narrow window
+        // ends with the same resident states as a wide one.
+        let held = window.max(DEFAULT_RESIDENT_WINDOW);
+        self.log.reader = Some(reader);
+        self.log.index_window = window;
+        self.log.positions = HashMap::new();
+        self.entries = VecDeque::new();
+        self.window = Some(RestoreWindow {
+            held,
+            seen: HashSet::new(),
+            tips: Vec::new(),
+            lowest: None,
+            evicted: false,
+        });
+        self
+    }
+
+    /// Let go of the oldest entries past a windowed restore's bound. The
+    /// same entries are spared as by [`RoomLog::attach_reader`]'s trim
+    /// (those below a truncation floor), and the tips, which `finish`
+    /// reads.
+    fn evict(&mut self) {
+        let Some(window) = self.window.as_mut() else {
+            return;
+        };
+        let floor = self.log.checkpoint.map(|point| point.floor);
+        while self.entries.len() > window.held {
+            let Some((li, entry)) = self.entries.pop_front() else {
+                break;
+            };
+            if floor.is_some_and(|floor| li < floor)
+                || self.log.forward_extremities.contains(&entry.event_id)
+            {
+                window.tips.push((li, entry));
+                continue;
+            }
+            self.log.positions.remove(&entry.event_id);
+            self.log.trimmed_through = self.log.trimmed_through.max(Some(li));
+            window.evicted = true;
+        }
+    }
+
+    /// Recompute the chain over the entries a periodic point covered,
+    /// which needs all of them still in hand.
+    fn recheck(&self) -> Result<ChainHash, RestoreError> {
+        if self.window.as_ref().is_some_and(|window| window.evicted) {
+            return Err(RestoreError::WindowTooNarrow);
+        }
+        let kept = self.window.iter().flat_map(|window| &window.tips);
+        recheck_chain(kept.chain(&self.entries), self.log.head_chain)
     }
 
     /// Start the chain from a truncated room's checkpoint (#817).
@@ -2595,7 +2744,6 @@ impl LogRestore {
     /// Returns an error for a record out of order, a repeated position or
     /// event, or a chain value that disagrees with the history before it.
     pub fn push(&mut self, restored: RestoredEntry) -> Result<(), RestoreError> {
-        let log = &mut self.log;
         let li = restored.li.get();
         if let Some(previous) = self.previous {
             if li == previous {
@@ -2609,7 +2757,8 @@ impl LogRestore {
             }
         }
         self.previous = Some(li);
-        if log
+        if self
+            .log
             .checkpoint
             .is_some_and(|point| li < point.floor && restored.chain.is_some())
         {
@@ -2635,7 +2784,7 @@ impl LogRestore {
                     // The point and the rows agree: checking resumes from
                     // the recorded value, and every entry above this one
                     // is checked as it always was.
-                    log.head_chain = point.chain;
+                    self.log.head_chain = point.chain;
                     Some(point.chain)
                 } else {
                     // The point disagrees with the rows: it names an
@@ -2643,11 +2792,11 @@ impl LogRestore {
                     // not carry. The point is ignored -- the stretch it
                     // covered is checked now, from the rows -- and this
                     // entry is checked the same way.
-                    log.head_chain = recheck_chain(&self.entries, log.head_chain)?;
-                    verify_chain(&mut log.head_chain, &restored)?
+                    self.log.head_chain = self.recheck()?;
+                    verify_chain(&mut self.log.head_chain, &restored)?
                 }
             }
-            None => verify_chain(&mut log.head_chain, &restored)?,
+            None => verify_chain(&mut self.log.head_chain, &restored)?,
         };
         let entry = LogEntry {
             li: restored.li,
@@ -2658,24 +2807,40 @@ impl LogRestore {
             chain,
             state_root: StateRoot::from_bytes(restored.expected_state_root),
         };
-        if log.positions.insert(entry.event_id.clone(), li).is_some() {
+        // A windowed restore forgets positions, so it keeps a short digest
+        // of every event instead: 16 bytes against a map entry and string.
+        let repeated = self.window.as_mut().is_some_and(|window| {
+            window.lowest.get_or_insert(li);
+            let digest = blake3::hash(entry.event_id.as_str().as_bytes());
+            let mut short = [0; 16];
+            short.copy_from_slice(&digest.as_bytes()[..16]);
+            !window.seen.insert(u128::from_le_bytes(short))
+        });
+        if repeated
+            || self
+                .log
+                .positions
+                .insert(entry.event_id.clone(), li)
+                .is_some()
+        {
             return Err(RestoreError::DuplicateEvent(entry.event_id));
         }
-        log.held_entries += 1;
-        self.entries.push((li, entry));
+        self.log.held_entries += 1;
+        self.entries.push_back((li, entry));
+        self.evict();
         Ok(())
     }
 
     /// How many records have been accepted.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.log.held_entries
     }
 
     /// Whether no record has been accepted yet.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.log.held_entries == 0
     }
 
     /// Finish as [`RoomLog::restore_runtime`] does: counters and tips
@@ -2708,27 +2873,37 @@ impl LogRestore {
         })
     }
 
-    fn finish(self, load_node: NodeLoader<'_>, exhaustive: bool) -> Result<RoomLog, RestoreError> {
-        let mut log = self.log;
+    fn finish(
+        mut self,
+        load_node: NodeLoader<'_>,
+        exhaustive: bool,
+    ) -> Result<RoomLog, RestoreError> {
         if self.fast_forward.is_some() {
             // The recorded point was never reached: it named an entry
             // the rows do not have, so it is ignored and the stretch it
             // would have covered is checked from the rows (#816).
-            log.head_chain = recheck_chain(&self.entries, log.head_chain)?;
+            self.log.head_chain = self.recheck()?;
         }
+        // An exhaustive restoration verifies every root, so it needs
+        // every entry.
+        if exhaustive && self.window.as_ref().is_some_and(|window| window.evicted) {
+            return Err(RestoreError::WindowTooNarrow);
+        }
+        let mut log = self.log;
+        let lowest = self.window.as_ref().and_then(|window| window.lowest);
         // Already strictly ascending -- `push` refused anything else -- so
         // the sort inside `collect` is one linear pass that finds a single
         // run, and the map is bulk-built from it.
-        log.entries = self.entries.into_iter().collect();
+        let kept = self.window.into_iter().flat_map(|window| window.tips);
+        log.entries = kept.chain(self.entries).collect();
         let (next_forward, next_backward) = (log.next_forward, log.next_backward);
         if log
             .entries
             .last_key_value()
             .is_some_and(|(&li, _)| li >= next_forward)
-            || log
-                .entries
-                .first_key_value()
-                .is_some_and(|(&li, _)| li <= next_backward)
+            || lowest
+                .or_else(|| log.entries.first_key_value().map(|(&li, _)| li))
+                .is_some_and(|li| li <= next_backward)
         {
             return Err(RestoreError::InvalidCounters {
                 next_forward,
@@ -2843,7 +3018,10 @@ fn verify_chain(
 ///
 /// Returns [`RestoreError::BrokenChain`] for the first entry whose
 /// stored value the recomputation does not reach.
-fn recheck_chain(entries: &[(i64, LogEntry)], seed: ChainHash) -> Result<ChainHash, RestoreError> {
+fn recheck_chain<'a>(
+    entries: impl IntoIterator<Item = &'a (i64, LogEntry)>,
+    seed: ChainHash,
+) -> Result<ChainHash, RestoreError> {
     let mut head = seed;
     for (_, entry) in entries {
         if let Some(stored) = entry.chain {

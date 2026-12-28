@@ -62,12 +62,23 @@ Account deactivation, room deletion and media quarantine are not available yet.
 ### People and rooms
 
 To browse a homeserver, declare the admin access token in the operator
-configuration under `[credentials]`, for example
-`synapse_admin = "env:SPINDLE_ADMIN_TOKEN"`, and give the connection the
-name: `"credential": "synapse_admin"`. A connection can only name a
-credential declared there. The operator therefore presents only
-credentials from its configuration file. With a credential attached, the
-connection's `base_url` must be https (plain http only on loopback).
+configuration under `[credentials]`, together with the homeserver it is for:
+
+```toml
+[credentials.synapse_admin]
+ref = "env:SPINDLE_ADMIN_TOKEN"
+base_url = "https://matrix.example.org"
+```
+
+Then give the connection the name: `"credential": "synapse_admin"`. A
+connection can only name a credential declared there, and its `base_url` must
+be the declared one. The operator checks this again at each use. Thus a person
+with the operator role cannot have the token sent to a different server. The
+address must be https (plain http only on loopback).
+
+Before v0.1.13, a credential was only the reference:
+`synapse_admin = "env:SPINDLE_ADMIN_TOKEN"`. The operator does not start with
+this form. Write the table above in its place.
 
 The operator calls the homeserver's Synapse admin API
 (`/_synapse/admin`) with that token. Spindle and Synapse both serve this API.
@@ -91,6 +102,7 @@ When a lookup fails, the error code says why:
 | Code | Meaning |
 |---|---|
 | `no_credential` (409) | the connection has no credential |
+| `credential_not_declared` (409) | the configuration does not declare this credential for this address |
 | `credential_unavailable` (503) | the operator cannot read the secret |
 | `homeserver_unreachable` (502) | no answer, or no answer in time |
 | `homeserver_refused` (502) | the homeserver refused the credential |

@@ -729,6 +729,75 @@ async fn a_password_change_elsewhere_ends_browser_sessions() {
     );
 }
 
+/// Signing out everywhere is what a person does who fears someone else is
+/// signed in. A browser left signed in could approve a new client, and a
+/// sign-in already approved, or a login token already asked for, would
+/// begin a new session a moment later.
+#[tokio::test]
+async fn signing_out_everywhere_leaves_no_way_back_in() {
+    let server = Instance::builtin().await;
+    let token = server.register("alice").await;
+    let mut browser = Browser::default();
+    browser.sign_in(&server, "alice", PASSWORD).await;
+
+    // Approved in the browser, and not yet collected by its client.
+    let client_id = server.register_client().await;
+    let verifier = "an-unredeemed-verifier-of-enough-length-0000";
+    let mut form = authorize_query(&client_id, "LATEDEV", &pkce(verifier));
+    let page = browser
+        .get(
+            &server,
+            &format!("/oauth2/authorize?{}", query_string(&form)),
+        )
+        .await;
+    form.push(("csrf".into(), page.field("csrf")));
+    let borrowed: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let page = browser.post(&server, "/oauth2/authorize", &borrowed).await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    let code = code_of(page.location());
+    let accounts = spindle_server::accounts::Accounts::new(server.store.as_ref(), &server.name);
+    let (login_token, _) = accounts.issue_login_token("alice").unwrap();
+
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/logout/all",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    assert_eq!(
+        browser.get(&server, "/account/").await.status,
+        303,
+        "the browser is still signed in"
+    );
+    let response = server
+        .client
+        .post(server.url("/oauth2/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", verifier),
+            ("redirect_uri", REDIRECT),
+            ("code", code.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400, "the code still signs in");
+    let (status, body) = server
+        .api(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/login",
+            None,
+            Some(json!({ "type": "m.login.token", "token": login_token })),
+        )
+        .await;
+    assert_eq!(status, 403, "the login token still signs in: {body}");
+}
+
 #[tokio::test]
 async fn devices_are_listed_viewed_and_signed_out() {
     let server = Instance::builtin().await;
@@ -2154,4 +2223,51 @@ async fn a_suspended_account_cannot_change_its_profile_here() {
         )
         .await;
     assert_eq!(page.status, 403, "{}", page.body);
+}
+
+/// The form's own limits are small, but what an app stored beside the two
+/// fields counts against the same cap.
+#[tokio::test]
+async fn a_profile_form_that_would_pass_the_size_cap_is_refused() {
+    let server = Instance::builtin().await;
+    let token = server.register("alice").await;
+    let user = server.user("alice");
+    let filler = "x".repeat(64 * 1024 - 100);
+    let (status, body) = server
+        .api(
+            reqwest::Method::PUT,
+            &format!("/_matrix/client/v3/profile/{user}/org.example.big"),
+            Some(&token),
+            Some(json!({ "org.example.big": filler })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let mut browser = Browser::default();
+    browser.sign_in(&server, "alice", PASSWORD).await;
+    let csrf = browser
+        .get(&server, "/account/?action=org.matrix.profile")
+        .await
+        .field("csrf");
+    let page = browser
+        .post(
+            &server,
+            "/account/profile",
+            &[
+                ("csrf", &csrf),
+                ("displayname", &"A".repeat(200)),
+                ("avatar_url", ""),
+            ],
+        )
+        .await;
+    assert_eq!(page.status, 400);
+    assert!(page.body.contains("Your profile is full"), "{}", page.body);
+    let (_, profile) = server
+        .api(
+            reqwest::Method::GET,
+            &format!("/_matrix/client/v3/profile/{user}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(profile, json!({ "org.example.big": filler }));
 }

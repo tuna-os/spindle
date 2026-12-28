@@ -42,6 +42,7 @@ stale on a runner change. Wall times do.
 | The same vs **Tuwunel** | Done from M2 close-out on, below |
 | All four at three rounds a side, under the separation rule (#171) | Done, below — the first sitting the page judges by its own repeatability |
 | The same vs **Dendrite** (Element's Go server), five in the field | Done from the second M7 sitting on, below |
+| Hub mode (MSC3995) off, on and mixed: forks saved, requests and bytes added (#1278) | Done, below, in counts |
 | The three parity lines of #42, pass or fail per sitting | Done, below; line 3 has its federated and concurrent cells since #647, and fails against Tuwunel |
 
 Everything here is **algorithmic**, measured inside the library. None of it is a
@@ -2012,3 +2013,117 @@ The cause was the background work of Synapse after its 10,000-member
 join. Now each subject runs alone beside its own cold resident, and the
 run has five rounds. The artifact of that run keeps its files. The
 record does not use them.
+
+## Hub mode: what it saves and what it costs (#1278, 2026-12-23)
+
+Hub mode (MSC3995, SPEC section 12.6) puts a request to the hub in front
+of each event of a participant. In return the room does not fork. ADR 0011
+asks if that trade is good. These are counts, not times.
+
+**Verdict: the pass condition holds, and the price is not small.** With
+all servers in hub mode and connected, there are no case-3 forks, no
+uncached state resolutions and no fallbacks at two, four and eight
+servers. With hub mode off, competing state changes cause all of the
+case-3 forks and resolutions below. For messages only, hub mode saves no
+state resolution, because there is none to save, and the price is almost
+the same.
+
+**Workload.** Two, four or eight servers are in one room. In each of three
+rounds, every server sends one event before it receives the events of the
+others. The test rig holds the `/send` transactions to make this sure, and
+lets hub requests through. The servers send one after the other, and the
+hub sends first. One run sends messages. The other run sets the room topic
+each time, so all the events compete for one state key. All arms use one
+binary and the same events. In the third arm, one server has hub mode off.
+
+**Messages only:**
+
+| Servers | Hub mode | Case 2 | Case 3 | Uncached resolutions | Events with more than one parent | Fallbacks | Events placed by the hub | Submissions | `/send` | Other requests | All requests | Request bytes | Answer bytes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | off | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 6 | 0 | 6 | 6,528 | 2,304 |
+| 2 | on | 0 | 0 | 0 | 0 | 0 | 3 | 6 | 9 | 3 | 18 | 18,774 | 10,618 |
+| 2 | one server without | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 6 | 1 | 7 | 6,854 | 2,695 |
+| 4 | off | 0 | 0 | 0 | 8 | 0 | 0 | 0 | 36 | 0 | 36 | 41,451 | 13,824 |
+| 4 | on | 0 | 0 | 0 | 0 | 0 | 9 | 18 | 45 | 9 | 72 | 88,047 | 44,382 |
+| 4 | one server without | 0 | 0 | 0 | 4 | 0 | 6 | 12 | 42 | 7 | 61 | 70,987 | 32,908 |
+| 8 | off | 0 | 0 | 0 | 16 | 0 | 0 | 0 | 168 | 0 | 168 | 214,683 | 64,512 |
+| 8 | on | 0 | 0 | 0 | 0 | 0 | 21 | 42 | 189 | 32 | 263 | 357,611 | 173,153 |
+| 8 | one server without | 0 | 0 | 0 | 4 | 0 | 18 | 36 | 186 | 33 | 255 | 331,682 | 157,752 |
+
+**Competing changes to one state key:**
+
+| Servers | Hub mode | Case 2 | Case 3 | Uncached resolutions | Events with more than one parent | Fallbacks | Events placed by the hub | Submissions | `/send` | Other requests | All requests | Request bytes | Answer bytes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | off | 4 | 8 | 6 | 4 | 0 | 0 | 0 | 6 | 0 | 6 | 7,138 | 2,304 |
+| 2 | on | 12 | 0 | 0 | 0 | 0 | 3 | 6 | 9 | 3 | 18 | 19,505 | 10,923 |
+| 2 | one server without | 4 | 8 | 6 | 4 | 0 | 0 | 0 | 6 | 1 | 7 | 7,464 | 2,695 |
+| 4 | off | 16 | 32 | 36 | 8 | 0 | 0 | 0 | 36 | 0 | 36 | 45,111 | 13,824 |
+| 4 | on | 48 | 0 | 0 | 0 | 0 | 9 | 18 | 45 | 9 | 72 | 93,027 | 45,252 |
+| 4 | one server without | 32 | 16 | 18 | 4 | 0 | 6 | 12 | 42 | 7 | 61 | 75,545 | 33,505 |
+| 8 | off | 64 | 128 | 168 | 16 | 0 | 0 | 0 | 168 | 0 | 168 | 231,763 | 64,512 |
+| 8 | on | 192 | 0 | 0 | 0 | 0 | 21 | 42 | 189 | 29 | 260 | 380,687 | 170,277 |
+| 8 | one server without | 160 | 32 | 53 | 4 | 0 | 18 | 36 | 186 | 28 | 250 | 353,143 | 160,307 |
+
+**Hub mode on against off:**
+
+| Servers | Workload | Extra requests | Extra request bytes | Extra answer bytes | Case-3 forks saved | Uncached resolutions saved |
+|---|---|---|---|---|---|---|
+| 2 | messages | +12 (3.0×) | +12,246 (2.9×) | +8,314 (4.6×) | 0 | 0 |
+| 4 | messages | +36 (2.0×) | +46,596 (2.1×) | +30,558 (3.2×) | 0 | 0 |
+| 8 | messages | +95 (1.6×) | +142,928 (1.7×) | +108,641 (2.7×) | 0 | 0 |
+| 2 | competing state | +12 (3.0×) | +12,367 (2.7×) | +8,619 (4.7×) | 8 | 6 |
+| 4 | competing state | +36 (2.0×) | +47,916 (2.1×) | +31,428 (3.3×) | 32 | 36 |
+| 8 | competing state | +92 (1.5×) | +148,924 (1.6×) | +105,765 (2.6×) | 128 | 168 |
+
+How to read the columns:
+
+- The counts start after the set-up of the room, and are sums over the
+  servers of the arm. An event that four servers append counts four times
+  in case 2 or case 3. The events with more than one parent count one time
+  each, out of three for each server.
+- Case 2 is each state event whose parents hold one state. It is not a
+  fork by itself. It goes up with hub mode on because the same events are
+  not case 3 there.
+- Each participant's event makes two submissions. The hub answers the
+  first with "stale head" and the events that the participant does not
+  have. The hub places the second.
+- Bytes are HTTP heads and bodies, as the servers wrote them, without TCP
+  or TLS. The answers have their own column because a stale answer carries
+  events.
+- `/send` goes up by one for each participant in each round: the
+  transaction that carries the hub's attestations.
+- With all servers in hub mode, three of the other requests for each
+  participant occur one time only, in the first round. The participant and
+  the hub each ask if the other speaks hub mode, and the participant gets
+  a checkpoint. The rest is recovery of an event that arrived before its
+  parent. That part changes by a few from run to run, and the byte counts
+  change with it.
+- Thus, after the first round, hub mode adds three requests for each event
+  of a participant, and recovery when it occurs. The ratio to hub mode off
+  falls as servers are added, because each event already goes to every
+  other server.
+- The test asserts the fork, resolution, fallback and submission counts,
+  and that hub mode sends more requests and more request bytes. The tables
+  are one run of it.
+
+What the counts do not establish:
+
+- **How frequently a real room forks.** The rig makes a fork in each
+  round. In a quiet room, servers do not send at the same time. Hub mode
+  then saves nothing and still adds its requests.
+- **The cost of a race to the hub.** The submissions here come one after
+  the other. If they come at the same time, an event can be stale more than
+  one time, and each time adds a request.
+- **Time.** A submission also makes the sender wait for the hub. Nothing
+  here measures that.
+
+One server without hub mode is sufficient to bring back forks. It makes
+fewer of them than a room with hub mode off, at four and eight servers. In
+a room of two, the other server is the hub, so the hub never places an
+event for a participant and the room is the same as with hub mode off.
+
+To make the tables again:
+
+```sh
+cargo test -p spindle-server --features hub-mode --test hub_cost -- --nocapture
+```

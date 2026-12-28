@@ -1,0 +1,177 @@
+{
+  "base_url": "http://127.0.0.1:8098",
+  "benchmarks": {
+    "context_deep/200": {
+      "lower_ns": 3717517.0,
+      "mean_ns": 4025767.0,
+      "samples": 25,
+      "upper_ns": 4227456.0
+    },
+    "context_deep/3200": {
+      "lower_ns": 3664312.0,
+      "mean_ns": 3874935.0,
+      "samples": 25,
+      "upper_ns": 5157818.0
+    },
+    "context_deep/800": {
+      "lower_ns": 3656492.0,
+      "mean_ns": 4072595.0,
+      "samples": 25,
+      "upper_ns": 4257187.0
+    },
+    "join/200": {
+      "lower_ns": 34515656.0,
+      "mean_ns": 42013168.0,
+      "samples": 25,
+      "upper_ns": 44835749.0
+    },
+    "join/3200": {
+      "lower_ns": 38176320.0,
+      "mean_ns": 40836236.0,
+      "samples": 25,
+      "upper_ns": 41861707.0
+    },
+    "join/800": {
+      "lower_ns": 36324857.0,
+      "mean_ns": 40699828.0,
+      "samples": 25,
+      "upper_ns": 44031246.0
+    },
+    "messages_page/200": {
+      "lower_ns": 4687629.0,
+      "mean_ns": 5153567.0,
+      "samples": 25,
+      "upper_ns": 5717224.0
+    },
+    "messages_page/3200": {
+      "lower_ns": 4455072.0,
+      "mean_ns": 4999354.0,
+      "samples": 25,
+      "upper_ns": 5744387.0
+    },
+    "messages_page/800": {
+      "lower_ns": 4591231.0,
+      "mean_ns": 5171234.0,
+      "samples": 25,
+      "upper_ns": 5660784.0
+    },
+    "send/200": {
+      "lower_ns": 21948242.0,
+      "mean_ns": 23726539.0,
+      "samples": 25,
+      "upper_ns": 25120370.0
+    },
+    "send/3200": {
+      "lower_ns": 22253162.0,
+      "mean_ns": 24025308.0,
+      "samples": 25,
+      "upper_ns": 25696317.0
+    },
+    "send/800": {
+      "lower_ns": 22320413.0,
+      "mean_ns": 23460442.0,
+      "samples": 25,
+      "upper_ns": 25980875.0
+    },
+    "sliding_window/200": {
+      "lower_ns": 5899590.0,
+      "mean_ns": 6095680.0,
+      "samples": 25,
+      "upper_ns": 6815859.0
+    },
+    "sliding_window/3200": {
+      "lower_ns": 5593967.0,
+      "mean_ns": 6566988.0,
+      "samples": 25,
+      "upper_ns": 6914272.0
+    },
+    "sliding_window/800": {
+      "lower_ns": 6055571.0,
+      "mean_ns": 6501953.0,
+      "samples": 25,
+      "upper_ns": 8816496.0
+    },
+    "state/200": {
+      "lower_ns": 1457742.0,
+      "mean_ns": 1602302.0,
+      "samples": 25,
+      "upper_ns": 2367933.0
+    },
+    "state/3200": {
+      "lower_ns": 1529570.0,
+      "mean_ns": 1675106.0,
+      "samples": 25,
+      "upper_ns": 2470964.0
+    },
+    "state/800": {
+      "lower_ns": 1430927.0,
+      "mean_ns": 1613098.0,
+      "samples": 25,
+      "upper_ns": 2295065.0
+    },
+    "sync_delta/200": {
+      "lower_ns": 8467646.0,
+      "mean_ns": 9060199.0,
+      "samples": 25,
+      "upper_ns": 9619710.0
+    },
+    "sync_delta/3200": {
+      "lower_ns": 8026002.0,
+      "mean_ns": 8952937.0,
+      "samples": 25,
+      "upper_ns": 9659592.0
+    },
+    "sync_delta/800": {
+      "lower_ns": 8125965.0,
+      "mean_ns": 8824099.0,
+      "samples": 25,
+      "upper_ns": 9698010.0
+    },
+    "sync_initial/200": {
+      "lower_ns": 2250744.0,
+      "mean_ns": 2392336.0,
+      "samples": 25,
+      "upper_ns": 2637059.0
+    },
+    "sync_initial/3200": {
+      "lower_ns": 2308209.0,
+      "mean_ns": 2504263.0,
+      "samples": 25,
+      "upper_ns": 2566092.0
+    },
+    "sync_initial/800": {
+      "lower_ns": 2254904.0,
+      "mean_ns": 2483488.0,
+      "samples": 25,
+      "upper_ns": 2619188.0
+    },
+    "sync_poll/200": {
+      "lower_ns": 2214280.0,
+      "mean_ns": 2414051.0,
+      "samples": 25,
+      "upper_ns": 2565183.0
+    },
+    "sync_poll/3200": {
+      "lower_ns": 2242748.0,
+      "mean_ns": 2409806.0,
+      "samples": 25,
+      "upper_ns": 2535645.0
+    },
+    "sync_poll/800": {
+      "lower_ns": 2146248.0,
+      "mean_ns": 2201374.0,
+      "samples": 25,
+      "upper_ns": 2332553.0
+    }
+  },
+  "clients": null,
+  "dimension": "events",
+  "round": 3,
+  "samples": 25,
+  "server": "synapse",
+  "sizes": [
+    200,
+    800,
+    3200
+  ]
+}

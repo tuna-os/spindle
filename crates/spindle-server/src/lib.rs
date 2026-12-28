@@ -38,8 +38,10 @@ pub mod backup_stream;
 pub mod backups;
 pub mod blobs;
 pub mod blocking;
+pub mod branding;
 pub mod captcha;
 pub mod client_addr;
+mod compress;
 pub mod config;
 pub mod dehydrated;
 pub mod delayed;
@@ -63,6 +65,7 @@ pub mod import;
 pub mod inbound;
 pub mod keys_routes;
 pub mod livekit;
+mod login_hint;
 pub mod mas;
 pub mod media;
 pub mod media_routes;
@@ -83,6 +86,7 @@ pub mod push_routes;
 pub mod push_rules;
 pub mod pushers;
 pub mod ratelimit;
+pub mod reauth;
 pub mod receipts;
 pub mod recovery;
 pub mod registration_stages;
@@ -158,6 +162,12 @@ pub struct AppState {
     /// Present exactly when upstream identity providers are configured
     /// (#610): sign-in delegated to them, accounts linked here.
     pub upstream: Option<Arc<upstream::Upstream>>,
+    /// The changes waiting for a new sign-in at an upstream provider, when
+    /// passwords are off (#1272).
+    pub reauth: Arc<reauth::Sessions>,
+    /// The loaded `[branding]` section; `None` leaves the built-in pages
+    /// as they are.
+    pub branding: Option<Arc<branding::Branding>>,
     pub federation: Arc<federation::Federation>,
     /// The one registry every counter in this server records into, and
     /// the one `/metrics` renders.
@@ -198,6 +208,25 @@ pub struct AppState {
     pub hub: Arc<hub::Hub>,
 }
 
+impl AppState {
+    /// Whether a local password can sign anyone in or change anything:
+    /// `[auth] password_login`.
+    #[must_use]
+    pub fn password_login_enabled(&self) -> bool {
+        self.config.auth.password_login
+    }
+
+    /// The shared refusal of every client API path that takes, sets or
+    /// recovers a password.
+    pub(crate) fn require_password_login(&self) -> Result<(), errors::MatrixError> {
+        if self.password_login_enabled() {
+            Ok(())
+        } else {
+            Err(errors::MatrixError::password_login_disabled())
+        }
+    }
+}
+
 /// Why the application cannot be built. Both are startup-fatal on purpose:
 /// a server without a signing key cannot create a single valid event, and a
 /// preview allow-list that failed to parse must not fail *open*.
@@ -211,6 +240,7 @@ pub enum AppError {
     Appservice(String),
     Email(String),
     Upstream(String),
+    Branding(String),
     /// The store could not be read to resume the stream (#815).
     Store(String),
 }
@@ -223,6 +253,7 @@ impl std::fmt::Display for AppError {
             Self::FederationConfig(why) => write!(formatter, "federation config: {why}"),
             Self::PushConfig(why) => write!(formatter, "push config: {why}"),
             Self::Captcha(why) => write!(formatter, "captcha: {why}"),
+            Self::Branding(why) => write!(formatter, "{why}"),
             Self::Appservice(why) => write!(formatter, "appservice registration: {why}"),
             Self::Email(why) => write!(formatter, "email: {why}"),
             Self::Upstream(why) => write!(formatter, "upstream identity provider: {why}"),
@@ -572,9 +603,7 @@ fn app_state_with(
         .auth
         .builtin_oidc
         .then(|| Arc::new(oidc::BuiltinOidc::new()));
-    let upstream = upstream::Upstream::new(&config.auth.upstream_oidc)
-        .map_err(AppError::Upstream)?
-        .map(Arc::new);
+    let upstream = upstream_for(&config)?;
     let push =
         Arc::new(push::Gateway::new(&config.push.allow_internal).map_err(AppError::PushConfig)?);
     let captcha = captcha_for(&config)?;
@@ -585,6 +614,7 @@ fn app_state_with(
     let store_for_sfu = Arc::clone(&store);
     let state = AppState {
         transactions: Arc::new(policy::TransactionLocks::default()),
+        branding: branding_for(&config)?,
         config: Arc::new(config),
         store,
         limiter,
@@ -606,6 +636,7 @@ fn app_state_with(
         delegated,
         oidc: oidc_provider,
         upstream,
+        reauth: Arc::default(),
         federation,
         delayed,
         push,
@@ -623,6 +654,22 @@ fn app_state_with(
     };
     probe_resident_rooms(&state);
     Ok(state)
+}
+
+/// The `[[auth.upstream_oidc]]` providers; `None` without any.
+fn upstream_for(config: &Config) -> Result<Option<Arc<upstream::Upstream>>, AppError> {
+    Ok(upstream::Upstream::new(&config.auth.upstream_oidc)
+        .map_err(AppError::Upstream)?
+        .map(Arc::new))
+}
+
+/// The `[branding]` files, read once; `None` leaves the pages as shipped.
+fn branding_for(config: &Config) -> Result<Option<Arc<branding::Branding>>, AppError> {
+    let loaded = config.branding.as_ref().map(branding::Branding::load);
+    Ok(loaded
+        .transpose()
+        .map_err(AppError::Branding)?
+        .map(Arc::new))
 }
 
 /// Resident rooms are counted at scrape time, from the registry itself,
@@ -788,6 +835,7 @@ fn spawn_delivery_loops(state: &AppState) {
                 account_data: Arc::downgrade(&state.account_data),
                 profiles: Arc::downgrade(&state.profiles),
                 gateway: Arc::downgrade(&state.push),
+                metrics: Arc::downgrade(&state.metrics),
             },
             std::time::Duration::from_millis(state.config.federation.retry_base_ms),
         ));

@@ -7,7 +7,7 @@ use spindle_server::Config;
 use spindle_store::FjallStore;
 
 /// `spindle sfu on|off|status <config>`.
-const SFU_USAGE: &str = "usage: spindle sfu on|off|status <config>";
+pub(super) const SFU_USAGE: &str = "usage: spindle sfu on|off|status <config>";
 
 pub(super) async fn sfu_command() -> ExitCode {
     let (Some(action), Some(config_path)) = (std::env::args().nth(2), std::env::args().nth(3))

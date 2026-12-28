@@ -37,6 +37,14 @@ services:
       - caddy-data:/data
       - caddy-config:/config
 
+networks:
+  default:
+    ipam:
+      config:
+        # Fixed, so that `trusted_proxies` in spindle.toml can name it. If it
+        # collides with a network you have, change it in both places.
+        - subnet: 172.31.250.0/24
+
 volumes:
   spindle-data:
   caddy-data:

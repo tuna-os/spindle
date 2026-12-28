@@ -9,6 +9,12 @@
 //! node that is cut off. Without that, a "gone" server's outbox would still
 //! deliver. The test's own client requests go to the listener directly, so
 //! a partitioned server can still be driven.
+//!
+//! [`Node::hold_sends`] is the narrower switch: it makes ordinary `/send`
+//! transactions wait at the proxy and lets every other request through, hub
+//! submissions included. The proxy also counts what crosses it
+//! ([`Node::received`]). Both need to see each request, not each
+//! connection, so the proxy lets a connection carry one request only.
 
 #![allow(dead_code, reason = "shared by test binaries that each use a part")]
 
@@ -28,6 +34,35 @@ use tokio::sync::watch;
 static SWITCHES: LazyLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
     LazyLock::new(Mutex::default);
 
+/// The path of an ordinary transaction: what [`Node::hold_sends`] holds.
+const SEND_PATH: &str = "/_matrix/federation/v1/send/";
+/// The path of a hub submission.
+const SUBMIT_PATH: &str = "/_matrix/federation/unstable/org.spindle.msc3995/submit/";
+
+/// What crossed one or more proxies. A request is counted at the server it
+/// goes to, so the sum over a room's servers is what they all sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// Ordinary `/send` transactions.
+    pub sends: u64,
+    /// Hub submissions, those answered "stale head" included.
+    pub submits: u64,
+    /// Every other request: probes, checkpoints, recovery, key fetches.
+    pub others: u64,
+    /// Bytes of the requests, heads and bodies, as the sender wrote them.
+    pub request_bytes: u64,
+    /// Bytes of the answers, heads and bodies.
+    pub answer_bytes: u64,
+    /// Requests that have no complete answer yet, held ones included.
+    pub open: u64,
+}
+
+impl Traffic {
+    pub fn requests(&self) -> u64 {
+        self.sends + self.submits + self.others
+    }
+}
+
 /// One full homeserver, reached by peers through a proxy it can close.
 pub struct Node {
     _dir: TempDir,
@@ -39,11 +74,18 @@ pub struct Node {
     pub store: Arc<FjallStore>,
     client: reqwest::Client,
     cut: watch::Sender<bool>,
+    held: watch::Sender<bool>,
+    received: Arc<Mutex<Traffic>>,
 }
 
 impl Node {
     /// A node with `[federation.hub] enabled` as given.
     pub async fn start(hub: bool) -> Node {
+        Self::start_with(hub, 1500).await
+    }
+
+    /// [`Node::start`], with how long a participant waits for its hub.
+    pub async fn start_with(hub: bool, submit_timeout_ms: u64) -> Node {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let direct = listener.local_addr().unwrap().to_string();
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -51,10 +93,12 @@ impl Node {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         let hub_section = if hub {
-            "[federation.hub]\nenabled = true\nsubmit_timeout_ms = 1500\nsubmit_attempts = 10\n\
-             failover_after_ms = 400\ncheckpoint_interval = 4\n"
+            format!(
+                "[federation.hub]\nenabled = true\nsubmit_timeout_ms = {submit_timeout_ms}\n\
+                 submit_attempts = 10\nfailover_after_ms = 400\ncheckpoint_interval = 4\n"
+            )
         } else {
-            ""
+            String::new()
         };
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n\
@@ -78,7 +122,15 @@ impl Node {
         });
         let (cut, _) = watch::channel(false);
         SWITCHES.lock().unwrap().insert(name.clone(), cut.clone());
-        tokio::spawn(forward(proxy, direct.clone(), cut.clone()));
+        let (held, _) = watch::channel(false);
+        let received = Arc::new(Mutex::new(Traffic::default()));
+        tokio::spawn(forward(
+            proxy,
+            direct.clone(),
+            cut.clone(),
+            held.clone(),
+            Arc::clone(&received),
+        ));
         Node {
             _dir: dir,
             name,
@@ -87,6 +139,8 @@ impl Node {
             store,
             client: reqwest::Client::new(),
             cut,
+            held,
+            received,
         }
     }
 
@@ -94,6 +148,20 @@ impl Node {
     /// it.
     pub fn partition(&self, cut: bool) {
         self.cut.send_replace(cut);
+    }
+
+    /// Hold the ordinary `/send` transactions that reach this node, or let
+    /// the held ones go on. A held transaction waits; it is not refused, so
+    /// its sender does not back off or send it again. Everything else goes
+    /// through. Holding every node of a room holds all its transactions.
+    /// Release within the sender's request timeout (a minute).
+    pub fn hold_sends(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+
+    /// What other servers have sent this node so far.
+    pub fn received(&self) -> Traffic {
+        *self.received.lock().unwrap()
     }
 
     pub async fn request(
@@ -180,12 +248,12 @@ impl Node {
                 Some(token),
                 // Anyone may set the topic, so a joined user's state event
                 // can go through the hub like a message does; and anyone
-                // may send `m.room.hub`, so any server's user can hand the
+                // may send `org.spindle.msc3995.hub`, so any server's user can hand the
                 // hub over or claim it.
                 Some(&json!({
                     "preset": "public_chat",
                     "power_level_content_override": {
-                        "events": { "m.room.topic": 0, "m.room.hub": 0 },
+                        "events": { "m.room.topic": 0, "org.spindle.msc3995.hub": 0 },
                     },
                 })),
             )
@@ -194,18 +262,18 @@ impl Node {
         body["room_id"].as_str().unwrap().to_owned()
     }
 
-    /// Name this node the room's hub: an `m.room.hub` sent by `token`.
+    /// Name this node the room's hub: an `org.spindle.msc3995.hub` sent by `token`.
     pub async fn designate_hub(&self, token: &str, room: &str) -> String {
         self.designate_hub_with(token, room, &json!({})).await
     }
 
-    /// An `m.room.hub` with `content`, sent by `token`: the first one, a
+    /// An `org.spindle.msc3995.hub` with `content`, sent by `token`: the first one, a
     /// handoff to this node, or whatever the content makes it.
     pub async fn designate_hub_with(&self, token: &str, room: &str, content: &Value) -> String {
         let (status, body) = self
             .request(
                 reqwest::Method::PUT,
-                &format!("/_matrix/client/v3/rooms/{room}/state/m.room.hub"),
+                &format!("/_matrix/client/v3/rooms/{room}/state/org.spindle.msc3995.hub"),
                 Some(token),
                 Some(content),
             )
@@ -314,61 +382,113 @@ impl Node {
     }
 }
 
-/// Forward each connection to `direct` until the node, or the node the
-/// connection comes from, is cut off; while either is, refuse new ones and
-/// drop the ones open.
-async fn forward(proxy: tokio::net::TcpListener, direct: String, cut: watch::Sender<bool>) {
+/// Accept for a node's proxy, one request for each connection, until the
+/// node is cut off. While it is, or while the request's origin is, a
+/// connection is dropped.
+async fn forward(
+    proxy: tokio::net::TcpListener,
+    direct: String,
+    cut: watch::Sender<bool>,
+    held: watch::Sender<bool>,
+    received: Arc<Mutex<Traffic>>,
+) {
     loop {
-        let Ok((mut inbound, _)) = proxy.accept().await else {
+        let Ok((inbound, _)) = proxy.accept().await else {
             return;
         };
         if *cut.borrow() {
             drop(inbound);
             continue;
         }
-        let direct = direct.clone();
-        let mut to = cut.subscribe();
-        tokio::spawn(async move {
-            let Some((head, origin)) = request_head(&mut inbound).await else {
-                return;
-            };
-            let mut from = origin.and_then(|origin| {
-                SWITCHES
-                    .lock()
-                    .unwrap()
-                    .get(&origin)
-                    .map(watch::Sender::subscribe)
-            });
-            if *to.borrow() || from.as_ref().is_some_and(|from| *from.borrow()) {
-                return;
-            }
-            let Ok(mut outbound) = tokio::net::TcpStream::connect(&direct).await else {
-                return;
-            };
-            if outbound.write_all(&head).await.is_err() {
-                return;
-            }
-            let from_cut = async {
-                match from.as_mut() {
-                    Some(from) => drop(from.wait_for(|cut| *cut).await),
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                _ = to.wait_for(|cut| *cut) => {}
-                () = from_cut => {}
-            }
-        });
+        tokio::spawn(relay(
+            inbound,
+            direct.clone(),
+            cut.subscribe(),
+            held.subscribe(),
+            Arc::clone(&received),
+        ));
     }
 }
 
-/// The head of the first request on `inbound`, and the server that signed
-/// it, if it is signed. The connection's later requests come from the same
-/// server, so one signed request names it for all of them. An unsigned
-/// request (a key fetch) gets `connection: close`, so that it is the only
-/// request on its connection.
-async fn request_head(inbound: &mut tokio::net::TcpStream) -> Option<(Vec<u8>, Option<String>)> {
+/// Relay one request and its answer, and count them. Both ends of it must
+/// stay connected, and a `/send` waits while the node holds them.
+async fn relay(
+    mut inbound: tokio::net::TcpStream,
+    direct: String,
+    mut to: watch::Receiver<bool>,
+    mut held: watch::Receiver<bool>,
+    received: Arc<Mutex<Traffic>>,
+) {
+    let Some(request) = request_head(&mut inbound).await else {
+        return;
+    };
+    let mut from = request.origin.as_ref().and_then(|origin| {
+        SWITCHES
+            .lock()
+            .unwrap()
+            .get(origin)
+            .map(watch::Sender::subscribe)
+    });
+    if *to.borrow() || from.as_ref().is_some_and(|from| *from.borrow()) {
+        return;
+    }
+    {
+        let mut received = received.lock().unwrap();
+        if request.path.starts_with(SEND_PATH) {
+            received.sends += 1;
+        } else if request.path.starts_with(SUBMIT_PATH) {
+            received.submits += 1;
+        } else {
+            received.others += 1;
+        }
+        received.request_bytes += request.received;
+        received.open += 1;
+    }
+    let from_cut = async {
+        match from.as_mut() {
+            Some(from) => drop(from.wait_for(|cut| *cut).await),
+            None => std::future::pending().await,
+        }
+    };
+    let exchange = async {
+        if request.path.starts_with(SEND_PATH) {
+            held.wait_for(|held| !*held).await.ok()?;
+        }
+        let mut outbound = tokio::net::TcpStream::connect(&direct).await.ok()?;
+        outbound.write_all(&request.head).await.ok()?;
+        tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
+            .await
+            .ok()
+    };
+    let copied = tokio::select! {
+        copied = exchange => copied,
+        _ = to.wait_for(|cut| *cut) => None,
+        () = from_cut => None,
+    };
+    let mut received = received.lock().unwrap();
+    received.open -= 1;
+    if let Some((asked, answered)) = copied {
+        received.request_bytes += asked;
+        received.answer_bytes += answered;
+    }
+}
+
+/// The start of a request, as the proxy read it.
+struct RequestHead {
+    /// What to pass on: the head with `connection: close` added, and
+    /// whatever of the body came with it.
+    head: Vec<u8>,
+    /// How many bytes the sender wrote for that.
+    received: u64,
+    path: String,
+    /// The server that signed the request, if it is signed.
+    origin: Option<String>,
+}
+
+/// The head of the request on `inbound`. It gets `connection: close`, so
+/// that it is the only request on its connection: a second one would pass
+/// without a look at its path, its origin or the switches.
+async fn request_head(inbound: &mut tokio::net::TcpStream) -> Option<RequestHead> {
     let mut head = Vec::new();
     let mut chunk = [0; 4096];
     let end = loop {
@@ -385,26 +505,30 @@ async fn request_head(inbound: &mut tokio::net::TcpStream) -> Option<(Vec<u8>, O
             return None;
         }
     };
-    let origin = String::from_utf8_lossy(&head[..end])
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            if !name.eq_ignore_ascii_case("authorization") {
-                return None;
-            }
-            let (_, origin) = value.split_once("origin=")?;
-            origin
-                .trim_start_matches('"')
-                .split(['"', ','])
-                .next()
-                .map(str::to_owned)
-        });
-    if origin.is_none() {
-        let body = head.split_off(end + 2);
-        head.extend_from_slice(b"connection: close\r\n");
-        head.extend_from_slice(&body);
-    }
-    Some((head, origin))
+    let received = head.len() as u64;
+    let text = String::from_utf8_lossy(&head[..end]).into_owned();
+    let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+    let origin = text.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.eq_ignore_ascii_case("authorization") {
+            return None;
+        }
+        let (_, origin) = value.split_once("origin=")?;
+        origin
+            .trim_start_matches('"')
+            .split(['"', ','])
+            .next()
+            .map(str::to_owned)
+    });
+    let body = head.split_off(end + 2);
+    head.extend_from_slice(b"connection: close\r\n");
+    head.extend_from_slice(&body);
+    Some(RequestHead {
+        head,
+        received,
+        path,
+        origin,
+    })
 }
 
 fn txn() -> String {

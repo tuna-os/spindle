@@ -834,3 +834,147 @@ async fn inline_updates_are_kept_to_the_configured_count() {
     let held = b.state.devices.all_device_keys(&alice).unwrap();
     assert!(held.len() <= 2, "{:?}", held.keys());
 }
+
+/// A fetch in flight holds the user's turn for as long as their server
+/// takes to answer. Another update about them must not wait for it: it is
+/// in a transaction, and a peer that stalls its answers would then hold a
+/// slot every other server's transactions need.
+#[tokio::test]
+async fn an_update_does_not_wait_for_a_fetch_in_flight() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    let device = a.new_device("alice", &alice).await;
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    // The turn, held as a fetch that is never answered would hold it.
+    let turn = b.state.devices.device_list_turn(&alice).await;
+    let update = |stream_id: u64| {
+        json!({
+            "edu_type": "m.device_list_update",
+            "content": {
+                "user_id": alice, "device_id": device,
+                "stream_id": stream_id, "prev_id": [stream_id - 1],
+                "keys": device_keys(&alice, &device),
+            },
+        })
+    };
+    let sent = a.send_edus(
+        &b,
+        "behind",
+        (0..20).map(|n| update(1_000_000 + n)).collect(),
+    );
+    tokio::time::timeout(Duration::from_secs(20), sent)
+        .await
+        .expect("the transaction waited for the fetch");
+    drop(turn);
+    // None of them is lost: one fetch answers for all twenty.
+    assert!(
+        eventually(|| b
+            .state
+            .devices
+            .remote_device_list_stream_id(&alice)
+            .unwrap()
+            == Some(1_000_019))
+        .await,
+        "the updates were not accounted for"
+    );
+    assert_eq!(a.refetches(), 1);
+}
+
+/// The cap holds for what a peer says when a client asks for its users'
+/// keys, as it does for what it sends unasked.
+#[tokio::test]
+async fn queried_devices_are_kept_to_the_configured_count() {
+    let a = Node::start().await;
+    let b = Node::start_with("[limits]\ndevices_per_remote_user = 2\n").await;
+    let (_, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    for _ in 0..4 {
+        a.new_device("alice", &alice).await;
+    }
+    let answer = b
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/keys/query",
+            Some(&bob_token),
+            Some(&json!({ "device_keys": { &alice: [] } })),
+        )
+        .await;
+    assert_eq!(answer["device_keys"][&alice].as_object().unwrap().len(), 4);
+    let held = b.state.devices.all_device_keys(&alice).unwrap();
+    assert_eq!(held.len(), 2, "{:?}", held.keys());
+}
+
+/// Cross-signing a device changes its keys, and a peer only has what it was
+/// last sent: without an update it keeps the unsigned keys from login and
+/// treats a verified device as unverified.
+#[tokio::test]
+async fn signing_a_device_announces_its_signed_keys() {
+    let a = Node::start().await;
+    let b = Node::start().await;
+    let (alice_token, alice) = a.register("alice").await;
+    let (bob_token, _) = b.register("bob").await;
+    a.share_room_with(&b, &alice_token, &bob_token).await;
+    let device = a
+        .request(
+            reqwest::Method::GET,
+            "/_matrix/client/v3/account/whoami",
+            Some(&alice_token),
+            None,
+        )
+        .await["device_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut keys = device_keys(&alice, &device);
+    a.request(
+        reqwest::Method::POST,
+        "/_matrix/client/v3/keys/upload",
+        Some(&alice_token),
+        Some(&json!({ "device_keys": keys })),
+    )
+    .await;
+    assert!(eventually(|| !b.device_list_updates().is_empty()).await);
+
+    keys["signatures"] = json!({ alice.clone(): { "ed25519:selfsigning": "signature" } });
+    let upload = json!({ alice.clone(): { device.clone(): keys } });
+    let sign = async || {
+        let answer = a
+            .request(
+                reqwest::Method::POST,
+                "/_matrix/client/v3/keys/signatures/upload",
+                Some(&alice_token),
+                Some(&upload),
+            )
+            .await;
+        assert_eq!(answer["failures"], json!({}));
+    };
+    sign().await;
+    assert!(
+        eventually(|| b.device_list_updates().len() >= 2).await,
+        "the signature was never announced: {:?}",
+        b.device_list_updates()
+    );
+    let updates = b.device_list_updates();
+    assert_eq!(updates[1]["device_id"], device.as_str());
+    assert_eq!(updates[1]["keys"]["signatures"], keys["signatures"]);
+    assert_eq!(updates[1]["prev_id"], json!([updates[0]["stream_id"]]));
+    assert!(
+        eventually(|| {
+            b.state.devices.all_device_keys(&alice).unwrap()[&device]["signatures"]
+                == keys["signatures"]
+        })
+        .await
+    );
+
+    // The same signature again changes nothing, so the next update on the
+    // chain is the next real change.
+    sign().await;
+    let second = a.new_device("alice", &alice).await;
+    assert!(eventually(|| b.device_list_updates().len() >= 3).await);
+    let updates = b.device_list_updates();
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(updates[2]["device_id"], second.as_str());
+    assert_eq!(a.refetches(), 0);
+}

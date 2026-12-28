@@ -2,8 +2,11 @@
 
 use crate::AppState;
 use crate::auth::{AccountAuthenticated, Authenticated};
+use crate::config::SupportConfig;
 use crate::errors::MatrixError;
 use crate::inbound::federation_origin;
+use crate::media::{MediaError, MediaRecord, Quota};
+use crate::previews::PreviewError;
 use crate::ratelimit::{Budget, limit_write};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
@@ -118,40 +121,56 @@ async fn upload_media(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, MatrixError> {
     limit_write(&state, Budget::MediaUpload, &identity.user_id)?;
-    // The uploader's claim about the type, not a guess at it. Sniffing would
-    // mean the server deciding a file is HTML and then having to be right
-    // about that forever; taking the claim and refusing to render anything
-    // risky inline is the safer half of the same problem.
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_owned();
     let media_id = state
         .media
         .put(
             &body,
-            &content_type,
+            declared_content_type(&headers),
             query.filename.as_deref(),
             &identity.user_id,
             upload_quota(&state, &identity.user_id)?,
         )
         .await
-        .map_err(|error| upload_error(&state, &error))?;
+        .map_err(|error| {
+            upload_error(&error, state.config.server.support.as_ref(), || {
+                state.config.client_base_url()
+            })
+        })?;
     Ok(Json(json!({
         "content_uri": format!("mxc://{}/{media_id}", state.config.server.name),
     })))
 }
 
-/// Whether `user_id`'s upload is held to the media quota: not when there is
-/// none, and not for the accounts the write budgets exempt.
-fn upload_quota(state: &AppState, user_id: &str) -> Result<crate::media::Quota, MatrixError> {
-    if state.media.quota_bytes().is_none()
-        || crate::ratelimit::exempt_from_write_limits(state, user_id)?
-    {
-        return Ok(crate::media::Quota::Exempt);
+/// The type the uploader declared, or the one for bytes of no known type.
+fn declared_content_type(headers: &axum::http::HeaderMap) -> &str {
+    // The uploader's claim about the type, not a guess at it. Sniffing would
+    // mean the server deciding a file is HTML and then having to be right
+    // about that forever; taking the claim and refusing to render anything
+    // risky inline is the safer half of the same problem.
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/octet-stream")
+}
+
+/// [`quota_for`], for `user_id` on this server.
+fn upload_quota(state: &AppState, user_id: &str) -> Result<Quota, MatrixError> {
+    quota_for(state.media.quota_bytes(), || {
+        crate::ratelimit::exempt_from_write_limits(state, user_id)
+    })
+}
+
+/// Whether an upload is held to the media quota: not when there is none, and
+/// not for the accounts the write budgets exempt. `exempt` reads the account,
+/// so it is asked only when there is a quota to be exempt from.
+fn quota_for(
+    quota_bytes: Option<u64>,
+    exempt: impl FnOnce() -> Result<bool, MatrixError>,
+) -> Result<Quota, MatrixError> {
+    if quota_bytes.is_none() || exempt()? {
+        return Ok(Quota::Exempt);
     }
-    Ok(crate::media::Quota::Enforced)
+    Ok(Quota::Enforced)
 }
 
 /// [`media_error`], with the fields MSC4335 (spec v1.18) requires on
@@ -159,18 +178,18 @@ fn upload_quota(state: &AppState, user_id: &str) -> Result<crate::media::Quota, 
 /// `[server.support]` contact falls back to its own base URL. `can_upgrade`
 /// is false because Spindle has no account tiers. `admin_contact` stays for
 /// clients that read the older `M_RESOURCE_LIMIT_EXCEEDED` shape.
-fn upload_error(state: &AppState, error: &crate::media::MediaError) -> MatrixError {
+fn upload_error(
+    error: &MediaError,
+    support: Option<&SupportConfig>,
+    client_base_url: impl FnOnce() -> String,
+) -> MatrixError {
     let mut refusal = media_error(error);
-    if matches!(error, crate::media::MediaError::QuotaExceeded { .. }) {
-        let contact = admin_contact(state);
+    if matches!(error, MediaError::QuotaExceeded { .. }) {
+        let contact = admin_contact(support);
         let mut extra = serde_json::Map::new();
         extra.insert(
             "info_uri".to_owned(),
-            Value::String(
-                contact
-                    .clone()
-                    .unwrap_or_else(|| state.config.client_base_url()),
-            ),
+            Value::String(contact.clone().unwrap_or_else(client_base_url)),
         );
         extra.insert("can_upgrade".to_owned(), Value::Bool(false));
         if let Some(contact) = contact {
@@ -184,8 +203,8 @@ fn upload_error(state: &AppState, error: &crate::media::MediaError) -> MatrixErr
 /// A URI for reaching this server's administrator, from
 /// `[server.support]`: the support page, else an admin's address, else
 /// anyone's.
-fn admin_contact(state: &AppState) -> Option<String> {
-    let support = state.config.server.support.as_ref()?;
+fn admin_contact(support: Option<&SupportConfig>) -> Option<String> {
+    let support = support?;
     if let Some(page) = &support.support_page {
         return Some(page.clone());
     }
@@ -240,18 +259,26 @@ async fn preview_url(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    match state.previews.preview(&query.url, now).await {
-        Ok(og) => Ok(Json(og)),
-        // A refused URL and an unfetchable page must stay distinguishable:
-        // the refusal is policy and retrying is pointless; the fetch failure
-        // is the internet being the internet.
-        Err(crate::previews::PreviewError::Refused(why)) => Err(MatrixError::forbidden(&why)),
-        Err(crate::previews::PreviewError::Unfetchable(why)) => Err(MatrixError::new(
+    state
+        .previews
+        .preview(&query.url, now)
+        .await
+        .map(Json)
+        .map_err(|error| preview_error(&error))
+}
+
+/// A refused URL and an unfetchable page must stay distinguishable: the
+/// refusal is policy and retrying is pointless; the fetch failure is the
+/// internet being the internet.
+fn preview_error(error: &PreviewError) -> MatrixError {
+    match error {
+        PreviewError::Refused(why) => MatrixError::forbidden(why),
+        PreviewError::Unfetchable(why) => MatrixError::new(
             StatusCode::BAD_GATEWAY,
             "M_UNKNOWN",
             format!("cannot preview that page: {why}"),
-        )),
-        Err(crate::previews::PreviewError::Storage(why)) => Err(MatrixError::internal(&why)),
+        ),
+        PreviewError::Storage(why) => MatrixError::internal(why),
     }
 }
 
@@ -373,9 +400,7 @@ async fn stored_media_id(
             if cached {
                 Ok(cache_id)
             } else {
-                Err(media_error(&crate::media::MediaError::Unknown(
-                    media_id.to_owned(),
-                )))
+                Err(media_error(&MediaError::Unknown(media_id.to_owned())))
             }
         }
     }
@@ -399,8 +424,15 @@ async fn serve_media(
         .bytes(&media_id)
         .await
         .map_err(|error| media_error(&error))?;
+    download_response(&record, bytes)
+}
 
-    let mut response = axum::response::Response::builder()
+/// A file as the client download routes send it.
+fn download_response(
+    record: &MediaRecord,
+    bytes: Vec<u8>,
+) -> Result<axum::response::Response, MatrixError> {
+    axum::response::Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, &record.content_type)
         .header(
@@ -417,11 +449,7 @@ async fn serve_media(
             "sandbox; default-src 'none'; script-src 'none'; plugin-types application/pdf; \
              style-src 'unsafe-inline'; object-src 'self';",
         )
-        .header("cross-origin-resource-policy", "cross-origin");
-    if let Some(headers) = response.headers_mut() {
-        let _ = headers;
-    }
-    response
+        .header("cross-origin-resource-policy", "cross-origin")
         .body(axum::body::Body::from(bytes))
         .map_err(|error| MatrixError::internal(&error.to_string()))
 }
@@ -439,18 +467,11 @@ async fn cached_remote_media(
     user_id: &str,
 ) -> Result<String, MatrixError> {
     let cache_id = crate::media::Media::remote_id(server_name, media_id);
-    // An empty record is not a copy. Servers before the `Location` fix
-    // cached a CDN-hosted file as zero bytes, and federation no longer
-    // yields one, so an empty record is always that and is fetched again.
-    // Not one an admin has marked: the fetch writes a fresh record, and
-    // that would lift a quarantine or a protection.
     let cached = state
         .media
         .record(&cache_id)
         .map_err(|error| media_error(&error))?
-        .is_some_and(|record| {
-            record.size > 0 || record.quarantined_by.is_some() || record.protected_by.is_some()
-        });
+        .is_some_and(|record| counts_as_copy(&record));
     if !cached {
         // Only a fetch spends: a hit costs this server nothing, and the
         // budget exists for the fetch and the bytes it leaves behind.
@@ -479,6 +500,17 @@ async fn cached_remote_media(
             .map_err(|error| media_error(&error))?;
     }
     Ok(cache_id)
+}
+
+/// Whether the record cached for a remote item stands in for fetching it.
+///
+/// An empty record is not a copy. Servers before the `Location` fix cached a
+/// CDN-hosted file as zero bytes, and federation no longer yields one, so an
+/// empty record is always that and is fetched again. Not one an admin has
+/// marked: the fetch writes a fresh record, and that would lift a quarantine
+/// or a protection.
+fn counts_as_copy(record: &MediaRecord) -> bool {
+    record.size > 0 || record.quarantined_by.is_some() || record.protected_by.is_some()
 }
 
 /// `GET /_matrix/federation/v1/media/download/{mediaId}` (MSC3916).
@@ -530,14 +562,8 @@ async fn federation_media_thumbnail(
     let (Some(width), Some(height)) = (query.width, query.height) else {
         return Err(MatrixError::missing_param("width and height are required"));
     };
-    if width == 0 || height == 0 {
-        return Err(MatrixError::new(
-            StatusCode::BAD_REQUEST,
-            "M_INVALID_PARAM",
-            "width and height must be positive",
-        ));
-    }
-    let crop = query.method.as_deref() == Some("crop");
+    check_thumbnail_size(width, height)?;
+    let crop = is_crop(query.method.as_deref());
     let (content_type, bytes) = state
         .media
         .thumbnail(&media_id, width, height, crop)
@@ -641,19 +667,37 @@ async fn serve_thumbnail(
     remote: Remote<'_>,
 ) -> Result<axum::response::Response, MatrixError> {
     let media_id = stored_media_id(state, server_name, media_id, remote).await?;
-    if query.width == 0 || query.height == 0 {
+    check_thumbnail_size(query.width, query.height)?;
+    let crop = is_crop(query.method.as_deref());
+    let (content_type, bytes) = state
+        .media
+        .thumbnail(&media_id, query.width, query.height, crop)
+        .await
+        .map_err(|error| media_error(&error))?;
+    thumbnail_response(&content_type, bytes)
+}
+
+fn check_thumbnail_size(width: u32, height: u32) -> Result<(), MatrixError> {
+    if width == 0 || height == 0 {
         return Err(MatrixError::new(
             StatusCode::BAD_REQUEST,
             "M_INVALID_PARAM",
             "width and height must be positive",
         ));
     }
-    let crop = query.method.as_deref() == Some("crop");
-    let (content_type, bytes) = state
-        .media
-        .thumbnail(&media_id, query.width, query.height, crop)
-        .await
-        .map_err(|error| media_error(&error))?;
+    Ok(())
+}
+
+/// Every method but `crop` scales, one this server does not know included.
+fn is_crop(method: Option<&str>) -> bool {
+    method == Some("crop")
+}
+
+/// A thumbnail as the client routes send it.
+fn thumbnail_response(
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> Result<axum::response::Response, MatrixError> {
     axum::response::Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, content_type)
@@ -663,8 +707,8 @@ async fn serve_thumbnail(
         .map_err(|error| MatrixError::internal(&error.to_string()))
 }
 
-fn media_error(error: &crate::media::MediaError) -> MatrixError {
-    use crate::media::MediaError as Error;
+fn media_error(error: &MediaError) -> MatrixError {
+    use MediaError as Error;
     match error {
         Error::Unknown(_) | Error::Missing { .. } => {
             MatrixError::new(StatusCode::NOT_FOUND, "M_NOT_FOUND", error.to_string())
@@ -753,22 +797,363 @@ async fn upload_reserved_media(
             format!("{server_name} is not this server"),
         ));
     }
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_owned();
     state
         .media
         .put_reserved(
             &media_id,
             &body,
-            &content_type,
+            declared_content_type(&headers),
             query.filename.as_deref(),
             &identity.user_id,
             upload_quota(&state, &identity.user_id)?,
         )
         .await
-        .map_err(|error| upload_error(&state, &error))?;
+        .map_err(|error| {
+            upload_error(&error, state.config.server.support.as_ref(), || {
+                state.config.client_base_url()
+            })
+        })?;
     Ok(Json(json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SupportContact;
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use axum::response::Response;
+
+    fn contact(role: &str, email: Option<&str>, matrix_id: Option<&str>) -> SupportContact {
+        SupportContact {
+            matrix_id: matrix_id.map(str::to_owned),
+            email_address: email.map(str::to_owned),
+            role: role.to_owned(),
+        }
+    }
+
+    fn support(page: Option<&str>, contacts: Vec<SupportContact>) -> SupportConfig {
+        SupportConfig {
+            contacts,
+            support_page: page.map(str::to_owned),
+        }
+    }
+
+    fn record(content_type: &str, filename: Option<&str>, size: usize) -> MediaRecord {
+        MediaRecord {
+            hash: "00".to_owned(),
+            content_type: content_type.to_owned(),
+            filename: filename.map(str::to_owned),
+            size,
+            uploaded_by: "@alice:example.org".to_owned(),
+            created_ts: None,
+            quarantined_by: None,
+            protected_by: None,
+        }
+    }
+
+    fn quota_exceeded() -> MediaError {
+        MediaError::QuotaExceeded {
+            used: 90,
+            size: 20,
+            quota: 100,
+        }
+    }
+
+    /// Every header, sorted by name, so an added one fails the test too.
+    fn headers_of(response: &Response) -> Vec<(&str, &str)> {
+        let mut headers: Vec<_> = response
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+            .collect();
+        headers.sort_unstable();
+        headers
+    }
+
+    async fn body_of(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn the_declared_type_is_the_header_or_octet_stream() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(declared_content_type(&headers), "application/octet-stream");
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        assert_eq!(declared_content_type(&headers), "image/png");
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_bytes(b"image/\xff").unwrap(),
+        );
+        assert_eq!(declared_content_type(&headers), "application/octet-stream");
+    }
+
+    #[test]
+    fn the_exemption_is_read_only_when_there_is_a_quota() {
+        let unread = quota_for(None, || panic!("no quota, so nothing to be exempt from"));
+        assert!(matches!(unread, Ok(Quota::Exempt)));
+        assert!(matches!(
+            quota_for(Some(100), || Ok(true)),
+            Ok(Quota::Exempt)
+        ));
+        assert!(matches!(
+            quota_for(Some(100), || Ok(false)),
+            Ok(Quota::Enforced)
+        ));
+        let failed = quota_for(Some(100), || Err(MatrixError::forbidden("no")));
+        assert_eq!(failed.err().unwrap().error, "no");
+    }
+
+    #[test]
+    fn the_admin_contact_prefers_the_page_then_an_admin_then_anyone() {
+        let security = contact("m.role.security", Some("sec@example.org"), None);
+        let admin = contact(
+            "m.role.admin",
+            Some("admin@example.org"),
+            Some("@admin:example.org"),
+        );
+        let both = vec![security.clone(), admin];
+
+        let page = support(Some("https://example.org/help"), both.clone());
+        assert_eq!(
+            admin_contact(Some(&page)).as_deref(),
+            Some("https://example.org/help")
+        );
+        assert_eq!(
+            admin_contact(Some(&support(None, both))).as_deref(),
+            Some("mailto:admin@example.org")
+        );
+
+        let empty_admin = contact("m.role.admin", None, None);
+        assert_eq!(
+            admin_contact(Some(&support(None, vec![empty_admin.clone(), security]))).as_deref(),
+            Some("mailto:sec@example.org")
+        );
+        let by_id = contact("m.role.admin", None, Some("@admin:example.org"));
+        assert_eq!(
+            admin_contact(Some(&support(None, vec![by_id]))).as_deref(),
+            Some("https://matrix.to/#/@admin:example.org")
+        );
+        assert_eq!(admin_contact(Some(&support(None, vec![empty_admin]))), None);
+        assert_eq!(admin_contact(None), None);
+    }
+
+    #[test]
+    fn a_quota_refusal_names_the_contact_or_the_base_url() {
+        let base = || "https://matrix.example.org".to_owned();
+        let unnamed = upload_error(&quota_exceeded(), None, base);
+        assert_eq!(unnamed.status, StatusCode::FORBIDDEN);
+        assert_eq!(unnamed.errcode, "M_USER_LIMIT_EXCEEDED");
+        assert_eq!(
+            Value::Object(*unnamed.extra.unwrap()),
+            json!({ "info_uri": "https://matrix.example.org", "can_upgrade": false })
+        );
+
+        let page = support(Some("https://example.org/help"), Vec::new());
+        let named = upload_error(&quota_exceeded(), Some(&page), || {
+            panic!("the contact is the info_uri")
+        });
+        assert_eq!(
+            Value::Object(*named.extra.unwrap()),
+            json!({
+                "info_uri": "https://example.org/help",
+                "can_upgrade": false,
+                "admin_contact": "https://example.org/help",
+            })
+        );
+    }
+
+    #[test]
+    fn other_upload_errors_get_no_extra_fields() {
+        let page = support(Some("https://example.org/help"), Vec::new());
+        let error = MediaError::TooLarge { size: 2, limit: 1 };
+        let refusal = upload_error(&error, Some(&page), || panic!("not a quota refusal"));
+        assert_eq!(refusal.errcode, "M_TOO_LARGE");
+        assert_eq!(refusal.error, error.to_string());
+        assert!(refusal.extra.is_none());
+    }
+
+    #[test]
+    fn each_media_error_has_its_status_and_code() {
+        let id = || "abc".to_owned();
+        let cases = [
+            (MediaError::Unknown(id()), 404, "M_NOT_FOUND"),
+            (
+                MediaError::Missing {
+                    media_id: id(),
+                    hash: "00".to_owned(),
+                },
+                404,
+                "M_NOT_FOUND",
+            ),
+            (MediaError::NotYetUploaded(id()), 504, "M_NOT_YET_UPLOADED"),
+            (
+                MediaError::AlreadyUploaded(id()),
+                409,
+                "M_CANNOT_OVERWRITE_MEDIA",
+            ),
+            (MediaError::NotReserver(id()), 403, "M_FORBIDDEN"),
+            (MediaError::TooManyPending(5), 429, "M_LIMIT_EXCEEDED"),
+            (
+                MediaError::TooLarge { size: 2, limit: 1 },
+                413,
+                "M_TOO_LARGE",
+            ),
+            (
+                MediaError::ImageTooLarge {
+                    pixels: 2,
+                    limit: 1,
+                },
+                413,
+                "M_TOO_LARGE",
+            ),
+            (quota_exceeded(), 403, "M_USER_LIMIT_EXCEEDED"),
+            (
+                MediaError::Unsupported("text/plain".to_owned()),
+                400,
+                "M_UNSUPPORTED",
+            ),
+            (
+                MediaError::Unreadable("bad png".to_owned()),
+                400,
+                "M_UNSUPPORTED",
+            ),
+        ];
+        for (error, status, errcode) in cases {
+            let refusal = media_error(&error);
+            assert_eq!(refusal.status.as_u16(), status, "{error:?}");
+            assert_eq!(refusal.errcode, errcode, "{error:?}");
+            assert_eq!(refusal.error, error.to_string());
+        }
+        let other = media_error(&MediaError::Io("disk".to_owned()));
+        assert_eq!(other.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_refused_preview_differs_from_an_unfetchable_one() {
+        let refused = preview_error(&PreviewError::Refused("private address".to_owned()));
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.errcode, "M_FORBIDDEN");
+        assert_eq!(refused.error, "private address");
+
+        let unfetchable = preview_error(&PreviewError::Unfetchable("timed out".to_owned()));
+        assert_eq!(unfetchable.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(unfetchable.errcode, "M_UNKNOWN");
+        assert_eq!(unfetchable.error, "cannot preview that page: timed out");
+
+        let storage = preview_error(&PreviewError::Storage("disk".to_owned()));
+        let internal = MatrixError::internal("disk");
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(storage.errcode, internal.errcode);
+        assert_eq!(storage.error, internal.error);
+    }
+
+    #[test]
+    fn an_empty_record_is_a_copy_only_when_an_admin_marked_it() {
+        let empty = record("image/png", None, 0);
+        assert!(!counts_as_copy(&empty));
+        assert!(counts_as_copy(&record("image/png", None, 1)));
+        let admin = Some("@admin:example.org".to_owned());
+        assert!(counts_as_copy(&MediaRecord {
+            quarantined_by: admin.clone(),
+            ..empty.clone()
+        }));
+        assert!(counts_as_copy(&MediaRecord {
+            protected_by: admin,
+            ..empty
+        }));
+    }
+
+    #[test]
+    fn a_thumbnail_needs_a_positive_width_and_height() {
+        for (width, height) in [(0, 1), (1, 0), (0, 0)] {
+            let refusal = check_thumbnail_size(width, height).unwrap_err();
+            assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
+            assert_eq!(refusal.errcode, "M_INVALID_PARAM");
+            assert_eq!(refusal.error, "width and height must be positive");
+        }
+        assert!(check_thumbnail_size(1, 1).is_ok());
+    }
+
+    #[test]
+    fn only_the_crop_method_crops() {
+        assert!(is_crop(Some("crop")));
+        for method in [None, Some("scale"), Some("CROP"), Some("")] {
+            assert!(!is_crop(method), "{method:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_carries_exactly_these_headers() {
+        let page = record("text/html", Some("a\"b.html"), 3);
+        let response = download_response(&page, vec![0, 0xff, b'\n']).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            headers_of(&response),
+            [
+                (
+                    "content-disposition",
+                    "attachment; filename=\"a\\\"b.html\""
+                ),
+                (
+                    "content-security-policy",
+                    "sandbox; default-src 'none'; script-src 'none'; \
+                     plugin-types application/pdf; style-src 'unsafe-inline'; \
+                     object-src 'self';"
+                ),
+                ("content-type", "text/html"),
+                ("cross-origin-resource-policy", "cross-origin"),
+                ("x-content-type-options", "nosniff"),
+            ]
+        );
+        assert_eq!(body_of(response).await, [0, 0xff, b'\n']);
+    }
+
+    #[tokio::test]
+    async fn a_thumbnail_carries_exactly_these_headers() {
+        let response = thumbnail_response("image/png", vec![0, 0xff]).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            headers_of(&response),
+            [
+                ("content-type", "image/png"),
+                ("cross-origin-resource-policy", "cross-origin"),
+                ("x-content-type-options", "nosniff"),
+            ]
+        );
+        assert_eq!(body_of(response).await, [0, 0xff]);
+    }
+
+    #[tokio::test]
+    async fn federation_media_is_framed_as_metadata_then_the_file() {
+        // Not UTF-8, and with line breaks and dashes the framing also uses.
+        let file = b"\x00\xff\r\n--\r\n\x80";
+        for (disposition, line) in [
+            (Some("inline"), "content-disposition: inline\r\n"),
+            (None, ""),
+        ] {
+            let response = multipart_media("image/png", disposition, file).unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = headers_of(&response);
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers[0].0, "content-type");
+            let boundary = headers[0]
+                .1
+                .strip_prefix("multipart/mixed; boundary=")
+                .unwrap()
+                .to_owned();
+            assert_eq!(boundary.len(), 32);
+
+            let mut expected = format!(
+                "--{boundary}\r\ncontent-type: application/json\r\n\r\n{{}}\r\n\
+                 --{boundary}\r\ncontent-type: image/png\r\n{line}\r\n"
+            )
+            .into_bytes();
+            expected.extend_from_slice(file);
+            expected.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            assert_eq!(body_of(response).await, expected);
+        }
+    }
 }

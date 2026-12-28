@@ -38,11 +38,13 @@ pub mod full;
 mod group_cache;
 pub mod notifications;
 pub mod postgres;
+pub mod recover;
 pub mod recovery;
 mod replay_cache;
 mod replay_cache_file;
 mod replay_spool;
 pub mod resolve;
+mod room;
 pub mod signatures;
 
 /// Why a room could not be read.

@@ -75,6 +75,11 @@ const TABLE: &[Route] = &[
     },
     Route {
         method: "GET",
+        path: "/_matrix/client/v3/rooms/{room_id}/initialSync",
+        reach: Reach::Refused,
+    },
+    Route {
+        method: "GET",
         path: "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
         reach: Reach::Refused,
     },

@@ -205,7 +205,7 @@ pub(crate) async fn apply_edu(state: &AppState, origin: &str, edu: &Value) {
         Some("m.direct_to_device") => deliver_to_device(state, origin, content),
         Some("m.device_list_update") => {
             if user_is_of_interest(state, content).await {
-                apply_device_list_update(state, origin, content).await;
+                apply_device_list_update(state, origin, content);
             }
         }
         Some("m.signing_key_update" | "org.matrix.signing_key_update") => {
@@ -412,7 +412,7 @@ fn place(known: Option<u64>, stream_id: u64, prev_id: &[u64]) -> Link {
 /// gap (spec, Server-Server API, "Device Management"). Updates about one
 /// user are applied one at a time, so a burst arriving behind a gap waits
 /// for the one refetch and is then covered by it.
-async fn apply_device_list_update(state: &AppState, origin: &str, content: &Value) {
+fn apply_device_list_update(state: &AppState, origin: &str, content: &Value) {
     let Some(user_id) = content["user_id"].as_str() else {
         return;
     };
@@ -427,7 +427,14 @@ async fn apply_device_list_update(state: &AppState, origin: &str, content: &Valu
     let Some(device_id) = content["device_id"].as_str().filter(|id| storable(id)) else {
         return;
     };
-    let _turn = state.devices.device_list_turn(user_id).await;
+    // Without waiting: the turn can be held by a fetch, for as long as the
+    // peer takes to answer, and this transaction holds one of the few
+    // slots every other server's transactions need.
+    let Some(_turn) = state.devices.try_device_list_turn(user_id) else {
+        let floor = content["stream_id"].as_u64().unwrap_or(0);
+        spawn_device_list_resync(state, origin, user_id, device_id, floor, content);
+        return;
+    };
     let known = match state.devices.remote_device_list_stream_id(user_id) {
         Ok(known) => known,
         Err(error) => {
@@ -464,7 +471,7 @@ async fn apply_device_list_update(state: &AppState, origin: &str, content: &Valu
         // naming gaps, and can make every other origin wait behind it.
         _ => {
             let floor = stream_id.max(known).unwrap_or(0);
-            spawn_device_list_resync(state, origin, user_id, device_id, floor, known, content);
+            spawn_device_list_resync(state, origin, user_id, device_id, floor, content);
             return;
         }
     };
@@ -478,22 +485,20 @@ async fn apply_device_list_update(state: &AppState, origin: &str, content: &Valu
 /// The fetch a gapped device-list update asks for, run as its own task
 /// once the transaction that carried it has been answered.
 ///
-/// The per-user turn serializes the fetch with the user's other
-/// device-list work, and coalesces a burst: a task that finds the
-/// position has moved since its update was applied is looking at the
-/// result of a fetch (or an inline update) that already accounted for
-/// everything its update could have meant, and does not fetch again.
-/// One that finds the position where its update left it is the first to
-/// act, and fetches.
+/// One fetch per user waits at a time, however many updates ask for it: it
+/// has not started, so its answer will hold what they all meant. An update
+/// that arrives once it has started asks for another.
 fn spawn_device_list_resync(
     state: &AppState,
     origin: &str,
     user_id: &str,
     device_id: &str,
     floor: u64,
-    known: Option<u64>,
     content: &Value,
 ) {
+    if !state.devices.queue_device_list_refetch(user_id, floor) {
+        return;
+    }
     let state = state.clone();
     let origin = origin.to_owned();
     let user_id = user_id.to_owned();
@@ -501,8 +506,10 @@ fn spawn_device_list_resync(
     let content = content.clone();
     tokio::spawn(async move {
         let _turn = state.devices.device_list_turn(&user_id).await;
+        let floor = state.devices.start_device_list_refetch(&user_id);
         match state.devices.remote_device_list_stream_id(&user_id) {
-            Ok(current) if current != known => return,
+            // A fetch that finished meanwhile answered for all of it.
+            Ok(Some(current)) if floor > 0 && current >= floor => return,
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(%error, user_id, "cannot read a peer's device-list position");
@@ -662,6 +669,32 @@ fn store_remote_devices(
         }
     }
     Ok(())
+}
+
+/// Keep the devices a peer named in answer to `/keys/query`, up to the
+/// number kept for any one of its users. Past it only a device already
+/// kept can change, as for an update ([`apply_device_change`]).
+fn keep_queried_devices(state: &AppState, user_id: &str, devices: &Value) {
+    let Ok(kept) = state.devices.all_device_keys(user_id) else {
+        return;
+    };
+    let mut room = state
+        .config
+        .limits
+        .devices_per_remote_user
+        .saturating_sub(kept.len());
+    for (device_id, keys) in devices.as_object().into_iter().flatten() {
+        if !storable(device_id) || !keys.is_object() {
+            continue;
+        }
+        if !kept.contains_key(device_id) {
+            if room == 0 {
+                continue;
+            }
+            room -= 1;
+        }
+        let _ = state.devices.upload_device_keys(user_id, device_id, keys);
+    }
 }
 
 /// Every remote server that shares a room with `user_id`: the audience for
@@ -991,9 +1024,7 @@ pub(crate) async fn query_remote_keys(
                 }
                 // What the peer said is now this server's copy.
                 for (user_id, devices) in about_asked(&answer["device_keys"], &users) {
-                    for (device_id, keys) in devices.as_object().into_iter().flatten() {
-                        let _ = state.devices.upload_device_keys(&user_id, device_id, keys);
-                    }
+                    keep_queried_devices(state, &user_id, &devices);
                 }
             }
             Err(error) => {

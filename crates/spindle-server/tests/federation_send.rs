@@ -154,12 +154,17 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::limited("enabled = false")
+    }
+
+    /// A server with `limits` as its `[ratelimit]` table.
+    fn limited(limits: &str) -> Self {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
-        let config = spindle_server::Config::parse(
-            "[server]\nname = \"example.org\"\n[ratelimit]\nenabled = false\n\
-             [federation]\ninsecure_http = true\nallow_internal = [\"127.0.0.0/8\"]\n",
-        )
+        let config = spindle_server::Config::parse(&format!(
+            "[server]\nname = \"example.org\"\n[ratelimit]\n{limits}\n\
+             [federation]\ninsecure_http = true\nallow_internal = [\"127.0.0.0/8\"]\n"
+        ))
         .unwrap();
         let metrics = Arc::new(Metrics::new());
         let (app, state) =
@@ -910,6 +915,82 @@ async fn a_relayed_pdu_for_a_room_its_origin_is_not_in_is_judged_by_signature_an
             .relayed_pdu_count(PduOutcome::Accepted, true),
         1
     );
+}
+
+/// Servers that take a connection and never answer, and an event in `room`
+/// from a user of each, signed by nobody who can be asked.
+async fn silent_senders(room: &str, count: usize) -> (Vec<tokio::net::TcpListener>, Vec<Value>) {
+    let (mut listeners, mut events) = (Vec::new(), Vec::new());
+    for n in 0..count {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let name = listener.local_addr().unwrap().to_string();
+        listeners.push(listener);
+        events.push(json!({
+            "room_id": room, "sender": format!("@x:{name}"), "type": "m.room.message",
+            "content": { "body": "?" }, "origin_server_ts": now_millis(), "depth": 9 + n,
+            "prev_events": [], "auth_events": [], "hashes": { "sha256": "AAAA" },
+            "signatures": { &name: { "ed25519:0": "AAAA" } },
+        }));
+    }
+    (listeners, events)
+}
+
+/// Whoever knows a room ID can name senders on hosts of their choosing.
+/// The room's own servers are worth asking about; what a server outside it
+/// has this one ask is charged to that server's address.
+#[tokio::test]
+async fn a_server_outside_the_room_has_a_budget_of_key_fetches() {
+    let harness = Harness::limited("key_fetches = { per_second = 0.01, burst = 3 }");
+    let alice = harness.register("alice").await;
+    let member = Peer::start().await;
+    let (room, _) = harness.room_with_invite(&alice, &member.user()).await;
+    let outsider = Peer::start().await;
+    let (listeners, events) = silent_senders(&room, 6).await;
+    let contacted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for listener in listeners {
+        let contacted = Arc::clone(&contacted);
+        tokio::spawn(async move {
+            // Taken and dropped at once: contacted, and no answer.
+            if listener.accept().await.is_ok() {
+                contacted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+    let (status, body) = harness.deliver(&outsider, "outside", events).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // One of the three went on the outsider's own keys.
+    let contacted = contacted.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(contacted, 2, "{body}");
+}
+
+/// The servers a transaction's relayed events come from are asked for
+/// their keys together. One after another, each that does not answer adds
+/// its whole timeout to the time the transaction holds its slot.
+#[tokio::test]
+async fn the_senders_of_a_transaction_are_asked_for_keys_together() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let (origin, other) = (Peer::start().await, Peer::start().await);
+    let room = room_with_two_peers(&harness, &alice, &origin, &other).await;
+    let (listeners, events) = silent_senders(&room, 4).await;
+    // Held open, so every one of them is still unanswered when the last is
+    // asked.
+    let all_asked = async {
+        let mut held = Vec::new();
+        for listener in &listeners {
+            held.push(listener.accept().await.unwrap());
+        }
+        held.len()
+    };
+    tokio::select! {
+        _ = harness.deliver(&origin, "together", events) => {
+            panic!("answered before every sender's server was asked")
+        }
+        asked = all_asked => assert_eq!(asked, 4),
+        () = tokio::time::sleep(std::time::Duration::from_secs(8)) => {
+            panic!("a server was asked only after another had timed out")
+        }
+    }
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@
 
 use crate::AppState;
 use crate::auth::Authenticated;
+use crate::compress;
 use crate::errors::MatrixError;
 use crate::routes::{
     DeviceListUpdates, RoomRuleContext, account_data_error, device_list_updates, raw, room_error,
@@ -19,11 +20,14 @@ use std::collections::BTreeMap;
 /// `/sync` and sliding sync.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/_matrix/client/v3/sync", get(sync))
+        .route(
+            "/_matrix/client/v3/sync",
+            compress::large_answers(get(sync)),
+        )
         // Element X speaks the unstable path; MSC4186 has no stable one yet.
         .route(
             "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
-            post(sliding_sync),
+            compress::large_answers(post(sliding_sync)),
         )
 }
 
@@ -115,46 +119,61 @@ fn badge(
     if unread.notification_count == 0 {
         return Ok(Badge::NONE);
     }
-    let pending = state
-        .rooms
-        .unscored(room_id, &identity.user_id, boundary)
-        .map_err(room_error)?;
-    let mut scored = pending.scored;
-    if !pending.events.is_empty() {
-        let ruleset = ruleset_of(state, &identity.user_id)?;
-        let ignored = state.account_data.ignored_users(&identity.user_id);
-        let profile = state
-            .profiles
-            .get(&identity.user_id)
-            .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        let room = RoomRuleContext::of(state, room_id)?;
-        let context = room.for_reader(&identity.user_id, profile.displayname.as_deref(), room_id);
-        for (li, event) in &pending.events {
-            // A badge for a message the reader is never shown could not be
-            // cleared by reading it.
-            let actions = (!ignored.hides(event))
-                .then(|| crate::push_rules::evaluate(&ruleset, event, &context))
-                .flatten();
-            let relation = &event["content"]["m.relates_to"];
-            let thread = (relation["rel_type"] == "m.thread")
-                .then(|| relation["event_id"].as_str().map(str::to_owned))
-                .flatten();
-            scored.push(crate::rooms::Scored {
-                li: *li,
-                notifies: actions.is_some(),
-                highlights: actions
-                    .as_deref()
-                    .is_some_and(crate::push_rules::is_highlight),
-                thread,
-            });
+    // One batch at a time, so only that many bodies are held together.
+    let mut scored = Vec::new();
+    // Read once, and only if some batch has something to score.
+    let mut rules = None;
+    let mut walk = None;
+    let upto = loop {
+        let pending = state
+            .rooms
+            .unscored(room_id, &identity.user_id, boundary, walk)
+            .map_err(room_error)?;
+        scored.extend(pending.scored);
+        if !pending.events.is_empty() {
+            if rules.is_none() {
+                let ruleset = ruleset_of(state, &identity.user_id)?;
+                let ignored = state.account_data.ignored_users(&identity.user_id);
+                let profile = state
+                    .profiles
+                    .get(&identity.user_id)
+                    .map_err(|error| MatrixError::internal(&error.to_string()))?;
+                let room = RoomRuleContext::of(state, room_id)?;
+                rules = Some((ruleset, ignored, profile, room));
+            }
+            if let Some((ruleset, ignored, profile, room)) = &rules {
+                let context =
+                    room.for_reader(&identity.user_id, profile.displayname.as_deref(), room_id);
+                for (li, event) in &pending.events {
+                    // A badge for a message the reader is never shown could
+                    // not be cleared by reading it.
+                    let actions = (!ignored.hides(event))
+                        .then(|| crate::push_rules::evaluate(ruleset, event, &context))
+                        .flatten();
+                    let relation = &event["content"]["m.relates_to"];
+                    let thread = (relation["rel_type"] == "m.thread")
+                        .then(|| relation["event_id"].as_str().map(str::to_owned))
+                        .flatten();
+                    scored.push(crate::rooms::Scored {
+                        li: *li,
+                        notifies: actions.is_some(),
+                        highlights: actions
+                            .as_deref()
+                            .is_some_and(crate::push_rules::is_highlight),
+                        thread,
+                    });
+                }
+            }
         }
-        state.rooms.record_scores(
-            room_id,
-            &identity.user_id,
-            boundary,
-            pending.upto,
-            scored.clone(),
-        );
+        walk = pending.next;
+        if walk.is_none() {
+            break pending.upto;
+        }
+    };
+    if rules.is_some() {
+        state
+            .rooms
+            .record_scores(room_id, &identity.user_id, boundary, upto, scored.clone());
     }
     let floors = state
         .rooms
@@ -297,6 +316,17 @@ fn sync_resume(
     Ok(resume)
 }
 
+/// How long a sliding sync request may wait, in milliseconds: not at all
+/// when it changed what it asks for, otherwise the body's timeout before
+/// the query's, capped at a minute.
+fn sliding_timeout_ms(reconfigured: bool, body: Option<u64>, query: Option<u64>) -> u64 {
+    if reconfigured {
+        0
+    } else {
+        body.or(query).unwrap_or(0).min(60_000)
+    }
+}
+
 /// `POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync`
 ///
 /// One request on a connection (`sliding.rs` explains them): `pos` names
@@ -334,11 +364,7 @@ async fn sliding_sync(
     // whenever the next event lands. MSC4186 says so for an expanded
     // timeline, and Element X grows its window one request after another.
     let reconfigured = previous.as_ref().is_some_and(|held| held.params != params);
-    let timeout_ms = if reconfigured {
-        0
-    } else {
-        request.timeout.or(query.timeout).unwrap_or(0).min(60_000)
-    };
+    let timeout_ms = sliding_timeout_ms(reconfigured, request.timeout, query.timeout);
     // Timed apart from the rest (#625): a request that may wait its
     // timeout on purpose is not latency anybody should be paged about.
     let long_poll = since.is_some() && timeout_ms > 0;
@@ -2180,6 +2206,56 @@ fn sync_device_sections(
     Ok((to_device, device_changes, key_counts, unused_fallback))
 }
 
+/// How many timeline events per room `/sync` returns. A filter's own limit
+/// outranks the query parameter: the client set both, and the filter is the
+/// more specific of the two.
+fn sync_timeline_limit(filter: Option<&crate::filters::Filter>, query: Option<usize>) -> usize {
+    filter
+        .and_then(|filter| filter.room.timeline.as_ref())
+        .and_then(|timeline| timeline.limit)
+        .or(query)
+        .unwrap_or(20)
+        .clamp(1, 100)
+}
+
+/// How much of the state block the read materializes.
+///
+/// Asked for in the read, not filtered out of the answer: see
+/// `Rooms::sync`. The exact narrowing still happens in `sync_join`,
+/// against the filtered timeline; this is what stops the roster being
+/// read and parsed in the first place.
+fn sync_state_block(
+    incremental: bool,
+    filter: Option<&crate::filters::Filter>,
+) -> crate::rooms::StateBlock {
+    let state_section = filter.and_then(|filter| filter.room.state.as_ref());
+    let lazy_members = state_section.and_then(|state| state.lazy_load_members) == Some(true);
+    // A client that asked for the whole state block and applied no filter to
+    // it wants exactly the bytes the state-render cache already holds. In
+    // that case nothing downstream narrows the block, so materializing it
+    // into `Value`s only to serialize them straight back is work done to
+    // arrive where we started -- `sync_join` splices the cached render
+    // instead. Any state filter at all, however permissive, takes the
+    // ordinary path: deciding which filters happen to be no-ops is a way to
+    // be subtly wrong, and the win is in the unfiltered case anyway.
+    if incremental {
+        // An incremental sync carries no state block; the mode is moot, and
+        // `Rendered` is the one that materializes nothing in that case.
+        crate::rooms::StateBlock::Rendered
+    } else if lazy_members {
+        crate::rooms::StateBlock::LazyMembers
+    } else if state_section.is_some() {
+        crate::rooms::StateBlock::Rendered
+    } else {
+        crate::rooms::StateBlock::Deferred
+    }
+}
+
+/// How long an incremental `/sync` may wait, capped at a minute.
+fn sync_timeout(requested: Option<u64>) -> std::time::Duration {
+    std::time::Duration::from_millis(requested.unwrap_or(0).min(60_000))
+}
+
 /// `GET /_matrix/client/v3/sync`
 ///
 /// The token is a position in the server-global stream (SPEC §10.2), because
@@ -2196,43 +2272,9 @@ async fn sync(
     let _presence = sync_presence_start(&state, &identity, query.set_presence.as_deref()).await?;
     let since = resume.position();
     let filter = requested_filter(&state, &identity.user_id, query.filter.as_deref())?;
-    // A filter's own timeline limit outranks the query parameter: the client
-    // set both, and the filter is the more specific of the two.
-    let timeline_limit = filter
-        .as_ref()
-        .and_then(|filter| filter.room.timeline.as_ref())
-        .and_then(|timeline| timeline.limit)
-        .or(query.timeline_limit)
-        .unwrap_or(20)
-        .clamp(1, 100);
+    let timeline_limit = sync_timeline_limit(filter.as_ref(), query.timeline_limit);
 
-    // Asked for in the read, not filtered out of the answer: see
-    // `Rooms::sync`. The exact narrowing still happens in `sync_join`,
-    // against the filtered timeline; this is what stops the roster being
-    // read and parsed in the first place.
-    let state_section = filter
-        .as_ref()
-        .and_then(|filter| filter.room.state.as_ref());
-    let lazy_members = state_section.and_then(|state| state.lazy_load_members) == Some(true);
-    // A client that asked for the whole state block and applied no filter to
-    // it wants exactly the bytes the state-render cache already holds. In
-    // that case nothing downstream narrows the block, so materializing it
-    // into `Value`s only to serialize them straight back is work done to
-    // arrive where we started -- `sync_join` splices the cached render
-    // instead. Any state filter at all, however permissive, takes the
-    // ordinary path: deciding which filters happen to be no-ops is a way to
-    // be subtly wrong, and the win is in the unfiltered case anyway.
-    let state_block = if since.is_some() {
-        // An incremental sync carries no state block; the mode is moot, and
-        // `Rendered` is the one that materializes nothing in that case.
-        crate::rooms::StateBlock::Rendered
-    } else if lazy_members {
-        crate::rooms::StateBlock::LazyMembers
-    } else if state_section.is_some() {
-        crate::rooms::StateBlock::Rendered
-    } else {
-        crate::rooms::StateBlock::Deferred
-    };
+    let state_block = sync_state_block(since.is_some(), filter.as_ref());
     let state_after = query.state_after();
     // The read and the assembly are synchronous room work -- a cold room
     // is a load from the store -- so both run on the blocking pool rather
@@ -2264,7 +2306,7 @@ async fn sync(
     // something to say, and blocking one would leave a first-time client
     // staring at nothing for the whole timeout.
     let long_poll = since.is_some() && query.timeout.unwrap_or(0) > 0;
-    let timeout = std::time::Duration::from_millis(query.timeout.unwrap_or(0).min(60_000));
+    let timeout = sync_timeout(query.timeout);
     let deadline = tokio::time::Instant::now() + timeout;
     let state_label = query.state_label();
     let identity = std::sync::Arc::new(identity);
@@ -3140,4 +3182,63 @@ fn readers_receipts(
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filters::Filter;
+    use crate::rooms::StateBlock;
+
+    fn filter(value: Value) -> Filter {
+        serde_json::from_value(value).expect("a filter")
+    }
+
+    #[test]
+    fn a_reconfigured_sliding_request_does_not_wait() {
+        assert_eq!(sliding_timeout_ms(true, Some(5), Some(5)), 0);
+    }
+
+    #[test]
+    fn a_sliding_timeout_prefers_the_body_and_is_capped() {
+        assert_eq!(sliding_timeout_ms(false, Some(5), Some(7)), 5);
+        assert_eq!(sliding_timeout_ms(false, None, Some(7)), 7);
+        assert_eq!(sliding_timeout_ms(false, None, None), 0);
+        assert_eq!(sliding_timeout_ms(false, Some(90_000), None), 60_000);
+    }
+
+    #[test]
+    fn a_filters_timeline_limit_outranks_the_query_and_is_clamped() {
+        let limited = |limit| filter(json!({ "room": { "timeline": { "limit": limit } } }));
+        assert_eq!(sync_timeline_limit(Some(&limited(5)), Some(9)), 5);
+        assert_eq!(sync_timeline_limit(Some(&filter(json!({}))), Some(9)), 9);
+        assert_eq!(sync_timeline_limit(None, None), 20);
+        assert_eq!(sync_timeline_limit(None, Some(0)), 1);
+        assert_eq!(sync_timeline_limit(Some(&limited(500)), None), 100);
+    }
+
+    #[test]
+    fn the_state_block_mode_follows_the_token_and_the_state_filter() {
+        let lazy = filter(json!({ "room": { "state": { "lazy_load_members": true } } }));
+        let plain = filter(json!({ "room": { "state": {} } }));
+        assert_eq!(sync_state_block(true, Some(&lazy)), StateBlock::Rendered);
+        assert_eq!(
+            sync_state_block(false, Some(&lazy)),
+            StateBlock::LazyMembers
+        );
+        assert_eq!(sync_state_block(false, Some(&plain)), StateBlock::Rendered);
+        assert_eq!(
+            sync_state_block(false, Some(&filter(json!({})))),
+            StateBlock::Deferred
+        );
+        assert_eq!(sync_state_block(false, None), StateBlock::Deferred);
+    }
+
+    #[test]
+    fn a_sync_timeout_is_capped_at_a_minute() {
+        use std::time::Duration;
+        assert_eq!(sync_timeout(None), Duration::ZERO);
+        assert_eq!(sync_timeout(Some(5)), Duration::from_millis(5));
+        assert_eq!(sync_timeout(Some(90_000)), Duration::from_secs(60));
+    }
 }

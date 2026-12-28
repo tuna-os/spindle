@@ -535,3 +535,15 @@ async fn a_blocked_sync_shows_up_as_a_subscriber() {
     assert_eq!(status, 200, "{body}");
     assert!(peak >= 1, "a blocked sync is a subscriber: {peak}");
 }
+
+/// A soak watches memory over hours (#1313), so a scrape must carry it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scrape_carries_the_process_resident_memory() {
+    let text = Metrics::new().render();
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("process_resident_memory_bytes "))
+        .unwrap_or_else(|| panic!("no resident memory series in {text}"));
+    assert!(value.parse::<u64>().unwrap() > 0, "{value}");
+}

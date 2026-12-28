@@ -42,9 +42,9 @@ outward as a federation profile:
    homeservers cannot tell the difference, which is what makes "completely
    support existing Matrix clients and API" achievable rather than aspirational.
 5. **The MSC3995 hub protocol is an optimization on top**, negotiated per room
-   via `m.room.hub`. When peers support it, forks become structurally impossible
-   and the exception path is dead code. When they don't, we fall back to
-   tolerating rare forks cheaply.
+   via `org.spindle.msc3995.hub`. When peers support it, forks become
+   structurally impossible and the exception path is dead code. When they
+   don't, we fall back to tolerating rare forks cheaply.
 
 The result: the fast path for a message in a local or hub-owned room is an
 in-memory authorization check, a hash, a log append, and a push to subscribers.
@@ -65,7 +65,7 @@ topological sort, no auth chain walk.
 | G4 | Zero state-resolution work, zero auth-chain traversal, and zero topological sorting on the ingest and read paths for rooms with no DAG peers. |
 | G5 | Per-room throughput and latency that scales with cores by sharding rooms across single-writer executors, with no cross-room coordination on the hot path. |
 | G6 | Ordering authority (the hub) is trusted for *sequence*, never for *content*: every event remains origin-signed and hash-chained, and hub equivocation is detectable and provable. |
-| G7 | Interoperate with the IETF MIMI direction: MSC3995 linearization as a first-class federation mode, with a path to MLS (MSC4244 / MSC4256) once those stabilize. |
+| G7 | Offer MSC3995-style linearization as an opt-in federation mode between Spindle peers (§12.7), with a path to MLS (MSC4244 / MSC4256) once those stabilize. The IETF MIMI protocol is not a target. |
 
 ### Non-goals
 
@@ -146,8 +146,8 @@ recomputed on membership change, and stored in room metadata.
 | Class | Definition | Serializer | State res | Signing |
 |---|---|---|---|---|
 | **L — Local** | Every joined/invited member is local. No remote server in the room. | This server | Never | Lazy (§8.4) |
-| **H — Hub** | This server holds `m.room.hub`; all remote participants are LM-capable. | This server | Never | Eager |
-| **P — Participant** | Another server holds `m.room.hub`; we submit proposals to it. | Remote hub | Never | Eager (origin signature) |
+| **H — Hub** | This server holds `org.spindle.msc3995.hub`; all remote participants are LM-capable. | This server | Never | Eager |
+| **P — Participant** | Another server holds `org.spindle.msc3995.hub`; we submit proposals to it. | Remote hub | Never | Eager (origin signature) |
 | **D — DAG** | At least one participant is a legacy homeserver that authors its own `prev_events`. | This server for local events; forks possible | Bounded window only (§9) | Eager |
 
 **Linearity invariant (LI):** *storage order is always linear — every accepted
@@ -177,7 +177,7 @@ disagree.
 L ──first remote member joins, peer advertises LM──▶ H
 L ──first remote member joins, peer is legacy─────▶ D
 H ──legacy server joins──────────────────────────▶ D
-H ──we hand off m.room.hub───────────────────────▶ P
+H ──we hand off the hub event────────────────────▶ P
 P ──we are elected hub───────────────────────────▶ H
 D ──last legacy server leaves────────────────────▶ H  (requires quiescence, §9.4)
 * ──last remote member leaves─────────────────────▶ L
@@ -190,7 +190,7 @@ changed the class, and never sent to a peer. A state event would reach every
 server in the room, and an ordinary room must stay an ordinary Matrix room. The
 class at `li` is the newest row at or below it, and a room with no row is L.
 Class D is not modelled: nothing tells a legacy peer from another, and hub mode
-is an overlay (§12.6), so a room with remote members and no `m.room.hub` is
+is an overlay (§12.6), so a room with remote members and no `org.spindle.msc3995.hub` is
 recorded as plain remote. `D → H` demotion is the only transition that requires care: we must
 be certain no in-flight legacy PDU can still arrive. We require a quiescence
 period of `2 × federation_timeout` after the last legacy server's `m.room.member`

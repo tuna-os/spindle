@@ -16,7 +16,7 @@ use ruma::CanonicalJsonValue;
 use serde_json::{Value, json};
 
 use super::attest::{self, encode};
-use super::epoch::{Designation, claim_failover, designation};
+use super::epoch::{Designation, claim_failover, designation, epoch_chain};
 use super::metrics::Counter;
 use super::{
     EPOCH_KEY, FAILOVER_KEY, NOT_HUB_ERRCODE, PREV_FINAL_KEY, PREV_HUB_KEY, STALE_ERRCODE,
@@ -215,12 +215,12 @@ fn final_of(entry: Option<&ChainEntry>) -> Value {
 }
 
 /// `POST .../org.spindle.msc3995/handoff/{roomId}`, body `{"pdu": ...}`:
-/// co-sign and sequence the `m.room.hub` event that moves this room's hub
+/// co-sign and sequence the `org.spindle.msc3995.hub` event that moves this room's hub
 /// to its sender's server.
 ///
 /// MSC3995's rule is that the current hub signs a hub change; this is
 /// where it does. The event must open the next epoch, name the current
-/// `m.room.hub`, name this server's head (as any submission must) and state
+/// `org.spindle.msc3995.hub`, name this server's head (as any submission must) and state
 /// as the outgoing epoch's final entry exactly the last entry this server
 /// sequenced -- which, attested first, is the last entry it ever attests
 /// in the epoch. Checked under the room lock with the head, so nothing can
@@ -247,7 +247,7 @@ pub(crate) async fn handoff(
     {
         state.metrics.hub().bump(Counter::HandoffRefused);
         return Err(MatrixError::forbidden(
-            "a handoff opens the next epoch and names the current m.room.hub",
+            "a handoff opens the next epoch and names the current org.spindle.msc3995.hub",
         ));
     }
     // Everything up to the head is attested before the epoch can close on
@@ -370,7 +370,8 @@ fn heard_from(state: &AppState, room_id: &str) {
 /// Send one local event through the room's hub, when there is one to use.
 ///
 /// `Ok(None)` means nothing was built: hub mode is off, the room has no
-/// usable hub, this server is the hub (its own appends are already the
+/// usable hub (this server may hold a proof against it), this server is the
+/// hub (its own appends are already the
 /// order), or the hub does not answer the probe. The caller then sends the
 /// ordinary way. `Ok(Some(event_id))` means the event is committed here and
 /// on its way to the room -- placed by the hub, or, when the hub could not
@@ -580,24 +581,24 @@ async fn catch_up(state: &AppState, hub: &str, room_id: &str, body: &Value) {
     }
 }
 
-/// A client's `m.room.hub` in a room that already has a hub: a planned
+/// A client's `org.spindle.msc3995.hub` in a room that already has a hub: a planned
 /// handoff to this server.
 ///
 /// This server opens the next epoch: it adds the epoch, the current
-/// `m.room.hub` and the outgoing epoch's final entry to the client's
+/// `org.spindle.msc3995.hub` and the outgoing epoch's final entry to the client's
 /// content, builds the event, and has the current hub co-sign and sequence
 /// it -- itself, when it is already the hub (a handoff to itself, to change
 /// the backups). The current hub corrects the final entry and the head if
 /// either moved, and the event is built again.
 ///
 /// `Ok(None)` leaves the event to the ordinary path: hub mode is off, the
-/// room has no hub yet (this is its first `m.room.hub`), or the client set
+/// room has no hub yet (this is its first `org.spindle.msc3995.hub`), or the client set
 /// the epoch itself, which is a client's own business.
 ///
 /// # Errors
 ///
 /// The ordinary send's, and a `502` when the current hub will not co-sign:
-/// an `m.room.hub` it has not signed would only make the room ordinary.
+/// an `org.spindle.msc3995.hub` it has not signed would only make the room ordinary.
 pub(crate) async fn try_handoff(
     state: &AppState,
     sender: &str,
@@ -608,7 +609,10 @@ pub(crate) async fn try_handoff(
     if !config.enabled || !content.is_object() || content.get(EPOCH_KEY).is_some() {
         return Ok(None);
     }
-    let Some(current) = designation(state, room_id).await else {
+    // The epochs alone, proof or no proof against the hub: a handoff is how
+    // a user here replaces a hub this server caught lying, and without the
+    // epoch keys added below the event could never open a valid next epoch.
+    let Ok(current) = epoch_chain(state, room_id).await else {
         return Ok(None);
     };
     let ours = current.server == state.config.server.name;

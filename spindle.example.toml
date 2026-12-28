@@ -181,7 +181,8 @@ remote_media = { per_second = 2.0, burst = 100 }
 # durable row and a piece of operator work.
 reports = { per_second = 0.1, burst = 10 }
 # Requests from one source address that start a federation key fetch: the
-# X-Matrix check of a server not seen before, and the key notary routes.
+# X-Matrix check of a server not seen before, the key notary routes, and
+# events relayed by a server that is not in their room.
 # Answers from the key cache are free. Over the budget the caller gets 429.
 key_fetches = { per_second = 0.5, burst = 30 }
 
@@ -387,7 +388,8 @@ deny = []
 # MSC3995 hub mode (#22, SPEC section 12.6), between Spindle servers that
 # both turn it on. Only a build with the `hub-mode` Cargo feature can enable
 # it; any other build refuses to start with enabled = true. Off, an
-# m.room.hub event is ordinary state and this server speaks no hub endpoint.
+# org.spindle.msc3995.hub event is ordinary state and this server speaks no
+# hub endpoint.
 # [federation.hub]
 # enabled = false
 # How long a submission to a room's hub may take before the event is sent
@@ -423,6 +425,15 @@ registrations = []
 # MSC4191's account_management_uri.
 # builtin_oidc = false
 #
+# Whether local passwords work (#1272). false makes the upstream providers
+# below the only way to sign in: password login, registration, password
+# change, recovery codes and reset links are all refused. Requires
+# builtin_oidc = true and at least one [[auth.upstream_oidc]]; the server
+# does not start otherwise. Link existing accounts BEFORE you turn it off.
+# Password hashes are kept, so true (and a restart) is the way back if the
+# provider is down. See docs/delegated-auth.md.
+# password_login = true
+#
 # The built-in provider's issuer, when it should not be the client base URL
 # (#609) -- e.g. the issuer a retired MAS used, so clients that stored it
 # keep working. Discovery, `auth_metadata` and every endpoint URL are built
@@ -457,6 +468,18 @@ registrations = []
 #                                    # `email` claim (email_verified = true)
 # fetch_userinfo = false             # read claims from userinfo too (Authelia)
 # insecure_http = false              # allow a plain-http issuer off loopback
+
+# Your own name, logo and colours on the built-in provider's pages (sign-in,
+# consent, registration, account). Without this table they look as shipped.
+# The files are read at startup and inlined into each page: logo_file is a
+# PNG, JPEG, WebP or SVG up to 256 KiB; stylesheet_file is CSS up to 512 KiB,
+# added after the built-in styles, so overriding the variables in
+# crates/spindle-server/src/web.css is usually enough. Images and fonts in it
+# must be data: URIs.
+# [branding]
+# name = "Example"
+# logo_file = "/etc/spindle/brand/logo.svg"
+# stylesheet_file = "/etc/spindle/brand/brand.css"
 
 # MSC3861 delegation: an external OIDC provider (typically the Matrix
 # Authentication Service) owns identity, and this server validates its

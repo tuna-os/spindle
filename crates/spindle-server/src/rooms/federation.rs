@@ -14,6 +14,7 @@
 //! of that block (#311) and not a new boundary yet.
 
 use std::collections::HashSet;
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
@@ -550,7 +551,7 @@ impl Rooms {
                 super::case_of(state_key.is_some(), false),
             );
             let content = json["content"].clone();
-            let settling = rooms.persist_entry(
+            rooms.persist_entry(
                 log,
                 room_id,
                 &entry,
@@ -566,12 +567,12 @@ impl Rooms {
                         current: previous_current.as_ref(),
                         tips: &previous_tips,
                     }),
+                    recovery: None,
                 },
             )?;
             // Two extremities now, ours and the peer's: their resolution is
-            // the room's current state, and every membership it moved is
-            // re-indexed from it.
-            rooms.settle(log, room_id, &entry, &settling)?;
+            // the room's current state, and `persist_entry` re-indexed every
+            // membership it moved before releasing the stream position.
             rooms.prune_stuck_extremities(log, room_id, &entry.event_id, json);
             if let Some(target) = redaction_target {
                 if log.get(&EventId::new(target.as_str())).is_some()
@@ -968,9 +969,8 @@ impl Rooms {
                 .map(|entry| entry.li)
                 .max()
                 .ok_or_else(|| RoomError::MissingBody(from.join(", ")))?;
-            log.entries()
+            log.entries_in(..=start.get())
                 .rev()
-                .filter(|entry| entry.li <= start)
                 .take(limit)
                 // The stored PDU as signed: see `Rooms::pdu` for why no
                 // `event_id` is added. The ID travels beside it for the
@@ -1023,14 +1023,19 @@ impl Rooms {
                 // Nothing they name is ours: there is no gap to fill.
                 return Ok(Vec::new());
             };
+            // The peer chooses both ends, and a range with nothing between
+            // them is one `entries_in` panics on.
+            if floor.is_some_and(|floor| floor >= ceiling) {
+                return Ok(Vec::new());
+            }
+            let gap = (
+                floor.map_or(Bound::Unbounded, |floor| Bound::Excluded(floor.get())),
+                Bound::Excluded(ceiling.get()),
+            );
             let mut newest_first: Vec<IdentifiedEvent> = log
-                .entries()
+                .entries_in(gap)
                 .rev()
-                .filter(|entry| {
-                    entry.li < ceiling
-                        && floor.is_none_or(|floor| entry.li > floor)
-                        && entry.depth >= min_depth
-                })
+                .filter(|entry| entry.depth >= min_depth)
                 .take(limit)
                 // The stored PDU as signed: see `Rooms::pdu` for why no
                 // `event_id` is added.
@@ -1569,10 +1574,10 @@ impl Rooms {
     ///
     /// Every event's ID is **recomputed from its content**: v11 IDs are
     /// reference hashes, so the resident server cannot hand us a body that
-    /// does not match the ID the rest of the room cites. Per-event origin
-    /// signature verification is deliberately deferred to the roadmap's
-    /// federation-hardening pass; the hash check is what keeps the seeded
-    /// room internally consistent.
+    /// does not match the ID the rest of the room cites. Nothing else is
+    /// checked here: the caller has already held every event to its
+    /// signatures and to the authorization rules
+    /// (`crate::inbound::verify_seed`).
     ///
     /// A `partial` join (MSC3706: the resident answered `members_omitted`)
     /// is recorded as such before anything is seeded (`partial`), and
@@ -1629,8 +1634,7 @@ impl Rooms {
                 return Err(RoomError::Append("event is not an object".to_owned()));
             };
             let pdu = Pdu::from_remote(version.clone(), canonical).map_err(|error| {
-                let mut shown = event.to_string();
-                shown.truncate(400);
+                let shown: String = event.to_string().chars().take(400).collect();
                 RoomError::Append(format!("seeded event refused: {error:?}: {shown}"))
             })?;
             Ok((pdu.event_id().as_str().to_owned(), event.clone()))
@@ -1831,7 +1835,13 @@ impl Rooms {
                 super::INVITE_STR.as_bytes(),
             )?;
         }
-        let _ = self.persist_entry(
+        // Held until the room is registered and every member is indexed,
+        // as a locally created room holds its birth position: the join's
+        // own position must not be publishable while a sync could read a
+        // token covering it and still find no index row -- or no room --
+        // for a member the seeding is about to write.
+        let seeding = self.reserve_stream_id();
+        self.persist_entry(
             &mut log,
             room_id,
             &join_entry,
@@ -1844,6 +1854,7 @@ impl Rooms {
                 json: &join_body,
                 transaction: None,
                 before: None,
+                recovery: None,
             },
         )?;
 
@@ -1870,6 +1881,7 @@ impl Rooms {
         self.attach_log_reader(room_id, &mut log);
         open.insert(room_id.to_owned(), self.slot(Arc::new(RwLock::new(log))));
         drop(open);
+        drop(seeding);
         self.enforce_resident_budget();
         Ok(())
     }
