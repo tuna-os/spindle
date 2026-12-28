@@ -332,8 +332,13 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
                 Ok((records, advance_to)) => {
                     // Before any badge is counted: the first event's badge
                     // covers what came after it too.
+                    // Once per room, however many of the batch's events
+                    // are in it: forgetting walks every reader remembered.
+                    let mut forgotten = std::collections::HashSet::new();
                     for (room_id, _) in &records {
-                        pass.badges.forget_room(room_id);
+                        if forgotten.insert(room_id.as_str()) {
+                            pass.badges.forget_room(room_id);
+                        }
                     }
                     let judged = records
                         .iter()
