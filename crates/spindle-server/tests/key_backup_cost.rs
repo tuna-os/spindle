@@ -166,26 +166,23 @@ async fn reading_one_room_reads_only_that_rooms_sessions() {
     assert_eq!(absent, json!({ "sessions": {} }));
 }
 
-/// The answer to a write carries the backup's count, so the rows are read
-/// for that. The version check before the write must not read them too.
+/// The answer to a write carries the backup's count, and `/version` is
+/// asked at every client start. Neither may read the backup to know it.
 #[tokio::test]
-async fn a_write_reads_the_backup_at_most_once() {
+async fn the_count_does_not_read_the_backup_each_time() {
     let harness = Harness::with_backup().await;
-    let (answer, scanned) = harness
-        .scanned("PUT", "/room_keys/keys/!r3:x/new?version=1", session(5))
-        .await;
-    assert_eq!(answer["count"], SESSIONS + 1);
-    assert!(
-        scanned <= SESSIONS + 1 + OVERHEAD,
-        "one key into {SESSIONS} read {scanned} rows"
-    );
-
-    let (answer, scanned) = harness
-        .scanned("DELETE", "/room_keys/keys/!r3:x/new?version=1", json!({}))
-        .await;
-    assert_eq!(answer["count"], SESSIONS);
-    assert!(
-        scanned <= SESSIONS + 1 + OVERHEAD,
-        "one key out of {SESSIONS} read {scanned} rows"
-    );
+    let calls = [
+        ("PUT", "/room_keys/keys/!r3:x/new?version=1", SESSIONS + 1),
+        ("GET", "/room_keys/version", SESSIONS + 1),
+        ("GET", "/room_keys/version/1", SESSIONS + 1),
+        ("DELETE", "/room_keys/keys/!r3:x/new?version=1", SESSIONS),
+    ];
+    for (method, path, count) in calls {
+        let (answer, scanned) = harness.scanned(method, path, session(5)).await;
+        assert_eq!(answer["count"], count, "{method} {path}");
+        assert!(
+            scanned <= OVERHEAD,
+            "{method} {path} read {scanned} rows of {SESSIONS}"
+        );
+    }
 }
