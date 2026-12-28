@@ -528,6 +528,16 @@ impl Default for Metrics {
     }
 }
 
+/// One `/sync` that is waiting. See [`Metrics::sync_waiting`].
+#[derive(Debug)]
+pub struct SyncWaiting<'a>(&'a Metrics);
+
+impl Drop for SyncWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.sync_waiter_finished();
+    }
+}
+
 impl Metrics {
     #[must_use]
     pub fn new() -> Self {
@@ -1949,13 +1959,22 @@ impl Metrics {
         }
     }
 
+    /// Count one waiting `/sync` until the guard is dropped, however the
+    /// wait ends. A client that hangs up drops the request where it
+    /// stands, so a count taken off by the line after the wait stayed.
+    #[must_use]
+    pub fn sync_waiting(&self) -> SyncWaiting<'_> {
+        self.sync_waiter_started();
+        SyncWaiting(self)
+    }
+
     /// A `/sync` has started waiting.
-    pub fn sync_waiter_started(&self) {
+    fn sync_waiter_started(&self) {
         self.sync_subscribers.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A `/sync` has stopped waiting, woken or timed out.
-    pub fn sync_waiter_finished(&self) {
+    fn sync_waiter_finished(&self) {
         // Saturating: an unbalanced decrement would wrap to u64::MAX and
         // report every client on earth as connected to this server.
         #[allow(deprecated)] // `fetch_update`: see `Metrics::warmup_loaded`.
@@ -3270,9 +3289,9 @@ mod tests {
     #[test]
     fn the_subscriber_gauge_is_balanced() {
         let metrics = Metrics::new();
-        metrics.sync_waiter_started();
+        let waiting = metrics.sync_waiting();
         assert_eq!(metrics.sync_subscribers(), 1);
-        metrics.sync_waiter_finished();
+        drop(waiting);
         assert_eq!(metrics.sync_subscribers(), 0);
         // One too many decrements must not wrap to u64::MAX and report
         // every client on earth as connected to this server.

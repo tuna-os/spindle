@@ -20,6 +20,7 @@ use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::authorize::StoredEvent;
+use crate::stream::Released;
 use ruma::room_version_rules::RoomVersionRules;
 use ruma::signatures::Ed25519KeyPair;
 use ruma::{CanonicalJsonObject, CanonicalJsonValue, RoomVersionId};
@@ -411,9 +412,9 @@ pub struct Rooms {
     /// below it is safe. See [`Rooms::checkpoint_stream_position`].
     checkpointed_position: Mutex<u64>,
     /// Woken whenever an event lands, so a long-polling `/sync` does not have
-    /// to spin. SPEC §10.3 wants per-room subscriber lists; this is the same
-    /// shape at server granularity, which is enough while there is one lock.
-    appended: tokio::sync::Notify,
+    /// to spin. SPEC §10.3 wants per-room subscriber lists; this is one signal
+    /// for the server, with a record of which room each wake was for.
+    wakes: crate::wakes::Wakes,
     /// Rooms joined with `members_omitted` and still resyncing their full
     /// state (`partial`, MSC3706).
     partial: partial::PartialRooms,
@@ -619,7 +620,19 @@ pub struct TimelineEvent {
 pub struct SideStreamWrite<'a> {
     stream: &'a crate::stream::Stream,
     id: u64,
-    wake: &'a tokio::sync::Notify,
+    wakes: &'a crate::wakes::Wakes,
+    news: SideNews<'a>,
+}
+
+/// Whom a side-stream write is news for.
+#[derive(Clone, Copy, Debug)]
+enum SideNews<'a> {
+    /// Anybody, as far as the writer says.
+    Everyone,
+    /// Only those the room is filed under in the membership index.
+    Room(&'a str),
+    /// No client: the write is the server's own bookkeeping.
+    Nobody,
 }
 
 impl SideStreamWrite<'_> {
@@ -632,8 +645,13 @@ impl SideStreamWrite<'_> {
 impl Drop for SideStreamWrite<'_> {
     fn drop(&mut self) {
         // A failed write leaves a hole, not a permanently stalled watermark.
-        if self.stream.finish(self.id) {
-            self.wake.notify_waiters();
+        match (self.stream.finish(self.id), self.news) {
+            (Released::Nothing, _) | (Released::Itself, SideNews::Nobody) => {}
+            (Released::Itself, SideNews::Room(room_id)) => self.wakes.room(room_id),
+            // What waited for this position is some other writer's news.
+            (Released::Others, _) | (Released::Itself, SideNews::Everyone) => {
+                self.wakes.everyone();
+            }
         }
     }
 }
@@ -733,7 +751,7 @@ impl Rooms {
             // rather than merely forgets.
             checkpointed_position: Mutex::new(checkpointed),
             stream: crate::stream::Stream::resuming_at(resume_at),
-            appended: tokio::sync::Notify::new(),
+            wakes: crate::wakes::Wakes::default(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
             recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
             commit_times: commit_times::CommitTimes::default(),
@@ -3016,7 +3034,7 @@ impl Rooms {
             if !local {
                 continue;
             }
-            let stream_write = self.reserve_stream_id();
+            let stream_write = self.reserve_stream_id_for(SideNews::Nobody);
             let seq = stream_write.id();
             self.outbox.enqueue(
                 self.store.as_ref(),
@@ -4394,6 +4412,9 @@ impl Rooms {
             ),
             &[],
         )?;
+        // The user's other clients list the room until their next sync, and
+        // no append says that it is gone.
+        self.wake_sync_waiters();
         Ok(())
     }
 
@@ -4414,13 +4435,13 @@ impl Rooms {
         .is_some())
     }
 
-    /// Wake everything blocked in [`Self::wait_past`].
+    /// Wake everything blocked in [`Self::wait_for_news`].
     ///
     /// For appends the append itself notifies; this is for the other thing a
     /// waiting `/sync` can be waiting on — a to-device message, which lands
     /// outside any room and would otherwise wait out the full timeout.
     pub fn wake_sync_waiters(&self) {
-        self.appended.notify_waiters();
+        self.wakes.everyone();
     }
 
     /// Reserve a side-stream position until its writer finishes.
@@ -4431,10 +4452,16 @@ impl Rooms {
     /// before it exists, then delete it unseen when the write finally lands.
     #[must_use]
     pub fn reserve_stream_id(&self) -> SideStreamWrite<'_> {
+        self.reserve_stream_id_for(SideNews::Everyone)
+    }
+
+    /// [`Self::reserve_stream_id`], saying whom the write is news for.
+    fn reserve_stream_id_for<'a>(&'a self, news: SideNews<'a>) -> SideStreamWrite<'a> {
         SideStreamWrite {
             stream: &self.stream,
             id: self.stream.allocate(),
-            wake: &self.appended,
+            wakes: &self.wakes,
+            news,
         }
     }
 
@@ -4498,7 +4525,8 @@ impl Rooms {
     /// reader's own next sync answers now and carries the counts the
     /// receipt changed.
     pub fn mark_receipt(&self, room_id: &str, user_id: &str) {
-        let stream_write = self.reserve_stream_id();
+        // Dropped after the mark is made, which is what wakes the room.
+        let stream_write = self.reserve_stream_id_for(SideNews::Room(room_id));
         let position = stream_write.id();
         self.receipt_marks
             .lock()
@@ -4506,7 +4534,6 @@ impl Rooms {
             .entry(room_id.to_owned())
             .or_default()
             .insert(user_id.to_owned(), position);
-        self.wake_sync_waiters();
     }
 
     /// Of `rooms`, the readers in each whose receipt moved at a position in
@@ -4566,31 +4593,62 @@ impl Rooms {
             .collect()
     }
 
-    /// Wait until the stream moves past `seen`, or the deadline passes.
+    /// Where the wakes stand, for [`Self::wait_for_news`]. Take it before
+    /// the read whose empty answer is the reason to wait.
+    #[must_use]
+    pub fn wake_cursor(&self) -> crate::wakes::Cursor {
+        self.wakes.cursor()
+    }
+
+    /// Wait until something lands after `seen` that may be news for
+    /// `user_id`, or `timeout` passes.
     ///
     /// SPEC §10.3 wants `/sync` to be push rather than poll, and this is the
     /// smallest thing that is: a waiter is woken by the append itself, so a
-    /// client blocked here costs nothing until there is something to send. It
-    /// is server-wide rather than per-room, which wakes more clients than
-    /// strictly needed -- correct, and coarser than §10.3's per-room
-    /// subscriber lists, which is the shape to reach for when rooms stop
-    /// sharing one lock.
+    /// client blocked here costs nothing until there is something to send.
+    /// The signal is server-wide, and a wake that was only for rooms the
+    /// user is not filed under ends here, at one index read for each room,
+    /// rather than in a read of everything the user has. A per-room
+    /// subscriber list (§10.3) would spare the waiter that wake too.
     ///
-    /// Returns at once if the stream has already moved past `seen`, rather
-    /// than waiting for the next wake. A long-poll reads, finds nothing for
-    /// its connection and waits again, so a move landing between that read
-    /// and this wait would otherwise be missed until the one after it.
-    pub async fn wait_past(&self, seen: u64, timeout: std::time::Duration) {
-        // `notified()` must be created *before* the position is checked, or
-        // an append landing in between is missed and the client waits out
-        // the full timeout for news that already arrived.
-        let notified = self.appended.notified();
-        if self.stream_position() > seen {
-            return;
-        }
-        self.metrics.sync_waiter_started();
-        let _ = tokio::time::timeout(timeout, notified).await;
-        self.metrics.sync_waiter_finished();
+    /// "May be" is meant: a wake whose writer did not say whom it is for
+    /// ends the wait for everybody, and so does one in a room the user once
+    /// left. The caller reads and, finding nothing, waits again.
+    ///
+    /// Returns at once if such a wake came after `seen` was taken, rather
+    /// than waiting for the next one. A long-poll reads, finds nothing for
+    /// its connection and waits again, so an event landing between that
+    /// read and this wait would otherwise be missed until the one after it.
+    pub async fn wait_for_news(
+        &self,
+        user_id: &str,
+        seen: crate::wakes::Cursor,
+        timeout: std::time::Duration,
+    ) {
+        let _waiting = self.metrics.sync_waiting();
+        let wait = self
+            .wakes
+            .wait(seen, |room_id| self.may_concern(user_id, room_id));
+        let _ = tokio::time::timeout(timeout, wait).await;
+    }
+
+    /// Whether `/sync` could have anything to tell `user_id` about
+    /// `room_id`: whether the membership index, which is where every part
+    /// of a sync gets its rooms from, files the room under them, whatever
+    /// the membership. A row that cannot be read is no reason to stay
+    /// silent.
+    pub(crate) fn may_concern(&self, user_id: &str, room_id: &str) -> bool {
+        !matches!(
+            spindle_store::ReadView::get(
+                self.store.as_ref(),
+                &spindle_core::keys::user_room(
+                    spindle_core::keys::Keyspace::Membership,
+                    user_id,
+                    room_id,
+                ),
+            ),
+            Ok(None)
+        )
     }
 
     /// Everything that happened after `since`, grouped by room.
@@ -7875,7 +7933,7 @@ impl Rooms {
         // not there yet.
         let writes: Vec<_> = destinations
             .iter()
-            .map(|_| self.reserve_stream_id())
+            .map(|_| self.reserve_stream_id_for(SideNews::Nobody))
             .collect();
         let queued: Vec<(&str, u64)> = destinations
             .iter()
@@ -8617,17 +8675,11 @@ impl Rooms {
             landed.map_err(Into::into),
         );
         self.metrics.observe_append("group", took);
-        // Notified on every outcome, not only success: abandoning or
-        // committing this id can advance the watermark over ids that
-        // finished earlier, and a waiter that slept through that advance
-        // would not look again until its timeout. A wake that finds
-        // nothing new costs one re-read; a missed one costs the news.
-        self.appended.notify_waiters();
         published
     }
 
     /// Release an append's stream position, once everything a sync reads
-    /// for it is in place.
+    /// for it is in place, and wake the waiters it is news for.
     ///
     /// The membership index is derived from the event that just landed, and
     /// only from an event that landed: writing it before the entry would
@@ -8651,6 +8703,17 @@ impl Rooms {
     /// event -- it makes every later event invisible to every client. The
     /// commit time is likewise recorded before the release even then:
     /// push may read the event as soon as the position covers it.
+    ///
+    /// The wake comes after all of it, so a waiter that looks to see
+    /// whether the room is any business of its user's finds the index
+    /// already saying so, someone this very event brings in included.
+    /// It is for everyone when the release also made other writers' ids
+    /// visible -- their wakes came too early to show their news, and this
+    /// writer is the only one left to say so -- and on a failure after
+    /// the entry landed, because the event itself is news however the
+    /// indexing went. Abandoning an id that releases others wakes
+    /// everyone for the same reason; abandoning one that releases only
+    /// itself is no news at all.
     #[allow(clippy::too_many_arguments, reason = "an append is what it is")]
     fn publish_entry(
         &self,
@@ -8664,7 +8727,9 @@ impl Rooms {
         landed: Result<(), RoomError>,
     ) -> Result<(), RoomError> {
         if let Err(error) = landed {
-            self.stream.abandon(stream_id);
+            if self.stream.abandon(stream_id) == Released::Others {
+                self.wakes.everyone();
+            }
             return Err(error);
         }
         let mut outcome = if input.event_type == "m.room.member" {
@@ -8676,7 +8741,12 @@ impl Rooms {
             outcome = self.settle(log, room_id, entry, settling);
         }
         self.commit_times.record(event_id);
-        self.stream.commit(stream_id);
+        let released = self.stream.commit(stream_id);
+        if released == Released::Others || outcome.is_err() {
+            self.wakes.everyone();
+        } else {
+            self.wakes.room(room_id);
+        }
         outcome
     }
 

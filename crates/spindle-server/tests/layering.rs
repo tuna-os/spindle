@@ -64,6 +64,7 @@ const LAYERED: &[&str] = &[
     "txn_replay",
     "typing",
     "user_ids",
+    "wakes",
     "write_watchdog",
 ];
 
