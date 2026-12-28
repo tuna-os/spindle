@@ -2158,6 +2158,13 @@ pub fn pusher_prefix(user_id: &str) -> Vec<u8> {
     user_prefix(Keyspace::Pusher, user_id)
 }
 
+/// The user a [`pusher`] key names, for a scan of every pusher.
+#[must_use]
+pub fn pusher_user(key: &[u8]) -> Option<&str> {
+    let rest = key.strip_prefix(keyspace_prefix(Keyspace::Pusher).as_slice())?;
+    take_framed(rest).map(|(user, _)| user)
+}
+
 /// `(user_id, room_id, li)` key for [`Keyspace::MemberHistory`].
 #[must_use]
 pub fn member_history(user_id: &str, room_id: &str, li: i64) -> Vec<u8> {

@@ -57,6 +57,10 @@ pub struct FjallStore {
     /// increment is far cheaper than the read it is counting.
     reads: AtomicU64,
     scanned: AtomicU64,
+    /// Prefix scans opened, whatever they returned. Apart from `scanned`,
+    /// because a scan that finds nothing still seeks every level of the
+    /// tree, and counts as no rows at all.
+    scans: AtomicU64,
     written: AtomicU64,
     /// Rows written *outside* a batch -- by [`Store::put`] or
     /// [`Store::delete`] -- since open.
@@ -213,6 +217,13 @@ impl FjallStore {
     #[must_use]
     pub fn scanned(&self) -> u64 {
         self.scanned.load(Ordering::Relaxed)
+    }
+
+    /// Prefix scans opened since this store was opened, those that found
+    /// nothing included.
+    #[must_use]
+    pub fn scans(&self) -> u64 {
+        self.scans.load(Ordering::Relaxed)
     }
 
     /// Up to `limit` rows with keys in `start..=end`, from `start`
@@ -616,6 +627,7 @@ impl FjallStore {
         Ok(Self {
             reads: AtomicU64::new(0),
             scanned: AtomicU64::new(0),
+            scans: AtomicU64::new(0),
             written: AtomicU64::new(0),
             unbatched: AtomicU64::new(0),
             ungrouped_syncs: AtomicU64::new(0),
@@ -857,6 +869,7 @@ impl ReadView for FjallStore {
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Record>, StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut out = Vec::new();
         for pair in self.partition.prefix(prefix) {
             let (key, value) = pair.into_inner()?;
@@ -867,6 +880,7 @@ impl ReadView for FjallStore {
     }
 
     fn visit_prefix(&self, prefix: &[u8], visit: &mut RowVisitor<'_>) -> Result<(), StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut visited = 0_u64;
         let result = self.partition.prefix(prefix).try_for_each(|pair| {
             let (key, value) = pair.into_inner()?;

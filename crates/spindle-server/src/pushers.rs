@@ -8,7 +8,8 @@
 //! of the session that made it (`Accounts::delete_device` and
 //! `Accounts::logout_everywhere`).
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 use spindle_core::keys;
@@ -16,12 +17,64 @@ use spindle_store::{FjallStore, ReadView, Store, StoreError};
 
 pub struct Pushers {
     store: Arc<FjallStore>,
+    /// Everyone who may hold a pusher, so that the push loop does not ask
+    /// the store about each member of a room to find the few who do. Read
+    /// from the store on first use.
+    ///
+    /// Added to by [`Self::set`] and never taken from: whoever is in here
+    /// is still looked up, so a pusher removed anywhere (`accounts.rs`
+    /// deletes the rows itself) costs one empty scan and nothing else.
+    holders: Mutex<Option<HashSet<String>>>,
 }
 
 impl Pushers {
     #[must_use]
     pub fn new(store: Arc<FjallStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            holders: Mutex::new(None),
+        }
+    }
+
+    /// Of `users`, those who may hold a pusher. It leaves out nobody who
+    /// holds one; [`Self::list`] says what each has.
+    #[must_use]
+    pub fn possible_holders(&self, users: &[String]) -> Vec<String> {
+        let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
+        if holders.is_none() {
+            match self.read_holders() {
+                Ok(found) => *holders = Some(found),
+                Err(error) => {
+                    tracing::warn!("push: reading who holds a pusher: {error}");
+                    return users.to_vec();
+                }
+            }
+        }
+        let Some(holders) = holders.as_ref() else {
+            return users.to_vec();
+        };
+        if holders.is_empty() {
+            return Vec::new();
+        }
+        users
+            .iter()
+            .filter(|user| holders.contains(*user))
+            .cloned()
+            .collect()
+    }
+
+    fn read_holders(&self) -> Result<HashSet<String>, StoreError> {
+        let mut holders = HashSet::new();
+        let every = keys::keyspace_prefix(keys::Keyspace::Pusher);
+        ReadView::visit_prefix(self.store.as_ref(), &every, &mut |key, _| {
+            if let Some(user_id) = keys::pusher_user(key)
+                && !holders.contains(user_id)
+            {
+                holders.insert(user_id.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(holders)
     }
 
     /// Every pusher `user_id` has registered, as the objects `/pushers`
@@ -73,7 +126,18 @@ impl Pushers {
             self.store.as_ref(),
             &keys::pusher(user_id, app_id, pushkey),
             pusher.to_string().as_bytes(),
-        )
+        )?;
+        // After the row: a first read of the holders that runs beside this
+        // either sees the row or leaves a set for this to add to.
+        if let Some(holders) = self
+            .holders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            holders.insert(user_id.to_owned());
+        }
+        Ok(())
     }
 
     /// Remove the pusher under `(app_id, pushkey)`, if there is one.
