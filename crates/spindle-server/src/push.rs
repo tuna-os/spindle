@@ -292,7 +292,7 @@ struct Stored<'a> {
 type Device = (String, String);
 
 /// What one gateway is owed and how it has been answering. Dropped once
-/// nothing is queued, in flight or failing.
+/// nothing is queued or in flight.
 #[derive(Default)]
 struct Lane {
     /// Waiting, in `seq` order.
@@ -362,7 +362,7 @@ impl Lane {
         // end the wait: the one that failed would be tried again at once,
         // and use up its attempts in a moment.
         if !self.waiting(now) {
-            self.answered += 1;
+            self.answered = (self.answered + 1).min(GATEWAY_IN_FLIGHT);
             self.failures = 0;
             self.until = None;
         }
@@ -630,7 +630,11 @@ fn dispatch(gateway: &Arc<Gateway>, lanes: &mut Lanes, in_flight: &mut InFlight)
         });
         in_flight.carried.insert(task.id(), (url.clone(), pending));
     }
-    lanes.retain(|_, lane| !lane.queue.is_empty() || lane.in_flight > 0 || lane.failures > 0);
+    // A lane with nothing queued or in flight is dropped, failures and
+    // all: a gateway URL is a user's to choose, so keeping one lane per
+    // URL that ever failed would grow without bound. Its next
+    // notification starts at one in flight, as a new gateway does.
+    lanes.retain(|_, lane| !lane.queue.is_empty() || lane.in_flight > 0);
 }
 
 /// Record what gateways answered: forget the rows of what is finished with
@@ -1109,6 +1113,20 @@ mod tests {
         assert!(lane.waiting(later + base * 3));
         lane.succeeded(later + base * 4);
         assert_eq!((lane.failures, lane.width()), (0, 2));
+    }
+
+    #[test]
+    fn a_lane_with_nothing_left_is_dropped_however_it_failed() {
+        let gateway = Arc::new(Gateway::new(&[]).unwrap());
+        let mut lanes = Lanes::from([(
+            "https://push.example.org/_matrix/push/v1/notify".to_owned(),
+            Lane {
+                failures: 3,
+                ..Lane::default()
+            },
+        )]);
+        dispatch(&gateway, &mut lanes, &mut InFlight::default());
+        assert!(lanes.is_empty());
     }
 
     #[test]
