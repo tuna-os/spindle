@@ -77,7 +77,7 @@ jobs:
       - name: Keep a per-commit copy
         run: cp site/latest.json "site/${GITHUB_SHA}.json"
 
-      - uses: actions/upload-pages-artifact@v5.0.0
+      - uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: site
 

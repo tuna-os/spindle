@@ -316,6 +316,13 @@ pub struct Rooms {
     /// stored-body read and a JSON parse per member, per ask. The root is
     /// the answer's identity, so a hit is provably current.
     member_ids: Mutex<HashMap<String, MemberIds>>,
+    /// One turn for each room whose entry in `member_ids` is being built.
+    ///
+    /// Everyone who waits on a `/sync` in a room asks for its roster at
+    /// the same moment, right after the state event that made the held one
+    /// stale, and each of them read every member to build the same thing.
+    /// Weak, so a room nobody is building for holds no entry.
+    roster_turns: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     /// For each room, what [`Rooms::has_joined_member_of`] last found, by
     /// server name.
     server_witnesses: Mutex<HashMap<(String, String), ServerWitness>>,
@@ -709,6 +716,7 @@ impl Rooms {
             receipt_marks: Mutex::new(HashMap::new()),
             state_render: Mutex::new(HashMap::new()),
             member_ids: Mutex::new(HashMap::new()),
+            roster_turns: Mutex::new(HashMap::new()),
             server_witnesses: Mutex::new(HashMap::new()),
             erased: Mutex::new(erasure::ErasedCache::default()),
             destinations: Mutex::new(HashMap::new()),
@@ -2711,13 +2719,9 @@ impl Rooms {
         Ok(joined)
     }
 
-    /// Who is joined, who is invited, and the first few of them with a
-    /// name and an avatar -- see [`Roster`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
-    pub fn roster(&self, room_id: &str) -> Result<Arc<Roster>, RoomError> {
+    /// The roster held for the room's state as it is now, if one is. A room
+    /// with no state has nobody in it.
+    fn held_roster(&self, room_id: &str) -> Result<Option<Arc<Roster>>, RoomError> {
         // The cache is asked with the root alone. Collecting the member keys
         // first, as this did, copied out every member's user ID on every
         // call -- a per-member cost on the warm path that the cache exists
@@ -2726,16 +2730,51 @@ impl Rooms {
             Ok(log.current_state().map(|state| *state.root().as_bytes()))
         })?;
         let Some(root) = root else {
-            return Ok(Arc::new(Roster::default()));
+            return Ok(Some(Arc::new(Roster::default())));
         };
-        if let Some((cached_root, roster)) = self
+        Ok(self
             .member_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(room_id)
-            && *cached_root == root
-        {
-            return Ok(Arc::clone(roster));
+            .filter(|(built_from, _)| *built_from == root)
+            .map(|(_, roster)| Arc::clone(roster)))
+    }
+
+    /// The turn to build `room_id`'s roster.
+    fn roster_turn(&self, room_id: &str) -> Arc<Mutex<()>> {
+        let mut turns = self
+            .roster_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(room_id).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(Mutex::new(()));
+        turns.insert(room_id.to_owned(), Arc::downgrade(&turn));
+        turn
+    }
+
+    /// Who is joined, who is invited, and the first few of them with a
+    /// name and an avatar -- see [`Roster`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
+    pub fn roster(&self, room_id: &str) -> Result<Arc<Roster>, RoomError> {
+        if let Some(held) = self.held_roster(room_id)? {
+            return Ok(held);
+        }
+        // One builds and the rest wait for it, then find it built. Asked
+        // again with the root as it is now: whoever waited through another
+        // change of state is served, or builds, for the newest.
+        let turn = self.roster_turn(room_id);
+        let _turn = turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = self.held_roster(room_id)? {
+            return Ok(held);
         }
         // Root and members again, under one lock, so the roster is cached
         // against the state it was built from even if the state moved since.
@@ -9725,8 +9764,12 @@ fn highest_stream_row(
 /// not, and report how many were written.
 ///
 /// Every append writes both rows in one batch, so in the steady state there
-/// is nothing to do and this costs one pass over a keyspace holding eight bytes
-/// per event. It is not dead code, though: a store written before the reverse
+/// is nothing to do, and [`newest_is_indexed`] finds that out with two point
+/// reads. The index sorts by room and not by id, so its highest id has no key
+/// to seek to, and asking for it instead reads a row for every event the
+/// server has ever stored, on every start, before anything is served.
+///
+/// It is not dead code, though: a store written before the reverse
 /// index existed has a forward stream and no index at all, and reading it
 /// with this binary must not silently answer `/sync` from an index that stops
 /// short. That is the whole migration -- no marker, no version gate, no
@@ -9735,11 +9778,15 @@ fn highest_stream_row(
 ///
 /// The comparison is `max` against `max` rather than a count, because the two
 /// keyspaces are written together: any id the index is missing is above the
-/// highest id it holds.
+/// highest id it holds. That is also why the point reads settle it: an index
+/// that holds the newest id has a highest id of at least that one.
 fn backfill_room_stream_index(
     store: &FjallStore,
     through: u64,
 ) -> Result<usize, spindle_store::StoreError> {
+    if through == 0 || newest_is_indexed(store, through)? {
+        return Ok(0);
+    }
     let indexed = max_over(
         store,
         &[
@@ -9774,6 +9821,24 @@ fn backfill_room_stream_index(
         written += 1;
     }
     Ok(written)
+}
+
+/// Whether the reverse index holds the row of the newest forward stream row,
+/// `newest`.
+///
+/// `false` for a forward row that cannot be read back as a record: the scan
+/// in [`backfill_room_stream_index`] then decides, as it always did.
+fn newest_is_indexed(
+    store: &dyn spindle_store::ReadView,
+    newest: u64,
+) -> Result<bool, spindle_store::StoreError> {
+    let Some(record) = spindle_store::ReadView::get(store, &spindle_core::keys::stream(newest))?
+        .and_then(|raw| StreamRecord::decode(&raw))
+    else {
+        return Ok(false);
+    };
+    let row = spindle_core::keys::room_stream(&record.room_id, newest);
+    Ok(spindle_store::ReadView::get(store, &row)?.is_some())
 }
 
 /// How many positions past an issued token the stream checkpoint reaches.
@@ -9966,28 +10031,52 @@ mod stream_index_tests {
     ///
     /// Two separate claims, and the cheap one is not the interesting one:
     /// the per-row `stream_id <= indexed` skip already keeps a second pass
-    /// from rewriting anything, so a count of zero would hold even with the
-    /// early return deleted. What the early return buys is the *scan* -- the
-    /// forward stream is one row per event the server has ever accepted, and
-    /// walking it on every restart to discover there is nothing to do is a
-    /// cost that grows with the server's whole history. So the rows read are
-    /// asserted too, which is the only counter that tells the two apart.
+    /// from rewriting anything, so a count of zero would hold even if every
+    /// row were read to reach it. Both indexes hold one row per event the
+    /// server has ever accepted, and walking either on every restart to
+    /// discover there is nothing to do is a cost that grows with the
+    /// server's whole history. So the rows read are asserted too, at two
+    /// sizes.
     #[test]
-    fn a_second_pass_writes_nothing_and_reads_only_the_index() {
+    fn a_second_pass_writes_nothing_and_walks_neither_index() {
+        for events in [2_usize, 3_000] {
+            let dir = TempDir::new().unwrap();
+            let store = FjallStore::open(dir.path()).unwrap();
+            let rooms = ["!a:example.org", "!b:example.org"];
+            unindexed(&store, 1, &rooms.repeat(events / 2));
+
+            let through = highest_stream_row(&store).unwrap();
+            assert_eq!(backfill_room_stream_index(&store, through).unwrap(), events);
+
+            let (scanned, reads) = (store.scanned(), store.reads());
+            assert_eq!(backfill_room_stream_index(&store, through).unwrap(), 0);
+            assert_eq!(
+                store.scanned() - scanned,
+                0,
+                "a complete index of {events} events was walked to learn it is complete"
+            );
+            assert_eq!(store.reads() - reads, 2, "the newest row and its index row");
+        }
+    }
+
+    /// A backfill the process died in is finished by the next start: it
+    /// writes in id order, so the newest row is the last one it reaches.
+    #[test]
+    fn a_backfill_that_stopped_half_way_is_finished() {
         let dir = TempDir::new().unwrap();
         let store = FjallStore::open(dir.path()).unwrap();
-        unindexed(&store, 1, &["!a:example.org", "!b:example.org"]);
-
-        let through = highest_stream_row(&store).unwrap();
-        assert_eq!(backfill_room_stream_index(&store, through).unwrap(), 2);
-
-        let before = store.scanned();
-        assert_eq!(backfill_room_stream_index(&store, through).unwrap(), 0);
+        unindexed(&store, 1, &["!a:example.org"; 4]);
+        for stream_id in [1_u64, 2] {
+            store
+                .put(
+                    &spindle_core::keys::room_stream("!a:example.org", stream_id),
+                    &0_i64.to_be_bytes(),
+                )
+                .unwrap();
+        }
         assert_eq!(
-            store.scanned() - before,
-            2,
-            "a complete index should cost one scan of the index itself; \
-             anything more means the forward stream was walked again"
+            backfill_room_stream_index(&store, highest_stream_row(&store).unwrap()).unwrap(),
+            2
         );
     }
 

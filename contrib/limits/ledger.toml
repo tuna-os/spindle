@@ -697,6 +697,7 @@ text = "A request with no account adds to it."
 "Keyspace::PositionMarker" = { none = "one-per" }
 "Keyspace::RoomClassTransition" = { none = "history" }
 "Keyspace::RecoveredRoom" = { none = "one-per" }
+"backups.rs Backups.known" = { none = "one-per" }
 "delayed.rs Counts.per_room" = { none = "follows" }
 "delayed.rs Counts.per_user" = { none = "follows" }
 "delayed.rs Delayed.restarts" = { none = "follows" }
@@ -767,6 +768,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.participants" = { none = "follows" }
 "rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
 "rooms/mod.rs Rooms.room_versions" = { none = "follows" }
+"rooms/mod.rs Rooms.roster_turns" = { none = "in-flight" }
 "rooms/mod.rs Rooms.server_witnesses" = { none = "follows" }
 "rooms/mod.rs Rooms.state_heads" = { none = "follows" }
 "rooms/mod.rs Rooms.state_render" = { none = "follows" }
