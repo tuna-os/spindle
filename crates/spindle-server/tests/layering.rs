@@ -45,6 +45,7 @@ const LAYERED: &[&str] = &[
     "previews",
     "profiles",
     "push",
+    "push_badge",
     "push_rules",
     "pushers",
     "registration_tokens",
