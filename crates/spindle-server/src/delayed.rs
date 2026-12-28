@@ -1245,6 +1245,8 @@ pub async fn fire_loop(
                     "a delayed event finalised but its outcome was not recorded: {error}"
                 );
             }
+            // The event's own wake came before the outcome was written.
+            rooms.wake_sync_waiters();
         }
     }
 }

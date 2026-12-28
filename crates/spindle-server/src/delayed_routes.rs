@@ -362,6 +362,8 @@ pub(crate) async fn send_delayed_now(
             "a delayed event was sent but its outcome was not recorded: {error}"
         );
     }
+    // The event's own wake came before the outcome was written.
+    state.rooms.wake_sync_waiters();
     Ok(())
 }
 

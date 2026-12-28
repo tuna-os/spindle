@@ -788,3 +788,4 @@ text = "A request with no account adds to it."
 "typing.rs Typing.active" = { none = "one-per" }
 "upstream.rs Provider.keys" = { none = "fixed" }
 "upstream.rs Upstream.spent" = { caps = ["MAX_SPENT"], untested = true, shared_by = "all", at_cap = "evict", accepted = "The entry nearest to its end goes. A replay of it would need the upstream provider to redeem a code twice, which a provider refuses." }
+"wakes.rs Log.rooms" = { caps = ["MAX_ROOM_WAKES"], test = "a_waiter_behind_the_record_is_told_to_look_at_everything", shared_by = "all", at_cap = "evict", accepted = "The record only spares waiting syncs work. A waiter that is behind the oldest wake held reads its rooms again, as each waiter did for each wake before the record was there." }

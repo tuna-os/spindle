@@ -50,6 +50,19 @@ struct Inner {
     ahead: BTreeSet<u64>,
 }
 
+/// What finishing an id made visible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Released {
+    /// Nothing yet: a lower id is still in flight.
+    Nothing,
+    /// The id finished, and no other.
+    Itself,
+    /// Ids above it too, which had finished early and were waiting for it.
+    /// Their writers have been and gone, so whoever finished this one is
+    /// the only one left to say that there is news.
+    Others,
+}
+
 impl Stream {
     /// A stream whose highest committed id is `resumed_at`.
     ///
@@ -78,27 +91,30 @@ impl Stream {
     ///
     /// Committing out of order is the case this exists for: an id above the
     /// watermark waits, and the watermark jumps when the gap below it fills.
-    pub fn commit(&self, id: u64) {
-        self.finish(id);
+    pub fn commit(&self, id: u64) -> Released {
+        self.finish(id)
     }
 
     /// Release a completed or abandoned position, reporting visible progress.
-    pub fn finish(&self, id: u64) -> bool {
+    pub fn finish(&self, id: u64) -> Released {
         let mut state = self.lock();
         if id <= state.watermark {
             // Already published, or committed twice. Either way, nothing to
             // do -- and specifically not a panic: a retry that double-commits
             // must not take the server down.
-            return false;
+            return Released::Nothing;
         }
-        let previous = state.watermark;
         state.ahead.insert(id);
         let mut watermark = state.watermark;
         while state.ahead.remove(&(watermark + 1)) {
             watermark += 1;
         }
         state.watermark = watermark;
-        watermark > previous
+        match watermark.cmp(&id) {
+            std::cmp::Ordering::Less => Released::Nothing,
+            std::cmp::Ordering::Equal => Released::Itself,
+            std::cmp::Ordering::Greater => Released::Others,
+        }
     }
 
     /// Release `id` without an event behind it.
@@ -114,8 +130,8 @@ impl Stream {
     /// spellings apart is the difference between a call site that means
     /// "this landed" and one that means "this did not, and must not wedge
     /// the server".
-    pub fn abandon(&self, id: u64) {
-        self.commit(id);
+    pub fn abandon(&self, id: u64) -> Released {
+        self.commit(id)
     }
 
     /// The highest id every client may be told about.
@@ -146,7 +162,7 @@ impl Stream {
 
 #[cfg(test)]
 mod tests {
-    use super::Stream;
+    use super::{Released, Stream};
 
     /// A deterministic shuffle, so a failure reproduces exactly.
     ///
@@ -230,6 +246,18 @@ mod tests {
             assert_eq!(stream.in_flight(), 0);
             assert_eq!(ids.last(), Some(&(count as u64)));
         }
+    }
+
+    /// Whoever finishes the id others wait for is told that it released
+    /// them: their own writers were told nothing had become visible.
+    #[test]
+    fn finishing_says_whether_it_released_the_ids_above() {
+        let stream = Stream::resuming_at(0);
+        let (first, second, third) = (stream.allocate(), stream.allocate(), stream.allocate());
+        assert_eq!(stream.finish(second), Released::Nothing);
+        assert_eq!(stream.finish(first), Released::Others);
+        assert_eq!(stream.finish(third), Released::Itself);
+        assert_eq!(stream.finish(third), Released::Nothing, "already visible");
     }
 
     #[test]
