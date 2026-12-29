@@ -9,6 +9,8 @@
 //! reason they get their own file first: a reader looking for what an
 //! admin route can do finds all of it here.
 
+use std::ops::Bound;
+
 use serde_json::Value;
 use spindle_core::{EventId, LogEntry};
 
@@ -216,10 +218,14 @@ impl RoomAdmin<'_> {
                 false
             };
             if forward {
-                for entry in log.entries() {
-                    if from.is_some_and(|from| entry.li.get() <= from) {
-                        continue;
-                    }
+                // Start at the bound: skipping to it one entry at a time
+                // reads every entry before it, and a walk of a whole room
+                // in pages then reads the room's size squared.
+                let range = (
+                    from.map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                );
+                for entry in log.entries_in(range) {
                     if visit(&entry) {
                         break;
                     }
@@ -228,10 +234,11 @@ impl RoomAdmin<'_> {
                 // "everything above it", which is that entry's own `li`.
                 next = next.map(|li| li - 1);
             } else {
-                for entry in log.entries().rev() {
-                    if from.is_some_and(|from| entry.li.get() >= from) {
-                        continue;
-                    }
+                let range = (
+                    Bound::Unbounded,
+                    from.map_or(Bound::Unbounded, Bound::Excluded),
+                );
+                for entry in log.entries_in(range).rev() {
                     if visit(&entry) {
                         break;
                     }

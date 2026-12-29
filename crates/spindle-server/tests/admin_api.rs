@@ -22,12 +22,19 @@ struct Instance {
 
 impl Instance {
     async fn start() -> Instance {
+        Instance::start_with("").await
+    }
+
+    /// As [`Instance::start`], with `extra` appended to the config. `{dir}`
+    /// in it is the directory of the instance's store.
+    async fn start_with(extra: &str) -> Instance {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let extra = extra.replace("{dir}", &dir.path().display().to_string());
         let config = spindle_server::Config::parse(&format!(
-            "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n"
+            "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n{extra}"
         ))
         .unwrap();
         let app = spindle_server::app(config, Arc::clone(&store)).expect("the app builds");
@@ -890,6 +897,109 @@ async fn room_detail_members_state_and_timeline_read_the_log() {
     let (status, body) = get(format!("/_spindle/admin/v1/rooms/{ops}/timeline?dir=x")).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["errcode"], "M_INVALID_PARAM", "{body}");
+}
+
+/// #1313: a page of the admin timeline reads what it returns, not the
+/// room's history on the near side of `from`. The count is rows the store
+/// scanned, which is what a cold walk turns into memory.
+/// The `(li, event_id)` of each entry in a timeline answer.
+fn chunk_positions(body: &Value) -> Vec<(i64, String)> {
+    body["chunk"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["li"].as_i64().unwrap(),
+                entry["event_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn timeline_pages_do_not_read_the_history_before_from() {
+    const MESSAGES: usize = 300;
+    const BUDGET: u64 = 100;
+    // The storage path is the store's own directory, so no media lands in
+    // the source tree.
+    let server = Instance::start_with("[storage]\npath = \"{dir}\"\nlog_tail_window = 16\n").await;
+    let token = server.register("root").await;
+    server.promote("root");
+    let (status, body) = server
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/createRoom",
+            Some(&token),
+            Some(&json!({ "preset": "public_chat" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let room = body["room_id"].as_str().unwrap().to_owned();
+    for n in 0..MESSAGES {
+        let (status, body) = server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/t{n}"),
+                Some(&token),
+                Some(&json!({ "msgtype": "m.text", "body": format!("message {n}") })),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let timeline = format!("/_spindle/admin/v1/rooms/{room}/timeline");
+
+    // The whole room in one walk, for the pages to be compared against.
+    let (status, body) = server
+        .request(
+            reqwest::Method::GET,
+            &format!("{timeline}?limit=1000"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("next_token").is_none(), "{body}");
+    let full: Vec<(i64, String)> = chunk_positions(&body);
+    assert!(full.len() > MESSAGES, "{}", full.len());
+    let last = full.len() - 1;
+
+    // Forward from near the newest end: ten entries, and more behind them.
+    let from = full[last - 12].0;
+    let before = server.store.scanned();
+    let (status, body) = server
+        .request(
+            reqwest::Method::GET,
+            &format!("{timeline}?limit=10&from={from}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    let scanned = server.store.scanned() - before;
+    assert_eq!(status, 200, "{body}");
+    let got: Vec<(i64, String)> = chunk_positions(&body);
+    assert_eq!(got, full[last - 11..=last - 2], "{body}");
+    assert_eq!(body["next_token"], full[last - 1].0 - 1, "{body}");
+    assert!(scanned <= BUDGET, "forward scanned {scanned} rows");
+
+    // Backward from near the oldest end.
+    let from = full[12].0;
+    let before = server.store.scanned();
+    let (status, body) = server
+        .request(
+            reqwest::Method::GET,
+            &format!("{timeline}?limit=10&dir=b&from={from}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    let scanned = server.store.scanned() - before;
+    assert_eq!(status, 200, "{body}");
+    let got: Vec<(i64, String)> = chunk_positions(&body);
+    let expected: Vec<(i64, String)> = full[2..=11].iter().rev().cloned().collect();
+    assert_eq!(got, expected, "{body}");
+    assert_eq!(body["next_token"], full[1].0 + 1, "{body}");
+    assert!(scanned <= BUDGET, "backward scanned {scanned} rows");
 }
 
 /// Current state of a `state_at` response, folded down to the one field
