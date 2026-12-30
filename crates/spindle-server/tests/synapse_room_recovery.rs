@@ -1155,7 +1155,14 @@ impl Target {
         rows.retain(|key, _| {
             !matches!(
                 Keyspace::from_tag(key[1]),
-                Some(Keyspace::Stream | Keyspace::RoomStream | Keyspace::RecoveredRoom)
+                Some(
+                    Keyspace::Stream
+                        | Keyspace::RoomStream
+                        // How far the counter is leased depends on how often
+                        // the store was opened, as positions do.
+                        | Keyspace::StreamCheckpoint
+                        | Keyspace::RecoveredRoom
+                )
             )
         });
         rows
@@ -1230,6 +1237,20 @@ fn assert_old_news(target: &Target, room: &Room) {
     assert!(news.iter().all(|(id, _)| *id != room.id), "{news:?}");
 }
 
+/// Every row from before the apply is still there and unchanged, except the
+/// floor and the lease of the stream counter. The apply takes positions from
+/// it, so those may rise and never fall. They are big-endian and compare as
+/// numbers.
+fn assert_kept(before: &Rows, after: &Rows) {
+    for (key, value) in before {
+        if Keyspace::from_tag(key[1]) == Some(Keyspace::StreamCheckpoint) {
+            assert!(after.get(key) >= Some(value), "the counter fell: {key:?}");
+        } else {
+            assert_eq!(after.get(key), Some(value), "a row changed: {key:?}");
+        }
+    }
+}
+
 #[test]
 fn a_departed_user_reads_a_recovered_room_up_to_the_departure() {
     let Some(mut source) = Source::new() else {
@@ -1279,9 +1300,7 @@ fn a_departed_user_reads_a_recovered_room_up_to_the_departure() {
     let output = target.apply(&mut source, &bundle);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let after = target.rows();
-    for (key, value) in &before {
-        assert_eq!(after.get(key), Some(value), "a row changed: {key:?}");
-    }
+    assert_kept(&before, &after);
     for key in after.keys().filter(|key| !before.contains_key(*key)) {
         assert!(may_grow(key), "{:?}", Keyspace::from_tag(key[1]));
     }

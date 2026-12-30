@@ -99,15 +99,16 @@ struct MemTable {
 }
 
 impl MemTable {
-    /// The shared string for `event_type`, allocating it the first time
-    /// the type is seen and reusing the forward map's key after that.
-    fn event_type(&mut self, event_type: &str) -> Arc<str> {
-        if let Some((known, _)) = self.forward.get_key_value(event_type) {
-            return Arc::clone(known);
-        }
-        let known: Arc<str> = Arc::from(event_type);
-        self.forward.insert(Arc::clone(&known), HashMap::new());
-        known
+    /// The shared string for `event_type` and the ids under it,
+    /// allocating the string the first time the type is seen and reusing
+    /// the forward map's key after that.
+    fn event_type(&mut self, event_type: &str) -> (Arc<str>, &mut HashMap<Arc<str>, u64>) {
+        let known = match self.forward.get_key_value(event_type) {
+            Some((known, _)) => Arc::clone(known),
+            None => Arc::from(event_type),
+        };
+        let ids = self.forward.entry(Arc::clone(&known)).or_default();
+        (known, ids)
     }
 }
 
@@ -154,13 +155,9 @@ impl MemStateKeyTable {
             if id != next {
                 return Err(format!("intern table jumps from {} to {id}", next - 1));
             }
-            let event_type = table.event_type(&pair.0);
             let state_key: Arc<str> = Arc::from(pair.1);
-            let keys = table
-                .forward
-                .get_mut(&event_type)
-                .expect("the event type was just inserted");
-            if keys.insert(Arc::clone(&state_key), id).is_some() {
+            let (event_type, ids) = table.event_type(&pair.0);
+            if ids.insert(Arc::clone(&state_key), id).is_some() {
                 return Err(format!("intern table repeats a pair at id {id}"));
             }
             table.reverse.push((event_type, state_key));
@@ -198,13 +195,9 @@ impl StateKeyTable for MemStateKeyTable {
             return *id;
         }
         let id = inner.reverse.len() as u64 + 1;
-        let event_type = inner.event_type(event_type);
         let state_key: Arc<str> = Arc::from(state_key);
-        inner
-            .forward
-            .get_mut(&event_type)
-            .expect("the event type was just inserted")
-            .insert(Arc::clone(&state_key), id);
+        let (event_type, ids) = inner.event_type(event_type);
+        ids.insert(Arc::clone(&state_key), id);
         inner.reverse.push((event_type, state_key));
         id
     }

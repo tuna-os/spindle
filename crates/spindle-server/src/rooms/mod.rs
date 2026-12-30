@@ -719,8 +719,8 @@ impl Rooms {
         backfill_room_stream_index(store_for_stream.as_ref(), stream_high)?;
         // The allocation lease, when the store carries one the checkpoint
         // agrees with, proves every position ever handed out is at or
-        // below it, and the counter resumes from the floors that can be
-        // seeked to. Without that proof -- a store written before the
+        // below it, and the counter resumes from the floors that cost
+        // one read each. Without that proof -- a store written before the
         // lease existed, or one another binary wrote to since -- the
         // drawers that hold a position without a stream row are scanned
         // for their highest, as they always were, and the lease is then
@@ -10138,7 +10138,7 @@ fn write_stream_lease(store: &FjallStore, lease: u64) -> Result<(), spindle_stor
     )
 }
 
-/// The counter floors that cost a seek rather than a scan: the newest
+/// The counter floors that cost one read rather than a scan: the newest
 /// audit record and the push cursor.
 ///
 /// Kept in the leased resume as well as the scanned one. The audit log
@@ -10193,6 +10193,15 @@ pub(crate) fn next_offline_stream_id(
     Ok(highest + 1)
 }
 
+/// The one field of a pending invite the start-up scan needs. A struct
+/// rather than a `Value`: the record holds a whole invite, and building
+/// its tree to take one number out of it is the scan's largest
+/// allocation per row.
+#[derive(serde::Deserialize)]
+struct PendingInvite {
+    stream_id: Option<u64>,
+}
+
 /// The highest stream id already on disk, or 0 for a fresh store, found
 /// by scanning every drawer that holds a position without a stream row.
 ///
@@ -10241,13 +10250,6 @@ fn highest_stream_id(
     // that makes it a one-shot incremental-sync change. Resume above those
     // positions too, or a restart can reuse one and make a later invite sit
     // at or below a token the client already holds.
-    // Only the one field is read, and as a struct rather than a `Value`:
-    // the record holds a whole invite, and building its tree to take one
-    // number out of it is the scan's largest allocation per row.
-    #[derive(serde::Deserialize)]
-    struct PendingInvite {
-        stream_id: Option<u64>,
-    }
     let from_pending_invites = max_over(
         store,
         &[KEY_SCHEMA_VERSION, Keyspace::PendingInvite as u8],
