@@ -299,20 +299,41 @@ impl Presence {
     /// The store, seeded with the users a previous run left not offline.
     #[must_use]
     pub fn new(store: Arc<FjallStore>, enabled: bool, server_name: impl Into<String>) -> Self {
+        // Streamed, and only the state read, borrowed. There is a row
+        // for every user who ever set a presence and almost all of them
+        // are offline; copying the keyspace into a `Vec` and decoding
+        // each row whole -- its message included -- to keep the few who
+        // are not made this scan allocate in proportion to the server's
+        // whole user base, before the first request was answered. A row
+        // that does not decode is offline, as it was: `at_ms` is named
+        // only so a row missing a field `Row` requires still fails.
+        #[derive(Deserialize)]
+        struct Seeded<'a> {
+            #[serde(borrow)]
+            state: &'a str,
+            #[allow(dead_code, reason = "named so a truncated row still fails to decode")]
+            at_ms: u64,
+        }
         let mut live = HashSet::new();
         if enabled {
-            match ReadView::scan_prefix(store.as_ref(), &keys::presence_prefix()) {
-                Ok(rows) => {
-                    for (key, value) in rows {
-                        let row = serde_json::from_slice::<Row>(&value).unwrap_or_default();
-                        if row.state() != State::Offline
-                            && let Some(user) = keys::presence_user(&key)
-                        {
-                            live.insert(user);
-                        }
+            let read = ReadView::visit_prefix(
+                store.as_ref(),
+                &keys::presence_prefix(),
+                &mut |key, value| {
+                    let state = serde_json::from_slice::<Seeded<'_>>(value)
+                        .map_or(State::Offline, |row| {
+                            State::parse(row.state).unwrap_or(State::Offline)
+                        });
+                    if state != State::Offline
+                        && let Some(user) = keys::presence_user_ref(key)
+                    {
+                        live.insert(user.to_owned());
                     }
-                }
-                Err(error) => tracing::warn!("presence rows not read at start: {error}"),
+                    Ok(())
+                },
+            );
+            if let Err(error) = read {
+                tracing::warn!("presence rows not read at start: {error}");
             }
         }
         Self {

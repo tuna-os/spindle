@@ -407,10 +407,16 @@ pub struct Rooms {
     /// that event for that client forever, silently. Building and proving it
     /// first makes the lock change mechanical instead of frightening.
     stream: crate::stream::Stream,
-    /// The stream position the durable checkpoint reaches: a restart
-    /// resumes the counter at or above it, so every token issued at or
-    /// below it is safe. See [`Rooms::checkpoint_stream_position`].
-    checkpointed_position: Mutex<u64>,
+    /// The stream position the durable checkpoint and allocation lease
+    /// reach: a restart resumes the counter at or above it, so every
+    /// token issued and every position handed out at or below it is
+    /// safe. Read on every allocation, so it is an atomic; extended
+    /// under `lease_writes`, once per [`CHECKPOINT_LEASE`] positions.
+    /// See [`Rooms::checkpoint_stream_position`].
+    checkpointed_position: std::sync::atomic::AtomicU64,
+    /// Serialises extending the lease, so two allocators who both reach
+    /// its end write it once between them.
+    lease_writes: Mutex<()>,
     /// Woken whenever an event lands, so a long-polling `/sync` does not have
     /// to spin. SPEC §10.3 wants per-room subscriber lists; this is one signal
     /// for the server, with a record of which room each wake was for.
@@ -711,8 +717,46 @@ impl Rooms {
         // and an incremental `/sync` answered from an empty index would
         // report that nothing had happened -- not slower, wrong.
         backfill_room_stream_index(store_for_stream.as_ref(), stream_high)?;
-        let resume_at = highest_stream_id(store_for_stream.as_ref(), stream_high)?;
-        let checkpointed = read_stream_checkpoint(store_for_stream.as_ref())?;
+        // The allocation lease, when the store carries one the checkpoint
+        // agrees with, proves every position ever handed out is at or
+        // below it, and the counter resumes from the floors that cost
+        // one read each. Without that proof -- a store written before the
+        // lease existed, or one another binary wrote to since -- the
+        // drawers that hold a position without a stream row are scanned
+        // for their highest, as they always were, and the lease is then
+        // established so the next start does not scan them again. Those
+        // drawers grow with the server's users and its queued federation,
+        // and the scan ran before the first request was answered.
+        let lease = read_stream_lease(store_for_stream.as_ref())?;
+        let checkpoint = read_stream_checkpoint(store_for_stream.as_ref())?;
+        let (resume_at, checkpointed) = match lease {
+            Some(lease) if lease == checkpoint => (
+                stream_high
+                    .max(lease)
+                    .max(seekable_floor(store_for_stream.as_ref())?),
+                lease,
+            ),
+            _ => {
+                let resume_at = highest_stream_id(store_for_stream.as_ref(), stream_high)?;
+                // Establishing the lease is an optimisation for the next
+                // start, never a condition of this one: a store that
+                // refuses the write still serves, the drawers are scanned
+                // again next time, and the first allocation past the
+                // checkpoint retries the extension where it can report
+                // the failure.
+                let established = resume_at.saturating_add(CHECKPOINT_LEASE);
+                match write_stream_lease(store_for_stream.as_ref(), established) {
+                    Ok(()) => (resume_at, established),
+                    Err(error) => {
+                        tracing::warn!(
+                            "cannot establish the stream allocation lease: {error}; \
+                             the next start scans the counter drawers again"
+                        );
+                        (resume_at, checkpoint)
+                    }
+                }
+            }
+        };
         Ok(Self {
             policy_federation: Mutex::new(None),
             outbox: Arc::new(crate::federation::outbox::OutboxIndex::load(&store)),
@@ -749,7 +793,8 @@ impl Rooms {
             // they point at -- the same shape of bug as a room registry that
             // does not survive a restart, and worse, because it corrupts
             // rather than merely forgets.
-            checkpointed_position: Mutex::new(checkpointed),
+            checkpointed_position: std::sync::atomic::AtomicU64::new(checkpointed),
+            lease_writes: Mutex::new(()),
             stream: crate::stream::Stream::resuming_at(resume_at),
             wakes: crate::wakes::Wakes::default(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
@@ -4459,10 +4504,69 @@ impl Rooms {
     fn reserve_stream_id_for<'a>(&'a self, news: SideNews<'a>) -> SideStreamWrite<'a> {
         SideStreamWrite {
             stream: &self.stream,
-            id: self.stream.allocate(),
+            // The one infallible allocation: its callers write the row
+            // the position names next, and a store refusing the lease
+            // extension is refusing that write too. Handing the position
+            // out anyway would let a restart resume below the row and
+            // re-issue it, so the request dies here instead -- before
+            // any position is taken, so the watermark is left no hole.
+            id: self
+                .allocate_stream_id()
+                .expect("the stream allocation lease can be extended"),
             wakes: &self.wakes,
             news,
         }
+    }
+
+    /// The next stream position, extending the durable allocation lease
+    /// past it first when it has run out.
+    ///
+    /// The lease is what lets a start resume the counter without
+    /// scanning every drawer that holds a position without a stream
+    /// row, and it only proves that while no position above it has been
+    /// handed out. Extending it costs one strict commit per
+    /// [`CHECKPOINT_LEASE`] positions -- the cadence the sync checkpoint
+    /// already paid, and now the only one: a position a token
+    /// acknowledges is at or below the lease by construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error of the lease extension that failed. No
+    /// position is taken in that case.
+    fn allocate_stream_id(&self) -> Result<u64, RoomError> {
+        loop {
+            let ceiling = self
+                .checkpointed_position
+                .load(std::sync::atomic::Ordering::Acquire);
+            if let Some(id) = self.stream.allocate_within(ceiling) {
+                return Ok(id);
+            }
+            // Sized from the next id, not the old ceiling: after a start
+            // whose lease could not be established the ceiling can sit
+            // far below the counter, and one extension has to cover the
+            // whole gap, not a lease-sized step of it.
+            let next = self.stream.next_id();
+            self.extend_lease(next.saturating_add(CHECKPOINT_LEASE - 1))?;
+        }
+    }
+
+    /// Make `lease` the durable floor, unless it already reaches there.
+    fn extend_lease(&self, lease: u64) -> Result<(), RoomError> {
+        let _writing = self
+            .lease_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lease
+            <= self
+                .checkpointed_position
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        write_stream_lease(self.store.as_ref(), lease)?;
+        self.checkpointed_position
+            .store(lease, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// When `event_id` was committed, if it was recently and by this
@@ -4481,16 +4585,21 @@ impl Rooms {
     /// Queue rows and ephemeral marks can disappear; they cannot be the only
     /// evidence that a client already holds a position above the room log.
     ///
-    /// The checkpoint is written [`CHECKPOINT_LEASE`] positions ahead of
-    /// the one asked for, and positions under it need no write at all.
-    /// What a restart needs is a floor at or above every issued token, and
-    /// a higher floor is as good: the counter resumes above it and skips
-    /// the positions between, which nothing was ever handed. Writing the
-    /// exact position instead put a full fsync on every `/sync` that
-    /// moved the stream -- every sync that carried news. That barrier was
-    /// most of the `sync_delta` loss against Tuwunel (#701): about 1.1 ms of
-    /// a 1.9 ms one-event sync on a dev host, against 0.5 ms for an empty
-    /// poll.
+    /// Allocation already keeps the durable lease at or above every
+    /// position handed out, so a token's position is under it by
+    /// construction and this normally writes nothing. It still extends
+    /// the lease when asked past it -- after a start that could not
+    /// establish one, the counter resumed above the checkpoint and the
+    /// first token is what pays to cover it. The lease is written
+    /// [`CHECKPOINT_LEASE`] positions ahead of the one asked for: what a
+    /// restart needs is a floor at or above every issued token, and a
+    /// higher floor is as good, because the counter resumes above it and
+    /// skips the positions between, which nothing was ever handed.
+    /// Writing the exact position instead put a full fsync on every
+    /// `/sync` that moved the stream -- every sync that carried news.
+    /// That barrier was most of the `sync_delta` loss against Tuwunel
+    /// (#701): about 1.1 ms of a 1.9 ms one-event sync on a dev host,
+    /// against 0.5 ms for an empty poll.
     ///
     /// # Errors
     ///
@@ -4501,21 +4610,12 @@ impl Rooms {
                 "uncommitted stream position".to_owned(),
             ));
         }
-        let mut checkpointed = self
-            .checkpointed_position
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if position > *checkpointed {
-            let lease = position.saturating_add(CHECKPOINT_LEASE);
-            spindle_store::Store::commit(
-                self.store.as_ref(),
-                &[(
-                    spindle_core::keys::stream_checkpoint(),
-                    lease.to_be_bytes().to_vec(),
-                )],
-                spindle_store::Durability::Strict,
-            )?;
-            *checkpointed = lease;
+        if position
+            > self
+                .checkpointed_position
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.extend_lease(position.saturating_add(CHECKPOINT_LEASE))?;
         }
         Ok(())
     }
@@ -6744,20 +6844,41 @@ impl Rooms {
         let probe = spindle_core::keys::user_prefix(spindle_core::keys::Keyspace::Membership, "");
         let keyspace = probe.get(..2).unwrap_or_default();
         let suffix = format!(":{}", self.server_name);
+        // The resident rooms, named once: asking per joined row takes
+        // the registry lock for every membership on the server, and at
+        // start-up -- when this runs -- almost nothing is resident yet.
+        let resident: HashSet<String> = self
+            .open
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
         let mut rooms: HashSet<String> = HashSet::new();
-        for (key, membership) in
-            spindle_store::ReadView::scan_prefix(self.store.as_ref(), keyspace)?
-        {
-            if membership.as_slice() != JOIN {
-                continue;
-            }
-            let Some((user_id, room_id)) = split_user_room(&key) else {
-                continue;
-            };
-            if user_id.ends_with(&suffix) && !self.is_resident(&room_id) {
-                rooms.insert(room_id);
-            }
-        }
+        // Streamed and borrowed. The index holds a row for every member
+        // of every room, most of them remote users whose rows this
+        // discards; copying the whole keyspace into a `Vec` first, then
+        // allocating both halves of every joined key to find the local
+        // ones, made the warm-up's first step its largest allocation --
+        // tens of megabytes held at once on a server with half a
+        // million memberships, before a single room was warmed. Only a
+        // local joined room is owned here, and only once however many
+        // local users are in it.
+        spindle_store::ReadView::visit_prefix(
+            self.store.as_ref(),
+            keyspace,
+            &mut |key, membership| {
+                if membership == JOIN
+                    && let Some((user_id, room_id)) = split_user_room(key)
+                    && user_id.ends_with(&suffix)
+                    && !resident.contains(room_id)
+                    && !rooms.contains(room_id)
+                {
+                    rooms.insert(room_id.to_owned());
+                }
+                Ok(())
+            },
+        )?;
         let mut ordered: Vec<(String, i64, u64)> = rooms
             .into_iter()
             .map(|room_id| {
@@ -8597,8 +8718,10 @@ impl Rooms {
         // The stream id goes in the entry's own batch, so an event is either
         // in the global order or not stored at all. Assigned under the same
         // lock that serialises appends, which is what makes the watermark the
-        // counter -- see the field's own note.
-        let stream_id = self.stream.allocate();
+        // counter -- see the field's own note. Through the lease, like
+        // every allocation: a failed extension fails the append before a
+        // position is taken, so the watermark is left no hole.
+        let stream_id = self.allocate_stream_id()?;
         extra.push((
             spindle_core::keys::stream(stream_id),
             StreamRecord {
@@ -9464,13 +9587,14 @@ fn sort_for_warming(rooms: &mut [(String, i64, u64)]) {
     });
 }
 
-/// The `(user_id, room_id)` a membership-index key names: a schema byte,
-/// a keyspace byte, the user's big-endian length and bytes, then the room.
-fn split_user_room(key: &[u8]) -> Option<(String, String)> {
+/// The `(user_id, room_id)` a membership-index key names, borrowed from
+/// the key: a schema byte, a keyspace byte, the user's big-endian length
+/// and bytes, then the room.
+fn split_user_room(key: &[u8]) -> Option<(&str, &str)> {
     let length = usize::from(u16::from_be_bytes([*key.get(2)?, *key.get(3)?]));
     let user = std::str::from_utf8(key.get(4..4 + length)?).ok()?;
     let room = std::str::from_utf8(key.get(4 + length..)?).ok()?;
-    Some((user.to_owned(), room.to_owned()))
+    Some((user, room))
 }
 
 /// Event bodies live beside the log, keyed by room and event ID.
@@ -9963,13 +10087,13 @@ fn newest_is_indexed(
     Ok(spindle_store::ReadView::get(store, &row)?.is_some())
 }
 
-/// How many positions past an issued token the stream checkpoint reaches.
+/// How many positions past the one asked for the stream lease reaches.
 ///
-/// One checkpoint write covers this many stream advances, and a restart
-/// skips at most this many positions. Postgres pre-logs its sequences the
-/// same way, for the same reason: the counter must never go back, and
-/// paying a disk barrier for every value it hands out is the expensive way
-/// to promise that.
+/// One lease write covers this many stream advances, and a restart skips
+/// at most this many positions. Postgres pre-logs its sequences the same
+/// way, for the same reason: the counter must never go back, and paying
+/// a disk barrier for every value it hands out is the expensive way to
+/// promise that.
 const CHECKPOINT_LEASE: u64 = 1_024;
 
 fn read_stream_checkpoint(
@@ -9982,9 +10106,76 @@ fn read_stream_checkpoint(
     )
 }
 
+/// The allocation lease a previous run established, if it established
+/// one. `None` is a store no lease-keeping binary has started on yet;
+/// its drawers still have to be scanned ([`highest_stream_id`]).
+fn read_stream_lease(
+    store: &dyn spindle_store::ReadView,
+) -> Result<Option<u64>, spindle_store::StoreError> {
+    Ok(
+        spindle_store::ReadView::get(store, &spindle_core::keys::stream_allocation_lease())?
+            .and_then(|value| value_u64(&value)),
+    )
+}
+
+/// Write `lease` as both the checkpoint and the allocation lease, in
+/// one strict commit: the two rows agreeing is what a later start
+/// trusts, so they must never be seen apart.
+fn write_stream_lease(store: &FjallStore, lease: u64) -> Result<(), spindle_store::StoreError> {
+    spindle_store::Store::commit(
+        store,
+        &[
+            (
+                spindle_core::keys::stream_checkpoint(),
+                lease.to_be_bytes().to_vec(),
+            ),
+            (
+                spindle_core::keys::stream_allocation_lease(),
+                lease.to_be_bytes().to_vec(),
+            ),
+        ],
+        spindle_store::Durability::Strict,
+    )
+}
+
+/// The counter floors that cost one read rather than a scan: the newest
+/// audit record and the push cursor.
+///
+/// Kept in the leased resume as well as the scanned one. The audit log
+/// is the one drawer an offline command writes without going through
+/// allocation (`link-identity`, [`next_offline_stream_id`]), so its
+/// newest position can sit above the lease; the push cursor is one
+/// point read, and a floor that cheap is not worth reasoning about
+/// which writers could have moved it.
+fn seekable_floor(store: &dyn spindle_store::ReadView) -> Result<u64, spindle_store::StoreError> {
+    use spindle_core::keys::{KEY_SCHEMA_VERSION, Keyspace};
+    // Audit records are keyed by a position and have no stream row. A
+    // counter resumed below the newest would overwrite it. The key ends
+    // in the sequence, so the last key is the highest: one seek.
+    let from_audit = spindle_store::ReadView::last_before(
+        store,
+        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8],
+        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8 + 1],
+    )?
+    .and_then(|(key, _)| trailing_u64(&key))
+    .unwrap_or(0);
+    // A completed fresh import fences historical notifications at this
+    // durable global position. Pending side-stream rows can later be
+    // consumed/deleted; restarting below the push cursor would assign
+    // new events old IDs and silently suppress their notifications.
+    let from_push_cursor = spindle_store::ReadView::get(store, &spindle_core::keys::push_cursor())?
+        .and_then(|value| value_u64(&value))
+        .unwrap_or(0);
+    Ok(from_audit.max(from_push_cursor))
+}
+
 /// The first stream id nothing on disk holds, for an offline command that
-/// writes one row with the server stopped. The server then resumes above it
-/// only if [`highest_stream_id`] reads the keyspace the row goes to.
+/// writes one row with the server stopped.
+///
+/// The row goes to the audit log, whose newest position every resume
+/// seeks to ([`seekable_floor`]), so an id above the lease is still
+/// resumed above. On a leased store that makes this a few seeks; on one
+/// without a lease it is the full drawer scan, as it was.
 ///
 /// # Errors
 ///
@@ -9992,10 +10183,33 @@ fn read_stream_checkpoint(
 pub(crate) fn next_offline_stream_id(
     store: &dyn spindle_store::ReadView,
 ) -> Result<u64, spindle_store::StoreError> {
-    Ok(highest_stream_id(store, highest_stream_row(store)?)? + 1)
+    let stream_high = highest_stream_row(store)?;
+    let lease = read_stream_lease(store)?;
+    let checkpoint = read_stream_checkpoint(store)?;
+    let highest = match lease {
+        Some(lease) if lease == checkpoint => stream_high.max(lease).max(seekable_floor(store)?),
+        _ => highest_stream_id(store, stream_high)?,
+    };
+    Ok(highest + 1)
 }
 
-/// The highest stream id already on disk, or 0 for a fresh store.
+/// The one field of a pending invite the start-up scan needs. A struct
+/// rather than a `Value`: the record holds a whole invite, and building
+/// its tree to take one number out of it is the scan's largest
+/// allocation per row.
+#[derive(serde::Deserialize)]
+struct PendingInvite {
+    stream_id: Option<u64>,
+}
+
+/// The highest stream id already on disk, or 0 for a fresh store, found
+/// by scanning every drawer that holds a position without a stream row.
+///
+/// This is the resume for a store with no allocation lease to trust
+/// ([`read_stream_lease`]): a store written before the lease existed, or
+/// one another binary wrote to since. A leased store resumes from the
+/// lease and the seekable floors instead, and never pays for these
+/// scans, which grow with the server's users and queued federation.
 ///
 /// `from_stream` is [`highest_stream_row`], passed in because the caller has
 /// already paid for that read.
@@ -10040,10 +10254,9 @@ fn highest_stream_id(
         store,
         &[KEY_SCHEMA_VERSION, Keyspace::PendingInvite as u8],
         |_, value| {
-            serde_json::from_slice::<Value>(value)
+            serde_json::from_slice::<PendingInvite>(value)
                 .ok()?
-                .get("stream_id")?
-                .as_u64()
+                .stream_id
         },
     )?;
     let from_account_data = max_over(
@@ -10060,14 +10273,6 @@ fn highest_stream_id(
         &spindle_core::keys::federation_outbox_all(),
         |key, _| trailing_u64(key),
     )?;
-    // A completed fresh import fences historical notifications at this durable
-    // global position. Pending side-stream rows can later be consumed/deleted;
-    // restarting below the push cursor would assign new events old IDs and
-    // silently suppress their notifications. Malformed rows retain the same
-    // ignore policy as the other counter drawers above.
-    let from_push_cursor = spindle_store::ReadView::get(store, &spindle_core::keys::push_cursor())?
-        .and_then(|value| value_u64(&value))
-        .unwrap_or(0);
     // An appservice can drain the last to-device row without any Matrix
     // client syncing. Its durable acknowledgement is also a counter floor.
     let from_appservices = max_over(
@@ -10075,22 +10280,10 @@ fn highest_stream_id(
         &[KEY_SCHEMA_VERSION, Keyspace::AppserviceCursor as u8],
         |_, value| value_u64(value),
     )?;
-    // Audit records are keyed by a position and have no stream row. A counter
-    // resumed below the newest would overwrite it, and an offline command
-    // (`link-identity`) leaves records no other drawer accounts for. The key
-    // ends in the sequence, so the last key is the highest: one seek.
-    let from_audit = spindle_store::ReadView::last_before(
-        store,
-        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8],
-        &[KEY_SCHEMA_VERSION, Keyspace::AuditLog as u8 + 1],
-    )?
-    .and_then(|(key, _)| trailing_u64(&key))
-    .unwrap_or(0);
     Ok(from_stream
-        .max(from_audit)
+        .max(seekable_floor(store)?)
         .max(read_stream_checkpoint(store)?)
         .max(from_appservices)
-        .max(from_push_cursor)
         .max(from_to_device)
         .max(from_device_lists)
         .max(from_pending_invites)
@@ -10542,6 +10735,131 @@ mod stream_index_tests {
 
         // The stream's own high-water mark outranks them when it is higher.
         assert_eq!(highest_stream_id(&store, 1_000).unwrap(), 1_000);
+    }
+
+    /// Device-list watermarks for `rows` users, at positions `1..=rows`:
+    /// a drawer with no stream rows, sized by the user base.
+    fn drawer_rows(store: &FjallStore, rows: u64) {
+        let batch: Vec<_> = (0..rows)
+            .map(|row| {
+                (
+                    spindle_core::keys::device_list_change(&format!("@user{row}:example.org")),
+                    (row + 1).to_be_bytes().to_vec(),
+                )
+            })
+            .collect();
+        store
+            .commit(&batch, spindle_store::Durability::Relaxed)
+            .unwrap();
+    }
+
+    /// A store with no lease is scanned once and leased; every start
+    /// after that resumes from the lease and reads no drawer rows,
+    /// however many the server's users have left there. The count is
+    /// the claim, in the shape of
+    /// `finding_the_highest_stream_row_does_not_read_every_row`.
+    #[test]
+    fn a_leased_start_does_not_scan_the_drawers() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        drawer_rows(&store, 3_000);
+
+        // The first start has no lease to trust: it scans, resumes above
+        // the drawer, and establishes the lease a lease ahead of it.
+        let before = store.scanned();
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        assert_eq!(rooms.stream_position(), 3_000);
+        assert!(
+            store.scanned() - before >= 3_000,
+            "the unleased start read {} rows",
+            store.scanned() - before
+        );
+        drop(rooms);
+
+        // The second resumes from the lease alone.
+        let before = store.scanned();
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        assert_eq!(rooms.stream_position(), 3_000 + super::CHECKPOINT_LEASE);
+        let scanned = store.scanned() - before;
+        assert!(
+            scanned <= 2,
+            "the leased start scanned {scanned} rows of a 3,000-row drawer"
+        );
+
+        // Allocation past the lease extends it before handing the
+        // position out, so the next start is still covered.
+        let write = rooms.reserve_stream_id();
+        assert_eq!(write.id(), 3_001 + super::CHECKPOINT_LEASE);
+        drop(write);
+        drop(rooms);
+        let before = store.scanned();
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        assert!(rooms.stream_position() >= 3_001 + super::CHECKPOINT_LEASE);
+        assert!(store.scanned() - before <= 2);
+    }
+
+    /// A checkpoint that disagrees with the lease is a store another
+    /// binary wrote to since the lease was established. Its allocations
+    /// were not lease-bound, so the proof is not trusted and the
+    /// drawers are scanned again.
+    #[test]
+    fn a_checkpoint_that_disagrees_with_the_lease_rescans() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        drawer_rows(&store, 3_000);
+        drop(super::Rooms::new(
+            std::sync::Arc::clone(&store),
+            "example.org",
+        ));
+
+        // Another binary: it moved the checkpoint and left a drawer row
+        // above the lease, and wrote no lease row of its own.
+        let lease = 3_000 + super::CHECKPOINT_LEASE;
+        store
+            .put(
+                &spindle_core::keys::stream_checkpoint(),
+                (lease + 5_000).to_be_bytes().as_slice(),
+            )
+            .unwrap();
+        store
+            .put(
+                &spindle_core::keys::device_list_change("@late:example.org"),
+                (lease + 4_000).to_be_bytes().as_slice(),
+            )
+            .unwrap();
+
+        let before = store.scanned();
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        assert_eq!(rooms.stream_position(), lease + 5_000);
+        assert!(
+            store.scanned() - before >= 3_000,
+            "the disagreeing start read {} rows",
+            store.scanned() - before
+        );
+    }
+
+    /// No position is handed out above the durable lease: allocation
+    /// extends it first, and the checkpoint row moves with it, so the
+    /// two never disagree about a floor this binary wrote.
+    #[test]
+    fn allocation_never_hands_out_above_the_lease() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let mut last = 0;
+        for _ in 0..super::CHECKPOINT_LEASE + 5 {
+            let write = rooms.reserve_stream_id();
+            last = write.id();
+            drop(write);
+        }
+        let lease = super::read_stream_lease(store.as_ref())
+            .unwrap()
+            .expect("the lease is established");
+        assert!(lease >= last, "lease {lease} below handed-out {last}");
+        assert_eq!(
+            super::read_stream_checkpoint(store.as_ref()).unwrap(),
+            lease
+        );
     }
 }
 
