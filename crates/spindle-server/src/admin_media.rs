@@ -208,17 +208,17 @@ async fn delete_user_media(
     Path(user_id): Path<String>,
 ) -> Result<Json<Value>, MatrixError> {
     local_user(&state, &user_id)?;
-    let mut deleted = Vec::new();
-    for (media_id, _) in uploads_of(&state, &user_id)? {
-        if state
-            .media
-            .delete(&media_id)
-            .await
-            .map_err(|error| media_error(&error))?
-        {
-            deleted.push(media_id);
-        }
-    }
+    let uploads: Vec<String> = uploads_of(&state, &user_id)?
+        .into_iter()
+        .map(|(media_id, _)| media_id)
+        .collect();
+    // One pass over the records for the batch: deleting upload by
+    // upload re-read every media record for each one.
+    let deleted = state
+        .media
+        .delete_many(&uploads)
+        .await
+        .map_err(|error| media_error(&error))?;
     crate::admin::audit(
         &state,
         &actor.identity().user_id,
