@@ -36,13 +36,18 @@ struct Harness {
     _dir: TempDir,
     _reg_dir: TempDir,
     app: axum::Router,
+    metrics: Arc<spindle_server::metrics::Metrics>,
 }
 
 impl Harness {
     fn new() -> Self {
+        Self::with_registration(registration_yaml())
+    }
+
+    fn with_registration(registration: &str) -> Self {
         let reg_dir = TempDir::new().unwrap();
         let reg_path = reg_dir.path().join("bridge.yaml");
-        std::fs::write(&reg_path, registration_yaml()).unwrap();
+        std::fs::write(&reg_path, registration).unwrap();
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         let config = spindle_server::Config::parse(&format!(
@@ -51,8 +56,11 @@ impl Harness {
             reg_path.display()
         ))
         .unwrap();
-        let app = spindle_server::app(config, store).expect("the app builds");
+        let metrics = Arc::new(spindle_server::metrics::Metrics::new());
+        let app = spindle_server::app_with_metrics(config, store, Arc::clone(&metrics))
+            .expect("the app builds");
         Self {
+            metrics,
             _dir: dir,
             _reg_dir: reg_dir,
             app,
@@ -364,4 +372,28 @@ async fn a_provisioned_ghost_cannot_be_logged_into_from_outside() {
         )
         .await;
     assert_ne!(status, StatusCode::OK, "no password opens it: {body}");
+}
+
+/// The pass that computes what a service is owed reads the store and rooms
+/// with no `.await`, so it runs on the blocking pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn appservice_transactions_are_computed_off_the_async_workers() {
+    // Port 9 refuses: the pass runs whether or not the service is up.
+    let registration = registration_yaml().replace("url: null", "url: \"http://127.0.0.1:9\"");
+    let harness = Harness::with_registration(&registration);
+
+    let started = "spindle_blocking_tasks_total{task=\"appservice_push\"} ";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let rendered = harness.metrics.render();
+        let passes = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(started))
+            .and_then(|count| count.parse::<u64>().ok());
+        if passes.is_some_and(|count| count > 0) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{rendered}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

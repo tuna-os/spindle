@@ -1034,3 +1034,23 @@ async fn a_gateway_that_does_not_answer_does_not_delay_another() {
     assert_eq!(delivered[2]["notification"]["event_id"], second);
     assert_eq!(silent.waiting.lock().unwrap().len(), 1, "still unanswered");
 }
+
+/// #1314: judging a large room takes hundreds of milliseconds without an
+/// `.await`. On an async worker that held up every other request, so the
+/// pass runs on the blocking pool. It is counted here rather than timed.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_judging_runs_off_the_async_workers() {
+    let (gateway, url) = Gateway::serve().await;
+    let hs = Instance::start().await;
+    let (alice, _, _, room) = alice_and_bob(&hs, &gateway, &url).await;
+
+    hs.say(&alice, &room, "hello there").await;
+    gateway.wait_for(2).await;
+
+    let rendered = hs.metrics.render();
+    let passes = rendered
+        .lines()
+        .find_map(|line| line.strip_prefix("spindle_blocking_tasks_total{task=\"push_judge\"} "))
+        .and_then(|count| count.parse::<u64>().ok());
+    assert!(passes.is_some_and(|count| count > 0), "{rendered}");
+}

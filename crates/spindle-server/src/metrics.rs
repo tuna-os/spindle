@@ -390,6 +390,9 @@ pub struct Metrics {
     /// Work moved off the async workers that has not finished, by
     /// [`BlockingTask`].
     blocking_in_flight: [AtomicU64; BlockingTask::ALL.len()],
+    /// The same work counted as it starts. The gauge above is nearly always
+    /// zero at a scrape for work measured in milliseconds.
+    blocking_total: [AtomicU64; BlockingTask::ALL.len()],
     /// Outbound federation transactions by [`TxnResult`], with their
     /// durations.
     outbound_txns: [AtomicU64; TxnResult::ALL.len()],
@@ -504,6 +507,7 @@ impl Default for Metrics {
             lock_waits: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
             sync_phases: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
             blocking_in_flight: Default::default(),
+            blocking_total: Default::default(),
             outbound_txns: Default::default(),
             outbound_txn_latency: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
             push_dispatch: std::array::from_fn(|_| Histogram::with_bounds(&SLOW_BUCKETS)),
@@ -649,10 +653,15 @@ pub enum BlockingTask {
     ColdLoad,
     /// A wait for a contended room lock (`block_in_place`).
     LockWait,
+    /// One pass of push judging over what the stream gained
+    /// (`spawn_blocking`).
+    PushJudge,
+    /// One pass computing what each appservice is owed (`spawn_blocking`).
+    AppservicePush,
 }
 
 impl BlockingTask {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::SlidingSync,
         Self::Sync,
         Self::RoomWarmup,
@@ -660,6 +669,8 @@ impl BlockingTask {
         Self::FederationCatchUp,
         Self::ColdLoad,
         Self::LockWait,
+        Self::PushJudge,
+        Self::AppservicePush,
     ];
 
     fn index(self) -> usize {
@@ -675,6 +686,8 @@ impl BlockingTask {
             Self::FederationCatchUp => "federation_catch_up",
             Self::ColdLoad => "cold_load",
             Self::LockWait => "lock_wait",
+            Self::PushJudge => "push_judge",
+            Self::AppservicePush => "appservice_push",
         }
     }
 }
@@ -853,6 +866,7 @@ impl Metrics {
     #[must_use]
     pub fn blocking_started(&self, task: BlockingTask) -> BlockingGuard<'_> {
         self.blocking_in_flight[task.index()].fetch_add(1, Ordering::Relaxed);
+        self.blocking_total[task.index()].fetch_add(1, Ordering::Relaxed);
         BlockingGuard {
             gauge: &self.blocking_in_flight[task.index()],
         }
@@ -1669,6 +1683,19 @@ impl Metrics {
                 "spindle_blocking_tasks_in_flight{{task=\"{}\"}} {}",
                 task.label(),
                 self.blocking_in_flight[task.index()].load(Ordering::Relaxed)
+            );
+        }
+
+        out.push_str(
+            "# HELP spindle_blocking_tasks_total Work moved off the async workers.\n\
+             # TYPE spindle_blocking_tasks_total counter\n",
+        );
+        for task in BlockingTask::ALL {
+            let _ = writeln!(
+                out,
+                "spindle_blocking_tasks_total{{task=\"{}\"}} {}",
+                task.label(),
+                self.blocking_total[task.index()].load(Ordering::Relaxed)
             );
         }
 
@@ -3456,6 +3483,7 @@ mod tests {
             "spindle_lock_wait_seconds",
             "spindle_sync_phase_duration_seconds",
             "spindle_blocking_tasks_in_flight",
+            "spindle_blocking_tasks_total",
             "spindle_federation_outbound_transactions_total",
             "spindle_federation_outbound_transaction_duration_seconds",
             "spindle_room_warmup_pending",
