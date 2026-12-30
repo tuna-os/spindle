@@ -11,10 +11,11 @@
 //! bridge receiving nothing, which is the failure mode worth the loudest
 //! possible error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -645,6 +646,8 @@ struct PendingPush {
     /// The store keys of those rows, for the acknowledgement delete.
     to_device_keys: Vec<Vec<u8>>,
     advance_to: u64,
+    /// See [`Look::cut_short`].
+    cut_short: bool,
 }
 
 /// The acknowledged stream position for one service, 0 for never-pushed.
@@ -656,12 +659,15 @@ fn read_cursor(store: &FjallStore, appservice_id: &str) -> u64 {
         .map_or(0, u64::from_be_bytes)
 }
 
-fn write_cursor(store: &FjallStore, appservice_id: &str, position: u64) {
-    let _ = Store::put(
+/// Whether the store took it: a loop that reads on at once after a cursor
+/// that did not move would never stop reading the same range.
+fn write_cursor(store: &FjallStore, appservice_id: &str, position: u64) -> bool {
+    Store::put(
         store,
         &spindle_core::keys::appservice_cursor(appservice_id),
         &position.to_be_bytes(),
-    );
+    )
+    .is_ok()
 }
 
 /// The next batch for one service: interested events in
@@ -914,6 +920,45 @@ struct PushSources<'a> {
     server_name: &'a str,
 }
 
+/// MSC2409's other half: queued to-device messages for users who exist
+/// only through this service, shaped like sync's plus the MSC's
+/// `to_user_id`/`to_device_id` so the bridge knows which ghost's inbox
+/// each one is, and the store keys of their rows. Exclusive users only --
+/// these rows are deleted on acknowledgement, and only a user with no
+/// syncing client has no mail we could be eating.
+fn to_device_for(
+    devices: &crate::devices::Devices,
+    registration: &Registration,
+    since: u64,
+    until: u64,
+) -> (Vec<Value>, Vec<Vec<u8>>) {
+    let mut messages = Vec::new();
+    let mut keys = Vec::new();
+    for row in devices
+        .pending_to_device_in(since, until)
+        .unwrap_or_default()
+    {
+        if !registration.exclusively_claims(&row.user_id) {
+            continue;
+        }
+        let mut message = row.message;
+        message["to_user_id"] = Value::String(row.user_id);
+        message["to_device_id"] = Value::String(row.device_id);
+        messages.push(message);
+        keys.push(row.key);
+    }
+    (messages, keys)
+}
+
+/// What one look at the stream found for a service.
+#[derive(Default)]
+struct Look {
+    push: Option<PendingPush>,
+    /// The look got past what it read and stopped at [`TRANSACTION_LIMIT`]
+    /// events, short of where the stream was: there is more to read already.
+    cut_short: bool,
+}
+
 /// The next transaction one service is owed, if any. Advances the cursor
 /// durably past a range nothing in which interested the service — a
 /// service whose rooms went quiet must not re-scan the same dead range
@@ -923,21 +968,24 @@ fn compute_pending(
     registration: &Registration,
     typing_sent: &mut HashMap<String, Vec<String>>,
     ephemeral_txn: &mut u64,
-) -> Option<PendingPush> {
+) -> Look {
     let cursor = read_cursor(sources.store, &registration.id);
     let position = sources.rooms.stream_position();
     let (events, batch_rooms, advance_to) = if position > cursor {
-        collect_batch(
+        let Ok(batch) = collect_batch(
             sources.rooms,
             registration,
             sources.server_name,
             cursor,
             position,
-        )
-        .ok()?
+        ) else {
+            return Look::default();
+        };
+        batch
     } else {
         (Vec::new(), std::collections::BTreeSet::new(), cursor)
     };
+    let mut cut_short = advance_to > cursor && advance_to < position;
     let device_lists_changed: Vec<String> =
         if registration.receive_device_lists && advance_to > cursor {
             sources
@@ -953,7 +1001,7 @@ fn compute_pending(
             Vec::new()
         };
     if events.is_empty() && device_lists_changed.is_empty() && advance_to > cursor {
-        write_cursor(sources.store, &registration.id, advance_to);
+        cut_short &= write_cursor(sources.store, &registration.id, advance_to);
     }
     let (otk_counts, fallback_keys) =
         if registration.receive_device_lists && !batch_rooms.is_empty() {
@@ -979,37 +1027,21 @@ fn compute_pending(
     } else {
         Vec::new()
     };
-    // MSC2409's other half: queued to-device messages for users who exist
-    // only through this service, shaped like sync's plus the MSC's
-    // `to_user_id`/`to_device_id` so the bridge knows which ghost's inbox
-    // each one is. Exclusive users only — these rows are deleted on
-    // acknowledgement, and only a user with no syncing client has no
-    // mail we could be eating.
-    let mut to_device = Vec::new();
-    let mut to_device_keys = Vec::new();
-    if registration.receive_ephemeral && advance_to > cursor {
-        for row in sources
-            .devices
-            .pending_to_device_in(cursor, advance_to)
-            .unwrap_or_default()
-        {
-            if !registration.exclusively_claims(&row.user_id) {
-                continue;
-            }
-            let mut message = row.message;
-            message["to_user_id"] = Value::String(row.user_id);
-            message["to_device_id"] = Value::String(row.device_id);
-            to_device.push(message);
-            to_device_keys.push(row.key);
-        }
-    }
+    let (to_device, to_device_keys) = if registration.receive_ephemeral && advance_to > cursor {
+        to_device_for(sources.devices, registration, cursor, advance_to)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     // A batch advances the cursor when it carries anything at-least-once:
     // events, a device-list change a bridge must not miss (encrypting to
     // a stale device set is the failure mode), or to-device ciphertext.
     // Typing alone stays fire-once.
     let advancing = !events.is_empty() || !device_lists_changed.is_empty() || !to_device.is_empty();
     if !advancing && ephemeral.is_empty() {
-        return None;
+        return Look {
+            push: None,
+            cut_short,
+        };
     }
     let txn_id = if advancing {
         // Deterministic by range, not by attempt: the range is pinned
@@ -1020,17 +1052,21 @@ fn compute_pending(
         *ephemeral_txn += 1;
         format!("e{ephemeral_txn}")
     };
-    Some(PendingPush {
-        txn_id,
-        advance_to: if advancing { advance_to } else { cursor },
-        events,
-        ephemeral,
-        device_lists_changed,
-        otk_counts,
-        fallback_keys,
-        to_device,
-        to_device_keys,
-    })
+    Look {
+        push: Some(PendingPush {
+            txn_id,
+            advance_to: if advancing { advance_to } else { cursor },
+            cut_short,
+            events,
+            ephemeral,
+            device_lists_changed,
+            otk_counts,
+            fallback_keys,
+            to_device,
+            to_device_keys,
+        }),
+        cut_short,
+    }
 }
 
 /// What the push loop reads, held weakly for the reason
@@ -1049,7 +1085,14 @@ pub struct PushHandles {
 /// pool and hands it back.
 #[derive(Default)]
 struct Owed {
+    /// Computed and refused at least once, waiting for the retry.
     pending: HashMap<String, PendingPush>,
+    /// The services with a request out. One is not looked at again until it
+    /// answers or times out, so it has one transaction at a time.
+    in_flight: HashSet<String>,
+    /// The last pass read a range that held nothing for a service, and there
+    /// is more behind it already.
+    behind: bool,
     backoff: HashMap<String, (u32, std::time::Instant)>,
     /// What each opted-in service believes about who is typing where.
     typing_sent: HashMap<String, HashMap<String, Vec<String>>>,
@@ -1059,16 +1102,17 @@ struct Owed {
 }
 
 impl Owed {
-    /// Compute what each service that is not backing off is owed, and
-    /// return the ones with a transaction to send.
+    /// Compute what each service that is neither backing off nor busy with
+    /// a request is owed, and take out the transactions to send.
     fn due(
         &mut self,
         sources: &PushSources<'_>,
         appservices: &Appservices,
-    ) -> Vec<Arc<Registration>> {
+    ) -> Vec<(Arc<Registration>, PendingPush)> {
+        self.behind = false;
         let mut due = Vec::new();
         for registration in appservices.all() {
-            if registration.url.is_none() {
+            if registration.url.is_none() || self.in_flight.contains(&registration.id) {
                 continue;
             }
             if let Some((_, until)) = self.backoff.get(&registration.id)
@@ -1076,29 +1120,97 @@ impl Owed {
             {
                 continue;
             }
-            if !self.pending.contains_key(&registration.id)
-                && let Some(push) = compute_pending(
+            let push = self.pending.remove(&registration.id).or_else(|| {
+                let look = compute_pending(
                     sources,
                     registration,
                     self.typing_sent.entry(registration.id.clone()).or_default(),
                     &mut self.ephemeral_txn,
-                )
-            {
-                self.pending.insert(registration.id.clone(), push);
-            }
-            if self.pending.contains_key(&registration.id) {
-                due.push(Arc::clone(registration));
+                );
+                self.behind |= look.push.is_none() && look.cut_short;
+                look.push
+            });
+            if let Some(push) = push {
+                self.in_flight.insert(registration.id.clone());
+                due.push((Arc::clone(registration), push));
             }
         }
         due
+    }
+
+    /// Record what became of one request. `None` when the server has gone
+    /// and there is nowhere to record it; otherwise whether the service has
+    /// more to read already.
+    fn answered(
+        &mut self,
+        handles: &PushHandles,
+        registration: &Arc<Registration>,
+        push: PendingPush,
+        outcome: Result<(), String>,
+        retry_base: Duration,
+    ) -> Option<bool> {
+        self.in_flight.remove(&registration.id);
+        match outcome {
+            Ok(()) => {
+                // The delivered to-device rows are consumed, deleted
+                // before the cursor moves: the reverse order could
+                // strand rows below the cursor forever, while this
+                // order at worst deletes what the 200 already proved
+                // received.
+                //
+                // Both through a fresh upgrade: the router may have
+                // gone while the request was in flight, and then the
+                // loop ends here and the next start re-delivers from
+                // the cursor under a fresh ID -- at-least-once,
+                // exactly as promised.
+                let (store, devices) = (handles.store.upgrade()?, handles.devices.upgrade()?);
+                for key in &push.to_device_keys {
+                    let _ = devices.delete_queued(key);
+                }
+                let moved = write_cursor(&store, &registration.id, push.advance_to);
+                self.backoff.remove(&registration.id);
+                Some(moved && push.cut_short)
+            }
+            Err(error) => {
+                tracing::debug!("appservice push to {}: {error}", registration.id);
+                // An ephemeral-only transaction is dropped, never
+                // retried: a typing notification redelivered after a
+                // backoff is a lie about the present, exactly the
+                // federation outbox's rule for its EDUs. The next
+                // real change produces a fresh delta anyway.
+                if !push.events.is_empty()
+                    || !push.device_lists_changed.is_empty()
+                    || !push.to_device.is_empty()
+                {
+                    self.pending.insert(registration.id.clone(), push);
+                }
+                let failures = self
+                    .backoff
+                    .get(&registration.id)
+                    .map_or(0, |(count, _)| *count)
+                    + 1;
+                let delay = retry_base * 2_u32.saturating_pow(failures.min(6));
+                self.backoff.insert(
+                    registration.id.clone(),
+                    (failures, std::time::Instant::now() + delay),
+                );
+                Some(false)
+            }
+        }
     }
 }
 
 /// Push transactions to every service with a URL, forever.
 ///
-/// A polling loop. Unlike the federation outbox drain, nothing wakes it
-/// early. The empty-case scan is a bounded read, and the poll
-/// interval doubles as the floor of the retry backoff. The cursor row
+/// A polling loop. Unlike the federation outbox drain, nothing that is
+/// queued wakes it early. The empty-case scan is a bounded read, and the
+/// poll interval doubles as the floor of the retry backoff. A service that
+/// is behind the stream -- new, or back from an outage -- does not wait for
+/// the poll between one [`TRANSACTION_LIMIT`] of events and the next: at two
+/// looks a second it would take minutes to pass a day of events that are
+/// mostly not for it. Requests to different services are out at the same
+/// time, so one that takes a request and never answers it holds up nobody
+/// else for the request's 30 s timeout. The cursor row
 /// advances only on acknowledgement; a batch nothing in which interested
 /// the service still advances the cursor durably — otherwise a service
 /// whose rooms went quiet would re-scan the same dead range every pass,
@@ -1111,20 +1223,32 @@ impl Owed {
 pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Duration) {
     let client = reqwest::Client::new();
     let mut owed = Owed::default();
+    let mut requests = FuturesUnordered::new();
+    let tick = retry_base
+        .min(Duration::from_millis(500))
+        .max(Duration::from_millis(25));
+    let mut next_pass = tokio::time::Instant::now() + tick;
     loop {
-        tokio::time::sleep(
-            retry_base
-                .min(Duration::from_millis(500))
-                .max(Duration::from_millis(25)),
-        )
-        .await;
+        tokio::select! {
+            // Answers first: a catch-up has a pass ready all the time.
+            biased;
+            Some((registration, push, outcome)) = requests.next() => {
+                match owed.answered(&handles, &registration, push, outcome, retry_base) {
+                    None => return,
+                    Some(true) => next_pass = tokio::time::Instant::now(),
+                    Some(false) => {}
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(next_pass) => {}
+        }
         // The services owed a transaction this pass, each transaction
         // computed. All of it is synchronous store and room work, so it
         // runs off the async workers, as push judging does. The strong
         // references are gone before anything is sent: a registration is
         // the operator's file, so a request in flight holds nothing the
         // store's close could wait on.
-        let due: Vec<Arc<Registration>> = {
+        let due = {
             let (
                 Some(store),
                 Some(appservices),
@@ -1167,61 +1291,17 @@ pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Du
             owed = kept;
             due
         };
-        for registration in due {
-            let (Some(url), Some(push)) = (&registration.url, owed.pending.get(&registration.id))
-            else {
-                continue;
-            };
-            match deliver(&client, url, &registration.hs_token, push).await {
-                Ok(()) => {
-                    // The delivered to-device rows are consumed, deleted
-                    // before the cursor moves: the reverse order could
-                    // strand rows below the cursor forever, while this
-                    // order at worst deletes what the 200 already proved
-                    // received.
-                    //
-                    // Both through a fresh upgrade: the router may have
-                    // gone while the request was in flight, and then the
-                    // loop ends here and the next start re-delivers from
-                    // the cursor under a fresh ID -- at-least-once,
-                    // exactly as promised.
-                    let (Some(store), Some(devices)) =
-                        (handles.store.upgrade(), handles.devices.upgrade())
-                    else {
-                        return;
-                    };
-                    for key in &push.to_device_keys {
-                        let _ = devices.delete_queued(key);
-                    }
-                    write_cursor(&store, &registration.id, push.advance_to);
-                    owed.pending.remove(&registration.id);
-                    owed.backoff.remove(&registration.id);
-                }
-                Err(error) => {
-                    tracing::debug!("appservice push to {}: {error}", registration.id);
-                    // An ephemeral-only transaction is dropped, never
-                    // retried: a typing notification redelivered after a
-                    // backoff is a lie about the present, exactly the
-                    // federation outbox's rule for its EDUs. The next
-                    // real change produces a fresh delta anyway.
-                    if push.events.is_empty()
-                        && push.device_lists_changed.is_empty()
-                        && push.to_device.is_empty()
-                    {
-                        owed.pending.remove(&registration.id);
-                    }
-                    let failures = owed
-                        .backoff
-                        .get(&registration.id)
-                        .map_or(0, |(count, _)| *count)
-                        + 1;
-                    let delay = retry_base * 2_u32.saturating_pow(failures.min(6));
-                    owed.backoff.insert(
-                        registration.id.clone(),
-                        (failures, std::time::Instant::now() + delay),
-                    );
-                }
-            }
+        next_pass = tokio::time::Instant::now();
+        if !owed.behind {
+            next_pass += tick;
+        }
+        for (registration, push) in due {
+            let client = client.clone();
+            requests.push(async move {
+                let url = registration.url.as_deref().unwrap_or_default();
+                let outcome = deliver(&client, url, &registration.hs_token, &push).await;
+                (registration, push, outcome)
+            });
         }
     }
 }
