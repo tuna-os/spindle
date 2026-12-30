@@ -416,6 +416,7 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
     else {
         return;
     };
+    let sources = std::sync::Arc::new(sources);
     let mut badges = Badges::default();
     let mut in_flight = InFlight::default();
     let mut next_tick = tokio::time::Instant::now() + TICK;
@@ -428,8 +429,31 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
         // room, which is worth doing once for a tick's events and not once
         // for each answer.
         if answered.is_none() {
-            if !judge(&sources, &mut lanes, &mut next_seq, &mut badges) {
+            let Some(news) = stream_moved(&sources) else {
                 return;
+            };
+            if news {
+                // Judging reads rooms, rules and badges with no `.await` in
+                // between, for as long as the room is large. On an async
+                // worker that held up every request, `/versions` included.
+                let Some(metrics) = sources.metrics.upgrade() else {
+                    return;
+                };
+                let from = std::sync::Arc::clone(&sources);
+                let pass = crate::blocking::offload(
+                    metrics,
+                    crate::metrics::BlockingTask::PushJudge,
+                    move || {
+                        let going = judge(&from, &mut lanes, &mut next_seq, &mut badges);
+                        Ok((going, lanes, next_seq, badges))
+                    },
+                )
+                .await;
+                // An error is a panic in the pass, already logged.
+                let Ok((true, judged, next, counted)) = pass else {
+                    return;
+                };
+                (lanes, next_seq, badges) = (judged, next, counted);
             }
             next_tick = tokio::time::Instant::now() + TICK;
         }
@@ -453,6 +477,14 @@ pub async fn deliver_loop(sources: Sources, retry_base: Duration) {
         };
         dispatch(&gateway, &mut lanes, &mut in_flight);
     }
+}
+
+/// Whether the stream holds anything past the push cursor: two cheap reads,
+/// so an idle tick costs no hop to the blocking pool. `None` once the router
+/// is gone.
+fn stream_moved(sources: &Sources) -> Option<bool> {
+    let (store, rooms) = (sources.store.upgrade()?, sources.rooms.upgrade()?);
+    Some(rooms.stream_position() > read_cursor(&store))
 }
 
 /// Judge what the stream gained since the cursor, and queue what that

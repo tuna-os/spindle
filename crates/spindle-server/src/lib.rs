@@ -853,11 +853,14 @@ fn spawn_delivery_loops(state: &AppState) {
         .any(|registration| registration.url.is_some())
     {
         tokio::spawn(appservices::push_loop(
-            Arc::downgrade(&state.store),
-            Arc::downgrade(&state.appservices),
-            Arc::downgrade(&state.rooms),
-            Arc::downgrade(&state.typing),
-            Arc::downgrade(&state.devices),
+            appservices::PushHandles {
+                store: Arc::downgrade(&state.store),
+                appservices: Arc::downgrade(&state.appservices),
+                rooms: Arc::downgrade(&state.rooms),
+                typing: Arc::downgrade(&state.typing),
+                devices: Arc::downgrade(&state.devices),
+                metrics: Arc::downgrade(&state.metrics),
+            },
             state.config.server.name.clone(),
             std::time::Duration::from_millis(state.config.federation.retry_base_ms),
         ));

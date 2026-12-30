@@ -1033,6 +1033,67 @@ fn compute_pending(
     })
 }
 
+/// What the push loop reads, held weakly for the reason
+/// `spawn_delivery_loops` gives: the loop must never be the store's last
+/// owner.
+pub struct PushHandles {
+    pub store: Weak<FjallStore>,
+    pub appservices: Weak<Appservices>,
+    pub rooms: Weak<Rooms>,
+    pub typing: Weak<crate::typing::Typing>,
+    pub devices: Weak<crate::devices::Devices>,
+    pub metrics: Weak<crate::metrics::Metrics>,
+}
+
+/// What the push loop owns between passes. A pass takes it to the blocking
+/// pool and hands it back.
+#[derive(Default)]
+struct Owed {
+    pending: HashMap<String, PendingPush>,
+    backoff: HashMap<String, (u32, std::time::Instant)>,
+    /// What each opted-in service believes about who is typing where.
+    typing_sent: HashMap<String, HashMap<String, Vec<String>>>,
+    /// Ephemeral-only transactions are fire-once, so their IDs only owe
+    /// anyone uniqueness -- same rule as the federation outbox's EDU IDs.
+    ephemeral_txn: u64,
+}
+
+impl Owed {
+    /// Compute what each service that is not backing off is owed, and
+    /// return the ones with a transaction to send.
+    fn due(
+        &mut self,
+        sources: &PushSources<'_>,
+        appservices: &Appservices,
+    ) -> Vec<Arc<Registration>> {
+        let mut due = Vec::new();
+        for registration in appservices.all() {
+            if registration.url.is_none() {
+                continue;
+            }
+            if let Some((_, until)) = self.backoff.get(&registration.id)
+                && *until > std::time::Instant::now()
+            {
+                continue;
+            }
+            if !self.pending.contains_key(&registration.id)
+                && let Some(push) = compute_pending(
+                    sources,
+                    registration,
+                    self.typing_sent.entry(registration.id.clone()).or_default(),
+                    &mut self.ephemeral_txn,
+                )
+            {
+                self.pending.insert(registration.id.clone(), push);
+            }
+            if self.pending.contains_key(&registration.id) {
+                due.push(Arc::clone(registration));
+            }
+        }
+        due
+    }
+}
+
 /// Push transactions to every service with a URL, forever.
 ///
 /// A polling loop. Unlike the federation outbox drain, nothing wakes it
@@ -1047,23 +1108,9 @@ fn compute_pending(
 /// reason `spawn_delivery_loops` gives; like the outbox drain, a pass holds
 /// its sources strongly only while it reads and writes, and lets go of
 /// them before a request is sent.
-pub async fn push_loop(
-    store: Weak<FjallStore>,
-    appservices: Weak<Appservices>,
-    rooms: Weak<Rooms>,
-    typing: Weak<crate::typing::Typing>,
-    devices: Weak<crate::devices::Devices>,
-    server_name: String,
-    retry_base: Duration,
-) {
+pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Duration) {
     let client = reqwest::Client::new();
-    let mut pending: HashMap<String, PendingPush> = HashMap::new();
-    let mut backoff: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
-    // What each opted-in service believes about who is typing where.
-    let mut typing_sent: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
-    // Ephemeral-only transactions are fire-once, so their IDs only owe
-    // anyone uniqueness — same rule as the federation outbox's EDU IDs.
-    let mut ephemeral_txn = 0_u64;
+    let mut owed = Owed::default();
     loop {
         tokio::time::sleep(
             retry_base
@@ -1072,56 +1119,57 @@ pub async fn push_loop(
         )
         .await;
         // The services owed a transaction this pass, each transaction
-        // computed. Every read of the store happens in this block, under
-        // the strong references, which are gone before anything is sent:
-        // `pending` is the loop's own and a registration is the operator's
-        // file, so a request in flight holds nothing the store's close
-        // could wait on.
+        // computed. All of it is synchronous store and room work, so it
+        // runs off the async workers, as push judging does. The strong
+        // references are gone before anything is sent: a registration is
+        // the operator's file, so a request in flight holds nothing the
+        // store's close could wait on.
         let due: Vec<Arc<Registration>> = {
-            let (Some(store), Some(appservices), Some(rooms), Some(typing), Some(devices)) = (
-                store.upgrade(),
-                appservices.upgrade(),
-                rooms.upgrade(),
-                typing.upgrade(),
-                devices.upgrade(),
-            ) else {
+            let (
+                Some(store),
+                Some(appservices),
+                Some(rooms),
+                Some(typing),
+                Some(devices),
+                Some(metrics),
+            ) = (
+                handles.store.upgrade(),
+                handles.appservices.upgrade(),
+                handles.rooms.upgrade(),
+                handles.typing.upgrade(),
+                handles.devices.upgrade(),
+                handles.metrics.upgrade(),
+            )
+            else {
                 return;
             };
-            let sources = PushSources {
-                store: &store,
-                devices: &devices,
-                rooms: &rooms,
-                typing: &typing,
-                server_name: &server_name,
+            let server_name = server_name.clone();
+            let pass = crate::blocking::offload(
+                metrics,
+                crate::metrics::BlockingTask::AppservicePush,
+                move || {
+                    let sources = PushSources {
+                        store: &store,
+                        devices: &devices,
+                        rooms: &rooms,
+                        typing: &typing,
+                        server_name: &server_name,
+                    };
+                    let due = owed.due(&sources, &appservices);
+                    Ok((due, owed))
+                },
+            )
+            .await;
+            // An error is a panic in the pass, already logged.
+            let Ok((due, kept)) = pass else {
+                return;
             };
-            let mut due = Vec::new();
-            for registration in appservices.all() {
-                if registration.url.is_none() {
-                    continue;
-                }
-                if let Some((_, until)) = backoff.get(&registration.id)
-                    && *until > std::time::Instant::now()
-                {
-                    continue;
-                }
-                if !pending.contains_key(&registration.id)
-                    && let Some(push) = compute_pending(
-                        &sources,
-                        registration,
-                        typing_sent.entry(registration.id.clone()).or_default(),
-                        &mut ephemeral_txn,
-                    )
-                {
-                    pending.insert(registration.id.clone(), push);
-                }
-                if pending.contains_key(&registration.id) {
-                    due.push(Arc::clone(registration));
-                }
-            }
+            owed = kept;
             due
         };
         for registration in due {
-            let (Some(url), Some(push)) = (&registration.url, pending.get(&registration.id)) else {
+            let (Some(url), Some(push)) = (&registration.url, owed.pending.get(&registration.id))
+            else {
                 continue;
             };
             match deliver(&client, url, &registration.hs_token, push).await {
@@ -1137,15 +1185,17 @@ pub async fn push_loop(
                     // loop ends here and the next start re-delivers from
                     // the cursor under a fresh ID -- at-least-once,
                     // exactly as promised.
-                    let (Some(store), Some(devices)) = (store.upgrade(), devices.upgrade()) else {
+                    let (Some(store), Some(devices)) =
+                        (handles.store.upgrade(), handles.devices.upgrade())
+                    else {
                         return;
                     };
                     for key in &push.to_device_keys {
                         let _ = devices.delete_queued(key);
                     }
                     write_cursor(&store, &registration.id, push.advance_to);
-                    pending.remove(&registration.id);
-                    backoff.remove(&registration.id);
+                    owed.pending.remove(&registration.id);
+                    owed.backoff.remove(&registration.id);
                 }
                 Err(error) => {
                     tracing::debug!("appservice push to {}: {error}", registration.id);
@@ -1158,11 +1208,15 @@ pub async fn push_loop(
                         && push.device_lists_changed.is_empty()
                         && push.to_device.is_empty()
                     {
-                        pending.remove(&registration.id);
+                        owed.pending.remove(&registration.id);
                     }
-                    let failures = backoff.get(&registration.id).map_or(0, |(count, _)| *count) + 1;
+                    let failures = owed
+                        .backoff
+                        .get(&registration.id)
+                        .map_or(0, |(count, _)| *count)
+                        + 1;
                     let delay = retry_base * 2_u32.saturating_pow(failures.min(6));
-                    backoff.insert(
+                    owed.backoff.insert(
                         registration.id.clone(),
                         (failures, std::time::Instant::now() + delay),
                     );
