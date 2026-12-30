@@ -399,8 +399,14 @@ mod tests {
         }
         let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
         let rooms = crate::rooms::Rooms::new(std::sync::Arc::clone(&store), "example");
-        assert_eq!(rooms.stream_position(), 128);
-        assert_eq!(rooms.reserve_stream_id().id(), 129);
+        // The counter resumes at its lease, which is above every position
+        // handed out before. An id at or below the push cursor would never
+        // be delivered.
+        let pushed = cursor(&store).unwrap().unwrap();
+        assert_eq!(pushed, 128);
+        let resumed = rooms.stream_position();
+        assert!(resumed >= pushed, "resumed at {resumed}");
+        assert_eq!(rooms.reserve_stream_id().id(), resumed + 1);
     }
 
     #[test]

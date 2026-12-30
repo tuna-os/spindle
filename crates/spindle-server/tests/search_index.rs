@@ -261,10 +261,13 @@ const QUERIES: &[&str] = &[
 #[tokio::test]
 async fn every_query_answers_the_same_with_the_index_as_without() {
     let harness = Harness::new(true).await;
+    // Both opened now: a page token holds the stream position, and a later
+    // open resumes the counter from its lease, above where the writer is.
+    let indexed = harness.app(true);
     let scan = harness.app(false);
     for term in QUERIES {
         for limit in [2, 10] {
-            let indexed = harness.pages(&harness.on, term, limit).await;
+            let indexed = harness.pages(&indexed, term, limit).await;
             let scanned = harness.pages(&scan, term, limit).await;
             for (at, (left, right)) in indexed.iter().zip(&scanned).enumerate() {
                 if left != right {
@@ -328,11 +331,14 @@ async fn a_search_reads_the_candidates_not_the_room() {
 #[tokio::test]
 async fn a_ranked_search_answers_the_same_and_reads_the_candidates() {
     let harness = Harness::new(true).await;
+    // Both opened now: a ranked page's token holds the stream position, and a
+    // later open resumes the counter from its lease, above where the writer is.
+    let indexed = harness.app(true);
     let scan = harness.app(false);
     for term in ["needle", "needle in the haystack"] {
         for limit in [1, 2, 10] {
             assert_eq!(
-                harness.ranked_pages(&harness.on, term, limit).await,
+                harness.ranked_pages(&indexed, term, limit).await,
                 harness.ranked_pages(&scan, term, limit).await,
                 "{term:?} at limit {limit}: the index changes no ranked answer"
             );
