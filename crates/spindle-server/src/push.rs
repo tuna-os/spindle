@@ -523,6 +523,9 @@ fn judge(sources: &Sources, lanes: &mut Lanes, next_seq: &mut u64, badges: &mut 
         sender_names: HashMap::new(),
         badges,
     };
+    for room_id in rooms.take_purged() {
+        pass.badges.forget_room(&room_id);
+    }
     match rooms.stream_events(cursor, position, BATCH_LIMIT) {
         Ok((records, advance_to)) => {
             // Before any badge is counted: the first event's badge
@@ -1456,6 +1459,65 @@ mod tests {
         assert_eq!(notified(), ["@m1:example.org"]);
         fixture.set_pusher("@m0:example.org");
         assert_eq!(notified(), ["@m0:example.org", "@m1:example.org"]);
+    }
+
+    /// Purged messages leave the badge though no event says so: the next
+    /// push, from any room, carries what the reader still has to read.
+    #[test]
+    fn a_badge_leaves_out_messages_purged_since_the_last_one() {
+        const BOB: &str = "@m0:example.org";
+        let fixture = Fixture::new();
+        let (quiet, busy) = (fixture.room_of(1), fixture.room_of(1));
+        fixture.set_pusher(BOB);
+        let metrics = Arc::new(Metrics::new());
+        let gateway = Arc::new(Gateway::new(&[]).unwrap());
+        let Fixture {
+            _dir,
+            store,
+            rooms,
+            pushers,
+            account_data,
+            profiles,
+            key,
+        } = fixture;
+        let (rooms, pushers) = (Arc::new(rooms), Arc::new(pushers));
+        let (account_data, profiles) = (Arc::new(account_data), Arc::new(profiles));
+        let sources = Sources {
+            store: Arc::downgrade(&store),
+            rooms: Arc::downgrade(&rooms),
+            pushers: Arc::downgrade(&pushers),
+            account_data: Arc::downgrade(&account_data),
+            profiles: Arc::downgrade(&profiles),
+            gateway: Arc::downgrade(&gateway),
+            metrics: Arc::downgrade(&metrics),
+        };
+        let say = |room: &str| {
+            let content = json!({ "msgtype": "m.text", "body": "hi" });
+            let alice = "@alice:example.org";
+            rooms
+                .send(room, alice, &key, "m.room.message", &content)
+                .unwrap()
+        };
+        let (mut next_seq, mut badges) = (0, Badges::default());
+        let mut pushed_badge = || {
+            let mut lanes = Lanes::new();
+            assert!(judge(&sources, &mut lanes, &mut next_seq, &mut badges));
+            let lane = lanes.values().next().expect("one gateway");
+            let last = lane.queue.back().expect("a notification");
+            last.body["notification"]["counts"]["unread"].clone()
+        };
+
+        let said: Vec<String> = (0..3).map(|_| say(&quiet)).collect();
+        say(&busy);
+        assert_eq!(pushed_badge(), 4);
+
+        // The older messages of the quiet room.
+        let anchor = crate::rooms::StateAtAnchor::Event(said[2].clone());
+        let (floor, _) = rooms.resolve_anchor(&quiet, &anchor).unwrap();
+        let purged = rooms.truncate_room_log(&quiet, floor).unwrap().bodies;
+        assert!(purged > 0);
+        say(&busy);
+        assert_eq!(pushed_badge(), 5 - purged, "without what was purged");
     }
 
     #[test]

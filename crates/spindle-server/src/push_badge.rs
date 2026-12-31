@@ -18,11 +18,12 @@ const REMEMBERED: usize = 100_000;
 
 /// Each reader's unread count in each of their rooms, as last counted.
 ///
-/// A room's count moves for one of three reasons, and each one drops what
+/// A room's count moves for one of four reasons, and each one drops what
 /// is remembered: an event in the room, which the push loop reads anyway
-/// ([`Self::forget_room`]); the reader's receipt there, which the receipt
-/// marks name; or the reader's own membership, which is an event in the
-/// room as well, and is asked of the store again for every badge.
+/// ([`Self::forget_room`]); a purge of its messages, which the loop asks
+/// about ([`Rooms::take_purged`]); the reader's receipt there, which the
+/// receipt marks name; or the reader's own membership, which is an event in
+/// the room as well, and is asked of the store again for every badge.
 #[derive(Default)]
 pub struct Badges {
     readers: HashMap<String, Counts>,
@@ -37,7 +38,8 @@ struct Counts {
 }
 
 impl Badges {
-    /// Something was said in `room_id`: count it again for everyone.
+    /// Something was said in `room_id`, or purged from it: count it again
+    /// for everyone.
     pub fn forget_room(&mut self, room_id: &str) {
         for counts in self.readers.values_mut() {
             if counts.by_room.remove(room_id).is_some() {
