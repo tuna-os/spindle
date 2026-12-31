@@ -8148,6 +8148,18 @@ impl Rooms {
         Ok(())
     }
 
+    /// Whether an event created here would be queued for any other server:
+    /// one with a joined or invited member, before the server ACL.
+    ///
+    /// # Errors
+    /// Returns [`RoomError`] if the room or the membership index cannot be
+    /// read.
+    pub fn reaches_other_servers(&self, room_id: &str) -> Result<bool, RoomError> {
+        self.with_room_read(room_id, |rooms, log| {
+            Ok(!rooms.destinations_in(log, room_id)?.is_empty())
+        })
+    }
+
     /// Every remote domain with a live member, from a log the caller holds.
     ///
     /// Domains come from member state keys; liveness from the membership
