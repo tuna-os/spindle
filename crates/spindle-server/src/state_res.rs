@@ -21,6 +21,13 @@
 //!   reachable from every set. The answer is handed to ruma as one chain
 //!   holding exactly the difference beside empty ones, which ruma's
 //!   `union - intersection` returns unchanged.
+//! - **Only the slots the fork can move** (`RoomResolver::resolve_contested`).
+//!   Two branches of a room of 30,000 members differ in a handful of slots.
+//!   The states are diffed, which skips every subtree they share, and ruma
+//!   is given the slots that differ and those its auth checks can look up
+//!   for them. The walk above is seeded the same way, and asks of each event
+//!   it is about to call a difference whether the state every branch agrees
+//!   on reaches it (`Agreed`).
 //! - **The conflicted state subgraph** for v2.1, from the same graph.
 //! - **The auth DAG itself**, per room, built lazily from stored bodies and
 //!   kept: each node is a state event with its auth edges and its rank (one
@@ -36,11 +43,12 @@
 //! (`authorize`).
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use ruma::OwnedEventId;
-use ruma::room_version_rules::{RoomVersionRules, StateResolutionVersion};
+use ruma::room_version_rules::{RoomVersionRules, StateResolutionV2Rules, StateResolutionVersion};
+use ruma::state_res::Event as _;
 use ruma::state_res::StateMap;
 use ruma::state_res::utils::event_id_set::EventIdSet;
 use serde_json::Value;
@@ -58,6 +66,11 @@ struct Node {
     id: Box<str>,
     /// Indices of its `auth_events`.
     auth: Vec<u32>,
+    /// Indices of the events that name this one in their `auth_events`:
+    /// `auth` backwards, for asking what reaches an event.
+    cited_by: Vec<u32>,
+    /// How many slots of [`AuthGraph::covered`] hold this event.
+    slots: u32,
     /// One more than the highest rank among its auth events; zero for an
     /// event with none, or one whose body this server does not hold. Strictly
     /// decreasing along every auth edge, which is what makes it a valid
@@ -79,6 +92,10 @@ pub struct AuthGraph {
     nodes: Vec<Node>,
     missing: HashSet<Box<str>>,
     generation: u64,
+    /// The state whose every event is loaded here and counted in
+    /// [`Node::slots`]. The next state asked about is usually this one but
+    /// for a few slots, so bringing the graph to it costs those few.
+    covered: Option<StateSnapshot>,
 }
 
 impl AuthGraph {
@@ -102,6 +119,7 @@ impl AuthGraph {
             self.index.clear();
             self.nodes.clear();
             self.missing.clear();
+            self.covered = None;
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -114,6 +132,8 @@ impl AuthGraph {
         self.nodes.push(Node {
             id: id.into(),
             auth: Vec::new(),
+            cited_by: Vec::new(),
+            slots: 0,
             rank: 0,
             loaded: false,
         });
@@ -176,11 +196,44 @@ impl AuthGraph {
                     stack.push((*child, false));
                 }
             }
+            for cited in &auth {
+                if let Some(node) = self.nodes.get_mut(*cited as usize) {
+                    node.cited_by.push(index);
+                }
+            }
             if let Some(node) = self.nodes.get_mut(index as usize) {
                 node.auth = auth;
             }
         }
         root
+    }
+
+    /// Load every event of `state`, and count the slots each one holds.
+    ///
+    /// An event ID ruma cannot parse takes no part in resolution, so it is
+    /// not counted.
+    fn cover(&mut self, state: &StateSnapshot, auth_of: &dyn Fn(&str) -> Option<Vec<String>>) {
+        let before = self
+            .covered
+            .take()
+            .unwrap_or_else(|| StateSnapshot::new(Arc::clone(state.table())));
+        for (_, old, new) in before.diff(state) {
+            if let Some(old) = old
+                && let Some(index) = self.index.get(old)
+                && let Some(node) = self.nodes.get_mut(*index as usize)
+            {
+                node.slots = node.slots.saturating_sub(1);
+            }
+            if let Some(new) = new
+                && <&ruma::EventId>::try_from(new).is_ok()
+            {
+                let index = self.ensure(new, auth_of);
+                if let Some(node) = self.nodes.get_mut(index as usize) {
+                    node.slots = node.slots.saturating_add(1);
+                }
+            }
+        }
+        self.covered = Some(state.clone());
     }
 
     /// The auth difference of `sets`, inclusive of the sets' own events:
@@ -191,7 +244,11 @@ impl AuthGraph {
     /// auth events, and events are visited highest rank first, so an
     /// event's mark is final when it is visited. The walk ends when nothing
     /// left to visit is unreached by some set.
-    fn auth_difference(&self, sets: &[Vec<u32>]) -> Vec<u32> {
+    ///
+    /// `agreed` says whether an event is in the auth chain of something
+    /// every set holds and `sets` leaves out. Such an event is in every
+    /// chain, and so is everything above it.
+    fn auth_difference(&self, sets: &[Vec<u32>], agreed: &mut dyn FnMut(u32) -> bool) -> Vec<u32> {
         // Parent counts are bounded, but forward extremities can exceed
         // a machine word after a long partition. Every branch must count.
         if sets.len() > 64 {
@@ -200,7 +257,7 @@ impl AuthGraph {
                 let mut seen = HashSet::new();
                 let mut pending = set.clone();
                 while let Some(index) = pending.pop() {
-                    if !seen.insert(index) {
+                    if !seen.insert(index) || agreed(index) {
                         continue;
                     }
                     *counts.entry(index).or_default() += 1;
@@ -242,10 +299,14 @@ impl AuthGraph {
             let Some((_, index)) = heap.pop() else {
                 break;
             };
-            let mark = marks.get(&index).copied().unwrap_or(0);
+            let mut mark = marks.get(&index).copied().unwrap_or(0);
             if mark != full {
                 unreached -= 1;
-                difference.push(index);
+                if agreed(index) {
+                    mark = full;
+                } else {
+                    difference.push(index);
+                }
             }
             let Some(node) = self.node(index) else {
                 continue;
@@ -306,6 +367,65 @@ impl AuthGraph {
         let mut subgraph: Vec<u32> = reaches.into_iter().collect();
         subgraph.extend(conflicted.iter().copied());
         subgraph
+    }
+}
+
+/// Whether the state every branch agrees on reaches an event: the event is
+/// in it, or something that names it as an auth event is reached.
+///
+/// Asked upwards from the event rather than down from the state, because
+/// the state is the size of the room and the question is about a few
+/// events. An event that old state rests on -- power levels every member
+/// cites -- is answered by the first member met; a recent one has few
+/// events above it to look through. No event is looked at twice.
+struct Agreed<'a> {
+    graph: &'a AuthGraph,
+    /// How many of the slots each event holds in the covered state are ones
+    /// the branches do not agree on.
+    contested: HashMap<u32, u32>,
+    known: HashMap<u32, bool>,
+}
+
+impl Agreed<'_> {
+    fn reaches(&mut self, index: u32) -> bool {
+        if let Some(known) = self.known.get(&index) {
+            return *known;
+        }
+        // The path from `index` to the event being looked at, each with how
+        // many of the events citing it have been looked at.
+        let mut path = vec![(index, 0_usize)];
+        while let Some((current, next)) = path.last_mut() {
+            let current = *current;
+            let node = self.graph.node(current);
+            if *next == 0 {
+                let held = node.map_or(0, |node| node.slots);
+                if held > self.contested.get(&current).copied().unwrap_or(0) {
+                    self.known
+                        .extend(path.iter().map(|(reached, _)| (*reached, true)));
+                    return true;
+                }
+                // Until everything citing it has been looked at. What is
+                // found settles it above; what is not leaves this standing.
+                self.known.insert(current, false);
+            }
+            let citing = node.and_then(|node| node.cited_by.get(*next)).copied();
+            *next += 1;
+            match citing {
+                None => {
+                    path.pop();
+                }
+                Some(citing) => match self.known.get(&citing) {
+                    Some(false) => {}
+                    Some(true) => {
+                        self.known
+                            .extend(path.iter().map(|(reached, _)| (*reached, true)));
+                        return true;
+                    }
+                    None => path.push((citing, 0)),
+                },
+            }
+        }
+        false
     }
 }
 
@@ -474,50 +594,115 @@ impl<'a> RoomResolver<'a> {
         )
     }
 
-    fn resolve_maps(
-        &self,
-        maps: &[StateMap<OwnedEventId>],
-    ) -> Result<StateMap<OwnedEventId>, String> {
-        let cache: RefCell<HashMap<OwnedEventId, Option<StoredEvent>>> =
-            RefCell::new(HashMap::new());
-        let fetch = |id: &ruma::EventId| -> Option<StoredEvent> {
-            if let Some(hit) = cache.borrow().get(id) {
-                return hit.clone();
-            }
-            let event = self.stored(id.as_str());
-            cache.borrow_mut().insert(id.to_owned(), event.clone());
-            event
+    /// Room version 1's algorithm, over whole states: it weighs every slot
+    /// for itself, and no server makes such rooms any more.
+    fn resolve_v1(&self, states: &[StateSnapshot]) -> Result<Option<StateSnapshot>, String> {
+        let Some(base) = states.first() else {
+            return Ok(None);
         };
+        let mut unparsed = HashSet::new();
+        let maps: Vec<StateMap<OwnedEventId>> = states
+            .iter()
+            .map(|state| to_map(state, &mut unparsed))
+            .collect();
+        self.warn_unparsed(unparsed.len());
+        let events = Events::default();
+        let resolved = crate::state_res_v1::resolve(&self.rules.authorization, &maps, |id| {
+            events.get(self, id)
+        })?;
+        Ok(Some(to_snapshot(base, &resolved, unparsed)))
+    }
 
-        match &self.rules.state_res {
-            StateResolutionVersion::V1 => {
-                crate::state_res_v1::resolve(&self.rules.authorization, maps, |id| fetch(id))
+    /// Room versions 2 and up, over the slots the states do not agree on.
+    ///
+    /// The answer is the one the whole states would give. Every slot they
+    /// agree on ends up as they have it (the algorithm's last step), so all
+    /// such a slot can do is answer a lookup: an auth check of one of the
+    /// events being weighed asks for the slots `auth_types_for_event` names,
+    /// and the mainline starts at the power levels. Those slots are handed
+    /// over beside the contested ones, and so is the slot of every event
+    /// weighed, since the last step puts back what was agreed there.
+    fn resolve_contested(
+        &self,
+        v2: StateResolutionV2Rules,
+        states: &[StateSnapshot],
+    ) -> Result<Option<StateSnapshot>, String> {
+        let Some((base, others)) = states.split_first() else {
+            return Ok(None);
+        };
+        let contested: BTreeSet<StateKey> = others
+            .iter()
+            .flat_map(|other| base.diff(other))
+            .map(|(key, _, _)| key)
+            .collect();
+        let mut slots = Slots::new(states);
+        for key in contested {
+            slots.add(key);
+        }
+        let (difference, subgraph) =
+            self.difference_and_subgraph(base, &slots.maps, v2.consider_conflicted_state_subgraph);
+
+        let events = Events::default();
+        let weighed: Vec<StoredEvent> = slots
+            .maps
+            .iter()
+            .flat_map(StateMap::values)
+            .chain(&difference)
+            .chain(&subgraph)
+            .filter_map(|id| events.get(self, id))
+            .collect();
+        slots.add(StateKey::new("m.room.power_levels", ""));
+        for event in &weighed {
+            let Some(state_key) = event.state_key() else {
+                continue;
+            };
+            slots.add(StateKey::new(event.event_type().to_string(), state_key));
+            // An event whose auth types cannot be told is passed over.
+            let looked_up = ruma::state_res::auth_types_for_event(
+                event.event_type(),
+                event.sender(),
+                Some(state_key),
+                event.content(),
+                &self.rules.authorization,
+            )
+            .unwrap_or_default();
+            for (kind, state_key) in looked_up {
+                slots.add(StateKey::new(kind.to_string(), state_key));
             }
-            StateResolutionVersion::V2(v2) => {
-                let (difference, subgraph) =
-                    self.difference_and_subgraph(maps, v2.consider_conflicted_state_subgraph);
-                let mut chains: Vec<EventIdSet<OwnedEventId>> =
-                    vec![difference.into_iter().collect()];
-                chains.extend((1..maps.len()).map(|_| EventIdSet::new()));
-                ruma::state_res::resolve_with_candidate_policy(
-                    &self.rules.authorization,
-                    v2,
-                    maps.iter(),
-                    chains,
-                    fetch,
-                    |_| Some(subgraph.iter().cloned().collect()),
-                    |event| !event.preserved_rejection(),
-                )
-                .map_err(|error| error.to_string())
-            }
-            other => Err(format!("unknown state resolution algorithm {other:?}")),
+        }
+        self.warn_unparsed(slots.unparsed.len());
+
+        let mut chains: Vec<EventIdSet<OwnedEventId>> = vec![difference.into_iter().collect()];
+        chains.extend((1..states.len()).map(|_| EventIdSet::new()));
+        let resolved = ruma::state_res::resolve_with_candidate_policy(
+            &self.rules.authorization,
+            &v2,
+            slots.maps.iter(),
+            chains,
+            |id| events.get(self, id),
+            |_| Some(subgraph.iter().cloned().collect()),
+            |event| !event.preserved_rejection(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Some(slots.fold(base, &resolved)))
+    }
+
+    fn warn_unparsed(&self, slots: usize) {
+        if slots > 0 {
+            tracing::warn!(
+                room = self.room_id,
+                slots,
+                "state names event IDs that do not parse; those slots keep their value"
+            );
         }
     }
 
-    /// The auth difference of `maps`, and -- when the version asks for it --
-    /// the conflicted state subgraph, both as event IDs.
+    /// The auth difference of the states `maps` are the contested slots of,
+    /// and -- when the version asks for it -- the conflicted state subgraph,
+    /// both as event IDs. `base` is the first of those states.
     fn difference_and_subgraph(
         &self,
+        base: &StateSnapshot,
         maps: &[StateMap<OwnedEventId>],
         subgraph: bool,
     ) -> (Vec<OwnedEventId>, Vec<OwnedEventId>) {
@@ -529,6 +714,7 @@ impl<'a> RoomResolver<'a> {
             .graph
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        graph.cover(base, &auth_of);
         let sets: Vec<Vec<u32>> = maps
             .iter()
             .map(|map| {
@@ -537,37 +723,103 @@ impl<'a> RoomResolver<'a> {
                     .collect()
             })
             .collect();
-        let to_ids = |graph: &AuthGraph, indices: Vec<u32>| -> Vec<OwnedEventId> {
+        let graph = &*graph;
+        let to_ids = |indices: Vec<u32>| -> Vec<OwnedEventId> {
             indices
                 .into_iter()
                 .filter_map(|index| graph.node(index))
                 .filter_map(|node| OwnedEventId::try_from(node.id.as_ref()).ok())
                 .collect()
         };
-        let difference = graph.auth_difference(&sets);
-        let difference = to_ids(&graph, difference);
+        let mut contested: HashMap<u32, u32> = HashMap::new();
+        for index in sets.first().into_iter().flatten() {
+            *contested.entry(*index).or_default() += 1;
+        }
+        let mut agreed = Agreed {
+            graph,
+            contested,
+            known: HashMap::new(),
+        };
+        let difference = to_ids(graph.auth_difference(&sets, &mut |index| agreed.reaches(index)));
         if !subgraph {
             return (difference, Vec::new());
         }
-        // The conflicted state set: every value of a key the maps do not
-        // all agree on.
-        let mut conflicted: HashSet<u32> = HashSet::new();
-        let mut keys: HashSet<&(ruma::events::StateEventType, String)> = HashSet::new();
-        for map in maps {
-            keys.extend(map.keys());
+        // The conflicted state set: every value of a contested slot.
+        let conflicted: HashSet<u32> = sets.into_iter().flatten().collect();
+        (difference, to_ids(graph.conflicted_subgraph(&conflicted)))
+    }
+}
+
+/// The stored events one resolution has read, each parsed once.
+#[derive(Default)]
+struct Events(RefCell<HashMap<OwnedEventId, Option<StoredEvent>>>);
+
+impl Events {
+    fn get(&self, resolver: &RoomResolver<'_>, id: &ruma::EventId) -> Option<StoredEvent> {
+        if let Some(hit) = self.0.borrow().get(id) {
+            return hit.clone();
         }
-        for key in keys {
-            let values: Vec<Option<&OwnedEventId>> = maps.iter().map(|map| map.get(key)).collect();
-            if values.windows(2).any(|pair| pair.first() != pair.get(1)) {
-                for value in values.into_iter().flatten() {
-                    if let Some(index) = graph.index.get(value.as_str()) {
-                        conflicted.insert(*index);
-                    }
-                }
+        let event = resolver.stored(id.as_str());
+        self.0.borrow_mut().insert(id.to_owned(), event.clone());
+        event
+    }
+}
+
+/// Some slots of several states, as ruma's state maps.
+struct Slots<'a> {
+    states: &'a [StateSnapshot],
+    /// One per state, in order.
+    maps: Vec<StateMap<OwnedEventId>>,
+    /// The slots taken, by the key ruma knows each by.
+    taken: HashMap<(ruma::events::StateEventType, String), StateKey>,
+    /// Slots some state holds an unparsable event ID in, as in [`to_map`].
+    unparsed: HashSet<StateKey>,
+}
+
+impl<'a> Slots<'a> {
+    fn new(states: &'a [StateSnapshot]) -> Self {
+        Self {
+            states,
+            maps: vec![StateMap::new(); states.len()],
+            taken: HashMap::new(),
+            unparsed: HashSet::new(),
+        }
+    }
+
+    fn add(&mut self, key: StateKey) {
+        let named = (
+            ruma::events::StateEventType::from(key.event_type().as_str()),
+            key.state_key().to_owned(),
+        );
+        if self.taken.contains_key(&named) {
+            return;
+        }
+        for (state, map) in self.states.iter().zip(&mut self.maps) {
+            let Some(id) = state.get(&key) else {
+                continue;
+            };
+            if let Ok(id) = OwnedEventId::try_from(id) {
+                map.insert(named.clone(), id);
+            } else {
+                self.unparsed.insert(key.clone());
             }
         }
-        let subgraph = graph.conflicted_subgraph(&conflicted);
-        (difference, to_ids(&graph, subgraph))
+        self.taken.insert(named, key);
+    }
+
+    /// `base` with these slots as `resolved` has them.
+    fn fold(&self, base: &StateSnapshot, resolved: &StateMap<OwnedEventId>) -> StateSnapshot {
+        let mut state = base.clone();
+        for (named, key) in &self.taken {
+            match resolved.get(named) {
+                Some(id) if state.get(key) != Some(id.as_str()) => {
+                    state = state.apply(key, id.as_str());
+                }
+                None if !self.unparsed.contains(key) => state = state.remove(key),
+                _ => {}
+            }
+        }
+        state
     }
 }
 
@@ -645,32 +897,22 @@ impl StateResolver for RoomResolver<'_> {
             self.stats.cache_hits += 1;
             return Ok(hit);
         }
-        let Some(base) = states.first() else {
-            // The trait hands the empty case its table: with no states to
-            // inherit numbering from, the caller says which one the empty
-            // snapshot belongs to. The empty root is a constant either
-            // way; the table matters the moment anything is applied to it.
-            return Ok(StateSnapshot::new(table.clone()));
-        };
-        let mut unparsed = HashSet::new();
-        let maps: Vec<StateMap<OwnedEventId>> = states
-            .iter()
-            .map(|state| to_map(state, &mut unparsed))
-            .collect();
-        if !unparsed.is_empty() {
-            tracing::warn!(
-                room = self.room_id,
-                slots = unparsed.len(),
-                "state names event IDs that do not parse; those slots keep their value"
-            );
-        }
         // Whatever an earlier resolution on this thread left uncounted is
         // not this one's.
         let _ = ruma::state_res::take_auth_rejections();
-        let resolved = self.resolve_maps(&maps);
+        let resolved = match &self.rules.state_res {
+            StateResolutionVersion::V1 => self.resolve_v1(states),
+            StateResolutionVersion::V2(v2) => self.resolve_contested(*v2, states),
+            other => Err(format!("unknown state resolution algorithm {other:?}")),
+        };
         self.stats.rejections += ruma::state_res::take_auth_rejections();
-        let resolved = resolved.map_err(AppendError::ResolutionFailed)?;
-        let state = to_snapshot(base, &resolved, unparsed);
+        // The trait hands the empty case its table: with no states to
+        // inherit numbering from, the caller says which one the empty
+        // snapshot belongs to. The empty root is a constant either way; the
+        // table matters the moment anything is applied to it.
+        let Some(state) = resolved.map_err(AppendError::ResolutionFailed)? else {
+            return Ok(StateSnapshot::new(table.clone()));
+        };
         self.stats.resolutions += 1;
         self.cache.put(key, state.clone());
         Ok(state)
@@ -680,3 +922,7 @@ impl StateResolver for RoomResolver<'_> {
 #[cfg(test)]
 #[path = "state_res_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "state_res_fuzz_tests.rs"]
+mod fuzz_tests;
