@@ -469,9 +469,23 @@ fn ours(state: &StateSnapshot) -> BTreeMap<Key, String> {
 }
 
 /// Build a contested fork from `seed` and resolve it both ways.
-fn check(version: &RoomVersionId, seed: u64) {
+///
+/// `history` is how many state changes the room saw before the fork. What
+/// they replaced is still cited by state no branch changes, which is what
+/// decides whether an event of one branch's auth chain is a difference.
+fn check(version: &RoomVersionId, seed: u64, history: u64) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let base = Room::new(version.clone());
+    let mut base = Room::new(version.clone());
+    let mut before = 20;
+    for index in 0..history {
+        operate(&mut base, &mut rng, &mut before);
+        if index % 3 == 0 {
+            let user = format!("@m{index}:example.org");
+            let joined = json!({ "membership": "join" });
+            base.add(&user, "m.room.member", Some(&user), &joined, before);
+        }
+    }
+    let base = base;
     let branch_count = 2 + rng.below(2);
     let mut branches = Vec::new();
     let mut clock = 100;
@@ -522,11 +536,19 @@ fn check(version: &RoomVersionId, seed: u64) {
         .expect("resolves again");
     assert_eq!(again.root(), actual.root());
     assert_eq!(resolver.stats.cache_hits, 1);
+    // From another branch's side, over the auth graph the first one left.
+    distinct.reverse();
+    let fresh = ResolutionCache::default();
+    let mirrored = RoomResolver::new(&rules, &graph.id, &log, &body, &auth_graph, &fresh)
+        .resolve(&distinct, distinct[0].table())
+        .expect("resolves from the other side");
+    assert_eq!(ours(&mirrored), expected, "room v{version}, seed {seed}");
 }
 
 fn sweep(version: &RoomVersionId) {
     for seed in 1..=150 {
-        check(version, seed);
+        check(version, seed, 0);
+        check(version, seed, 12);
     }
 }
 
@@ -615,7 +637,7 @@ fn the_auth_difference_walk_equals_full_chains() {
                 })
                 .collect();
             let walked: BTreeSet<String> = auth_graph
-                .auth_difference(&sets)
+                .auth_difference(&sets, &mut |_| false)
                 .into_iter()
                 .filter_map(|index| auth_graph.node(index).map(|node| node.id.to_string()))
                 .collect();
@@ -660,7 +682,10 @@ fn auth_difference_includes_extremities_beyond_one_machine_word() {
     let last = graph.ensure("$last", &auth);
     let mut sets = vec![vec![common]; 64];
     sets.push(vec![last]);
-    let found: std::collections::BTreeSet<_> = graph.auth_difference(&sets).into_iter().collect();
+    let found: std::collections::BTreeSet<_> = graph
+        .auth_difference(&sets, &mut |_| false)
+        .into_iter()
+        .collect();
     assert_eq!(found, [common, last].into_iter().collect());
 }
 
@@ -777,7 +802,7 @@ fn recovered_auth_body_rebuilds_ancestor_ranks_and_auth_difference() {
     let right = graph.ensure("$right", &auth);
     assert_eq!(graph.nodes[left as usize].rank, 2);
     let difference: BTreeSet<_> = graph
-        .auth_difference(&[vec![left], vec![right]])
+        .auth_difference(&[vec![left], vec![right]], &mut |_| false)
         .into_iter()
         .map(|index| graph.nodes[index as usize].id.to_string())
         .collect();
@@ -921,5 +946,99 @@ fn the_cache_key_is_the_set_of_input_roots() {
     assert_ne!(
         ResolutionCache::key(&[one.clone(), two.clone()], policy),
         ResolutionCache::key(&[one, two], [2_u8; 32])
+    );
+}
+
+/// A state-key table that counts what a resolution asks it. Every slot of a
+/// state that is read by key, or read out whole, is one question.
+#[derive(Debug, Default)]
+struct CountingTable {
+    inner: MemStateKeyTable,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingTable {
+    fn count(&self) {
+        self.asked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn take(&self) -> usize {
+        self.asked.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl spindle_core::StateKeyTable for CountingTable {
+    fn id_of(&self, event_type: &str, state_key: &str) -> Option<u64> {
+        self.count();
+        self.inner.id_of(event_type, state_key)
+    }
+
+    fn intern(&self, event_type: &str, state_key: &str) -> u64 {
+        self.count();
+        self.inner.intern(event_type, state_key)
+    }
+
+    fn resolve(&self, id: u64) -> Option<(Box<str>, Box<str>)> {
+        self.count();
+        self.inner.resolve(id)
+    }
+
+    fn take_allocated(&self) -> Vec<spindle_core::state_table::AllocRecord> {
+        self.inner.take_allocated()
+    }
+}
+
+/// A fork of one topic change costs that change, in a room of any size:
+/// it used to copy every slot of every branch into ruma's maps, 0.4 s of
+/// it for each state event in a forked room of 30,000 members.
+#[test]
+fn a_resolution_costs_the_fork_and_not_the_room() {
+    let asked_in_a_room_of = |members: usize| {
+        let mut base = Room::new(RoomVersionId::V11);
+        for index in 0..members {
+            let user = format!("@m{index}:example.org");
+            let joined = json!({ "membership": "join" });
+            base.add(&user, "m.room.member", Some(&user), &joined, 8);
+        }
+        let table = std::sync::Arc::new(CountingTable::default());
+        let shared: std::sync::Arc<dyn spindle_core::StateKeyTable> = table.clone();
+        let mut trunk = StateSnapshot::new(std::sync::Arc::clone(&shared));
+        for ((kind, key), id) in &base.state {
+            trunk = trunk.apply(&StateKey::new(kind.as_str(), key.as_str()), id.as_str());
+        }
+        let topic = StateKey::new("m.room.topic", "");
+        let mut room = base.clone();
+        let mut branch = |label: &str, ts: u64| {
+            let mut fork = base.fork(label);
+            let content = json!({ "topic": label });
+            let id = fork.add(BOB, "m.room.topic", Some(""), &content, ts);
+            room.absorb(&fork);
+            (trunk.apply(&topic, id.as_str()), id)
+        };
+        let (left, _) = branch("left", 100);
+        let (right, _) = branch("right", 101);
+        let (newer, wins) = branch("newer", 102);
+
+        let rules = room.rules();
+        let log = RoomLog::new(std::sync::Arc::clone(&shared));
+        let body = |id: &str| room.bodies.get(id).cloned();
+        let graph = Mutex::new(AuthGraph::default());
+        let cache = ResolutionCache::default();
+        let mut resolver = RoomResolver::new(&rules, &room.id, &log, &body, &graph, &cache);
+        // The first resolution reads the room's auth graph.
+        resolver.resolve(&[left.clone(), right], &shared).unwrap();
+        table.take();
+        let merged = resolver.resolve(&[left, newer], &shared).unwrap();
+        assert_eq!(resolver.stats.resolutions, 2);
+        assert_eq!(merged.get(&topic), Some(wins.as_str()));
+        assert_eq!(merged.len(), base.state.len());
+        table.take()
+    };
+    let small = asked_in_a_room_of(10);
+    let large = asked_in_a_room_of(2_000);
+    assert!(
+        large <= small + 10,
+        "a fork of one slot read {small} slots in a small room and {large} in a large one"
     );
 }
