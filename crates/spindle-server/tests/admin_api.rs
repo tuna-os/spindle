@@ -3601,3 +3601,69 @@ async fn an_admin_put_over_the_profile_cap_changes_nothing() {
     assert!(!accounts.account("alice").unwrap().unwrap().admin);
     assert!(accounts.account("fresh").unwrap().is_none());
 }
+
+/// Purged messages that somebody has not read yet are no longer unread, and
+/// a sync that counts them after the room has left memory still answers.
+#[tokio::test]
+async fn purging_unread_messages_leaves_the_readers_sync_working() {
+    // One room in memory at a time, so another room's use drops this one.
+    let server = Instance::start_with("[storage]\nmax_resident_rooms = 1\n").await;
+    let (admin, other, _) = rooms_fixture(&server).await;
+    let reader = server.register("reader").await;
+    let post = |path: String, token: String, body: Value| {
+        let server = &server;
+        async move {
+            let (status, answer) = server
+                .request(reqwest::Method::POST, &path, Some(&token), Some(&body))
+                .await;
+            assert_eq!(status, 200, "{path}: {answer}");
+            answer
+        }
+    };
+    let public = json!({ "preset": "public_chat" });
+    let created = post(
+        "/_matrix/client/v3/createRoom".to_owned(),
+        admin.clone(),
+        public,
+    )
+    .await;
+    let room = created["room_id"].as_str().unwrap().to_owned();
+    let join = format!("/_matrix/client/v3/rooms/{room}/join");
+    post(join, reader.clone(), json!({})).await;
+    let say = |room: String, text: &'static str| {
+        let (server, admin) = (&server, admin.clone());
+        async move {
+            let path = format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/{text}");
+            let body = json!({ "msgtype": "m.text", "body": text });
+            let (status, answer) = server
+                .request(reqwest::Method::PUT, &path, Some(&admin), Some(&body))
+                .await;
+            assert_eq!(status, 200, "{answer}");
+        }
+    };
+    let unread = async || {
+        let (status, body) = server
+            .request(
+                reqwest::Method::GET,
+                "/_matrix/client/v3/sync",
+                Some(&reader),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "the reader's sync: {body}");
+        body["rooms"]["join"][&room]["unread_notifications"]["notification_count"]
+            .as_u64()
+            .unwrap()
+    };
+    for text in ["one", "two", "three"] {
+        say(room.clone(), text).await;
+    }
+    assert_eq!(unread().await, 3);
+
+    let purge = format!("/_spindle/admin/v1/rooms/{room}/purge_history");
+    let purged = post(purge, admin.clone(), json!({ "before_li": i64::MAX })).await;
+    assert_eq!(purged["events_purged"], 3, "{purged}");
+    say(room.clone(), "four").await;
+    say(other, "elsewhere").await;
+    assert_eq!(unread().await, 1, "the one that was not purged");
+}

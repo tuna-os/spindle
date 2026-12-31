@@ -7,7 +7,7 @@
 //! block (#311), not a new boundary. The receipt row format and the two
 //! in-memory indexes live here with the methods that are their only users.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use serde_json::Value;
@@ -420,13 +420,20 @@ impl Rooms {
                     .map_or(i64::MAX, UnreadIndex::floor);
                 let mut below = Vec::new();
                 if boundary < floor {
+                    let watermark = rooms.purge_watermark(room_id)?;
                     for entry in log.entries_in((Bound::Excluded(boundary), Bound::Included(floor)))
                     {
                         if entry.state_key.is_some() {
                             continue;
                         }
-                        if let Some(sender) = rooms.read_sender(room_id, &entry.event_id)? {
-                            below.push((entry.li.get(), sender));
+                        let li = entry.li.get();
+                        match rooms.read_sender(room_id, &entry.event_id) {
+                            Ok(Some(sender)) => below.push((li, sender)),
+                            Ok(None) => {}
+                            // Purged: there is nothing left to read.
+                            Err(RoomError::MissingBody(_))
+                                if watermark.is_some_and(|mark| li < mark) => {}
+                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -553,6 +560,37 @@ impl Rooms {
                     scored,
                 },
             );
+    }
+
+    /// Messages of `room_id` were purged: what was counted from them is
+    /// counted again when it is next asked for. For a holder of the room's
+    /// exclusive lock, so that no count of them is being made meanwhile.
+    pub(super) fn recount_after_purge(&self, room_id: &str) {
+        self.unread_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(room_id);
+        self.highlights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(room, _), _| room != room_id);
+        self.purged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(room_id.to_owned());
+    }
+
+    /// The rooms that lost messages to a purge since this was last asked.
+    /// For the push loop, which remembers counts: a purge is no event, so
+    /// nothing in the stream says that they are wrong.
+    #[must_use]
+    pub fn take_purged(&self) -> HashSet<String> {
+        std::mem::take(
+            &mut *self
+                .purged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Drop every tally of `user_id`: their rules changed, so what was

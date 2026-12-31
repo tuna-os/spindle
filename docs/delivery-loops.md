@@ -33,9 +33,10 @@ out.
    the tick is also the floor of the retry backoff. That loop starts a pass
    early only when a service has more of the stream to read already. The push loop reads the stream only on the tick, but
    sends the next notification as soon as a gateway answers. The federation
-   outbox also starts a pass when `OutboxIndex::enqueue` queues a PDU and
-   when a delivery finishes. Queuing an EDU does not start one. An early pass
-   does not end a backoff.
+   outbox also starts a pass when `OutboxIndex::enqueue` queues a PDU, when
+   `Federation::queue_edu` queues a to-device message, a device or signing key
+   update or a typing notice, and when a delivery finishes. Queuing a receipt
+   or presence does not start one. An early pass does not end a backoff.
 
 `crates/spindle-server/tests/delivery_loops.rs` tests rules 1 and 2: it
 drops the router while each loop is idle and while each is mid-request.
@@ -50,9 +51,9 @@ drops the router while each loop is idle and while each is mid-request.
 | Reads | the outbox rows and the retry rows | the room stream from the push cursor, the pushers and the push rules | the room stream from each service's cursor, typing, device lists, to-device queue |
 | Writes | deletes outbox rows after an acknowledgement; saves and forgets retry rows | the pending-notification rows and the push cursor; deletes a row once it is answered; removes a pusher that a gateway rejected | each service's cursor, after an acknowledgement; deletes the to-device rows that were delivered |
 | Order | one transaction at a time for each destination | one notification at a time for each device, oldest first | one transaction at a time for each service |
-| Tick | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when a PDU is queued or a delivery finishes | 100 ms (`TICK`) | `retry_base_ms`, from 25 ms to 500 ms; no wait for a service that is behind the stream |
+| Tick | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when a PDU, a to-device message, a key update or typing is queued, or when a delivery finishes | 100 ms (`TICK`) | `retry_base_ms`, from 25 ms to 500 ms; no wait for a service that is behind the stream |
 | Backoff | grows with the outage, up to one day; ends early when the peer sends a request; survives a restart | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory |
-| Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 sends in flight, 48 of them to gateways that are retrying, 16 to one gateway; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
+| Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 sends in flight, 48 of them to gateways that are retrying, 16 to one gateway, and 8 for one account to gateways that are not answering yet; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
 | Gives up | never; a long outage bounds the queue of a destination that has no patience setting | a notification after 8 failed tries, or at once on a 4xx answer other than 429 | never |
 | Ephemeral data | EDUs are not retried | not applicable | an ephemeral-only transaction is dropped, not retried |
 

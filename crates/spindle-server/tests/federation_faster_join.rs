@@ -11,7 +11,7 @@
 //! resident here sits behind a gate on its `/state_ids` and `/state`
 //! routes, and the join must return while the gate has served nothing.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -29,6 +29,11 @@ const REFUSE: u8 = 2;
 #[derive(Default)]
 struct Gate {
     mode: AtomicU8,
+    /// Whether only `/state` is gated, and `/state_ids` always answers.
+    state_only: AtomicBool,
+    /// Requests for one `/event`, and for a page of `/backfill`.
+    events: AtomicUsize,
+    backfills: AtomicUsize,
     served: AtomicUsize,
     /// The `event_id` each answered request named, `/state_ids` and
     /// `/state` apart.
@@ -73,6 +78,12 @@ impl Gate {
         next: axum::middleware::Next,
     ) -> axum::response::Response {
         let path = request.uri().path();
+        if path.starts_with("/_matrix/federation/v1/event/") {
+            self.events.fetch_add(1, Ordering::SeqCst);
+        }
+        if path.starts_with("/_matrix/federation/v1/backfill/") {
+            self.backfills.fetch_add(1, Ordering::SeqCst);
+        }
         let hidden = self
             .hidden
             .lock()
@@ -115,6 +126,7 @@ impl Gate {
         loop {
             let changed = self.changed.notified();
             match self.mode.load(Ordering::SeqCst) {
+                _ if ids && self.state_only.load(Ordering::SeqCst) => break,
                 OPEN => break,
                 REFUSE => {
                     self.refused.fetch_add(1, Ordering::SeqCst);
@@ -698,6 +710,92 @@ async fn a_resync_cut_short_by_a_restart_resumes() {
     let mut expected = vec![remote.user("alice"), remote.user("bob"), local.user("zara")];
     expected.sort();
     assert_eq!(members, expected);
+}
+
+/// A public room at `remote` with members to omit, something said in it,
+/// and a user of `local` who joins while `gate` is what `/state` does.
+async fn joined_partially(remote: &Instance, local: &Instance, gate: u8) -> (String, String) {
+    let alice = remote.register("alice").await;
+    let room = remote.named_public_room(&alice).await;
+    for index in 0..10 {
+        let token = remote.register(&format!("member{index}")).await;
+        let (status, body) = remote.join_via(&room, &token, &remote.name).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    remote.say(&room, &alice, "before the join").await;
+    remote.gate.state_only.store(true, Ordering::SeqCst);
+    remote.gate.set(gate);
+    let zara = local.register("zara").await;
+    let (status, body) = local.join_via(&room, &zara, &remote.name).await;
+    assert_eq!(status, 200, "{body}");
+    (room, zara)
+}
+
+/// Whether the history before the join reached the joiner's clients.
+async fn history_arrives(local: &Instance, room: &str, token: &str) -> bool {
+    eventually(async || {
+        local
+            .messages(room, token)
+            .await
+            .contains(&"before the join".to_owned())
+    })
+    .await
+}
+
+/// The history before a partial join is stored on the state before it,
+/// whose members are what the join left out. Filled before the resync, it
+/// costs the resident one `/event` for each of them, and the resync's one
+/// `/state` brings them all.
+#[tokio::test]
+async fn history_waits_for_the_resync_rather_than_fetch_the_roster_event_by_event() {
+    let remote = Instance::start().await;
+    // Small chunks, so that the first stops above where the members joined.
+    let local = Instance::start_with("gap_backfill_chunk = 5\ngap_backfill_interval_ms = 10").await;
+    let (room, zara) = joined_partially(&remote, &local, BLOCK).await;
+
+    // A client pages back at once, which asks for the history now.
+    local.messages(&room, &zara).await;
+    assert!(
+        local.roster_waits(&room, &zara).await,
+        "the resync is held at the resident"
+    );
+    let asked = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
+    assert_eq!(
+        (asked(&remote.gate.backfills), asked(&remote.gate.events)),
+        (0, 0),
+        "`/backfill` and `/event` requests while the room is partial"
+    );
+
+    remote.gate.set(OPEN);
+    assert!(
+        history_arrives(&local, &room, &zara).await,
+        "the history follows the resync"
+    );
+    assert!(asked(&remote.gate.backfills) > 0);
+    // Not none: older chunks can name state that was replaced since.
+    let events = asked(&remote.gate.events);
+    assert!(
+        events < 10,
+        "{events} `/event` requests for a room whose resync brought ten members"
+    );
+}
+
+/// A resync that fails does not take the history with it.
+#[tokio::test]
+async fn history_arrives_though_the_resync_fails() {
+    let remote = Instance::start().await;
+    let local = Instance::start().await;
+    let (room, zara) = joined_partially(&remote, &local, REFUSE).await;
+
+    assert!(
+        history_arrives(&local, &room, &zara).await,
+        "the history waited for a resync that no server answers"
+    );
+    assert!(remote.gate.refused() >= 1);
+    assert!(
+        local.roster_waits(&room, &zara).await,
+        "the room is still partial"
+    );
 }
 
 /// A room whose history this server never fetched still shows its filled

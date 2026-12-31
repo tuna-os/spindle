@@ -22,10 +22,13 @@ use tower::ServiceExt;
 /// so an answer that comes was woken and did not time out.
 const TIMEOUT_MS: u64 = 60_000;
 const PROMPT: Duration = Duration::from_secs(20);
+/// The same for a test that lists every wait that was not ended.
+const QUIET: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Harness {
     _dir: Arc<TempDir>,
+    store: Arc<FjallStore>,
     app: axum::Router,
     metrics: Arc<Metrics>,
 }
@@ -39,9 +42,12 @@ impl Harness {
         )
         .unwrap();
         let metrics = Arc::new(Metrics::new());
-        let app = spindle_server::app_with_metrics(config, store, Arc::clone(&metrics)).unwrap();
+        let app =
+            spindle_server::app_with_metrics(config, Arc::clone(&store), Arc::clone(&metrics))
+                .unwrap();
         Self {
             _dir: dir,
+            store,
             app,
             metrics,
         }
@@ -116,6 +122,24 @@ impl Harness {
         let path = format!("/_matrix/client/v3/rooms/{room}/invite");
         self.call("POST", &path, &by.token, &json!({ "user_id": whom.id }))
             .await;
+    }
+
+    /// Another server's invite, as its rows stand in the store.
+    fn plant_invite(&self, room: &str, whom: &User) {
+        use spindle_core::keys::{Keyspace, user_room};
+        let record = json!({
+            "origin": "elsewhere.org",
+            "event_id": "$invite",
+            "invite_state": [],
+            "stream_id": 1,
+        });
+        for (keyspace, value) in [
+            (Keyspace::PendingInvite, record.to_string()),
+            (Keyspace::Membership, "invite".to_owned()),
+        ] {
+            let key = user_room(keyspace, &whom.id, room);
+            spindle_store::Store::put(self.store.as_ref(), &key, value.as_bytes()).unwrap();
+        }
     }
 
     async fn say(&self, room: &str, user: &User, text: &str) -> String {
@@ -454,4 +478,52 @@ async fn a_poll_that_was_cut_off_is_not_counted_as_waiting() {
         assert!(poll.await.is_err(), "the request was dropped mid-wait");
         assert_eq!(harness.metrics.sync_subscribers(), 0, "sliding {sliding}");
     }
+}
+
+/// Two things take a room off a user's list without an event: the room
+/// forgotten, and another server's invite declined. Done on one device, the
+/// user's sliding sync on another must be told on a server where nothing
+/// else happens, if it waits then and if it asks after.
+#[tokio::test]
+async fn a_room_dropped_on_another_device_leaves_the_list() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let carol = harness.register("carol").await;
+    let count = |body: &Value| body["lists"]["all"]["count"].as_u64().unwrap();
+
+    let mut missed = Vec::new();
+    for asleep in [true, false] {
+        for dropped in ["invite", "forgotten"] {
+            let (room, verb) = if dropped == "forgotten" {
+                let room = harness.room(&alice, &[&carol]).await;
+                let kick = format!("/_matrix/client/v3/rooms/{room}/kick");
+                let body = json!({ "user_id": carol.id });
+                harness.call("POST", &kick, &alice.token, &body).await;
+                (room, "forget")
+            } else {
+                let room = format!("!{dropped}-{asleep}:elsewhere.org");
+                harness.plant_invite(&room, &carol);
+                (room, "leave")
+            };
+            let mut client = Client::new(&harness, &carol, true).await;
+            assert_eq!(count(&client.sync(0).await), 1, "{dropped}");
+            let path = format!("/_matrix/client/v3/rooms/{room}/{verb}");
+            let answer = if asleep {
+                let mut poll = tokio::spawn(async move { client.sync(TIMEOUT_MS).await });
+                harness.asleep(1).await;
+                harness.call("POST", &path, &carol.token, &json!({})).await;
+                let answer = tokio::time::timeout(QUIET, &mut poll).await;
+                poll.abort();
+                answer.map(Result::unwrap)
+            } else {
+                harness.call("POST", &path, &carol.token, &json!({})).await;
+                tokio::time::timeout(QUIET, client.sync(TIMEOUT_MS)).await
+            };
+            match answer {
+                Ok(body) => assert_eq!(count(&body), 0, "{dropped}, asleep {asleep}"),
+                Err(_) => missed.push((dropped, asleep)),
+            }
+        }
+    }
+    assert!(missed.is_empty(), "the list kept the room: {missed:?}");
 }
