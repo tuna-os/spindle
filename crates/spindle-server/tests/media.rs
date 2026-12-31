@@ -621,6 +621,86 @@ async fn a_thumbnail_comes_back_at_a_ladder_size() {
     );
 }
 
+/// A photograph as a phone sends it, near enough: a JPEG whose every pixel
+/// differs a little from the one beside it.
+fn photo() -> Vec<u8> {
+    let mut noise = 1_u32;
+    let image = image::RgbImage::from_fn(1200, 900, |x, y| {
+        let mut channel = |base: f32| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = f32::from(u8::try_from(noise >> 28).unwrap());
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a colour between 0 and 255"
+            )]
+            let value = (base + grain).clamp(0.0, 255.0) as u8;
+            value
+        };
+        #[allow(clippy::cast_precision_loss, reason = "coordinates under 1200")]
+        let (x, y) = (x as f32, y as f32);
+        let light = 110.0 + 70.0 * (x / 90.0).sin() * (y / 70.0).cos();
+        image::Rgb([
+            channel(light),
+            channel(light * 0.8 + 20.0),
+            channel(light * 0.6 + 40.0),
+        ])
+    });
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes, 92,
+        ))
+        .unwrap();
+    bytes
+}
+
+/// The thumbnail of a photograph is a JPEG, and a fraction of the PNG of the
+/// same pixels, both when it is made and when it comes from the cache.
+#[tokio::test]
+async fn the_thumbnail_of_a_photo_is_a_small_jpeg() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let (_, body) = harness
+        .upload(&alice, "image/jpeg", Some("photo.jpg"), &photo())
+        .await;
+    let mxc = body["content_uri"].as_str().unwrap();
+    let rest = mxc.strip_prefix("mxc://").unwrap();
+
+    for asked in ["made", "cached"] {
+        let (status, headers, bytes) = harness
+            .raw(
+                Request::builder()
+                    .uri(format!(
+                        "/_matrix/client/v1/media/thumbnail/{rest}?width=640&height=480&method=scale"
+                    ))
+                    .header("authorization", format!("Bearer {alice}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let thumbnail = image::load_from_memory(&bytes).expect("a decodable thumbnail");
+        assert_eq!((thumbnail.width(), thumbnail.height()), (640, 480));
+        let mut png = Vec::new();
+        thumbnail
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        eprintln!("{asked}: {} bytes, {} as PNG", bytes.len(), png.len());
+        assert!(
+            bytes.len() * 4 < png.len(),
+            "{asked}: the thumbnail is {} bytes, and {} as PNG",
+            bytes.len(),
+            png.len()
+        );
+        assert_eq!(header(&headers, "content-type"), "image/jpeg", "{asked}");
+        assert_eq!(
+            image::guess_format(&bytes).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+    }
+}
+
 #[tokio::test]
 async fn arbitrary_dimensions_cannot_mint_arbitrary_cache_files() {
     // Disk amplification: honouring every width x height would let one client

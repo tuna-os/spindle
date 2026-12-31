@@ -225,6 +225,9 @@ pub struct Federation {
     /// busy room's readers would otherwise fill [`Self::queue_edu`]'s
     /// hundred slots and push out the device-list updates that share them.
     receipt_queue: std::sync::Mutex<std::collections::HashMap<String, PendingReceipts>>,
+    /// Signalled when an EDU someone is waiting for is queued
+    /// ([`wakes_delivery`]), so the delivery loop need not wait for its poll.
+    edu_wake: Arc<tokio::sync::Notify>,
     /// `[federation] enabled`. Off refuses every outbound request in
     /// [`Federation::base_url`], the one place each of them is addressed.
     enabled: bool,
@@ -658,6 +661,7 @@ impl Federation {
             edu_queue: std::sync::Mutex::new(std::collections::HashMap::new()),
             durable_edus: edu_outbox::EduOutbox::default(),
             receipt_queue: std::sync::Mutex::new(std::collections::HashMap::new()),
+            edu_wake: Arc::default(),
             enabled: true,
             allow: Vec::new(),
             deny: Vec::new(),
@@ -1045,6 +1049,16 @@ impl Federation {
     /// transaction at a hundred EDUs, and an unreachable peer must not
     /// grow an unbounded queue of claims about a present it keeps missing.
     pub fn queue_edu(&self, destination: &str, edu: Value) {
+        let wakes = wakes_delivery(&edu);
+        self.hold_edu(destination, edu);
+        // After the EDU is held, so the pass this starts finds it. A permit
+        // is kept when the loop is not waiting, as for a queued PDU.
+        if wakes {
+            self.edu_wake.notify_one();
+        }
+    }
+
+    fn hold_edu(&self, destination: &str, edu: Value) {
         if edu_outbox::is_durable(&edu) {
             if let Err(error) = self.durable_edus.push(&self.store, destination, &edu) {
                 tracing::warn!(
@@ -3438,6 +3452,15 @@ fn client_builder(allowed: &[Cidr]) -> reqwest::ClientBuilder {
         ))
 }
 
+/// Whether queuing `edu` starts a delivery pass at once. Someone waits on a
+/// to-device message (a call, a verification, a key asked for) and on the
+/// key updates that decide what can be decrypted, and typing is only true
+/// now. Presence and receipts wait for the poll, which gathers those of many
+/// users into one transaction.
+fn wakes_delivery(edu: &Value) -> bool {
+    edu["edu_type"] == "m.typing" || edu_outbox::is_durable(edu)
+}
+
 /// One pending delivery: its store key and the PDU it carries.
 type OutboxRow = (Vec<u8>, Vec<u8>);
 
@@ -3475,8 +3498,9 @@ struct Delivered {
 
 /// Drain the outbound queue, forever.
 ///
-/// A polling loop that an enqueue of a PDU also wakes. The poll stays for
-/// retries that fall due, for EDUs, and for rows the index was not told
+/// A polling loop that an enqueue also wakes: of a PDU, or of an EDU that
+/// cannot wait ([`wakes_delivery`]). The poll stays for retries that fall
+/// due, for receipts and presence, and for rows the index was not told
 /// about: the scan of an empty keyspace is a bounded prefix read. Rows are
 /// deleted only after the destination acknowledged the transaction carrying
 /// them — a crash between send and delete re-sends, and the transaction ID
@@ -3509,7 +3533,7 @@ pub async fn drain_outbox(
     retry_base: Duration,
 ) {
     // Where the last process left off with each failing destination.
-    let mut backoff = {
+    let (mut backoff, edu_wake) = {
         let (Some(store), Some(federation)) = (store.upgrade(), federation.upgrade()) else {
             return;
         };
@@ -3517,7 +3541,7 @@ pub async fn drain_outbox(
         for (destination, entry) in &stored {
             federation.restore_delivery(destination, entry);
         }
-        stored
+        (stored, Arc::clone(&federation.edu_wake))
     };
     let mut rescanned = Instant::now();
     let mut in_flight: tokio::task::JoinSet<Delivered> = tokio::task::JoinSet::new();
@@ -3526,7 +3550,7 @@ pub async fn drain_outbox(
         .min(Duration::from_millis(500))
         .max(Duration::from_millis(25));
     loop {
-        let finished = next_pass(&outbox, poll, &mut in_flight).await;
+        let finished = next_pass(&outbox, &edu_wake, poll, &mut in_flight).await;
         let mut outcomes: Vec<Delivered> = Vec::new();
         let mut collect = |done: Result<(tokio::task::Id, Delivered), tokio::task::JoinError>,
                            busy: &mut HashMap<tokio::task::Id, String>| {
@@ -3608,16 +3632,18 @@ pub async fn drain_outbox(
 ///
 /// Waits for the poll interval, or less: a delivery that ends frees its
 /// destination's next transaction without waiting for the tick, and a newly
-/// queued event is planned at once. Waking early only brings the pass
+/// queued event or to-device message is planned at once. Waking early only brings the pass
 /// forward: a destination that is busy or backing off still waits.
 async fn next_pass(
     outbox: &outbox::OutboxIndex,
+    edu_wake: &tokio::sync::Notify,
     poll: Duration,
     in_flight: &mut tokio::task::JoinSet<Delivered>,
 ) -> Option<Result<(tokio::task::Id, Delivered), tokio::task::JoinError>> {
     tokio::select! {
         () = tokio::time::sleep(poll) => None,
         () = outbox.enqueued() => None,
+        () = edu_wake.notified() => None,
         done = in_flight.join_next_with_id(), if !in_flight.is_empty() => done,
     }
 }
@@ -3823,9 +3849,9 @@ fn plan_transactions(
     // the outbox: a destination backing off costs nothing here however
     // long its queue is (#821).
     let queues = outbox.snapshot();
-    // Durable EDUs likewise: who has some from the keys, the rows only for
-    // the destinations chosen below.
-    let durable = edu_outbox::EduOutbox::destinations(store);
+    // Durable EDUs likewise: who has some from memory, the rows only for the
+    // destinations chosen below.
+    let durable = federation.durable_edus.destinations(store);
     let mut owed: std::collections::BTreeSet<String> = queues.keys().cloned().collect();
     // A destination with only EDUs waiting still gets a transaction:
     // typing must not wait for the next event, nor a to-device message.
@@ -3860,7 +3886,13 @@ fn plan_transactions(
         // dropped if it fails -- a stale ephemeral redelivered late is a
         // lie about the present.
         let carried = if durable.contains(&destination) {
-            federation.durable_edus.head(store, &destination)
+            let head = federation.durable_edus.head(store, &destination);
+            if head.is_empty() {
+                federation
+                    .durable_edus
+                    .forget_if_drained(store, &destination);
+            }
+            head
         } else {
             Vec::new()
         };
@@ -4828,6 +4860,7 @@ mod outbox_wake_tests {
         let metrics = crate::metrics::Metrics::default();
         let index = outbox::OutboxIndex::load(&store);
         let poll = Duration::from_millis(500);
+        let edu_wake = tokio::sync::Notify::new();
         let mut in_flight = tokio::task::JoinSet::new();
 
         // Queued before the wait began, as while the loop is planning.
@@ -4835,22 +4868,64 @@ mod outbox_wake_tests {
             .enqueue(&store, &metrics, &[("a.example", 1)], b"{}")
             .unwrap();
         let start = tokio::time::Instant::now();
-        assert!(next_pass(&index, poll, &mut in_flight).await.is_none());
+        assert!(
+            next_pass(&index, &edu_wake, poll, &mut in_flight)
+                .await
+                .is_none()
+        );
         assert_eq!(start.elapsed(), Duration::ZERO);
 
         // Queued while the loop waits.
         let start = tokio::time::Instant::now();
-        let (finished, queued) = tokio::join!(next_pass(&index, poll, &mut in_flight), async {
-            index.enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
-        });
+        let (finished, queued) =
+            tokio::join!(next_pass(&index, &edu_wake, poll, &mut in_flight), async {
+                index.enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+            });
         queued.unwrap();
         assert!(finished.is_none());
         assert_eq!(start.elapsed(), Duration::ZERO);
 
         // With nothing new queued, the poll still ends the wait.
         let start = tokio::time::Instant::now();
-        assert!(next_pass(&index, poll, &mut in_flight).await.is_none());
+        assert!(
+            next_pass(&index, &edu_wake, poll, &mut in_flight)
+                .await
+                .is_none()
+        );
         assert_eq!(start.elapsed(), poll);
+    }
+
+    /// How long the delivery loop waits, on the paused clock, after `edu`
+    /// is queued. A write to the store takes no time on that clock.
+    async fn wait_after(edu: Value) -> Duration {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let key = Arc::new(ServerKey::load_or_create(store.as_ref()).unwrap());
+        let federation =
+            Federation::new(Arc::clone(&store), "example.org", key, false, &[]).unwrap();
+        let index = outbox::OutboxIndex::load(&store);
+        let mut in_flight = tokio::task::JoinSet::new();
+        federation.queue_edu("peer.example", edu);
+        let start = tokio::time::Instant::now();
+        let poll = Duration::from_millis(500);
+        next_pass(&index, &federation.edu_wake, poll, &mut in_flight).await;
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_edu_someone_waits_for_does_not_wait_for_the_poll() {
+        for edu_type in [
+            "m.direct_to_device",
+            "m.device_list_update",
+            "m.signing_key_update",
+            "m.typing",
+        ] {
+            let waited = wait_after(json!({ "edu_type": edu_type, "content": {} })).await;
+            assert_eq!(waited, Duration::ZERO, "{edu_type}");
+        }
+        // Gathered by the poll instead of one transaction for each user.
+        let waited = wait_after(json!({ "edu_type": "m.presence", "content": {} })).await;
+        assert_eq!(waited, Duration::from_millis(500));
     }
 }
 
@@ -4993,6 +5068,36 @@ mod outbox_planning_tests {
             10,
             "durable EDUs decoded for one chosen destination of six"
         );
+    }
+
+    /// The rows waiting for unreachable servers only grow, and a pass runs
+    /// twice a second and after every delivery: it must not read them.
+    #[test]
+    fn a_pass_reads_no_durable_edus_waiting_for_destinations_backing_off() {
+        let rig = Rig::new();
+        let mut backoff = HashMap::new();
+        for number in 0..20 {
+            let dead = format!("dead{number}.example");
+            rig.queue_to_device(&dead, 50);
+            backoff.insert(dead, backing_off());
+        }
+        let outbox = outbox::OutboxIndex::load(&rig.store);
+        // The first pass reads the keys once, for rows from before a restart.
+        assert!(rig.plan(&outbox, &backoff, 8).is_empty());
+
+        let before = rig.store.scanned();
+        for _ in 0..10 {
+            assert!(rig.plan(&outbox, &backoff, 8).is_empty());
+        }
+        assert_eq!(rig.store.scanned() - before, 0, "rows read by idle passes");
+
+        rig.queue_to_device("live.example", 3);
+        let before = rig.store.scanned();
+        let planned = rig.plan(&outbox, &backoff, 8);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].edus.len(), 3);
+        // Its three rows and its sequence mark.
+        assert_eq!(rig.store.scanned() - before, 4);
     }
 
     #[test]

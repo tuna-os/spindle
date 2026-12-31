@@ -397,6 +397,12 @@ impl RoomAdmin<'_> {
                 spindle_store::Durability::Group,
             )?;
         }
+        if !doomed.is_empty() {
+            self.rooms.with_room(room_id, |rooms, _| {
+                rooms.recount_after_purge(room_id);
+                Ok(())
+            })?;
+        }
         Ok(doomed.len() as u64)
     }
 

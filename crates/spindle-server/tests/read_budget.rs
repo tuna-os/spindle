@@ -474,6 +474,35 @@ async fn the_operations_that_do_read_every_member_are_named_and_bounded() {
     }
 }
 
+#[tokio::test]
+#[ignore = "release-mode CI performance gate"]
+async fn members_at_the_newest_token_costs_what_members_costs() {
+    // The token a client sends is the one it just synced to, so the state it
+    // names is nearly always the state the room has in memory. Rebuilding
+    // that state from the store read every node of it, about one a member,
+    // on top of the member events themselves.
+    let harness = Harness::new();
+    let (room, observer, _) = harness.room_with(SMALL, "at").await;
+    let members = format!("/_matrix/client/v3/rooms/{}/members", urlencode(&room));
+    let synced = harness.sync(&observer, None).await;
+    let at = format!("{members}?at={synced}");
+    let plain = reads_for(&harness, "GET", &members, &observer, &json!({})).await;
+    let as_of = reads_for(&harness, "GET", &at, &observer, &json!({})).await;
+    assert!(
+        as_of <= plain + FLAT_SLACK,
+        "/members reads {plain} rows and /members?at= the newest token reads \
+         {as_of}, for the same {SMALL} members"
+    );
+    assert_eq!(
+        harness
+            .request("GET", &members, Some(&observer), &json!({}))
+            .await,
+        harness
+            .request("GET", &at, Some(&observer), &json!({}))
+            .await,
+    );
+}
+
 /// Room lengths the log gate compares. Both are far under the default
 /// `[storage] log_tail_window` (8192), so the whole log is resident in
 /// both, as it is in every room of the benchmark.
@@ -497,6 +526,7 @@ async fn the_benchmark_cells_do_not_read_a_resident_log_from_the_store() {
     for events in [SHORT, LONG] {
         let (room, oldest) = harness.room_of_length(&alice, events).await;
         let room = urlencode(&room);
+        let synced = harness.sync(&alice, None).await;
         let none = || json!({});
         let cells = [
             (
@@ -533,6 +563,18 @@ async fn the_benchmark_cells_do_not_read_a_resident_log_from_the_store() {
                 work_for(&harness, "GET", &alice, |_| {
                     (
                         format!("/_matrix/client/v3/rooms/{room}/context/{oldest}?limit=10"),
+                        none(),
+                    )
+                })
+                .await,
+            ),
+            // What Element Web asks when it opens a room. Finding where the
+            // token stood read every row of the room's stream index.
+            (
+                "members_at",
+                work_for(&harness, "GET", &alice, |_| {
+                    (
+                        format!("/_matrix/client/v3/rooms/{room}/members?at={synced}"),
                         none(),
                     )
                 })

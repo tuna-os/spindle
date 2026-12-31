@@ -471,16 +471,10 @@ impl RoomReader<'_> {
     }
 
     fn members_bounded(&self, bound: Option<i64>) -> Result<Vec<Value>, RoomError> {
+        let member = |key: &StateKey| key.event_type().as_str() == "m.room.member";
         match bound {
-            None => self.rooms.state_where(&self.room_id, |key| {
-                key.event_type().as_str() == "m.room.member"
-            }),
-            Some(bound) => Ok(self
-                .rooms
-                .state_as_of(&self.room_id, bound)?
-                .into_iter()
-                .filter(|event| event["type"] == "m.room.member")
-                .collect()),
+            None => self.rooms.state_where(&self.room_id, member),
+            Some(bound) => self.rooms.state_as_of_where(&self.room_id, bound, member),
         }
     }
 
