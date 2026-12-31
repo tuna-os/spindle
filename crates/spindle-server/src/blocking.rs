@@ -4,12 +4,13 @@
 //! `std::sync::RwLock`, a cold room is restored from the store by a
 //! function that runs for as long as the room is big, and state resolution
 //! is CPU work. Called from a handler, all of that runs on a Tokio worker,
-//! and the runtime has as many workers as the deployment has cores --
-//! four, in production. #614 is what happens when four requests at once
-//! touch a room that is cold, or locked by an ingest working through a
-//! backlog: every worker is parked, nothing else is polled, and the
-//! liveness probe -- which does no work at all -- times out until the
-//! kubelet kills a server that was only busy.
+//! and the runtime has only a handful of workers -- eight, or one for each
+//! core where there are more; four when #614 was found. #614 is what
+//! happens when as many requests at once as there are workers touch a
+//! room that is cold, or locked by an ingest working through a backlog:
+//! every worker is parked, nothing else is polled, and the liveness probe
+//! -- which does no work at all -- times out until the kubelet kills a
+//! server that was only busy.
 //!
 //! Two tools, for two shapes of call:
 //!
