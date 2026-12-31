@@ -922,3 +922,7 @@ impl StateResolver for RoomResolver<'_> {
 #[cfg(test)]
 #[path = "state_res_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "state_res_fuzz_tests.rs"]
+mod fuzz_tests;

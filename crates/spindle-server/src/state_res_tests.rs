@@ -29,7 +29,7 @@ const CAROL: &str = "@carol:example.org";
 /// A tiny deterministic generator: the fixtures must be reproducible from a
 /// seed, and a property-testing shrinker would shrink toward forks too small
 /// to contest anything.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -39,28 +39,28 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(super) fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
 }
 
-type Key = (String, String);
+pub(super) type Key = (String, String);
 
 /// One room's events, and the state along one branch of it.
 #[derive(Clone)]
-struct Room {
+pub(super) struct Room {
     version: RoomVersionId,
-    id: String,
-    bodies: HashMap<String, Value>,
+    pub(super) id: String,
+    pub(super) bodies: HashMap<String, Value>,
     depth: HashMap<String, u64>,
-    state: BTreeMap<Key, String>,
+    pub(super) state: BTreeMap<Key, String>,
     head: Option<String>,
     counter: u64,
     label: String,
 }
 
 impl Room {
-    fn new(version: RoomVersionId) -> Self {
+    pub(super) fn new(version: RoomVersionId) -> Self {
         let mut room = Self {
             version,
             id: String::new(),
@@ -138,7 +138,7 @@ impl Room {
         room
     }
 
-    fn rules(&self) -> RoomVersionRules {
+    pub(super) fn rules(&self) -> RoomVersionRules {
         spindle_core::rules_of(&self.version).expect("a known version")
     }
 
@@ -146,13 +146,13 @@ impl Room {
         !spindle_core::version::names_events_by_hash(&self.version)
     }
 
-    fn fork(&self, label: &str) -> Self {
+    pub(super) fn fork(&self, label: &str) -> Self {
         let mut fork = self.clone();
         label.clone_into(&mut fork.label);
         fork
     }
 
-    fn reference(&self, id: &str) -> Value {
+    pub(super) fn reference(&self, id: &str) -> Value {
         if self.names_by_origin() {
             json!([id, { "sha256": "unchecked" }])
         } else {
@@ -194,7 +194,7 @@ impl Room {
             .collect()
     }
 
-    fn add(
+    pub(super) fn add(
         &mut self,
         sender: &str,
         kind: &str,
@@ -243,7 +243,7 @@ impl Room {
         id
     }
 
-    fn absorb(&mut self, other: &Self) {
+    pub(super) fn absorb(&mut self, other: &Self) {
         for (id, body) in &other.bodies {
             self.bodies
                 .entry(id.clone())
@@ -275,7 +275,7 @@ impl Room {
         StoredEvent::parse_in(id, &self.id, self.bodies.get(id)?).ok()
     }
 
-    fn auth_of(&self, id: &str) -> Vec<String> {
+    pub(super) fn auth_of(&self, id: &str) -> Vec<String> {
         self.bodies
             .get(id)
             .map(|body| crate::rooms::edge_ids(&body["auth_events"]))
@@ -454,7 +454,7 @@ fn reference(graph: &Room, branches: &[Room]) -> BTreeMap<Key, String> {
         .collect()
 }
 
-fn ours(state: &StateSnapshot) -> BTreeMap<Key, String> {
+pub(super) fn ours(state: &StateSnapshot) -> BTreeMap<Key, String> {
     let mut out = BTreeMap::new();
     state.for_each(|key, id| {
         out.insert(
