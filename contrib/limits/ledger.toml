@@ -773,6 +773,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.participants" = { none = "follows" }
 "rooms/mod.rs Rooms.purged" = { none = "one-per" }
 "rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
+"rooms/mod.rs Rooms.rewrites" = { caps = ["REWRITES_KEPT"], test = "a_kept_tally_is_what_counting_afresh_gives", shared_by = "room", at_cap = "evict", accepted = "Past the cap a badge is counted afresh (test), which is what every move of the receipt cost before there was a list." }
 "rooms/mod.rs Rooms.room_versions" = { none = "follows" }
 "rooms/mod.rs Rooms.roster_turns" = { none = "in-flight" }
 "rooms/mod.rs Rooms.server_witnesses" = { none = "follows" }

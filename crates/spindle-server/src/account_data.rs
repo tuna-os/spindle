@@ -37,6 +37,14 @@ impl IgnoredUsers {
         self.0.is_empty()
     }
 
+    /// Hash the list, the same for the same users in any order.
+    pub fn hash_users(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        let mut users: Vec<&String> = self.0.iter().collect();
+        users.sort_unstable();
+        users.hash(hasher);
+    }
+
     /// Whether `user_id` is ignored.
     #[must_use]
     pub fn contains(&self, user_id: &str) -> bool {
