@@ -35,7 +35,16 @@ pub(crate) struct JournalSync {
     /// Called where each sync would reach the disk, for tests that need a
     /// slow one. Never set in a server.
     pub(crate) before: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Told, once each sync has succeeded, which journal it was for and what
+    /// that held when the sync began: all that a power cut then must spare.
+    /// `None` when the sync was left to the engine.
+    #[cfg(test)]
+    spared: OnceLock<Told>,
 }
+
+/// Hears what a sync spared: [`JournalSync::spared`].
+#[cfg(test)]
+type Told = Box<dyn Fn(Option<(u64, Vec<u8>)>) + Send + Sync>;
 
 #[derive(Default)]
 struct Current {
@@ -58,6 +67,8 @@ impl JournalSync {
             dir,
             current: Mutex::new(Current::default()),
             before: OnceLock::new(),
+            #[cfg(test)]
+            spared: OnceLock::new(),
         }
     }
 
@@ -71,6 +82,15 @@ impl JournalSync {
     /// number exists would miss two rotations between two syncs, because
     /// the engine deletes a journal it no longer needs.
     pub(crate) fn sync(&self) -> std::io::Result<bool> {
+        let synced = self.sync_newest();
+        #[cfg(test)]
+        if let (Ok(false), Some(spared)) = (&synced, self.spared.get()) {
+            spared(None);
+        }
+        synced
+    }
+
+    fn sync_newest(&self) -> std::io::Result<bool> {
         if let Some(before) = self.before.get() {
             before();
         }
@@ -90,6 +110,8 @@ impl JournalSync {
         let Some((_, file)) = current.held.as_ref() else {
             return Ok(false);
         };
+        #[cfg(test)]
+        let written = self.spared.get().map(|_| read_whole(file));
         let synced = file.sync_data();
         #[cfg(test)]
         let synced = if std::mem::take(&mut current.fail_next) {
@@ -98,7 +120,18 @@ impl JournalSync {
             synced
         };
         current.failed = synced.is_err();
+        #[cfg(test)]
+        if let (Ok(()), Some(spared), Some((id, _))) =
+            (&synced, self.spared.get(), current.held.as_ref())
+        {
+            spared(written.map(|written| (*id, written)));
+        }
         synced.map(|()| true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spared(&self, told: impl Fn(Option<(u64, Vec<u8>)>) + Send + Sync + 'static) {
+        let _ = self.spared.set(Box::new(told));
     }
 
     /// Make the next sync through this module's own handle fail.
@@ -134,10 +167,24 @@ fn newest_journal(dir: &Path) -> std::io::Result<Option<u64>> {
     Ok(newest)
 }
 
+/// What `file` holds, through this very handle: the one a sync is asked of.
+#[cfg(test)]
+fn read_whole(mut file: &File) -> Vec<u8> {
+    use std::io::{Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
     use super::{JournalSync, newest_journal};
-    use crate::{Durability, FjallStore, Store};
+    use crate::{Durability, FjallStore, ReadView, Store};
 
     fn holds(file: &std::path::Path, needle: &[u8]) -> bool {
         std::fs::read(file)
@@ -255,5 +302,140 @@ mod tests {
         });
         assert!(!store.accepts_writes());
         assert!(store.sync(Durability::Group).is_err());
+    }
+
+    /// Every journal in `dir`, whole.
+    fn journals(dir: &std::path::Path) -> BTreeMap<u64, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name()?.to_str()?;
+                let id = name.strip_suffix(".jnl")?.parse().ok()?;
+                // Gone if the engine was done with it meanwhile.
+                Some((id, std::fs::read(&path).ok()?))
+            })
+            .collect()
+    }
+
+    fn copy_all(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_all(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// The power goes while eight threads write and the journal rotates.
+    /// Whatever a caller was told is durable is there after a restart.
+    ///
+    /// The disk after the cut is built from the least it can hold: of the
+    /// newest journal, only what was in the file each sync was asked of when
+    /// that sync began. Older journals are kept whole, which is the engine's
+    /// own promise: it syncs one before it starts the next.
+    #[test]
+    fn what_was_acknowledged_survives_a_power_cut() {
+        const WRITERS: u64 = 8;
+        const EACH: u64 = 40;
+        let live = tempfile::tempdir().unwrap();
+        let store = FjallStore::open(live.path()).unwrap();
+        let first = newest_journal(live.path()).unwrap().unwrap();
+        // The engine leaves a journal behind at the first flush after 64 MB,
+        // so it is given that much before the writers start.
+        let mut noise = 1_u64;
+        for n in 0..63_u64 {
+            let filler: Vec<u8> = std::iter::repeat_with(|| {
+                noise ^= noise << 13;
+                noise ^= noise >> 7;
+                noise ^= noise << 17;
+                noise.to_le_bytes()
+            })
+            .take(1 << 17)
+            .flatten()
+            .collect();
+            store
+                .commit_deferred(&[(n.to_be_bytes().to_vec(), filler)])
+                .unwrap();
+        }
+        let spared: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::default();
+        store.spared_by_each_sync({
+            let spared = Arc::clone(&spared);
+            let dir = live.path().to_path_buf();
+            move |synced| {
+                let mut spared = spared.lock().unwrap();
+                match synced {
+                    Some((id, written)) => {
+                        spared.insert(id, written);
+                    }
+                    // The engine syncs the journal that it writes to.
+                    None => spared.extend(journals(&dir)),
+                }
+            }
+        });
+        let acknowledged: Mutex<BTreeSet<[u8; 16]>> = Mutex::default();
+        let written = AtomicU64::new(0);
+        let key = |writer: u64, n: u64| {
+            let mut key = [0; 16];
+            key[..8].copy_from_slice(&writer.to_be_bytes());
+            key[8..].copy_from_slice(&n.to_be_bytes());
+            key
+        };
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (store, acknowledged, written) = (&store, &acknowledged, &written);
+                scope.spawn(move || {
+                    for n in 0..EACH {
+                        let key = key(writer, n);
+                        store
+                            .commit_deferred(&[(key.to_vec(), vec![7; 1 << 14])])
+                            .unwrap();
+                        written.fetch_add(1, Ordering::Relaxed);
+                        store.sync(Durability::Group).unwrap();
+                        acknowledged.lock().unwrap().insert(key);
+                    }
+                });
+            }
+            // Once, and early: this also writes every row so far to a
+            // segment, which a cut does not touch.
+            while written.load(Ordering::Relaxed) < WRITERS * EACH / 4 {
+                std::thread::yield_now();
+            }
+            store.rotate_journal();
+        });
+        // Written and never synced, so nobody was told of it.
+        for writer in 0..WRITERS {
+            let key = key(writer, 1_000);
+            store
+                .commit_deferred(&[(key.to_vec(), vec![7; 1 << 14])])
+                .unwrap();
+        }
+
+        let after = tempfile::tempdir().unwrap();
+        copy_all(live.path(), after.path());
+        let newest = newest_journal(live.path()).unwrap().unwrap();
+        assert!(newest > first, "the journal never rotated");
+        let spared = spared.lock().unwrap();
+        let kept = spared.get(&newest).cloned().unwrap_or_default();
+        let path = after.path().join(format!("{newest}.jnl"));
+        let mut bytes = vec![0; std::fs::metadata(&path).unwrap().len().try_into().unwrap()];
+        bytes[..kept.len()].copy_from_slice(&kept);
+        std::fs::write(&path, bytes).unwrap();
+
+        let restarted = FjallStore::open(after.path()).unwrap();
+        for key in acknowledged.lock().unwrap().iter() {
+            assert!(
+                restarted.get(key).unwrap().is_some(),
+                "an acknowledged write is gone: {key:?}"
+            );
+        }
+        let lost = (0..WRITERS)
+            .filter(|writer| restarted.get(&key(*writer, 1_000)).unwrap().is_none())
+            .count();
+        assert!(lost > 0, "the cut took nothing, so it was no cut");
     }
 }

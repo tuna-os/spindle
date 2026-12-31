@@ -662,6 +662,20 @@ impl FjallStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn spared_by_each_sync(
+        &self,
+        told: impl Fn(Option<(u64, Vec<u8>)>) + Send + Sync + 'static,
+    ) {
+        self.journal.spared(told);
+    }
+
+    /// Make the engine start its next journal.
+    #[cfg(test)]
+    pub(crate) fn rotate_journal(&self) {
+        self.partition.rotate_memtable_and_wait().unwrap();
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_next_own_sync(&self) {
         self.journal.fail_next();
     }
