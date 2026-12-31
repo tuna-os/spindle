@@ -219,6 +219,11 @@ impl GapBackfill {
         None
     }
 
+    /// Look for gaps to fill now: some that had to wait may be due.
+    pub(super) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
     /// A client paged into `room_id`'s gap: fill it next, and now.
     pub fn poke(&self, room_id: &str) {
         self.wanted
@@ -399,7 +404,8 @@ fn now_ms() -> u64 {
 }
 
 /// The next gap to fill: a room a client is waiting on first, then the
-/// oldest gap. Also counts the open gaps for the gauge, and clears markers
+/// oldest gap. A gap in a partial room is not due before the room's resync
+/// ([`Rooms::awaits_resync`]), which wakes the loop when it ends. Also counts the open gaps for the gauge, and clears markers
 /// a finished chunk left behind if a crash came between its write and the
 /// marker's delete.
 fn next_due(live: &Live) -> Option<Due> {
@@ -413,12 +419,15 @@ fn next_due(live: &Live) -> Option<Due> {
     let now = now_ms();
     let mut open = 0_u64;
     let mut due = Vec::new();
+    let mut held = HashSet::new();
     for (room_id, marker) in markers {
         let progress = GapProgress::of(&marker);
         match progress.status.as_str() {
             "open" => {
                 open += 1;
-                if progress.next_attempt_ms <= now {
+                if live.rooms.awaits_resync(&room_id) {
+                    held.insert(room_id);
+                } else if progress.next_attempt_ms <= now {
                     due.push(Due { room_id, marker });
                 }
             }
@@ -436,7 +445,7 @@ fn next_due(live: &Live) -> Option<Due> {
         .wanted
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    wanted.retain(|room| due.iter().any(|gap| &gap.room_id == room));
+    wanted.retain(|room| held.contains(room) || due.iter().any(|gap| &gap.room_id == room));
     due.sort_by_key(|gap| {
         (
             !wanted.contains(&gap.room_id),

@@ -258,6 +258,9 @@ pub struct Rooms {
     /// Lock order: `open` before `unread_index`, always. The fast path takes
     /// only `unread_index`; the build and append paths already hold `open`.
     unread_index: Mutex<HashMap<String, UnreadIndex>>,
+    /// Rooms that lost messages to a purge since [`Self::take_purged`] was
+    /// last asked. Taken on its own, briefly.
+    purged: Mutex<HashSet<String>>,
     /// Per `(room, reader)`; taken on its own, never under `open`.
     highlights: Mutex<HashMap<(String, String), ScoreTally>>,
     /// Head-event timestamp per room, kept warm on append.
@@ -323,7 +326,7 @@ pub struct Rooms {
     /// the same moment, right after the state event that made the held one
     /// stale, and each of them read every member to build the same thing.
     /// Weak, so a room nobody is building for holds no entry.
-    roster_turns: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    roster_turns: Mutex<HashMap<String, std::sync::Weak<RosterTurn>>>,
     /// For each room, what [`Rooms::has_joined_member_of`] last found, by
     /// server name.
     server_witnesses: Mutex<HashMap<(String, String), ServerWitness>>,
@@ -630,6 +633,16 @@ pub struct TimelineEvent {
     pub json: Value,
 }
 
+/// The turn to build one room's roster. See [`Rooms::roster`].
+#[derive(Default)]
+struct RosterTurn {
+    /// How many builds have started.
+    started: std::sync::atomic::AtomicU64,
+    /// Locked for the length of a build: the last one's number, counted
+    /// from one, and what it built.
+    last: Mutex<Option<(u64, Arc<Roster>)>>,
+}
+
 /// A reserved side-stream position. Keep this guard until persistence finishes.
 pub struct SideStreamWrite<'a> {
     stream: &'a crate::stream::Stream,
@@ -779,6 +792,7 @@ impl Rooms {
             touch_clock: std::sync::atomic::AtomicU64::new(0),
             loading: Mutex::new(HashMap::new()),
             unread_index: Mutex::new(HashMap::new()),
+            purged: Mutex::new(HashSet::new()),
             highlights: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
             departures: Mutex::new(HashMap::new()),
@@ -2819,19 +2833,21 @@ impl Rooms {
             .map(|(_, roster)| Arc::clone(roster)))
     }
 
-    /// The turn to build `room_id`'s roster.
-    fn roster_turn(&self, room_id: &str) -> Arc<Mutex<()>> {
+    /// The turn to build `room_id`'s roster, and how many builds had started
+    /// when it was asked for.
+    fn roster_turn(&self, room_id: &str) -> (Arc<RosterTurn>, u64) {
         let mut turns = self
             .roster_turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         turns.retain(|_, turn| turn.strong_count() > 0);
         if let Some(turn) = turns.get(room_id).and_then(std::sync::Weak::upgrade) {
-            return turn;
+            let started = turn.started.load(std::sync::atomic::Ordering::SeqCst);
+            return (turn, started);
         }
-        let turn = Arc::new(Mutex::new(()));
+        let turn = Arc::new(RosterTurn::default());
         turns.insert(room_id.to_owned(), Arc::downgrade(&turn));
-        turn
+        (turn, 0)
     }
 
     /// Who is joined, who is invited, and the first few of them with a
@@ -2844,16 +2860,40 @@ impl Rooms {
         if let Some(held) = self.held_roster(room_id)? {
             return Ok(held);
         }
-        // One builds and the rest wait for it, then find it built. Asked
-        // again with the root as it is now: whoever waited through another
-        // change of state is served, or builds, for the newest.
-        let turn = self.roster_turn(room_id);
-        let _turn = turn
+        // One builds and the rest wait for it, then find it built.
+        let (turn, arrived) = self.roster_turn(room_id);
+        let mut last = turn
+            .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(held) = self.held_roster(room_id)? {
             return Ok(held);
         }
+        // The state has moved since the last build. A build that started
+        // after this call did still answers it: its state is as new as a
+        // build of this caller's own could have promised. Without this,
+        // everyone who waits builds again, one after another, in a room
+        // whose state moves faster than its roster is built.
+        if let Some((number, roster)) = &*last
+            && *number > arrived
+        {
+            return Ok(Arc::clone(roster));
+        }
+        self.build_roster(room_id, &turn, &mut last)
+    }
+
+    /// Build the roster and keep it, for the holder of the room's turn.
+    fn build_roster(
+        &self,
+        room_id: &str,
+        turn: &RosterTurn,
+        last: &mut Option<(u64, Arc<Roster>)>,
+    ) -> Result<Arc<Roster>, RoomError> {
+        // Before the state is read: whoever arrives from here on may know
+        // of a change that this build does not see.
+        let number = 1 + turn
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Root and members again, under one lock, so the roster is cached
         // against the state it was built from even if the state moved since.
         let (root, members) = self.with_room_read(room_id, |_, log| {
@@ -2918,6 +2958,7 @@ impl Rooms {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(room_id.to_owned(), (root, Arc::clone(&roster)));
+        *last = Some((number, Arc::clone(&roster)));
         Ok(roster)
     }
 
@@ -3698,6 +3739,8 @@ impl Rooms {
         if !pending {
             return Ok(());
         }
+        // For the user's other clients, as in `forget`.
+        let _position = self.reserve_stream_id();
         spindle_store::Store::delete(
             self.store.as_ref(),
             &spindle_core::keys::user_room(
@@ -3714,7 +3757,6 @@ impl Rooms {
                 room_id,
             ),
         )?;
-        self.wake_sync_waiters();
         Ok(())
     }
 
@@ -4458,6 +4500,12 @@ impl Rooms {
                 "{user_id} is still in {room_id} and cannot forget it"
             )));
         }
+        // No append says that the room is gone, and a sliding sync looks for
+        // nothing while the stream stands still. The position is what shows
+        // the user's other clients that their list is shorter. It is
+        // finished, and the waiters woken, when this returns, so the marker
+        // is there to be read.
+        let _position = self.reserve_stream_id();
         spindle_store::Store::put(
             self.store.as_ref(),
             &spindle_core::keys::user_room(
@@ -4467,9 +4515,6 @@ impl Rooms {
             ),
             &[],
         )?;
-        // The user's other clients list the room until their next sync, and
-        // no append says that it is gone.
-        self.wake_sync_waiters();
         Ok(())
     }
 
@@ -5391,13 +5436,46 @@ impl Rooms {
     /// Returns [`RoomError::UnknownRoom`] if the room does not exist, or
     /// [`RoomError::Build`] if the snapshot cannot be rebuilt.
     fn state_as_of(&self, room_id: &str, li: i64) -> Result<Vec<Value>, RoomError> {
-        let root = self.with_room_read(room_id, |_, log| {
-            Ok(log.entry_at_or_before(li).map(|entry| entry.state_root))
+        self.state_as_of_where(room_id, li, |_| true)
+    }
+
+    /// [`Self::state_as_of`], keeping the keys `want` admits: decided on the
+    /// key, before the body is read, as [`Self::state_where`] does.
+    ///
+    /// When the state at `li` is the room's state now -- which a client's
+    /// newest sync token almost always names -- the snapshot in memory is
+    /// that state, and walking it saves a store read for every node of the
+    /// persisted one.
+    fn state_as_of_where(
+        &self,
+        room_id: &str,
+        li: i64,
+        want: impl Fn(&StateKey) -> bool,
+    ) -> Result<Vec<Value>, RoomError> {
+        let found = self.with_room_read(room_id, |_, log| {
+            Ok(log.entry_at_or_before(li).map(|entry| {
+                let root = entry.state_root;
+                let held = log
+                    .current_state()
+                    .filter(|current| current.root() == root)
+                    .cloned();
+                (root, held)
+            }))
         })?;
-        let Some(root) = root else {
+        let Some((root, held)) = found else {
             return Ok(Vec::new());
         };
-        self.state_at(room_id, root)
+        let snapshot = match held {
+            Some(current) => current,
+            None => self.snapshot_at(root)?,
+        };
+        let mut ids = Vec::new();
+        snapshot.for_each(|key, event_id| {
+            if want(key) {
+                ids.push(event_id.to_owned());
+            }
+        });
+        ids.iter().map(|id| self.event(room_id, id)).collect()
     }
 
     /// One state event's content as it stood at position `li`, the
@@ -5568,27 +5646,23 @@ impl Rooms {
     /// index the sync answered from ([`Self::room_slice`]) or the two
     /// disagree at exactly the moment a member joins: the sync says the
     /// event is after the token, the roster says they are in. The room's
-    /// rows are in stream order, so this is a scan to the token and one
-    /// step back.
+    /// rows are in stream order, so this is one step back from just past
+    /// the token, however long the room is.
     ///
     /// # Errors
     ///
     /// Returns [`RoomError`] if the index cannot be read.
     pub fn li_at_stream(&self, room_id: &str, position: u64) -> Result<Option<i64>, RoomError> {
-        let rows = spindle_store::ReadView::scan_prefix(
-            self.store.as_ref(),
-            &spindle_core::keys::room_stream_prefix(room_id),
-        )?;
-        let mut last = None;
-        for (key, raw) in rows {
-            if spindle_core::keys::room_stream_from_key(&key).is_some_and(|id| id > position) {
-                break;
-            }
-            if let Ok(bytes) = <[u8; 8]>::try_from(raw.as_slice()) {
-                last = Some(i64::from_be_bytes(bytes));
-            }
-        }
-        Ok(last)
+        let prefix = spindle_core::keys::room_stream_prefix(room_id);
+        // The bound is exclusive and the token is not, so it is the row's
+        // own key with one byte more: the next key there could be.
+        let mut end = spindle_core::keys::room_stream(room_id, position);
+        end.push(0);
+        Ok(
+            spindle_store::ReadView::last_before(self.store.as_ref(), &prefix, &end)?
+                .and_then(|(_, raw)| <[u8; 8]>::try_from(raw.as_slice()).ok())
+                .map(i64::from_be_bytes),
+        )
     }
 
     /// The events a room contributed to a stream range, as bodies.
@@ -7995,7 +8069,7 @@ impl Rooms {
             },
         )?;
         self.prune_stuck_extremities(log, room_id, &entry.event_id, &json);
-        self.enqueue_outbound(log, room_id, &event_id, &json)?;
+        self.enqueue_outbound(log, room_id, &event_id, &json, None)?;
         Ok(event_id)
     }
 
@@ -8007,12 +8081,16 @@ impl Rooms {
     /// Membership is checked per member — a domain whose only members have
     /// left or been banned gets nothing, because "we used to share a room"
     /// is not an entitlement to what is said now.
+    ///
+    /// `held_by` is a server that already has the event, because it made it
+    /// and handed it here to pass on. It is left out.
     fn enqueue_outbound(
         &self,
         log: &RoomLog,
         room_id: &str,
         event_id: &str,
         json: &Value,
+        held_by: Option<&str>,
     ) -> Result<(), RoomError> {
         let live = self.destinations_in(log, room_id)?;
 
@@ -8067,7 +8145,7 @@ impl Rooms {
             .iter()
             .map(String::as_str)
             .chain(departing)
-            .filter(|domain| admitted(domain))
+            .filter(|domain| Some(*domain) != held_by && admitted(domain))
             .collect();
         // Nothing to queue is not a batch: a room with no remote member
         // writes nothing, so an event stays one batch (`append_batch.rs`).
@@ -8094,6 +8172,18 @@ impl Rooms {
             &crate::federation::outbox::reference(room_id, event_id),
         )?;
         Ok(())
+    }
+
+    /// Whether an event created here would be queued for any other server:
+    /// one with a joined or invited member, before the server ACL.
+    ///
+    /// # Errors
+    /// Returns [`RoomError`] if the room or the membership index cannot be
+    /// read.
+    pub fn reaches_other_servers(&self, room_id: &str) -> Result<bool, RoomError> {
+        self.with_room_read(room_id, |rooms, log| {
+            Ok(!rooms.destinations_in(log, room_id)?.is_empty())
+        })
     }
 
     /// Every remote domain with a live member, from a log the caller holds.
@@ -8274,7 +8364,7 @@ impl Rooms {
         room_id: &str,
         event_id: &str,
         json: &Value,
-        fan_out: bool,
+        fan_out: FanOut<'_>,
     ) -> Result<(), RoomError> {
         self.ingest_checked(log, room_id, event_id, json, fan_out, false, None)
     }
@@ -8290,7 +8380,7 @@ impl Rooms {
         room_id: &str,
         event_id: &str,
         json: &Value,
-        fan_out: bool,
+        fan_out: FanOut<'_>,
         live_policy: bool,
         transaction: Option<&ClientTransaction<'_>>,
     ) -> Result<(), RoomError> {
@@ -8446,8 +8536,12 @@ impl Rooms {
                 self.note_unheld_redaction(log, room_id, &target, event_id, json)?;
             }
         }
-        if fan_out {
-            self.enqueue_outbound(log, room_id, event_id, json)?;
+        match fan_out {
+            FanOut::Nobody => {}
+            FanOut::Room => self.enqueue_outbound(log, room_id, event_id, json, None)?,
+            FanOut::AllBut(server) => {
+                self.enqueue_outbound(log, room_id, event_id, json, Some(server))?;
+            }
         }
         Ok(())
     }
@@ -9303,6 +9397,18 @@ struct Settling {
     moved: BTreeSet<StateKey>,
     changes: Vec<(StateKey, String)>,
     resolved: bool,
+}
+
+/// Which servers an accepted event is queued for.
+#[derive(Clone, Copy)]
+enum FanOut<'a> {
+    /// None: the event's own server sends it to the room.
+    Nobody,
+    /// Every server in the room.
+    Room,
+    /// Every server in the room but the one that made the event and handed
+    /// it here to pass on.
+    AllBut(&'a str),
 }
 
 /// The room's current state and forward extremities as they stood before
@@ -11928,5 +12034,119 @@ mod seeding_tests {
         assert_eq!(*seen.lock().unwrap(), Some((true, Some(0))));
         assert_eq!(joining.resident_count(), Some(1));
         assert_eq!(joining.state(&room).unwrap().len(), state.len() + 1);
+    }
+}
+
+#[cfg(test)]
+mod roster_turn_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    const OWNER: &str = "@owner:test";
+
+    struct Room {
+        _dir: tempfile::TempDir,
+        rooms: Arc<Rooms>,
+        key: Ed25519KeyPair,
+        id: String,
+    }
+
+    impl Room {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+            let rooms = Arc::new(Rooms::new(store, "test"));
+            let document = Ed25519KeyPair::generate();
+            let key = Ed25519KeyPair::from_der(&document, "1".to_owned()).unwrap();
+            let id = rooms
+                .create(
+                    OWNER,
+                    &key,
+                    None,
+                    None,
+                    Some("public_chat"),
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &serde_json::Map::new(),
+                )
+                .unwrap();
+            Self {
+                _dir: dir,
+                rooms,
+                key,
+                id,
+            }
+        }
+
+        fn topic(&self, topic: &str) {
+            let content = json!({ "topic": topic });
+            self.rooms
+                .set_state(&self.id, OWNER, &self.key, "m.room.topic", "", &content)
+                .unwrap();
+        }
+
+        fn join(&self, user: &str) {
+            self.rooms
+                .set_membership(&self.id, user, user, "join", None, &self.key)
+                .unwrap();
+        }
+
+        /// `count` callers, once each of them waits for `turn`.
+        fn askers(
+            &self,
+            turn: &Arc<RosterTurn>,
+            count: usize,
+        ) -> Vec<std::thread::JoinHandle<Arc<Roster>>> {
+            let before = Arc::strong_count(turn);
+            let askers = (0..count)
+                .map(|_| {
+                    let (rooms, id) = (Arc::clone(&self.rooms), self.id.clone());
+                    std::thread::spawn(move || rooms.roster(&id).unwrap())
+                })
+                .collect();
+            while Arc::strong_count(turn) < before + count {
+                std::thread::yield_now();
+            }
+            // The last of them has the count too once it lets go of this.
+            drop(self.rooms.roster_turns.lock().unwrap());
+            askers
+        }
+    }
+
+    /// A build that started after they asked answers everyone who waited
+    /// for it, although the state has moved again by the time it is done.
+    #[test]
+    fn who_waited_through_a_build_does_not_build_again() {
+        let room = Room::new();
+        let (turn, _) = room.rooms.roster_turn(&room.id);
+        let mut last = turn.last.lock().unwrap();
+        let askers = room.askers(&turn, 8);
+        room.rooms.build_roster(&room.id, &turn, &mut last).unwrap();
+        room.topic("moved on");
+        drop(last);
+        for asker in askers {
+            assert_eq!(asker.join().unwrap().joined.as_slice(), [OWNER]);
+        }
+        assert_eq!(turn.started.load(Ordering::SeqCst), 1);
+    }
+
+    /// One who asks after a change is not given a build from before it.
+    #[test]
+    fn who_came_during_a_build_is_told_of_what_it_missed() {
+        let room = Room::new();
+        let (turn, _) = room.rooms.roster_turn(&room.id);
+        let mut last = turn.last.lock().unwrap();
+        room.rooms.build_roster(&room.id, &turn, &mut last).unwrap();
+        room.join("@late:test");
+        let askers = room.askers(&turn, 4);
+        drop(last);
+        for asker in askers {
+            assert_eq!(asker.join().unwrap().joined.len(), 2);
+        }
+        assert_eq!(turn.started.load(Ordering::SeqCst), 2, "one more, shared");
     }
 }

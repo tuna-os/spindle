@@ -1,7 +1,6 @@
 //! Group commit: coalesces fsyncs across concurrent commits.
 
 use crate::error::StoreError;
-use fjall::{Database as FjallDatabase, PersistMode};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Coalesces [`Durability::Group`]'s fsyncs across concurrent commits.
@@ -67,17 +66,15 @@ impl Default for GroupState {
 impl GroupCommit {
     /// Return once a sync covering the caller's already-journalled bytes has
     /// completed — leading that sync if nobody else is.
-    pub(crate) fn sync(&self, db: &FjallDatabase, mode: PersistMode) -> Result<(), StoreError> {
-        self.sync_with(|| db.persist(mode).map_err(StoreError::from))
-    }
-
-    /// [`Self::sync`] with the fsync itself supplied.
     ///
-    /// Split out so the ticket protocol can be tested against a `persist`
-    /// that blocks on command. The property that matters — a writer arriving
-    /// mid-sync does not ride that sync — is unobservable against a real
-    /// fsync, which is over before a test can arrange to be inside it.
-    fn sync_with(
+    /// The caller supplies the fsync, and must not hold the journal's
+    /// writer lock across it: the writers it shuts out are the ones that
+    /// would have shared the next sync. It also lets the ticket protocol be
+    /// tested against a `persist` that blocks on command. The property that
+    /// matters — a writer arriving mid-sync does not ride that sync — is
+    /// unobservable against a real fsync, which is over before a test can
+    /// arrange to be inside it.
+    pub(crate) fn sync_with(
         &self,
         persist: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {

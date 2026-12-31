@@ -67,6 +67,14 @@ pub(crate) fn unmetered_section<T>(work: impl FnOnce() -> T) -> T {
     tokio::task::block_in_place(work)
 }
 
+/// [`section`] in the shape the store asks for: every disk sync it does
+/// runs in here ([`FjallStore::run_waits_in`]).
+///
+/// [`FjallStore::run_waits_in`]: spindle_store::FjallStore::run_waits_in
+pub fn disk_wait(work: &mut dyn FnMut()) {
+    unmetered_section(work);
+}
+
 fn on_worker() -> bool {
     tokio::runtime::Handle::try_current()
         .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)

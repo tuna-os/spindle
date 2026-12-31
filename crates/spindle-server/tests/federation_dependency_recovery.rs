@@ -45,6 +45,10 @@ struct Peer {
     key: Arc<ServerKey>,
     bodies: Arc<Mutex<BTreeMap<String, Value>>>,
     window: Arc<Mutex<Vec<Value>>>,
+    /// When set, `get_missing_events` walks back through `bodies` from the
+    /// events it is asked from, to at most this many events, as Synapse
+    /// does. `window` is not used then.
+    page: Arc<Mutex<Option<usize>>>,
     calls: Arc<Mutex<Vec<String>>>,
     /// While `false`, `get_missing_events` is held unanswered: a peer that
     /// hangs (#808).
@@ -73,6 +77,7 @@ impl Peer {
         let document = serde_json::to_value(document).unwrap();
         let bodies: Arc<Mutex<BTreeMap<String, Value>>> = Arc::default();
         let window: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let page: Arc<Mutex<Option<usize>>> = Arc::default();
         let calls: Arc<Mutex<Vec<String>>> = Arc::default();
         let open = Arc::new(tokio::sync::watch::Sender::new(true));
         let app = axum::Router::new()
@@ -91,15 +96,22 @@ impl Peer {
                 "/_matrix/federation/v1/get_missing_events/{room}",
                 axum::routing::post({
                     let window = Arc::clone(&window);
+                    let bodies = Arc::clone(&bodies);
+                    let page = Arc::clone(&page);
                     let calls = Arc::clone(&calls);
                     let open = Arc::clone(&open);
-                    move || {
+                    move |asked: String| {
                         calls.lock().unwrap().push("missing".to_owned());
                         let window = Arc::clone(&window);
+                        let bodies = Arc::clone(&bodies);
+                        let page = *page.lock().unwrap();
                         let mut open = open.subscribe();
                         async move {
                             let _ = open.wait_for(|open| *open).await;
-                            let events = window.lock().unwrap().clone();
+                            let events = match page {
+                                Some(page) => walk_back(&bodies.lock().unwrap(), &asked, page),
+                                None => window.lock().unwrap().clone(),
+                            };
                             axum::Json(json!({"events":events}))
                         }
                     }
@@ -139,6 +151,7 @@ impl Peer {
             key,
             bodies,
             window,
+            page,
             calls,
             open,
             task,
@@ -187,6 +200,34 @@ fn signed(
         event.event_id().as_str().to_owned(),
         serde_json::to_value(event.canonical()).unwrap(),
     )
+}
+
+/// The answer to a `get_missing_events` request: the nearest ancestors of
+/// its `latest_events` that `bodies` holds, `page` at most.
+fn walk_back(bodies: &BTreeMap<String, Value>, asked: &str, page: usize) -> Vec<Value> {
+    let asked: Value = serde_json::from_str(asked).unwrap();
+    let mut from: std::collections::VecDeque<String> = asked["latest_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    let mut found: BTreeMap<String, Value> = BTreeMap::new();
+    while let Some(id) = from.pop_front() {
+        let Some(body) = bodies.get(&id) else {
+            continue;
+        };
+        for parent in body["prev_events"].as_array().unwrap() {
+            let parent = parent.as_str().unwrap();
+            if found.len() < page
+                && let Some(body) = bodies.get(parent)
+                && found.insert(parent.to_owned(), body.clone()).is_none()
+            {
+                from.push_back(parent.to_owned());
+            }
+        }
+    }
+    found.into_values().collect()
 }
 
 /// A room of this server that bob of the peer joined: its ID, bob's join,
@@ -464,6 +505,71 @@ async fn missing_predecessors_are_verified_and_inserted_in_order_in_all_room_ver
             position(&first.0) < position(&second.0) && position(&second.0) < position(&latest.0)
         );
     }
+}
+
+/// A line of `length` messages after bob's join that only the peer holds,
+/// and the message after them.
+fn missed(harness: &Harness, length: usize) -> (Vec<String>, (String, Value)) {
+    let mut last = harness.head.clone();
+    let mut ids = Vec::new();
+    for index in 0..length {
+        last = harness.message(&last, &format!("missed {index}"));
+        ids.push(last.0.clone());
+        harness
+            .peer
+            .bodies
+            .lock()
+            .unwrap()
+            .insert(last.0.clone(), last.1.clone());
+    }
+    let latest = harness.message(&last, "latest");
+    harness
+        .peer
+        .bodies
+        .lock()
+        .unwrap()
+        .insert(latest.0.clone(), latest.1.clone());
+    (ids, latest)
+}
+
+fn events_asked(peer: &Peer) -> usize {
+    let calls = peer.calls.lock().unwrap();
+    calls
+        .iter()
+        .filter(|call| call.starts_with("event:"))
+        .count()
+}
+
+/// A server that was away for 90 messages asks for them 20 at a time, the
+/// most Synapse gives. It used to ask for the first 20 so and for the other
+/// 70 one by one, each a round trip after the last.
+#[tokio::test]
+async fn a_gap_longer_than_one_window_is_fetched_in_windows() {
+    let harness = Harness::new(11).await;
+    let (ids, latest) = missed(&harness, 90);
+    *harness.peer.page.lock().unwrap() = Some(20);
+    let response = harness.push(&latest).await;
+    assert_eq!(response["pdus"][&latest.0], json!({}), "{response}");
+    assert!(ids.iter().all(|id| harness.held(id)));
+    assert_eq!(events_asked(&harness.peer), 0);
+    assert_eq!(missing_asked(&harness.peer), 5);
+}
+
+/// A peer that answers one window and nothing after it is asked event by
+/// event for the rest, as before, and not for a window each time.
+#[tokio::test]
+async fn a_peer_with_no_further_window_is_asked_for_each_event() {
+    let harness = Harness::new(11).await;
+    let (ids, latest) = missed(&harness, 12);
+    *harness.peer.window.lock().unwrap() = {
+        let bodies = harness.peer.bodies.lock().unwrap();
+        ids[8..].iter().map(|id| bodies[id].clone()).collect()
+    };
+    let response = harness.push(&latest).await;
+    assert_eq!(response["pdus"][&latest.0], json!({}), "{response}");
+    assert!(ids.iter().all(|id| harness.held(id)));
+    assert_eq!(events_asked(&harness.peer), 8);
+    assert_eq!(missing_asked(&harness.peer), 2);
 }
 
 #[tokio::test]

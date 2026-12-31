@@ -49,6 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,12 +76,19 @@ pub struct PartialState {
     pub servers_in_room: Vec<String>,
 }
 
+/// How long a partial room's history waits for its resync
+/// ([`Rooms::awaits_resync`]). A resync takes seconds, or minutes for the
+/// largest rooms; past this it is one that is stuck.
+const HISTORY_WAITS: Duration = Duration::from_secs(300);
+
 /// The partial-state rooms, mirrored in memory: asked on every received
 /// PDU and every send, so a store read there would put one in front of
 /// every event this server handles.
 #[derive(Debug, Default)]
 pub(super) struct PartialRooms {
     rooms: Mutex<HashMap<String, PartialState>>,
+    /// Those whose resync has not failed yet, and when it became due.
+    unfailed: Mutex<HashMap<String, Instant>>,
     /// Where each resync completed, for `/sync` (`Rooms::resynced_between`).
     resynced: Mutex<HashMap<String, u64>>,
     /// Woken when a room stops being partial.
@@ -112,11 +120,12 @@ impl PartialRooms {
                 })
                 .collect()
         };
-        let rooms = scan(spindle_core::keys::Keyspace::PartialStateRoom)
-            .into_iter()
-            .filter_map(|value| serde_json::from_value::<PartialState>(value).ok())
-            .map(|record| (record.room_id.clone(), record))
-            .collect();
+        let rooms: HashMap<String, PartialState> =
+            scan(spindle_core::keys::Keyspace::PartialStateRoom)
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<PartialState>(value).ok())
+                .map(|record| (record.room_id.clone(), record))
+                .collect();
         let resynced = scan(spindle_core::keys::Keyspace::PartialStateResynced)
             .into_iter()
             .filter_map(|value| {
@@ -126,12 +135,20 @@ impl PartialRooms {
                 ))
             })
             .collect();
+        let now = Instant::now();
         Self {
+            unfailed: Mutex::new(rooms.keys().map(|room| (room.clone(), now)).collect()),
             rooms: Mutex::new(rooms),
             resynced: Mutex::new(resynced),
             done: tokio::sync::Notify::new(),
             joined: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    fn unfailed(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.unfailed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn rooms(&self) -> std::sync::MutexGuard<'_, HashMap<String, PartialState>> {
@@ -159,6 +176,9 @@ impl Rooms {
             spindle_store::Durability::Strict,
         )?;
         self.partial
+            .unfailed()
+            .insert(record.room_id.clone(), Instant::now());
+        self.partial
             .rooms()
             .insert(record.room_id.clone(), record.clone());
         self.partial.joined.notify_one();
@@ -183,6 +203,29 @@ impl Rooms {
     #[must_use]
     pub fn is_partial_state(&self, room_id: &str) -> bool {
         self.partial.rooms().contains_key(room_id)
+    }
+
+    /// Whether filling `room_id`'s missing history should wait for its
+    /// resync.
+    ///
+    /// History is stored on the state before it, and a partial room lacks
+    /// nearly all of that: its members, which the backfill would fetch one
+    /// `/event` at a time while the resync's one `/state` brings the same
+    /// events. Not past the first attempt that fails, or [`HISTORY_WAITS`]:
+    /// a room no server gives the state of still gets its history.
+    #[must_use]
+    pub(crate) fn awaits_resync(&self, room_id: &str) -> bool {
+        self.is_partial_state(room_id)
+            && self
+                .partial
+                .unfailed()
+                .get(room_id)
+                .is_some_and(|since| since.elapsed() < HISTORY_WAITS)
+    }
+
+    /// An attempt to resync `room_id` failed: its history waits no longer.
+    pub(crate) fn resync_failed(&self, room_id: &str) {
+        self.partial.unfailed().remove(room_id);
     }
 
     /// Every room still resyncing.
@@ -256,6 +299,7 @@ impl Rooms {
         self.store
             .delete(&spindle_core::keys::partial_state_room(room_id))?;
         self.partial.rooms().remove(room_id);
+        self.partial.unfailed().remove(room_id);
         self.partial.done.notify_waiters();
         Ok(())
     }
@@ -341,6 +385,7 @@ impl Rooms {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(room_id.to_owned(), stream_write.id());
         self.partial.rooms().remove(room_id);
+        self.partial.unfailed().remove(room_id);
         self.partial.done.notify_waiters();
         // Dropping the reservation publishes its position and wakes every
         // long-polling `/sync`, which now finds the room resynced.

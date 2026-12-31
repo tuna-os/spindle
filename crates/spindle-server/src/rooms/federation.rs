@@ -22,8 +22,8 @@ use spindle_core::{EventId, EventInput, LogEntry, Pdu, RoomLog, StateKey};
 use spindle_store::RoomStore;
 
 use super::{
-    Before, INVITE_STR, IdentifiedEvent, JOIN_STR, PersistInput, RoomError, Rooms, auth_events_for,
-    event_body_key, version_in,
+    Before, FanOut, INVITE_STR, IdentifiedEvent, JOIN_STR, PersistInput, RoomError, Rooms,
+    auth_events_for, event_body_key, version_in,
 };
 
 /// A `send_join` answer with the roster left out
@@ -430,7 +430,7 @@ impl Rooms {
             if missing.is_empty() {
                 // Recovery or another PDU filled the gap meanwhile: the
                 // ordinary path, with our own state, is the right one.
-                rooms.ingest(log, room_id, event_id, json, false)?;
+                rooms.ingest(log, room_id, event_id, json, FanOut::Nobody)?;
                 return Ok(None);
             }
 
@@ -2012,7 +2012,7 @@ impl Rooms {
         json: &Value,
     ) -> Result<(), RoomError> {
         let received = self.with_room(room_id, |rooms, log| {
-            rooms.ingest(log, room_id, event_id, json, false)
+            rooms.ingest(log, room_id, event_id, json, FanOut::Nobody)
         });
         // An event for a room this server never held can still say one true
         // thing to us: our user's invite there ended. Without this, an
@@ -2077,17 +2077,30 @@ impl Rooms {
     /// room and waits five seconds for a knock brokered this way; through
     /// [`Self::receive_remote`] it never arrived (#229).
     ///
+    /// `origin`, the server that made the event, is the one server not sent
+    /// it: it has it already. A copy that came back late reached a server
+    /// that had built on the event since, as news.
+    ///
     /// # Errors
     ///
     /// As [`Self::receive_remote`].
     pub fn receive_brokered(
         &self,
+        origin: &str,
         room_id: &str,
         event_id: &str,
         json: &Value,
     ) -> Result<(), RoomError> {
         self.with_room(room_id, |rooms, log| {
-            rooms.ingest_checked(log, room_id, event_id, json, true, true, None)
+            rooms.ingest_checked(
+                log,
+                room_id,
+                event_id,
+                json,
+                FanOut::AllBut(origin),
+                true,
+                None,
+            )
         })
     }
 
@@ -2113,7 +2126,7 @@ impl Rooms {
     ) -> Result<(), RoomError> {
         self.with_room(room_id, |rooms, log| {
             rooms.check_policy_in(log, room_id, json)?;
-            rooms.ingest(log, room_id, event_id, json, true)
+            rooms.ingest(log, room_id, event_id, json, FanOut::Room)
         })
     }
 }
