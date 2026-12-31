@@ -327,6 +327,77 @@ async fn claim_hands_each_key_out_exactly_once() {
     assert_eq!(body["one_time_key_counts"], json!({}));
 }
 
+/// The request that opens an encrypted room: one key from each of `devices`
+/// devices of ten users, all stored by hand to spare the logins.
+fn claim_from_a_room(store: &Arc<FjallStore>, devices: usize) -> Value {
+    let key_store = spindle_server::devices::Devices::new(Arc::clone(store));
+    let mut wanted = json!({});
+    for index in 0..devices {
+        let user = format!("@member{}:example.org", index % 10);
+        let device = format!("DEVICE{index}");
+        for key in ["AAAAHQ", "AAAAHR"] {
+            let keys =
+                json!({ format!("signed_curve25519:{key}"): { "key": format!("{device}{key}") } });
+            key_store
+                .upload_one_time_keys(&user, &device, keys.as_object().unwrap())
+                .unwrap();
+        }
+        wanted[&user][&device] = json!("signed_curve25519");
+    }
+    json!({ "one_time_keys": wanted })
+}
+
+/// The first message of an encrypted room claims a key for every device in
+/// it. The keys are answered together, so they need one disk sync and not
+/// one for each device.
+#[tokio::test]
+async fn claiming_a_key_from_each_of_a_hundred_devices_does_not_sync_a_hundred_times() {
+    let harness = Harness::new();
+    let bob = harness.register("bob").await;
+    let claim = claim_from_a_room(&harness.store, 100);
+
+    let mut handed_out = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let before = harness.store.barriers();
+        let (status, body) = harness
+            .send("POST", "/_matrix/client/v3/keys/claim", &bob.token, &claim)
+            .await;
+        // One, and room for background loops that sync rows of their own.
+        let syncs = harness.store.barriers() - before;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            (1..=10).contains(&syncs),
+            "a hundred keys took {syncs} disk syncs"
+        );
+        for (user, devices) in claim["one_time_keys"].as_object().unwrap() {
+            for device in devices.as_object().unwrap().keys() {
+                let keys = body["one_time_keys"][user][device].as_object().unwrap();
+                assert_eq!(keys.len(), 1, "{user} {device}: {body}");
+                let key = keys.values().next().unwrap()["key"].as_str().unwrap();
+                assert!(key.starts_with(device.as_str()), "{key} is not {device}'s");
+                handed_out.insert(key.to_owned());
+            }
+        }
+    }
+    assert_eq!(handed_out.len(), 200, "no key was handed out twice");
+}
+
+/// The one sync is what the answer rests on: when it fails, a crash could
+/// bring the keys back, so none of them may be handed out.
+#[tokio::test]
+async fn a_claim_whose_sync_fails_hands_out_no_key() {
+    let harness = Harness::new();
+    let bob = harness.register("bob").await;
+    let claim = claim_from_a_room(&harness.store, 3);
+
+    harness.store.inject_fault(spindle_store::Fault::AtNextSync);
+    let (status, body) = harness
+        .send("POST", "/_matrix/client/v3/keys/claim", &bob.token, &claim)
+        .await;
+    assert!(status.is_server_error(), "answered {status}: {body}");
+    assert!(body.get("one_time_keys").is_none(), "{body}");
+}
+
 #[tokio::test]
 async fn upload_refuses_keys_naming_another_identity() {
     let harness = Harness::new();

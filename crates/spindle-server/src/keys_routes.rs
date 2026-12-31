@@ -295,49 +295,47 @@ async fn claim_keys(
         &mut failures,
     )
     .await;
+    let mut local = crate::e2ee_federation::claim_local(&state, &request.one_time_keys)?;
     for (user_id, devices) in &request.one_time_keys {
+        // A device with none left is simply absent from the response,
+        // which is the spec's shape: absence says "no key", and the
+        // caller falls back to the fallback key or fails the session.
+        // Unless the user exists only through an appservice — then
+        // MSC3983 gives that service the chance to hand over a key
+        // directly, because its key store is the real one.
         if !is_on(user_id, &state.config.server.name) {
             continue;
         }
         let Some(devices) = devices.as_object() else {
             continue;
         };
-        let mut per_user = serde_json::Map::new();
+        let Some(registration) = state.appservices.exclusive_claimant(user_id) else {
+            continue;
+        };
         for (device_id, algorithm) in devices {
             let Some(algorithm) = algorithm.as_str() else {
                 continue;
             };
-            if let Some((key_id, key)) = state
-                .devices
-                .claim_key(user_id, device_id, algorithm)
-                .map_err(|error| MatrixError::internal(&error.to_string()))?
+            if local
+                .get(user_id)
+                .is_some_and(|keys| keys.get(device_id).is_some())
             {
-                per_user.insert(device_id.clone(), json!({ key_id: key }));
                 continue;
             }
-            // A device with none left is simply absent from the response,
-            // which is the spec's shape: absence says "no key", and the
-            // caller falls back to the fallback key or fails the session.
-            // Unless the user exists only through an appservice — then
-            // MSC3983 gives that service the chance to hand over a key
-            // directly, because its key store is the real one.
-            if let Some(registration) = state.appservices.exclusive_claimant(user_id) {
-                let answer = crate::appservices::proxy_otk_claim(
-                    registration,
-                    &json!({ user_id: { device_id: [algorithm] } }),
-                )
-                .await;
-                if let Some(keys) = answer[user_id][device_id].as_object()
-                    && !keys.is_empty()
-                {
-                    per_user.insert(device_id.clone(), Value::Object(keys.clone()));
-                }
+            let answer = crate::appservices::proxy_otk_claim(
+                registration,
+                &json!({ user_id: { device_id: [algorithm] } }),
+            )
+            .await;
+            if let Some(keys) = answer[user_id][device_id].as_object()
+                && !keys.is_empty()
+            {
+                local.entry(user_id).or_insert_with(|| json!({}))[device_id] =
+                    Value::Object(keys.clone());
             }
         }
-        if !per_user.is_empty() {
-            claimed.insert(user_id.clone(), Value::Object(per_user));
-        }
     }
+    claimed.extend(local);
     Ok(Json(
         json!({ "one_time_keys": claimed, "failures": failures }),
     ))

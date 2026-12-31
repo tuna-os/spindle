@@ -108,29 +108,24 @@ pub(crate) fn claim_local(
     state: &AppState,
     requested: &serde_json::Map<String, Value>,
 ) -> Result<serde_json::Map<String, Value>, MatrixError> {
+    let wanted: Vec<(&str, &str, &str)> = requested
+        .iter()
+        .filter(|(user_id, _)| is_local(state, user_id))
+        .filter_map(|(user_id, devices)| Some((user_id, devices.as_object()?)))
+        .flat_map(|(user_id, devices)| {
+            devices.iter().filter_map(|(device_id, algorithm)| {
+                Some((user_id.as_str(), device_id.as_str(), algorithm.as_str()?))
+            })
+        })
+        .collect();
+    let keys = state
+        .devices
+        .claim_keys(wanted.iter().copied())
+        .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let mut claimed = serde_json::Map::new();
-    for (user_id, devices) in requested {
-        if !is_local(state, user_id) {
-            continue;
-        }
-        let Some(devices) = devices.as_object() else {
-            continue;
-        };
-        let mut per_user = serde_json::Map::new();
-        for (device_id, algorithm) in devices {
-            let Some(algorithm) = algorithm.as_str() else {
-                continue;
-            };
-            if let Some((key_id, key)) = state
-                .devices
-                .claim_key(user_id, device_id, algorithm)
-                .map_err(|error| MatrixError::internal(&error.to_string()))?
-            {
-                per_user.insert(device_id.clone(), json!({ key_id: key }));
-            }
-        }
-        if !per_user.is_empty() {
-            claimed.insert(user_id.clone(), Value::Object(per_user));
+    for ((user_id, device_id, _), key) in wanted.into_iter().zip(keys) {
+        if let Some((key_id, key)) = key {
+            claimed.entry(user_id).or_insert_with(|| json!({}))[device_id] = json!({ key_id: key });
         }
     }
     Ok(claimed)
