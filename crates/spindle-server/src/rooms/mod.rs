@@ -326,7 +326,7 @@ pub struct Rooms {
     /// the same moment, right after the state event that made the held one
     /// stale, and each of them read every member to build the same thing.
     /// Weak, so a room nobody is building for holds no entry.
-    roster_turns: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    roster_turns: Mutex<HashMap<String, std::sync::Weak<RosterTurn>>>,
     /// For each room, what [`Rooms::has_joined_member_of`] last found, by
     /// server name.
     server_witnesses: Mutex<HashMap<(String, String), ServerWitness>>,
@@ -623,6 +623,16 @@ pub struct TimelineEvent {
     pub event_id: String,
     pub li: i64,
     pub json: Value,
+}
+
+/// The turn to build one room's roster. See [`Rooms::roster`].
+#[derive(Default)]
+struct RosterTurn {
+    /// How many builds have started.
+    started: std::sync::atomic::AtomicU64,
+    /// Locked for the length of a build: the last one's number, counted
+    /// from one, and what it built.
+    last: Mutex<Option<(u64, Arc<Roster>)>>,
 }
 
 /// A reserved side-stream position. Keep this guard until persistence finishes.
@@ -2813,19 +2823,21 @@ impl Rooms {
             .map(|(_, roster)| Arc::clone(roster)))
     }
 
-    /// The turn to build `room_id`'s roster.
-    fn roster_turn(&self, room_id: &str) -> Arc<Mutex<()>> {
+    /// The turn to build `room_id`'s roster, and how many builds had started
+    /// when it was asked for.
+    fn roster_turn(&self, room_id: &str) -> (Arc<RosterTurn>, u64) {
         let mut turns = self
             .roster_turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         turns.retain(|_, turn| turn.strong_count() > 0);
         if let Some(turn) = turns.get(room_id).and_then(std::sync::Weak::upgrade) {
-            return turn;
+            let started = turn.started.load(std::sync::atomic::Ordering::SeqCst);
+            return (turn, started);
         }
-        let turn = Arc::new(Mutex::new(()));
+        let turn = Arc::new(RosterTurn::default());
         turns.insert(room_id.to_owned(), Arc::downgrade(&turn));
-        turn
+        (turn, 0)
     }
 
     /// Who is joined, who is invited, and the first few of them with a
@@ -2838,16 +2850,40 @@ impl Rooms {
         if let Some(held) = self.held_roster(room_id)? {
             return Ok(held);
         }
-        // One builds and the rest wait for it, then find it built. Asked
-        // again with the root as it is now: whoever waited through another
-        // change of state is served, or builds, for the newest.
-        let turn = self.roster_turn(room_id);
-        let _turn = turn
+        // One builds and the rest wait for it, then find it built.
+        let (turn, arrived) = self.roster_turn(room_id);
+        let mut last = turn
+            .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(held) = self.held_roster(room_id)? {
             return Ok(held);
         }
+        // The state has moved since the last build. A build that started
+        // after this call did still answers it: its state is as new as a
+        // build of this caller's own could have promised. Without this,
+        // everyone who waits builds again, one after another, in a room
+        // whose state moves faster than its roster is built.
+        if let Some((number, roster)) = &*last
+            && *number > arrived
+        {
+            return Ok(Arc::clone(roster));
+        }
+        self.build_roster(room_id, &turn, &mut last)
+    }
+
+    /// Build the roster and keep it, for the holder of the room's turn.
+    fn build_roster(
+        &self,
+        room_id: &str,
+        turn: &RosterTurn,
+        last: &mut Option<(u64, Arc<Roster>)>,
+    ) -> Result<Arc<Roster>, RoomError> {
+        // Before the state is read: whoever arrives from here on may know
+        // of a change that this build does not see.
+        let number = 1 + turn
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Root and members again, under one lock, so the roster is cached
         // against the state it was built from even if the state moved since.
         let (root, members) = self.with_room_read(room_id, |_, log| {
@@ -2912,6 +2948,7 @@ impl Rooms {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(room_id.to_owned(), (root, Arc::clone(&roster)));
+        *last = Some((number, Arc::clone(&roster)));
         Ok(roster)
     }
 
@@ -11886,5 +11923,119 @@ mod hero_order_tests {
             kept.iter()
                 .all(|(li, hero)| hero.user_id == format!("@{li}:x"))
         );
+    }
+}
+
+#[cfg(test)]
+mod roster_turn_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    const OWNER: &str = "@owner:test";
+
+    struct Room {
+        _dir: tempfile::TempDir,
+        rooms: Arc<Rooms>,
+        key: Ed25519KeyPair,
+        id: String,
+    }
+
+    impl Room {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+            let rooms = Arc::new(Rooms::new(store, "test"));
+            let document = Ed25519KeyPair::generate();
+            let key = Ed25519KeyPair::from_der(&document, "1".to_owned()).unwrap();
+            let id = rooms
+                .create(
+                    OWNER,
+                    &key,
+                    None,
+                    None,
+                    Some("public_chat"),
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &serde_json::Map::new(),
+                )
+                .unwrap();
+            Self {
+                _dir: dir,
+                rooms,
+                key,
+                id,
+            }
+        }
+
+        fn topic(&self, topic: &str) {
+            let content = json!({ "topic": topic });
+            self.rooms
+                .set_state(&self.id, OWNER, &self.key, "m.room.topic", "", &content)
+                .unwrap();
+        }
+
+        fn join(&self, user: &str) {
+            self.rooms
+                .set_membership(&self.id, user, user, "join", None, &self.key)
+                .unwrap();
+        }
+
+        /// `count` callers, once each of them waits for `turn`.
+        fn askers(
+            &self,
+            turn: &Arc<RosterTurn>,
+            count: usize,
+        ) -> Vec<std::thread::JoinHandle<Arc<Roster>>> {
+            let before = Arc::strong_count(turn);
+            let askers = (0..count)
+                .map(|_| {
+                    let (rooms, id) = (Arc::clone(&self.rooms), self.id.clone());
+                    std::thread::spawn(move || rooms.roster(&id).unwrap())
+                })
+                .collect();
+            while Arc::strong_count(turn) < before + count {
+                std::thread::yield_now();
+            }
+            // The last of them has the count too once it lets go of this.
+            drop(self.rooms.roster_turns.lock().unwrap());
+            askers
+        }
+    }
+
+    /// A build that started after they asked answers everyone who waited
+    /// for it, although the state has moved again by the time it is done.
+    #[test]
+    fn who_waited_through_a_build_does_not_build_again() {
+        let room = Room::new();
+        let (turn, _) = room.rooms.roster_turn(&room.id);
+        let mut last = turn.last.lock().unwrap();
+        let askers = room.askers(&turn, 8);
+        room.rooms.build_roster(&room.id, &turn, &mut last).unwrap();
+        room.topic("moved on");
+        drop(last);
+        for asker in askers {
+            assert_eq!(asker.join().unwrap().joined.as_slice(), [OWNER]);
+        }
+        assert_eq!(turn.started.load(Ordering::SeqCst), 1);
+    }
+
+    /// One who asks after a change is not given a build from before it.
+    #[test]
+    fn who_came_during_a_build_is_told_of_what_it_missed() {
+        let room = Room::new();
+        let (turn, _) = room.rooms.roster_turn(&room.id);
+        let mut last = turn.last.lock().unwrap();
+        room.rooms.build_roster(&room.id, &turn, &mut last).unwrap();
+        room.join("@late:test");
+        let askers = room.askers(&turn, 4);
+        drop(last);
+        for asker in askers {
+            assert_eq!(asker.join().unwrap().joined.len(), 2);
+        }
+        assert_eq!(turn.started.load(Ordering::SeqCst), 2, "one more, shared");
     }
 }
