@@ -8,17 +8,19 @@
 //! access cannot quietly degrade a backup into one that unlocks less.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use serde_json::{Map, Value, json};
 use spindle_core::keys;
 use spindle_store::{FjallStore, ReadView, Store, StoreError};
 
+use crate::blocking::unmetered_section;
+
 /// One user's backup versions and their contents.
 pub struct Backups {
     store: Arc<FjallStore>,
-    known: [Mutex<HashMap<String, Known>>; SHARDS],
+    /// Held only to find a user's entry, never across a read or a write.
+    known: Mutex<HashMap<String, Arc<Mutex<Known>>>>,
 }
 
 /// What this process has worked out about one user's backup.
@@ -65,22 +67,6 @@ impl Known {
     }
 }
 
-/// Locks for what is known. A first count reads a whole backup under its
-/// lock, so users are spread over a few rather than all waiting on one.
-const SHARDS: usize = 16;
-
-/// One user's [`Known`], locked.
-struct Locked<'a> {
-    shard: MutexGuard<'a, HashMap<String, Known>>,
-    user_id: &'a str,
-}
-
-impl Locked<'_> {
-    fn known(&mut self) -> &mut Known {
-        self.shard.entry(self.user_id.to_owned()).or_default()
-    }
-}
-
 /// A backup version's stored metadata.
 #[derive(Debug)]
 pub struct VersionInfo {
@@ -96,7 +82,7 @@ impl Backups {
     pub fn new(store: Arc<FjallStore>) -> Self {
         Self {
             store,
-            known: std::array::from_fn(|_| Mutex::default()),
+            known: Mutex::default(),
         }
     }
 
@@ -114,9 +100,10 @@ impl Backups {
         algorithm: &str,
         auth_data: &Value,
     ) -> Result<u64, StoreError> {
-        let mut lock = self.lock(user_id);
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
         let version = self.highest_version(user_id)?.map_or(1, |v| v + 1);
-        lock.known().latest = None;
+        known.latest = None;
         Store::put(
             self.store.as_ref(),
             &keys::key_backup_version(user_id, version),
@@ -124,7 +111,7 @@ impl Backups {
                 .to_string()
                 .as_bytes(),
         )?;
-        lock.known().latest = Some(version);
+        known.latest = Some(version);
         Ok(version)
     }
 
@@ -147,8 +134,9 @@ impl Backups {
         etag: u64,
         deleted: bool,
     ) -> Result<(), StoreError> {
-        let mut lock = self.lock(user_id);
-        lock.known().latest = None;
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
+        known.latest = None;
         Store::put(
             self.store.as_ref(),
             &keys::key_backup_version(user_id, version),
@@ -184,8 +172,9 @@ impl Backups {
     }
 
     fn latest_live(&self, user_id: &str) -> Result<Option<(u64, Value)>, StoreError> {
-        let mut lock = self.lock(user_id);
-        if let Some(version) = lock.known().latest
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
+        if let Some(version) = known.latest
             && let Some(stored) = self.live(user_id, version)?
         {
             return Ok(Some((version, stored)));
@@ -204,7 +193,7 @@ impl Backups {
             }
             latest = Some((version, stored));
         }
-        lock.known().latest = latest.as_ref().map(|(version, _)| *version);
+        known.latest = latest.as_ref().map(|(version, _)| *version);
         Ok(latest)
     }
 
@@ -260,7 +249,8 @@ impl Backups {
         auth_data: &Value,
     ) -> Result<bool, StoreError> {
         // Held for the change token, which a concurrent key write bumps.
-        let _lock = self.lock(user_id);
+        let entry = self.entry(user_id);
+        let _held = lock(&entry);
         let Some(stored) = self.live(user_id, version)? else {
             return Ok(false);
         };
@@ -284,12 +274,13 @@ impl Backups {
     ///
     /// Returns [`StoreError`] if a read, write, or delete fails.
     pub fn delete_version(&self, user_id: &str, version: u64) -> Result<bool, StoreError> {
-        let mut lock = self.lock(user_id);
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
         let Some(stored) = self.live(user_id, version)? else {
             return Ok(false);
         };
-        lock.known().latest = None;
-        lock.known().take_count(version);
+        known.latest = None;
+        known.take_count(version);
         Store::put(
             self.store.as_ref(),
             &keys::key_backup_version(user_id, version),
@@ -329,7 +320,8 @@ impl Backups {
         data: &Value,
     ) -> Result<bool, StoreError> {
         let key = keys::key_backup_data(user_id, version, room_id, session_id);
-        let mut lock = self.lock(user_id);
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
         let existing = ReadView::get(self.store.as_ref(), &key)?;
         let added = u64::from(existing.is_none());
         if let Some(existing) = existing {
@@ -340,11 +332,10 @@ impl Backups {
                 return Ok(false);
             }
         }
-        let count = lock.known().take_count(version);
+        let count = known.take_count(version);
         Store::put(self.store.as_ref(), &key, data.to_string().as_bytes())?;
         self.bump_etag(user_id, version)?;
-        lock.known()
-            .put_count(version, count.map(|count| count + added));
+        known.put_count(version, count.map(|count| count + added));
         Ok(true)
     }
 
@@ -444,8 +435,9 @@ impl Backups {
         session_id: Option<&str>,
     ) -> Result<u64, StoreError> {
         let prefix = scope_prefix(&data_prefix(user_id, version), room_id, session_id);
-        let mut lock = self.lock(user_id);
-        let count = lock.known().take_count(version);
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
+        let count = known.take_count(version);
         let mut deleted = 0;
         for (key, _) in ReadView::scan_prefix(self.store.as_ref(), &prefix)? {
             Store::delete(self.store.as_ref(), &key)?;
@@ -454,8 +446,7 @@ impl Backups {
         if deleted > 0 {
             self.bump_etag(user_id, version)?;
         }
-        lock.known()
-            .put_count(version, count.map(|count| count.saturating_sub(deleted)));
+        known.put_count(version, count.map(|count| count.saturating_sub(deleted)));
         Ok(deleted)
     }
 
@@ -483,38 +474,36 @@ impl Backups {
     /// restoring, so it must be the number of rows and nothing else. See
     /// [`Known`] for what holds the remembered one to that.
     fn count(&self, user_id: &str, version: u64) -> Result<u64, StoreError> {
-        let mut lock = self.lock(user_id);
-        if let Some((counted, count)) = lock.known().count
+        let entry = self.entry(user_id);
+        let mut known = lock(&entry);
+        if let Some((counted, count)) = known.count
             && counted == version
         {
             return Ok(count);
         }
         // Visited, not collected: the rows are the user's whole backup, and
-        // only their number is wanted.
+        // only their number is wanted. For a large one that is still long
+        // enough to tell the runtime about.
         let mut count = 0;
-        self.store
-            .visit_prefix(&data_prefix(user_id, version), &mut |_, _| {
-                count += 1;
-                Ok(())
-            })?;
-        lock.known().put_count(version, Some(count));
+        unmetered_section(|| {
+            self.store
+                .visit_prefix(&data_prefix(user_id, version), &mut |_, _| {
+                    count += 1;
+                    Ok(())
+                })
+        })?;
+        known.put_count(version, Some(count));
         Ok(count)
     }
 
-    /// The lock that every write to this user's backup holds.
-    ///
-    /// A poisoned lock is entered: a writer that panicked had already taken
-    /// out what it was about to change, so what is left is right.
-    fn lock<'a>(&'a self, user_id: &'a str) -> Locked<'a> {
-        let mut hasher = DefaultHasher::new();
-        user_id.hash(&mut hasher);
-        let shard = usize::try_from(hasher.finish() % SHARDS as u64).unwrap_or(0);
-        Locked {
-            shard: self.known[shard]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-            user_id,
+    /// What is known of this user, behind the lock that every write to their
+    /// backup holds.
+    fn entry(&self, user_id: &str) -> Arc<Mutex<Known>> {
+        let mut users = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = users.get(user_id) {
+            return Arc::clone(entry);
         }
+        Arc::clone(users.entry(user_id.to_owned()).or_default())
     }
 
     fn bump_etag(&self, user_id: &str, version: u64) -> Result<(), StoreError> {
@@ -528,6 +517,25 @@ impl Backups {
         let etag = etag_of(&stored) + 1;
         stored["etag"] = Value::from(etag);
         Store::put(self.store.as_ref(), &key, stored.to_string().as_bytes())
+    }
+}
+
+/// Hold a user's lock.
+///
+/// It can be held for as long as it takes to count or delete a whole backup,
+/// and the handlers run on the runtime's own threads. So a caller that finds
+/// it taken tells the runtime before it waits, and the requests that this
+/// thread would have served next go on elsewhere.
+///
+/// A poisoned lock is entered: a writer that panicked had already taken out
+/// what it was about to change, so what is left is right.
+fn lock(entry: &Mutex<Known>) -> MutexGuard<'_, Known> {
+    match entry.try_lock() {
+        Ok(held) => held,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            unmetered_section(|| entry.lock().unwrap_or_else(PoisonError::into_inner))
+        }
     }
 }
 
@@ -655,6 +663,7 @@ mod custody_tests {
 #[cfg(test)]
 mod known_tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use serde_json::json;
     use spindle_store::{Fault, FjallStore, ReadView};
@@ -789,6 +798,64 @@ mod known_tests {
             .put_key(USER, version, "!r:x", "s4", &json!({}))
             .unwrap_err();
         assert_eq!(count(&store, &backups, version), 4);
+    }
+
+    /// The lock is held for the length of a large backup, and holds up its
+    /// own user and nobody else.
+    #[test]
+    fn one_users_long_write_does_not_hold_up_another_user() {
+        let dir = TempDir::new().unwrap();
+        let (_store, backups) = open(&dir);
+        let entry = backups.entry(USER);
+        let held = super::lock(&entry);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Enough users that some would share any small set of locks.
+                for user in 0..64 {
+                    let user = format!("@other{user}:x");
+                    backups.create_version(&user, "alg", &json!({})).unwrap();
+                }
+                done.send(()).unwrap();
+            });
+            let waited = wait.recv_timeout(Duration::from_secs(20));
+            drop(held);
+            waited.expect("the other users do not wait");
+        });
+    }
+
+    /// While one request of a user holds the lock, more of them than the
+    /// runtime has threads wait for it, and the rest of the server goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn waiting_for_a_users_lock_leaves_the_runtime_its_thread() {
+        let dir = TempDir::new().unwrap();
+        let (_store, backups) = open(&dir);
+        let backups = Arc::new(backups);
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let entry = backups.entry(USER);
+        let holder = std::thread::spawn(move || {
+            let _held = super::lock(&entry);
+            taken.send(()).unwrap();
+            // Given up in the end, so that a failure is one and not a hang.
+            released.recv_timeout(Duration::from_secs(20)).is_ok()
+        });
+        is_taken.recv().unwrap();
+        let waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let backups = Arc::clone(&backups);
+                tokio::spawn(async move { backups.latest_version_number(USER).unwrap() })
+            })
+            .collect();
+        // This runs on a thread of its own: the task below is the one that
+        // needs the runtime's.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Fails only when the holder has given up.
+        let _ = tokio::spawn(async move { release.send(()) }).await.unwrap();
+        for waiter in waiting {
+            assert_eq!(waiter.await.unwrap(), None);
+        }
+        assert!(holder.join().unwrap(), "no other task ran during the wait");
     }
 
     #[test]
