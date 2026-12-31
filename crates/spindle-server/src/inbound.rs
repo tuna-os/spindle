@@ -677,11 +677,23 @@ pub(crate) async fn send_transaction(
         crate::blocking::offload_async(
             std::sync::Arc::clone(&state.metrics),
             crate::metrics::BlockingTask::FederationSend,
+            // One disk sync for the transaction rather than one per PDU,
+            // and before any answer can say that they are stored.
             move || async move {
-                receive_pdus(&state, &origin, key_map.as_ref(), &pdus, deadline).await
+                state
+                    .rooms
+                    .share_sync(receive_pdus(
+                        &state,
+                        &origin,
+                        key_map.as_ref(),
+                        &pdus,
+                        deadline,
+                    ))
+                    .await
             },
         )
         .await?
+        .map_err(|error| MatrixError::internal(&error.to_string()))?
     };
 
     // EDUs after PDUs, so a join and the typing that follows it land in
