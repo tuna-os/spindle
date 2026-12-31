@@ -432,7 +432,15 @@ pub struct Rooms {
     recovered: recovered::Recovered,
     /// When recent events were committed, for push dispatch latency.
     commit_times: commit_times::CommitTimes,
+    /// Called by a join once the room's rows are written and before the room
+    /// is registered, so a test can look at what is locked then.
+    #[cfg(test)]
+    seeded: std::sync::OnceLock<Look>,
 }
+
+/// What a test does with [`Rooms`] partway through a join.
+#[cfg(test)]
+type Look = Box<dyn Fn(&Rooms) + Send + Sync>;
 
 /// The events around one event, and the state there.
 pub struct Context {
@@ -814,6 +822,8 @@ impl Rooms {
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
             recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
             commit_times: commit_times::CommitTimes::default(),
+            #[cfg(test)]
+            seeded: std::sync::OnceLock::new(),
         })
     }
 
@@ -7071,32 +7081,12 @@ impl Rooms {
         room_id: &str,
         load: impl FnOnce() -> Result<RoomLog, RoomError>,
     ) -> Result<Arc<RwLock<RoomLog>>, RoomError> {
-        let slot = loop {
-            match self.claim_load(room_id) {
-                Claim::Resident(room) => return Ok(room),
-                Claim::Lead(slot) => break slot,
-                Claim::Follow(slot) => {
-                    let outcome = crate::blocking::section(
-                        &self.metrics,
-                        crate::metrics::BlockingTask::LockWait,
-                        || slot.wait(),
-                    );
-                    if let Some(room) = outcome {
-                        return Ok(room);
-                    }
-                    // The leader's load failed: claim again, which loads
-                    // here unless another waiter got there first.
-                }
-            }
-        };
         // Retires the slot however this ends -- an error or a panic in
         // `load` included -- so no waiter is left waiting for a load that
         // is no longer running.
-        let mut leader = Lead {
-            rooms: self,
-            room_id,
-            slot,
-            outcome: None,
+        let mut leader = match self.claim_or_wait(room_id) {
+            Ok(leader) => leader,
+            Err(room) => return Ok(room),
         };
         let room = Arc::new(RwLock::new(load()?));
         self.metrics.record_registry_lock(true);
@@ -7113,6 +7103,42 @@ impl Rooms {
         leader.outcome = Some(Arc::clone(&room));
         self.enforce_resident_budget();
         Ok(room)
+    }
+
+    /// The turn to load `room_id`, once nobody else is loading it, or the
+    /// room if it is resident by then.
+    fn claim_or_wait<'a>(&'a self, room_id: &'a str) -> Result<Lead<'a>, Arc<RwLock<RoomLog>>> {
+        loop {
+            match self.claim_load(room_id) {
+                Claim::Resident(room) => return Err(room),
+                Claim::Lead(slot) => {
+                    return Ok(Lead {
+                        rooms: self,
+                        room_id,
+                        slot,
+                        outcome: None,
+                    });
+                }
+                Claim::Follow(slot) => {
+                    let outcome = crate::blocking::section(
+                        &self.metrics,
+                        crate::metrics::BlockingTask::LockWait,
+                        || slot.wait(),
+                    );
+                    if let Some(room) = outcome {
+                        return Err(room);
+                    }
+                    // The leader's load failed: claim again, which loads
+                    // here unless another waiter got there first.
+                }
+            }
+        }
+    }
+
+    /// [`Self::claim_or_wait`] for a caller that puts a new room here:
+    /// `None` if the room is resident.
+    fn lead_load<'a>(&'a self, room_id: &'a str) -> Option<Lead<'a>> {
+        self.claim_or_wait(room_id).ok()
     }
 
     /// Who loads `room_id`: nobody, because it is resident; this caller,
@@ -11935,6 +11961,79 @@ mod hero_order_tests {
             kept.iter()
                 .all(|(li, hero)| hero.user_id == format!("@{li}:x"))
         );
+    }
+}
+
+#[cfg(test)]
+mod seeding_tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+    use spindle_store::FjallStore;
+    use tempfile::TempDir;
+
+    use super::Rooms;
+    use crate::signing::ServerKey;
+
+    /// A remote join writes the room's whole state, seconds of it for a large
+    /// room. Every request that touches any room reads the registry, so the
+    /// registry has to stay readable meanwhile: `resident_count` is `None`
+    /// while someone holds it exclusively.
+    #[test]
+    fn seeding_a_joined_room_leaves_the_registry_free() {
+        let resident_dir = TempDir::new().unwrap();
+        let resident_store = Arc::new(FjallStore::open(resident_dir.path()).unwrap());
+        let key = ServerKey::load_or_create(resident_store.as_ref()).unwrap();
+        let resident = Rooms::new(Arc::clone(&resident_store), "resident.example");
+        let alice = "@alice:resident.example";
+        let nothing = serde_json::Map::new();
+        let room = resident
+            .create(
+                alice,
+                key.pair(),
+                None,
+                None,
+                Some("public_chat"),
+                &[],
+                &[],
+                Some("11"),
+                None,
+                None,
+                &nothing,
+            )
+            .unwrap();
+        let mut join_id = String::new();
+        for index in 0..20 {
+            let user = format!("@m{index}:resident.example");
+            join_id = resident
+                .set_membership(&room, &user, &user, "join", None, key.pair())
+                .unwrap();
+        }
+        let (state, auth) = resident.federation_state(&room, &join_id).unwrap();
+        let bodies = |events: Vec<(String, Value)>| -> Vec<Value> {
+            events.into_iter().map(|(_, body)| body).collect()
+        };
+        let (state, auth) = (bodies(state), bodies(auth));
+        let join = resident.pdu(&room, &join_id).unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let joining = Rooms::new(Arc::clone(&store), "joining.example");
+        let before = store.journalled();
+        let seen = Arc::new(Mutex::new(None));
+        let look = Arc::clone(&seen);
+        let journal = Arc::clone(&store);
+        let _ = joining.seeded.set(Box::new(move |rooms| {
+            *look.lock().unwrap() = Some((journal.journalled() > before, rooms.resident_count()));
+        }));
+        joining
+            .join_remote(&room, &state, &auth, &join, &join_id, None)
+            .unwrap();
+        // The rows were written, the room was not yet registered, and the
+        // registry could be read.
+        assert_eq!(*seen.lock().unwrap(), Some((true, Some(0))));
+        assert_eq!(joining.resident_count(), Some(1));
+        assert_eq!(joining.state(&room).unwrap().len(), state.len() + 1);
     }
 }
 
