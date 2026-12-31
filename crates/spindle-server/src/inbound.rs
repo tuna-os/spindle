@@ -85,6 +85,28 @@ pub(crate) fn report_refused_pdu(origin: &str, event_id: &str, pdu: &Value, reas
     );
 }
 
+/// The policy approval and the append of [`receive_brokered_pdu`].
+async fn receive_brokered(
+    state: &AppState,
+    signer: &str,
+    room_id: &str,
+    event_id: &str,
+    json: &Value,
+) -> Result<(), crate::rooms::RoomError> {
+    let mut json = json.clone();
+    if let Err(error) = state.rooms.authorize_policy(room_id, &mut json).await
+        && !matches!(
+            error,
+            crate::rooms::RoomError::Forbidden(_) | crate::rooms::RoomError::Policy(_)
+        )
+    {
+        return Err(error);
+    }
+    state
+        .rooms
+        .receive_brokered(signer, room_id, event_id, &json)
+}
+
 ///
 /// `signer` is the server whose `keys` these are, and the sender has to live
 /// there: the server that asks to join, knock or leave.
@@ -95,24 +117,6 @@ pub(crate) async fn receive_brokered_pdu(
     pdu: &Value,
 ) -> (String, Result<(), String>) {
     use ruma::CanonicalJsonValue;
-
-    async fn receive(
-        state: &AppState,
-        room_id: &str,
-        event_id: &str,
-        json: &Value,
-    ) -> Result<(), crate::rooms::RoomError> {
-        let mut json = json.clone();
-        if let Err(error) = state.rooms.authorize_policy(room_id, &mut json).await
-            && !matches!(
-                error,
-                crate::rooms::RoomError::Forbidden(_) | crate::rooms::RoomError::Policy(_)
-            )
-        {
-            return Err(error);
-        }
-        state.rooms.receive_brokered(room_id, event_id, &json)
-    }
 
     let Ok(CanonicalJsonValue::Object(canonical)) = CanonicalJsonValue::try_from(pdu.clone())
     else {
@@ -179,8 +183,9 @@ pub(crate) async fn receive_brokered_pdu(
                     Err(error) => return (event_id, Err(format!("redaction: {error}"))),
                 };
                 let json = serde_json::to_value(&redacted).unwrap_or(Value::Null);
-                return match receive(
+                return match receive_brokered(
                     state,
+                    signer,
                     pdu["room_id"].as_str().unwrap_or_default(),
                     &event_id,
                     &json,
@@ -211,7 +216,7 @@ pub(crate) async fn receive_brokered_pdu(
     let Some(room_id) = pdu["room_id"].as_str() else {
         return (event_id, Err("no room_id".to_owned()));
     };
-    match receive(state, room_id, &event_id, pdu).await {
+    match receive_brokered(state, signer, room_id, &event_id, pdu).await {
         Ok(()) => (event_id, Ok(())),
         Err(error) => (event_id, Err(error.to_string())),
     }

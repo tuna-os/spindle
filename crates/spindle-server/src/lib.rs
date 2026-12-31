@@ -559,6 +559,9 @@ fn app_state_with(
     mailer: Option<Arc<dyn email::Mailer>>,
 ) -> Result<AppState, AppError> {
     passwords::configure(&config.limits);
+    // Before the first write. A sync takes as long as the disk does, and on
+    // two cores two of them at once left nobody to serve anything else.
+    store.run_waits_in(blocking::disk_wait);
     let key =
         Arc::new(signing::ServerKey::load_or_create(store.as_ref()).map_err(AppError::Signing)?);
     let rooms = open_rooms(&config, &store, &metrics)?;
@@ -822,6 +825,7 @@ fn spawn_delivery_loops(state: &AppState) {
             key: Arc::downgrade(&state.key),
             metrics: Arc::downgrade(&state.metrics),
             recovery: Arc::downgrade(&state.recovery),
+            backfill: Arc::downgrade(&state.backfill),
             wake: state.rooms.partial_state_wake(),
             server_name: state.config.server.name.clone(),
             retry: std::time::Duration::from_millis(state.config.federation.retry_base_ms),

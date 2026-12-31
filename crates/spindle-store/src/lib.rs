@@ -39,12 +39,13 @@ pub mod error;
 pub mod fjall_store;
 mod group_commit;
 pub mod interface;
+mod journal_sync;
 pub mod room;
 
 pub use crate::disk_guard::DiskPressure;
 pub use crate::error::StoreError;
 pub use crate::fjall_store::{
-    Fault, FjallCheckpoint, FjallStore, PeriodicSync, SchemaMarker, encode_intern_rows,
+    Fault, FjallCheckpoint, FjallStore, PeriodicSync, RunWait, SchemaMarker, encode_intern_rows,
 };
 pub use crate::interface::{BatchOp, Durability, ReadView, Record, RowVisitor, Store};
 pub use crate::room::{RestoreProfile, RoomStore};
