@@ -52,7 +52,7 @@ drops the router while each loop is idle and while each is mid-request.
 | Order | one transaction at a time for each destination | one notification at a time for each device, oldest first | one transaction at a time for each service |
 | Tick | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when a PDU is queued or a delivery finishes | 100 ms (`TICK`) | `retry_base_ms`, from 25 ms to 500 ms |
 | Backoff | grows with the outage, up to one day; ends early when the peer sends a request; survives a restart | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory |
-| Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 sends in flight, 48 of them to gateways that are retrying, 16 to one gateway; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
+| Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 sends in flight, 48 of them to gateways that are retrying, 16 to one gateway, and 8 for one account to gateways that are not answering yet; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
 | Gives up | never; a long outage bounds the queue of a destination that has no patience setting | a notification after 8 failed tries, or at once on a 4xx answer other than 429 | never |
 | Ephemeral data | EDUs are not retried | not applicable | an ephemeral-only transaction is dropped, not retried |
 

@@ -104,6 +104,11 @@ const RETRY_SLOTS: usize = 48;
 /// this, so one that does not answer holds one slot and not sixteen.
 const GATEWAY_IN_FLIGHT: usize = 16;
 
+/// Notifications in flight at once for one account, to gateways that are not
+/// answering yet, so that the slots are shared between accounts. A gateway
+/// that is answering moves on in a round trip, so it is not counted there.
+const ACCOUNT_IN_FLIGHT: usize = 8;
+
 /// How far into one gateway's queue a pass looks for a device with nothing
 /// in flight. Bounded, because the queue may hold [`QUEUE_CAP`] and is
 /// looked at again after every answer.
@@ -321,15 +326,17 @@ impl Lane {
     }
 
     /// Take the oldest notification whose devices all have nothing in
-    /// flight and nothing older still queued.
-    fn take(&mut self) -> Option<Pending> {
+    /// flight and nothing older still queued, and whose account `has_room`
+    /// for one more.
+    fn take(&mut self, has_room: impl Fn(&str) -> bool) -> Option<Pending> {
         let mut held: HashSet<&Device> = HashSet::new();
         let mut found = None;
         for (index, pending) in self.queue.iter().take(LOOKAHEAD).enumerate() {
-            if pending
-                .devices
-                .iter()
-                .any(|device| self.busy.contains(device) || held.contains(device))
+            if !has_room(&pending.user_id)
+                || pending
+                    .devices
+                    .iter()
+                    .any(|device| self.busy.contains(device) || held.contains(device))
             {
                 held.extend(&pending.devices);
             } else {
@@ -653,8 +660,13 @@ fn restore(store: &FjallStore) -> (Lanes, u64) {
 /// so a long queue for one gateway does not take them all.
 fn dispatch(gateway: &Arc<Gateway>, lanes: &mut Lanes, in_flight: &mut InFlight) {
     let now = Instant::now();
-    // Gateways whose every waiting notification is behind one in flight.
+    // Gateways with nothing that may go: every waiting notification is
+    // behind one in flight, or its account has no room.
     let mut held: HashSet<String> = HashSet::new();
+    let mut of_account: HashMap<String, usize> = HashMap::new();
+    for (_, pending) in in_flight.carried.values() {
+        *of_account.entry(pending.user_id.clone()).or_default() += 1;
+    }
     while in_flight.tasks.len() < MAX_IN_FLIGHT {
         let retrying: usize = lanes
             .values()
@@ -674,10 +686,15 @@ fn dispatch(gateway: &Arc<Gateway>, lanes: &mut Lanes, in_flight: &mut InFlight)
         else {
             break;
         };
-        let Some(pending) = lane.take() else {
+        let answering = lane.answered > 0;
+        let taken = lane.take(|user_id| {
+            answering || of_account.get(user_id).copied().unwrap_or(0) < ACCOUNT_IN_FLIGHT
+        });
+        let Some(pending) = taken else {
             held.insert(url.clone());
             continue;
         };
+        *of_account.entry(pending.user_id.clone()).or_default() += 1;
         let task = in_flight.tasks.spawn({
             let gateway = Arc::clone(gateway);
             let url = url.clone();
@@ -1176,18 +1193,18 @@ mod tests {
         for (seq, key) in [(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "b")] {
             lane.queue.push_back(pending(seq, key));
         }
-        let first = lane.take().unwrap();
+        let first = lane.take(|_| true).unwrap();
         assert_eq!(first.seq, 1);
-        let second = lane.take().unwrap();
+        let second = lane.take(|_| true).unwrap();
         assert_eq!(second.seq, 3, "device a is busy, device b is not");
-        assert!(lane.take().is_none(), "both devices are busy");
+        assert!(lane.take(|_| true).is_none(), "both devices are busy");
 
         // A failure goes back ahead of what was queued behind it.
         lane.released(&first);
         lane.put_back(first);
-        assert_eq!(lane.take().unwrap().seq, 1);
+        assert_eq!(lane.take(|_| true).unwrap().seq, 1);
         lane.released(&second);
-        assert_eq!(lane.take().unwrap().seq, 5);
+        assert_eq!(lane.take(|_| true).unwrap().seq, 5);
     }
 
     #[test]
@@ -1198,8 +1215,11 @@ mod tests {
         both.devices.push(("app".to_owned(), "b".to_owned()));
         lane.queue.push_back(both);
         lane.queue.push_back(pending(3, "b"));
-        assert_eq!(lane.take().unwrap().seq, 1);
-        assert!(lane.take().is_none(), "3 is behind 2, which waits for 1");
+        assert_eq!(lane.take(|_| true).unwrap().seq, 1);
+        assert!(
+            lane.take(|_| true).is_none(),
+            "3 is behind 2, which waits for 1"
+        );
     }
 
     #[test]
@@ -1588,5 +1608,39 @@ mod tests {
         assert!(stripped["notification"].get("content").is_none());
         assert!(stripped["notification"].get("sender").is_none());
         assert!(stripped["notification"].get("prio").is_none());
+    }
+
+    #[tokio::test]
+    async fn slots_are_shared_between_accounts() {
+        let gateway = Arc::new(Gateway::new(&[]).unwrap());
+        let hosts: Vec<String> = (0..MAX_IN_FLIGHT * 2).map(|n| format!("g{n}")).collect();
+        let mut rows: Vec<(&str, &str, &str)> = hosts
+            .iter()
+            .map(|host| (host.as_str(), "@many:x", host.as_str()))
+            .collect();
+        rows.push(("other", "@bob:x", "phone"));
+        // Behind one gateway, the account that is full is passed over.
+        rows.push(("shared", "@many:x", "tablet"));
+        rows.push(("shared", "@carol:x", "phone"));
+        let mut lanes = Lanes::new();
+        for (seq, (host, user_id, pushkey)) in (0..).zip(rows) {
+            let mut row = pending(seq, pushkey);
+            user_id.clone_into(&mut row.user_id);
+            // Nothing arrives anywhere: the name does not resolve, and the
+            // test ends before its requests are polled.
+            let url = format!("http://{host}.invalid{NOTIFY_PATH}");
+            lanes.entry(url).or_default().queue.push_back(row);
+        }
+        let mut in_flight = InFlight::default();
+        dispatch(&gateway, &mut lanes, &mut in_flight);
+        let sent = |user_id: &str| {
+            in_flight
+                .carried
+                .values()
+                .filter(|(_, row)| row.user_id == user_id)
+                .count()
+        };
+        assert_eq!(sent("@many:x"), ACCOUNT_IN_FLIGHT);
+        assert_eq!((sent("@bob:x"), sent("@carol:x")), (1, 1));
     }
 }
