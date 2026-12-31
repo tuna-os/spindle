@@ -993,6 +993,98 @@ async fn the_senders_of_a_transaction_are_asked_for_keys_together() {
     }
 }
 
+/// `count` messages by the peer in `room`, each after the one before.
+fn chained_messages(
+    store: &Arc<FjallStore>,
+    peer: &Peer,
+    room: &str,
+    head: &str,
+    count: usize,
+) -> Vec<Value> {
+    let first = message_event(store, peer, room, head, "message 0");
+    let mut head = head.to_owned();
+    (0..count)
+        .map(|index| {
+            let event = peer.event(json!({
+                "type": "m.room.message",
+                "sender": peer.user(),
+                "room_id": room,
+                "content": { "msgtype": "m.text", "body": format!("message {index}") },
+                "origin_server_ts": now_millis(),
+                "depth": 11 + index,
+                "prev_events": [head],
+                "auth_events": first["auth_events"],
+            }));
+            let canonical = serde_json::from_value(event.clone()).unwrap();
+            let hash =
+                ruma::signatures::reference_hash(&canonical, &RoomVersionId::V11.rules().unwrap())
+                    .unwrap();
+            head = format!("${hash}");
+            event
+        })
+        .collect()
+}
+
+/// A transaction promises once, in its answer, that its events are stored,
+/// so it needs one disk sync and not one for each event.
+#[tokio::test]
+async fn a_transaction_of_fifty_events_does_not_sync_the_disk_fifty_times() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let (room, head) = harness.room_with_invite(&alice, &peer.user()).await;
+    let join = join_event(&harness.store, &peer, &room, &head);
+    let (status, body) = harness.deliver(&peer, "join", vec![join]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let head = harness.head_event(&room, &alice).await;
+    let messages = chained_messages(&harness.store, &peer, &room, &head, 50);
+
+    let (barriers, journalled) = (harness.store.barriers(), harness.store.journalled());
+    let (status, body) = harness.deliver(&peer, "fifty", messages).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let results = body["pdus"].as_object().unwrap();
+    assert_eq!(results.len(), 50);
+    assert!(
+        results.values().all(|result| result == &json!({})),
+        "{body}"
+    );
+    assert!(
+        harness.store.journalled() - journalled >= 50,
+        "each event is still a batch of its own"
+    );
+    // One, and room for background loops that sync rows of their own, and
+    // for a host so slow that a write reaches the age it is synced at.
+    let syncs = harness.store.barriers() - barriers;
+    assert!(
+        (1..=10).contains(&syncs),
+        "fifty events took {syncs} disk syncs"
+    );
+}
+
+/// The one sync is what the answer rests on: when it fails, no event of the
+/// transaction is reported as received, and the sender keeps them all.
+#[tokio::test]
+async fn a_transaction_whose_sync_fails_is_not_answered_200() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let (room, head) = harness.room_with_invite(&alice, &peer.user()).await;
+    let join = join_event(&harness.store, &peer, &room, &head);
+    let (status, body) = harness.deliver(&peer, "join", vec![join]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let head = harness.head_event(&room, &alice).await;
+    let messages = chained_messages(&harness.store, &peer, &room, &head, 3);
+
+    harness.store.inject_fault(spindle_store::Fault::AtNextSync);
+    for attempt in 0..2 {
+        let (status, body) = harness.deliver(&peer, "unsynced", messages.clone()).await;
+        assert!(
+            status.is_server_error(),
+            "attempt {attempt} was answered {status}: {body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_retried_transaction_answers_once_and_applies_once() {
     let peer = Peer::start().await;

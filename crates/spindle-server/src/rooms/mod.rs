@@ -187,6 +187,7 @@ mod federation;
 mod gaps;
 #[cfg(feature = "hub-mode")]
 mod hub;
+mod one_sync;
 mod partial;
 mod policy;
 mod read;
@@ -427,6 +428,9 @@ pub struct Rooms {
     /// Rooms joined with `members_omitted` and still resyncing their full
     /// state (`partial`, MSC3706).
     partial: partial::PartialRooms,
+    /// Pieces of work whose room writes wait for a sync they share
+    /// ([`Self::share_sync`]).
+    held_syncs: std::sync::atomic::AtomicUsize,
     /// Where the stream holds the history of rooms an offline recovery put
     /// back, which is not news to anyone (`recovered`, #1310).
     recovered: recovered::Recovered,
@@ -820,6 +824,7 @@ impl Rooms {
             stream: crate::stream::Stream::resuming_at(resume_at),
             wakes: crate::wakes::Wakes::default(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
+            held_syncs: std::sync::atomic::AtomicUsize::new(0),
             recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
             commit_times: commit_times::CommitTimes::default(),
             #[cfg(test)]
@@ -7252,7 +7257,7 @@ impl Rooms {
         let synced = if self.store.journalled() == before {
             Ok(())
         } else {
-            spindle_store::Store::sync(self.store.as_ref(), self.store.durability())
+            self.sync_or_hold()
         };
         // A write the store refused leaves this room's log ahead of it: the
         // entry is appended in memory before its batch is committed, and a
