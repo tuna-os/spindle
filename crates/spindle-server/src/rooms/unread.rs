@@ -420,13 +420,20 @@ impl Rooms {
                     .map_or(i64::MAX, UnreadIndex::floor);
                 let mut below = Vec::new();
                 if boundary < floor {
+                    let watermark = rooms.purge_watermark(room_id)?;
                     for entry in log.entries_in((Bound::Excluded(boundary), Bound::Included(floor)))
                     {
                         if entry.state_key.is_some() {
                             continue;
                         }
-                        if let Some(sender) = rooms.read_sender(room_id, &entry.event_id)? {
-                            below.push((entry.li.get(), sender));
+                        let li = entry.li.get();
+                        match rooms.read_sender(room_id, &entry.event_id) {
+                            Ok(Some(sender)) => below.push((li, sender)),
+                            Ok(None) => {}
+                            // Purged: there is nothing left to read.
+                            Err(RoomError::MissingBody(_))
+                                if watermark.is_some_and(|mark| li < mark) => {}
+                            Err(error) => return Err(error),
                         }
                     }
                 }
