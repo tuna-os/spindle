@@ -1884,6 +1884,10 @@ impl Rooms {
         }
 
         self.attach_log_reader(room_id, &mut log);
+        #[cfg(test)]
+        if let Some(look) = self.seeded.get() {
+            look(self);
+        }
         let room = Arc::new(RwLock::new(log));
         self.open
             .write()
