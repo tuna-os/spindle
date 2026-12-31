@@ -651,3 +651,93 @@ async fn a_lazy_filter_leaves_out_members_who_say_nothing_here() {
         .await;
     assert_eq!(split(&body).0, ["@bob:example.org"]);
 }
+
+/// The IDs of `events`, sorted.
+fn ids(events: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = events
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|event| event["event_id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The state of every `/context` answer is what `/state` said when its event
+/// was the newest, and a lazy answer is the whole one less the members who
+/// say nothing in it. In a room whose members, names and topic keep
+/// changing, first while the room holds all its state in memory, and again
+/// when the events are out of that window and it is rebuilt from the store.
+#[tokio::test]
+async fn the_state_of_a_context_is_the_state_at_its_event_held_or_rebuilt() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let mut others = Vec::new();
+    for name in ["bob", "carol", "dan"] {
+        others.push((format!("@{name}:example.org"), harness.register(name).await));
+    }
+    let (_, created) = harness
+        .post(
+            "/_matrix/client/v3/createRoom",
+            &alice,
+            &json!({ "preset": "public_chat" }),
+        )
+        .await;
+    let room = created["room_id"].as_str().unwrap().to_owned();
+    let base = format!("/_matrix/client/v3/rooms/{room}");
+
+    // Each event, with the whole state just after it.
+    let mut history = Vec::new();
+    for step in 0..48 {
+        let (user, token) = &others[(step / 4) % 3];
+        let member = format!("{base}/state/m.room.member/{user}");
+        let topic = format!("{base}/state/m.room.topic");
+        let message = format!("{base}/send/m.room.message/t{step}");
+        let (path, token, content) = match step % 4 {
+            0 => (
+                member,
+                token,
+                json!({ "membership": "join", "displayname": format!("n{step}") }),
+            ),
+            1 => (message, token, json!({ "msgtype": "m.text", "body": "x" })),
+            2 => (topic, &alice, json!({ "topic": format!("t{step}") })),
+            _ => (member, token, json!({ "membership": "leave" })),
+        };
+        let (status, body) = harness.put(&path, token, &content).await;
+        assert_eq!(status, StatusCode::OK, "{step}: {body}");
+        let (_, state) = harness.get(&format!("{base}/state"), &alice).await;
+        history.push((body["event_id"].as_str().unwrap().to_owned(), ids(&state)));
+    }
+
+    let lazy = "filter=%7B%22lazy_load_members%22%3Atrue%7D";
+    for held in [true, false] {
+        if !held {
+            // The room holds the state after its newest 512 events.
+            for index in 0..520 {
+                harness
+                    .say(&room, &alice, "filler", &format!("f{index}"))
+                    .await;
+            }
+        }
+        for (step, (event, state)) in history.iter().enumerate() {
+            let path = format!("{base}/context/{event}");
+            let (_, alone) = harness.get(&format!("{path}?limit=0"), &alice).await;
+            assert_eq!(ids(&alone["state"]), *state, "held {held}, step {step}");
+
+            let (_, whole) = harness.get(&format!("{path}?limit=5"), &alice).await;
+            let (_, some) = harness.get(&format!("{path}?limit=5&{lazy}"), &alice).await;
+            let senders: Vec<Value> = ["events_before", "events_after"]
+                .iter()
+                .flat_map(|part| whole[part].as_array().unwrap())
+                .chain([&whole["event"]])
+                .map(|event| event["sender"].clone())
+                .collect();
+            let mut expected = whole;
+            expected["state"].as_array_mut().unwrap().retain(|event| {
+                event["type"] != "m.room.member" || senders.contains(&event["state_key"])
+            });
+            assert_eq!(some, expected, "held {held}, step {step}");
+        }
+    }
+}
