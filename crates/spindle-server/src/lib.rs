@@ -189,6 +189,8 @@ pub struct AppState {
     /// after a 429, and the turns inbound transactions take at room work
     /// (`inbound::recovery`).
     pub recovery: Arc<inbound::RecoveryGate>,
+    /// The turns that long reads take on the blocking pool (`blocking`).
+    pub reads: blocking::ReadTurns,
     pub transactions: Arc<policy::TransactionLocks>,
     /// The background fill of recorded federation gaps, which a client
     /// paging into one wakes (`inbound::backfill`).
@@ -614,8 +616,7 @@ fn app_state_with(
         Arc::new(push::Gateway::new(&config.push.allow_internal).map_err(AppError::PushConfig)?);
     let captcha = captcha_for(&config)?;
     let delayed = delayed_for(&config, &store);
-    let dependency_failure_ttl =
-        std::time::Duration::from_secs(config.federation.dependency_failure_ttl_secs);
+    let failure_ttl = std::time::Duration::from_secs(config.federation.dependency_failure_ttl_secs);
     let config_for_sfu = config.clone();
     let store_for_sfu = Arc::clone(&store);
     let state = AppState {
@@ -649,7 +650,8 @@ fn app_state_with(
         captcha,
         registration_nonces: Arc::new(shared_secret_registration::RegistrationNonces::new()),
         rendezvous: Arc::new(rendezvous::Rendezvous::new()),
-        recovery: Arc::new(inbound::RecoveryGate::new(dependency_failure_ttl)),
+        recovery: Arc::new(inbound::RecoveryGate::new(failure_ttl)),
+        reads: blocking::ReadTurns::new(Arc::clone(&metrics)),
         backfill: Arc::new(inbound::GapBackfill::new()),
         metrics,
         mailer,

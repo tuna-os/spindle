@@ -1,0 +1,293 @@
+//! The reads that can take long do their work off the async workers, and
+//! only so many of them at once.
+//!
+//! A small server has two async workers, and a read that works on one of
+//! them holds up every other request the worker had. So each such route
+//! waits for a turn (`blocking::ReadTurns`) and reads the store in it.
+//! Seen here by holding every turn: a route that works in its turn stops
+//! there, having read little, and one that works on the worker answers.
+//! Counted in store reads, not timed.
+
+use std::sync::Arc;
+use std::task::Poll;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{Value, json};
+use spindle_server::AppState;
+use spindle_server::blocking::READ_TURNS;
+use spindle_server::metrics::Metrics;
+use spindle_store::FjallStore;
+use tower::ServiceExt;
+
+const MEMBERS: usize = 30;
+const MESSAGES: usize = 40;
+
+/// The rows a request may read before its turn: whose token it is, and
+/// whether the caller may read the room.
+const BEFORE_THE_TURN: u64 = 12;
+
+fn request(method: &str, path: &str, token: &str, body: &Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn answer(response: axum::response::Response) -> (StatusCode, Value) {
+    let status = response.status();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    app: axum::Router,
+    state: AppState,
+    store: Arc<FjallStore>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let config = spindle_server::Config::parse(
+            "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
+        )
+        .unwrap();
+        let (app, state) =
+            spindle_server::app_with_state(config, Arc::clone(&store), Arc::new(Metrics::new()))
+                .unwrap();
+        Self {
+            _dir: dir,
+            app,
+            state,
+            store,
+        }
+    }
+
+    async fn ok(&self, method: &str, path: &str, token: &str, body: Value) -> Value {
+        let request = request(method, path, token, &body);
+        let (status, body) = answer(self.app.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+        body
+    }
+
+    async fn register(&self, name: &str) -> String {
+        let body = json!({
+            "username": name,
+            "password": "hunter2",
+            "auth": { "type": "m.login.dummy" },
+        });
+        self.ok("POST", "/_matrix/client/v3/register", "", body)
+            .await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn rows(&self) -> u64 {
+        self.store.reads() + self.store.scanned()
+    }
+
+    /// The answer to a request that has to wait while no turn is free.
+    async fn in_a_turn(&self, method: &str, path: &str, token: &str, body: Value) -> Value {
+        let held = self.state.reads.hold_all();
+        let before = self.rows();
+        let request = request(method, path, token, &body);
+        let mut response = Box::pin(self.app.clone().oneshot(request));
+        for _ in 0..50 {
+            let polled = std::future::poll_fn(|context| {
+                Poll::Ready(Future::poll(response.as_mut(), context).is_pending())
+            });
+            assert!(polled.await, "{method} {path} answered without a turn");
+            tokio::task::yield_now().await;
+        }
+        let read = self.rows() - before;
+        assert!(
+            read <= BEFORE_THE_TURN,
+            "{method} {path} read {read} rows before its turn"
+        );
+        drop(held);
+        let (status, body) = answer(response.await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+        assert_eq!(
+            self.state.reads.free(),
+            READ_TURNS,
+            "the turn is given back"
+        );
+        body
+    }
+}
+
+fn count(answer: &Value, member: &str) -> usize {
+    match &answer[member] {
+        Value::Array(items) => items.len(),
+        Value::Object(items) => items.len(),
+        other => panic!("{member} is {other}"),
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one line of setup or check a route")]
+async fn long_reads_work_in_a_turn() {
+    const C: &str = "/_matrix/client/v3";
+    const C1: &str = "/_matrix/client/v1";
+    let server = Harness::new();
+    let owner = server.register("owner").await;
+    let created = json!({ "preset": "public_chat", "visibility": "public", "name": "A room" });
+    let created = server
+        .ok("POST", &format!("{C}/createRoom"), &owner, created)
+        .await;
+    let room = created["room_id"].as_str().unwrap();
+    let mut other = String::new();
+    for index in 1..MEMBERS {
+        other = server.register(&format!("member{index}")).await;
+        let path = format!("{C}/rooms/{room}/join");
+        server.ok("POST", &path, &other, json!({})).await;
+    }
+    let mut thread = String::new();
+    for index in 0..MESSAGES {
+        let path = format!("{C}/rooms/{room}/send/m.room.message/m{index}");
+        let mut message = json!({ "msgtype": "m.text", "body": "hello owner" });
+        if index % 2 == 1 {
+            message["m.relates_to"] = json!({ "rel_type": "m.thread", "event_id": thread });
+        }
+        let sent = server.ok("PUT", &path, &other, message).await;
+        if index % 2 == 0 {
+            sent["event_id"].as_str().unwrap().clone_into(&mut thread);
+        }
+    }
+    let version = json!({
+        "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+        "auth_data": { "public_key": "abc" },
+    });
+    let version = server
+        .ok("POST", &format!("{C}/room_keys/version"), &owner, version)
+        .await;
+    let version = version["version"].as_str().unwrap();
+    let sessions: serde_json::Map<String, Value> = (0..30)
+        .map(|index| {
+            let session = json!({
+                "first_message_index": 0, "forwarded_count": 0, "is_verified": true,
+                "session_data": { "ciphertext": "x" },
+            });
+            (format!("s{index}"), session)
+        })
+        .collect();
+    let keys = json!({ "rooms": { room: { "sessions": sessions } } });
+    let backup = format!("{C}/room_keys/keys?version={version}");
+    server.ok("PUT", &backup, &owner, keys).await;
+    let space = json!({ "preset": "public_chat", "creation_content": { "type": "m.space" } });
+    let space = server
+        .ok("POST", &format!("{C}/createRoom"), &owner, space)
+        .await;
+    let space = space["room_id"].as_str().unwrap();
+    let child = format!("{C}/rooms/{space}/state/m.space.child/{room}");
+    server
+        .ok("PUT", &child, &owner, json!({ "via": ["example.org"] }))
+        .await;
+
+    let get = async |path: String| server.in_a_turn("GET", &path, &owner, json!({})).await;
+    let post = async |path: String, body| server.in_a_turn("POST", &path, &owner, body).await;
+
+    let found = get(format!("{C}/notifications")).await;
+    assert_eq!(count(&found, "notifications"), MESSAGES);
+    let found = post(
+        format!("{C}/search"),
+        json!({ "search_categories": { "room_events": { "search_term": "hello" } } }),
+    )
+    .await;
+    assert_eq!(
+        count(&found["search_categories"]["room_events"], "results"),
+        10
+    );
+    let found = post(
+        format!("{C}/user_directory/search"),
+        json!({ "search_term": "member", "limit": 50 }),
+    )
+    .await;
+    assert_eq!(count(&found, "results"), MEMBERS - 1);
+    let found = get(format!("{C}/publicRooms")).await;
+    assert_eq!(count(&found, "chunk"), 1);
+    let filter = json!({ "filter": { "generic_search_term": "room" } });
+    let found = post(format!("{C}/publicRooms"), filter).await;
+    assert_eq!(count(&found, "chunk"), 1);
+    let found = get(format!("{C}/keys/changes?from=s0&to=s999999")).await;
+    assert!(count(&found, "changed") > 0);
+    let found = get(backup).await;
+    assert_eq!(count(&found["rooms"][room], "sessions"), 30);
+    let found = get(format!("{C}/room_keys/keys/{room}?version={version}")).await;
+    assert_eq!(count(&found, "sessions"), 30);
+    let found = get(format!("{C}/rooms/{room}/members")).await;
+    assert_eq!(count(&found, "chunk"), MEMBERS);
+    let found = get(format!("{C}/rooms/{room}/joined_members")).await;
+    assert_eq!(count(&found, "joined"), MEMBERS);
+    let found = get(format!("{C}/rooms/{room}/messages?dir=b&limit=30")).await;
+    assert_eq!(count(&found, "chunk"), 30);
+    let found = get(format!("{C}/rooms/{room}/initialSync")).await;
+    assert!(count(&found, "state") >= MEMBERS);
+    let found = get(format!("{C}/rooms/{room}/context/{thread}?limit=10")).await;
+    assert_eq!(count(&found, "events_before"), 5);
+    let found = get(format!("{C1}/rooms/{room}/threads")).await;
+    assert_eq!(count(&found, "chunk"), 20);
+    for relations in [
+        thread.clone(),
+        format!("{thread}/m.thread"),
+        format!("{thread}/m.thread/m.room.message"),
+    ] {
+        let found = get(format!("{C1}/rooms/{room}/relations/{relations}")).await;
+        assert_eq!(count(&found, "chunk"), 1);
+    }
+    let found = get(format!("{C1}/rooms/{space}/hierarchy")).await;
+    assert_eq!(count(&found, "rooms"), 2);
+    let Value::Array(found) = get(format!("{C}/rooms/{room}/state")).await else {
+        panic!("a room's state is a list");
+    };
+    assert!(found.len() >= MEMBERS);
+}
+
+/// A refusal comes out of the turn as it did from the handler.
+#[tokio::test]
+async fn a_read_that_is_refused_says_so() {
+    let server = Harness::new();
+    let owner = server.register("owner").await;
+    let stranger = server.register("stranger").await;
+    let path = "/_matrix/client/v3/createRoom";
+    let created = server.ok("POST", path, &owner, json!({})).await;
+    let room = created["room_id"].as_str().unwrap();
+    for (path, status) in [
+        (
+            format!("v3/rooms/{room}/messages?dir=b"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("v3/rooms/{room}/messages?dir=x"),
+            StatusCode::FORBIDDEN,
+        ),
+        (format!("v3/rooms/{room}/state"), StatusCode::FORBIDDEN),
+        (format!("v3/rooms/{room}/members"), StatusCode::FORBIDDEN),
+        (format!("v1/rooms/{room}/hierarchy"), StatusCode::FORBIDDEN),
+        (
+            "v3/notifications?only=x".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "v3/room_keys/keys?version=9".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let path = format!("/_matrix/client/{path}");
+        let request = request("GET", &path, &stranger, &json!({}));
+        let (got, body) = answer(server.app.clone().oneshot(request).await.unwrap()).await;
+        assert_eq!(got, status, "{path}: {body}");
+        assert!(body["errcode"].is_string(), "{path}: {body}");
+        assert_eq!(server.state.reads.free(), READ_TURNS);
+    }
+}

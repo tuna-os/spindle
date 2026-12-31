@@ -378,7 +378,11 @@ async fn sliding_sync(
     // Everything in an answer is synchronous room work -- for a cold room, a
     // load from the store -- so it runs on the blocking pool, not on one of
     // the handful of async workers the whole server shares (#614).
-    let assemble = |position: u64| {
+    //
+    // An answer that will be sent, because it has news or because the client
+    // is owed one whatever it says, is also written out as JSON there: a
+    // window of large rooms is megabytes of it.
+    let assemble = |position: u64, owed: bool| {
         let worker_state = state.clone();
         let identity = std::sync::Arc::clone(&identity);
         let previous = previous.clone();
@@ -389,7 +393,7 @@ async fn sliding_sync(
             std::sync::Arc::clone(&state.metrics),
             crate::metrics::BlockingTask::SlidingSync,
             move || {
-                sliding_answer(
+                let (body, connection, news) = sliding_answer(
                     &worker_state,
                     &identity,
                     SlidingInputs {
@@ -399,7 +403,12 @@ async fn sliding_sync(
                         to_device_since: to_device_since.as_deref(),
                         msc4538_since: msc4538_since.as_deref(),
                     },
-                )
+                )?;
+                let written = (owed || news)
+                    .then(|| serde_json::to_vec(&body))
+                    .transpose()
+                    .map_err(|error| MatrixError::internal(&error.to_string()))?;
+                Ok(written.map(|written| (written, connection)))
             },
         )
     };
@@ -424,19 +433,18 @@ async fn sliding_sync(
         && previous
             .as_deref()
             .is_some_and(|held| typing_differs(&state.typing, held));
-    let (mut body, connection) = loop {
+    let (body, connection) = loop {
         // Nothing at all since the connection's position, so there is no
         // answer to assemble to find that out -- unless typing may have
         // changed, which moves no position.
         let quiet = since == Some(position) && !typing_moved;
         let expired = tokio::time::Instant::now() >= deadline;
         if !long_poll || expired || !quiet {
-            let (body, connection, news) = assemble(position).await?;
             // The typing extension says whether its rooms changed from what
             // the connection holds, so a typing wake in a room outside its
             // scope answers nothing and the wait goes on.
-            if !long_poll || expired || news {
-                break (body, connection);
+            if let Some(answer) = assemble(position, !long_poll || expired).await? {
+                break answer;
             }
         }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -455,14 +463,31 @@ async fn sliding_sync(
         previous.is_none(),
         std::time::Instant::now(),
     );
-    body.insert("pos".to_owned(), json!(pos));
+    let mut last = json!({ "pos": pos });
     if let Some(txn_id) = txn_id {
-        body.insert("txn_id".to_owned(), json!(txn_id));
+        last["txn_id"] = json!(txn_id);
     }
     Ok(mark_long_poll(
-        Json(Value::Object(body)).into_response(),
+        crate::blocking::json_answer(with_members(body, &last)),
         long_poll,
     ))
+}
+
+/// The JSON object `object`, written out already, with the members of `more`
+/// after its own. `pos` is known only once the connection is recorded, and
+/// that waits until the client is known to be still there; reading the
+/// written answer again to add it would cost what writing it off the worker
+/// saved.
+fn with_members(mut object: Vec<u8>, more: &Value) -> Vec<u8> {
+    let more = more.to_string();
+    // `}` goes, and `{` of the second object with it: a comma joins what is
+    // left, unless the first object had nothing in it.
+    object.pop();
+    if object.len() > 1 {
+        object.push(b',');
+    }
+    object.extend_from_slice(more.trim_start_matches('{').as_bytes());
+    object
 }
 
 /// Which typing changes end a long poll's wait.
@@ -3258,6 +3283,18 @@ mod tests {
 
     fn filter(value: Value) -> Filter {
         serde_json::from_value(value).expect("a filter")
+    }
+
+    #[test]
+    fn members_are_added_to_an_object_that_is_written_out_already() {
+        let more = json!({ "pos": "s5.1", "txn_id": "a\"b" });
+        for object in [json!({}), json!({ "lists": {}, "rooms": { "!r": {} } })] {
+            let written = with_members(serde_json::to_vec(&object).unwrap(), &more);
+            let mut whole = object;
+            whole["pos"] = json!("s5.1");
+            whole["txn_id"] = json!("a\"b");
+            assert_eq!(serde_json::from_slice::<Value>(&written).unwrap(), whole);
+        }
     }
 
     #[test]

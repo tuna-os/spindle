@@ -357,13 +357,16 @@ async fn key_changes(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<KeyChangesQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let from = resume_position(&query.from)?.unwrap_or(0);
     let to = resume_position(&query.to)?.unwrap_or_else(|| state.rooms.stream_position());
-    let updates = device_list_updates(&state, &identity, from, to, None)?;
-    Ok(Json(
-        json!({ "changed": updates.changed, "left": updates.left }),
-    ))
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let updates = device_list_updates(&state, &identity, from, to, None)?;
+            Ok(json!({ "changed": updates.changed, "left": updates.left }))
+        })
+        .await
 }
 
 /// The stream position that a `from` or `to` of `/keys/changes` names.
@@ -922,13 +925,18 @@ async fn get_backup_keys(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    let version = require_live_version(&state, &identity.user_id, &query.version)?;
-    let rooms = state
-        .backups
-        .keys(&identity.user_id, version)
-        .map_err(|error| backup_error(&error))?;
-    Ok(Json(json!({ "rooms": rooms })))
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let version = require_live_version(&state, &identity.user_id, &query.version)?;
+            let rooms = state
+                .backups
+                .keys(&identity.user_id, version)
+                .map_err(|error| backup_error(&error))?;
+            Ok(json!({ "rooms": rooms }))
+        })
+        .await
 }
 
 /// `PUT /_matrix/client/v3/room_keys/keys/{room_id}`
@@ -950,13 +958,18 @@ async fn get_backup_room(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    let version = require_live_version(&state, &identity.user_id, &query.version)?;
-    let sessions = state
-        .backups
-        .room_sessions(&identity.user_id, version, &room_id)
-        .map_err(|error| backup_error(&error))?;
-    Ok(Json(json!({ "sessions": sessions })))
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let version = require_live_version(&state, &identity.user_id, &query.version)?;
+            let sessions = state
+                .backups
+                .room_sessions(&identity.user_id, version, &room_id)
+                .map_err(|error| backup_error(&error))?;
+            Ok(json!({ "sessions": sessions }))
+        })
+        .await
 }
 
 /// `PUT /_matrix/client/v3/room_keys/keys/{room_id}/{session_id}`

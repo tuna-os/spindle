@@ -14,10 +14,7 @@ use crate::routes::{
     DelayQuery, chunk_of, delay_error, directory_error, may_read_room, optional_body, room_error,
     space_children,
 };
-use axum::{
-    Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get,
-    routing::post,
-};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1624,7 +1621,7 @@ async fn room_members(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<MembersQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     // A Synapse stream token kept across the migration (Element Web keeps
     // its sync accumulator's tokens) asks about a point this server cannot
     // place; the members as they are now is the honest nearest answer, and
@@ -1642,26 +1639,33 @@ async fn room_members(
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
+    let scope = reader.into_scope();
     // A partial-state room (MSC3706) knows few of its members until its
     // resync lands, and an E2EE client encrypts for the roster it is given:
     // the roster waits, as Synapse's does (`rooms::partial`).
     state.rooms.await_full_state(&room_id).await;
-    let events = match at {
-        Some(position) => reader.members_at(position),
-        None => reader.members(),
-    }
-    .map_err(room_error)?;
-    let chunk: Vec<Value> = events
-        .into_iter()
-        .filter(|event| {
-            member_matches(
-                event,
-                query.membership.as_deref(),
-                query.not_membership.as_deref(),
-            )
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let reader = state.rooms.reader_with(&identity.user_id, &room_id, scope);
+            let events = match at {
+                Some(position) => reader.members_at(position),
+                None => reader.members(),
+            }
+            .map_err(room_error)?;
+            let chunk: Vec<Value> = events
+                .into_iter()
+                .filter(|event| {
+                    member_matches(
+                        event,
+                        query.membership.as_deref(),
+                        query.not_membership.as_deref(),
+                    )
+                })
+                .collect();
+            Ok(json!({ "chunk": chunk }))
         })
-        .collect();
-    Ok(Json(json!({ "chunk": chunk })))
+        .await
 }
 
 /// Whether `/members` lists this member event: its membership is the one
@@ -1685,13 +1689,18 @@ async fn room_joined_members(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     may_read_room(&state, &identity.user_id, &room_id)?;
     // As `/members`: the roster of a partial-state room waits for its
     // resync.
     state.rooms.await_full_state(&room_id).await;
-    let members = state.rooms.joined_members(&room_id).map_err(room_error)?;
-    Ok(Json(json!({ "joined": members })))
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let members = state.rooms.joined_members(&room_id).map_err(room_error)?;
+            Ok(json!({ "joined": members }))
+        })
+        .await
 }
 
 /// `POST /_matrix/client/v3/rooms/{room_id}/forget`
@@ -1990,16 +1999,17 @@ async fn room_state(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let body = state
-        .rooms
-        .reader(&identity.user_id, &room_id)
-        .and_then(|reader| reader.state_serialized())
-        .map_err(room_error)?;
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response())
+    let reads = state.reads.clone();
+    let body = reads
+        .run(move || {
+            state
+                .rooms
+                .reader(&identity.user_id, &room_id)
+                .and_then(|reader| reader.state_serialized())
+                .map_err(room_error)
+        })
+        .await?;
+    Ok(crate::blocking::json_answer(body))
 }
 
 /// `GET /_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}`
@@ -2489,7 +2499,7 @@ async fn room_hierarchy(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<HierarchyQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let limit = hierarchy_limit(query.limit);
     let max_depth = hierarchy_depth(query.max_depth);
     let (snapshot_id, offset) = match query.from.as_deref() {
@@ -2498,53 +2508,126 @@ async fn room_hierarchy(
         })?,
         None => (None, 0),
     };
-    let denied = || MatrixError::forbidden("you are not allowed to view this room's hierarchy");
     let scope = format!(
         "{}|{room_id}|{max_depth}|{}",
         identity.user_id, query.suggested_only
     );
 
-    // The root itself has to be visible, and a root nobody may see is a 403
-    // rather than an empty page: an empty page would say "this space is
-    // empty", which is a different and false claim. A root this server does
-    // not hold is asked of its own server; when nobody shows it the answer is
-    // the same 403 as for a room the caller may not see, so the status is no
-    // oracle for whether the room exists. A root this server does hold is
-    // judged by its own state only: a peer's claim never widens it.
-    // `held` only says whether this server has the room: nothing from the room
-    // is read or returned. A held room is checked against the caller on the
-    // next line, and a room this server does not hold takes the remote path
-    // and ends in the same 403 as a room the caller may not see.
-    // nosemgrep: room-read-without-authorization
-    let held = state.rooms.summary(&room_id).is_ok();
-    if held && hierarchy_visible(&state, &identity.user_id, &room_id).is_none() {
-        return Err(denied());
-    }
-
-    // A later page continues the list its first page was cut from, so a
-    // remote room that answers in between cannot shift the pages.
-    let kept = snapshot_id
-        .as_deref()
-        .and_then(|id| crate::remote_space::snapshot(id, &scope));
-    let (ordered, snapshot_id) = if let Some(kept) = kept {
-        (kept, snapshot_id)
-    } else {
-        let (ordered, used_remote) =
-            hierarchy_walk(&state, &identity.user_id, &room_id, max_depth, &query).await;
-        if ordered.is_empty() {
-            return Err(denied());
-        }
-        let id = (used_remote && offset + limit < ordered.len())
-            .then(|| crate::remote_space::keep(&scope, &ordered));
-        (ordered, id)
+    let mut walk =
+        HierarchyWalk::from_root(&identity.user_id, &room_id, max_depth, query.suggested_only);
+    let start = HierarchyStart {
+        user: identity.user_id,
+        room_id,
+        snapshot_id: snapshot_id.clone(),
+        scope: scope.clone(),
     };
+    // Reading the rooms this server holds takes turns on the blocking pool;
+    // asking a peer about the others happens between them, in no turn.
+    let first = state.clone();
+    let (kept, mut ask);
+    (kept, walk, ask) = state
+        .reads
+        .clone()
+        .run(move || {
+            let kept = start.kept(&first)?;
+            let ask = match kept {
+                Some(_) => None,
+                None => walk.advance(&first),
+            };
+            Ok((kept, walk, ask))
+        })
+        .await?;
 
-    Ok(Json(hierarchy_page(
-        ordered,
-        offset,
-        limit,
-        snapshot_id.as_deref(),
-    )))
+    let mut budget = crate::remote_space::MAX_REMOTE_FETCHES;
+    while let Some(pending) = ask {
+        let level = fetch_level(
+            &state,
+            &pending.room_id,
+            &pending.via,
+            query.suggested_only,
+            &mut budget,
+        )
+        .await;
+        let next = state.clone();
+        (walk, ask) = state
+            .reads
+            .clone()
+            .run(move || {
+                if let Some(level) = level {
+                    walk.add_remote(&next, pending.depth, level.room, level.children);
+                }
+                let ask = walk.advance(&next);
+                Ok((walk, ask))
+            })
+            .await?;
+    }
+    let used_remote = budget < crate::remote_space::MAX_REMOTE_FETCHES;
+
+    state
+        .reads
+        .clone()
+        .answer(move || {
+            let (ordered, snapshot_id) = if let Some(kept) = kept {
+                (kept, snapshot_id)
+            } else {
+                let ordered = walk.ordered;
+                if ordered.is_empty() {
+                    return Err(hierarchy_denied());
+                }
+                let id = (used_remote && offset + limit < ordered.len())
+                    .then(|| crate::remote_space::keep(&scope, &ordered));
+                (ordered, id)
+            };
+            Ok(hierarchy_page(
+                ordered,
+                offset,
+                limit,
+                snapshot_id.as_deref(),
+            ))
+        })
+        .await
+}
+
+fn hierarchy_denied() -> MatrixError {
+    MatrixError::forbidden("you are not allowed to view this room's hierarchy")
+}
+
+/// What a hierarchy request asks for, for the check it begins with.
+struct HierarchyStart {
+    user: String,
+    room_id: String,
+    snapshot_id: Option<String>,
+    scope: String,
+}
+
+impl HierarchyStart {
+    /// Refuse a root the caller may not see, and give the list an earlier
+    /// page was cut from, if this is a later page of one.
+    fn kept(&self, state: &AppState) -> Result<Option<Vec<HierarchyEntry>>, MatrixError> {
+        // The root itself has to be visible, and a root nobody may see is a 403
+        // rather than an empty page: an empty page would say "this space is
+        // empty", which is a different and false claim. A root this server does
+        // not hold is asked of its own server; when nobody shows it the answer is
+        // the same 403 as for a room the caller may not see, so the status is no
+        // oracle for whether the room exists. A root this server does hold is
+        // judged by its own state only: a peer's claim never widens it.
+        // `held` only says whether this server has the room: nothing from the room
+        // is read or returned. A held room is checked against the caller on the
+        // next line, and a room this server does not hold takes the remote path
+        // and ends in the same 403 as a room the caller may not see.
+        // nosemgrep: room-read-without-authorization
+        let held = state.rooms.summary(&self.room_id).is_ok();
+        if held && hierarchy_visible(state, &self.user, &self.room_id).is_none() {
+            return Err(hierarchy_denied());
+        }
+
+        // A later page continues the list its first page was cut from, so a
+        // remote room that answers in between cannot shift the pages.
+        Ok(self
+            .snapshot_id
+            .as_deref()
+            .and_then(|id| crate::remote_space::snapshot(id, &self.scope)))
+    }
 }
 
 /// The page of at most `limit` rooms that starts at `offset`. `next_batch`
@@ -2587,7 +2670,7 @@ struct Pending {
     prefetched: Option<RemoteRoom>,
 }
 
-/// Breadth-first walk of the space graph from `root`, returning each visible
+/// Breadth-first walk of the space graph from a root, gathering each visible
 /// room's summary and `children_state`.
 ///
 /// Visibility is decided ONCE, as a room enters the list. Filtering again at
@@ -2601,81 +2684,100 @@ struct Pending {
 /// hold is asked of the servers in the `via` of its `m.space.child`, and
 /// judged by the same rule applied to what they say; if none answers it is
 /// left out, like any room the caller may not see.
-async fn hierarchy_walk(
-    state: &AppState,
-    user: &str,
-    start: &str,
+///
+/// Only the asking waits for the network, so that is left to the caller:
+/// [`Self::advance`] does all the work up to the next room to ask about.
+struct HierarchyWalk {
+    user: String,
     max_depth: usize,
-    query: &HierarchyQuery,
-) -> (Vec<HierarchyEntry>, bool) {
-    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut ordered = Vec::new();
-    let mut frontier = std::collections::VecDeque::new();
-    let mut budget = crate::remote_space::MAX_REMOTE_FETCHES;
-    visited.insert(start.to_owned());
-    frontier.push_back(Pending {
-        room_id: start.to_owned(),
-        depth: 0,
-        via: Vec::new(),
-        prefetched: None,
-    });
+    suggested_only: bool,
+    visited: std::collections::HashSet<String>,
+    ordered: Vec<HierarchyEntry>,
+    frontier: std::collections::VecDeque<Pending>,
+}
 
-    while let Some(pending) = frontier.pop_front() {
-        let mut level_children: HashMap<String, RemoteRoom> = HashMap::new();
-        let (chunk, children) = if state.rooms.summary(&pending.room_id).is_ok() {
-            let Some(summary) = hierarchy_visible(state, user, &pending.room_id) else {
-                continue;
-            };
-            let Value::Object(chunk) = chunk_of(&summary) else {
-                continue;
-            };
-            (
-                chunk,
-                space_children(state, &pending.room_id, query.suggested_only),
-            )
-        } else {
-            let remote = if let Some(prefetched) = pending.prefetched {
-                prefetched
-            } else {
-                let Some(level) = fetch_level(
-                    state,
-                    &pending.room_id,
-                    &pending.via,
-                    query.suggested_only,
-                    &mut budget,
-                )
-                .await
-                else {
-                    continue;
-                };
-                level_children = level.children;
-                level.room
-            };
-            if !remote.visible_to(state, Some(user)) {
-                continue;
-            }
-            (remote.chunk, remote.children_state)
-        };
-        ordered.push((chunk, children.clone()));
-        if pending.depth >= max_depth {
-            continue;
-        }
-        for child in &children {
-            let Some(child_id) = child["state_key"].as_str() else {
-                continue;
-            };
-            if !visited.insert(child_id.to_owned()) {
-                continue;
-            }
-            frontier.push_back(Pending {
-                room_id: child_id.to_owned(),
-                depth: pending.depth + 1,
-                via: via_of(child),
-                prefetched: level_children.remove(child_id),
-            });
+impl HierarchyWalk {
+    fn from_root(user: &str, root: &str, max_depth: usize, suggested_only: bool) -> Self {
+        Self {
+            user: user.to_owned(),
+            max_depth,
+            suggested_only,
+            visited: std::iter::once(root.to_owned()).collect(),
+            ordered: Vec::new(),
+            frontier: std::iter::once(Pending {
+                room_id: root.to_owned(),
+                depth: 0,
+                via: Vec::new(),
+                prefetched: None,
+            })
+            .collect(),
         }
     }
-    (ordered, budget < crate::remote_space::MAX_REMOTE_FETCHES)
+
+    /// Visit rooms until the walk is over, which is `None`, or comes to a
+    /// room that has to be asked of its servers, which is that room. The
+    /// caller hands the answer to [`Self::add_remote`], or nothing if there
+    /// is none, and calls this again.
+    fn advance(&mut self, state: &AppState) -> Option<Pending> {
+        while let Some(mut pending) = self.frontier.pop_front() {
+            if state.rooms.summary(&pending.room_id).is_ok() {
+                let Some(summary) = hierarchy_visible(state, &self.user, &pending.room_id) else {
+                    continue;
+                };
+                let Value::Object(chunk) = chunk_of(&summary) else {
+                    continue;
+                };
+                let children = space_children(state, &pending.room_id, self.suggested_only);
+                self.add(pending.depth, chunk, children, HashMap::new());
+            } else if let Some(remote) = pending.prefetched.take() {
+                self.add_remote(state, pending.depth, remote, HashMap::new());
+            } else {
+                return Some(pending);
+            }
+        }
+        None
+    }
+
+    /// Add a room a peer described, if the caller may see it. `described`
+    /// is what the peer said about its children.
+    fn add_remote(
+        &mut self,
+        state: &AppState,
+        depth: usize,
+        remote: RemoteRoom,
+        described: HashMap<String, RemoteRoom>,
+    ) {
+        if remote.visible_to(state, Some(&self.user)) {
+            self.add(depth, remote.chunk, remote.children_state, described);
+        }
+    }
+
+    /// Put a visible room in the list and its children in the queue.
+    fn add(
+        &mut self,
+        depth: usize,
+        chunk: serde_json::Map<String, Value>,
+        children: Vec<Value>,
+        mut described: HashMap<String, RemoteRoom>,
+    ) {
+        if depth < self.max_depth {
+            for child in &children {
+                let Some(child_id) = child["state_key"].as_str() else {
+                    continue;
+                };
+                if !self.visited.insert(child_id.to_owned()) {
+                    continue;
+                }
+                self.frontier.push_back(Pending {
+                    room_id: child_id.to_owned(),
+                    depth: depth + 1,
+                    via: via_of(child),
+                    prefetched: described.remove(child_id),
+                });
+            }
+        }
+        self.ordered.push((chunk, children));
+    }
 }
 
 #[derive(Debug, Deserialize)]
