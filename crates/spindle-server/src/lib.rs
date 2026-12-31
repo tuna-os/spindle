@@ -825,6 +825,7 @@ fn spawn_delivery_loops(state: &AppState) {
             key: Arc::downgrade(&state.key),
             metrics: Arc::downgrade(&state.metrics),
             recovery: Arc::downgrade(&state.recovery),
+            backfill: Arc::downgrade(&state.backfill),
             wake: state.rooms.partial_state_wake(),
             server_name: state.config.server.name.clone(),
             retry: std::time::Duration::from_millis(state.config.federation.retry_base_ms),

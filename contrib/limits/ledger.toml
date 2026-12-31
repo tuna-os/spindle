@@ -781,6 +781,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.unread_index" = { none = "follows" }
 "rooms/partial.rs PartialRooms.resynced" = { none = "one-per" }
 "rooms/partial.rs PartialRooms.rooms" = { none = "in-flight" }
+"rooms/partial.rs PartialRooms.unfailed" = { none = "in-flight" }
 "shared_secret_registration.rs RegistrationNonces.live" = { caps = ["MAX_NONCES"], test = "outstanding_nonces_are_capped", shared_by = "all", at_cap = "refuse", per_writer = "NONCE_PER_SOURCE" }
 "sliding.rs Connections.stored" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
 "sliding.rs Table.connections" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_holds_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
