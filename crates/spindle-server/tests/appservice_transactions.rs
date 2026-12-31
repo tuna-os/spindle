@@ -486,9 +486,10 @@ async fn a_service_that_never_answers_does_not_hold_up_another() {
     );
 }
 
-/// A server with more history than one transaction holds, and one service,
-/// `far`, whose cursor can be put back to the start.
+/// A server with more history than one transaction holds, and services
+/// whose cursors can be put back to the start.
 struct History {
+    services: Vec<String>,
     _dir: TempDir,
     _app: axum::Router,
     store: Arc<FjallStore>,
@@ -496,19 +497,27 @@ struct History {
 }
 
 impl History {
-    async fn of(messages: usize, retry_base_ms: u64, service: &str) -> History {
+    /// `services` are registrations without their `id`, which this gives.
+    async fn of(messages: usize, retry_base_ms: u64, services: &[String]) -> History {
         use tower::ServiceExt;
 
         let dir = TempDir::new().unwrap();
-        let registration = dir.path().join("bridge.yaml");
-        std::fs::write(&registration, format!("id: far\n{service}")).unwrap();
+        let mut ids = Vec::new();
+        let mut paths = Vec::new();
+        for (number, service) in services.iter().enumerate() {
+            let id = format!("far{number}");
+            let path = dir.path().join(format!("{id}.yaml"));
+            std::fs::write(&path, format!("id: {id}\n{service}")).unwrap();
+            paths.push(format!("\"{}\"", path.display()));
+            ids.push(id);
+        }
         let store = Arc::new(FjallStore::open(dir.path().join("data")).unwrap());
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"example.org\"\n[storage]\npath = \"{}\"\n\
              [ratelimit]\nenabled = false\n[federation]\nretry_base_ms = {retry_base_ms}\n\
-             [appservices]\nregistrations = [\"{}\"]\n",
+             [appservices]\nregistrations = [{}]\n",
             dir.path().join("data").display(),
-            registration.display()
+            paths.join(", ")
         ))
         .unwrap();
         let (app, state) = spindle_server::app_with_state(
@@ -561,6 +570,7 @@ impl History {
             .await;
         }
         History {
+            services: ids,
             _dir: dir,
             _app: app,
             store,
@@ -568,13 +578,17 @@ impl History {
         }
     }
 
+    /// The cursor of the service furthest behind.
     fn cursor(&self) -> u64 {
-        spindle_store::ReadView::get(
-            self.store.as_ref(),
-            &spindle_core::keys::appservice_cursor("far"),
-        )
-        .unwrap()
-        .map_or(0, |raw| u64::from_be_bytes(raw[..8].try_into().unwrap()))
+        let cursor = |id: &String| {
+            spindle_store::ReadView::get(
+                self.store.as_ref(),
+                &spindle_core::keys::appservice_cursor(id),
+            )
+            .unwrap()
+            .map_or(0, |raw| u64::from_be_bytes(raw[..8].try_into().unwrap()))
+        };
+        self.services.iter().map(cursor).min().unwrap()
     }
 
     fn position(&self) -> u64 {
@@ -589,12 +603,14 @@ impl History {
 
     /// Back to the start of the stream, as a service new to a server is.
     fn rewind(&self) {
-        spindle_store::Store::put(
-            self.store.as_ref(),
-            &spindle_core::keys::appservice_cursor("far"),
-            &0_u64.to_be_bytes(),
-        )
-        .unwrap();
+        for id in &self.services {
+            spindle_store::Store::put(
+                self.store.as_ref(),
+                &spindle_core::keys::appservice_cursor(id),
+                &0_u64.to_be_bytes(),
+            )
+            .unwrap();
+        }
     }
 }
 
@@ -608,7 +624,10 @@ async fn a_service_far_behind_does_not_poll_between_batches() {
     let history = History::of(
         1_500,
         1000,
-        "url: \"http://127.0.0.1:9\"\nas_token: a\nhs_token: h\nsender_localpart: _far\n",
+        &[
+            "url: \"http://127.0.0.1:9\"\nas_token: a\nhs_token: h\nsender_localpart: _far\n"
+                .to_owned(),
+        ],
     )
     .await;
     history.caught_up().await;
@@ -630,33 +649,68 @@ async fn a_service_far_behind_does_not_poll_between_batches() {
 #[tokio::test]
 async fn a_catch_up_sends_each_range_once_and_in_order() {
     let (bridge, as_url) = Bridge::serve().await;
-    let history = History::of(
-        350,
-        50,
-        &format!(
-            "url: \"{as_url}\"\nas_token: a\nhs_token: h\nsender_localpart: _far\n\
-             namespaces:\n  rooms:\n    - exclusive: false\n      regex: \".*\"\n"
-        ),
-    )
-    .await;
+    let history = History::of(350, 50, &[wants_everything(&as_url, 0)]).await;
     history.caught_up().await;
     bridge.deliveries.lock().unwrap().clear();
     bridge.fail_next(1);
     history.rewind();
     history.caught_up().await;
+    assert_caught_up_once(&bridge, &history, 1);
+}
 
+/// The same with three services behind together, each refusing its first
+/// transaction a different number of times: none is sent another's place in
+/// the stream, skips a range or gets a second request while one is out.
+#[tokio::test]
+async fn several_services_catch_up_together_without_mixing() {
+    let mut bridges = Vec::new();
+    let mut services = Vec::new();
+    for number in 0..3 {
+        let (bridge, as_url) = Bridge::serve().await;
+        services.push(wants_everything(&as_url, number));
+        bridges.push(bridge);
+    }
+    let history = History::of(350, 50, &services).await;
+    history.caught_up().await;
+    for (refusals, bridge) in (0..).zip(&bridges) {
+        bridge.deliveries.lock().unwrap().clear();
+        bridge.fail_next(refusals);
+    }
+    history.rewind();
+    history.caught_up().await;
+    for (refusals, bridge) in bridges.iter().enumerate() {
+        assert_caught_up_once(bridge, &history, refusals);
+    }
+}
+
+/// A registration, but for its `id`, of a service interested in every room.
+fn wants_everything(as_url: &str, number: usize) -> String {
+    format!(
+        "url: \"{as_url}\"\nas_token: a{number}\nhs_token: h{number}\n\
+         sender_localpart: _far{number}\n\
+         namespaces:\n  rooms:\n    - exclusive: false\n      regex: \".*\"\n"
+    )
+}
+
+/// `bridge` refused its first transaction `refusals` times, got it again
+/// under the same ID each time, and then every range of `history` once, in
+/// order, one request at a time.
+fn assert_caught_up_once(bridge: &Bridge, history: &History, refusals: usize) {
     let deliveries = bridge.deliveries();
-    assert_eq!(deliveries[0].txn_id, deliveries[1].txn_id, "the retry");
-    assert_eq!(deliveries[0].raw, deliveries[1].raw, "the retry");
+    for refused in 0..refusals {
+        assert_eq!(deliveries[refused].txn_id, deliveries[refusals].txn_id);
+        assert_eq!(deliveries[refused].raw, deliveries[refusals].raw);
+    }
+    let accepted = &deliveries[refusals..];
     let mut next = 1;
-    for delivery in &deliveries[1..] {
+    for delivery in accepted {
         let (from, to) = delivery.txn_id[1..].split_once('-').unwrap();
         assert_eq!(from.parse::<u64>().unwrap(), next, "{}", delivery.txn_id);
         next = to.parse::<u64>().unwrap() + 1;
     }
     assert_eq!(next, history.position() + 1);
     let expected: Vec<String> = (0..350).map(|number| format!("m{number}")).collect();
-    assert_eq!(bodies(&deliveries[1..]), expected);
+    assert_eq!(bodies(accepted), expected);
     assert_eq!(bridge.open.lock().unwrap().1, 1, "one request at a time");
 }
 

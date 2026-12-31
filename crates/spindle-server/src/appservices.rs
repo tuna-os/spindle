@@ -1200,6 +1200,14 @@ impl Owed {
     }
 }
 
+/// The longest rest between two passes of a catch-up that sends nothing.
+///
+/// Each is followed by a rest as long as it took, so a service passing a
+/// long history takes at most half of one core from the server, however
+/// long the history is. Capped, so that one pass held up by a busy disk
+/// does not bring the wait for the tick back.
+const CATCH_UP_REST: Duration = Duration::from_millis(25);
+
 /// Push transactions to every service with a URL, forever.
 ///
 /// A polling loop. Unlike the federation outbox drain, nothing that is
@@ -1248,6 +1256,7 @@ pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Du
         // references are gone before anything is sent: a registration is
         // the operator's file, so a request in flight holds nothing the
         // store's close could wait on.
+        let began;
         let due = {
             let (
                 Some(store),
@@ -1268,6 +1277,7 @@ pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Du
                 return;
             };
             let server_name = server_name.clone();
+            began = std::time::Instant::now();
             let pass = crate::blocking::offload(
                 metrics,
                 crate::metrics::BlockingTask::AppservicePush,
@@ -1292,9 +1302,11 @@ pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Du
             due
         };
         next_pass = tokio::time::Instant::now();
-        if !owed.behind {
-            next_pass += tick;
-        }
+        next_pass += if owed.behind {
+            began.elapsed().min(CATCH_UP_REST)
+        } else {
+            tick
+        };
         for (registration, push) in due {
             let client = client.clone();
             requests.push(async move {

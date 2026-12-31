@@ -80,6 +80,8 @@ setting to explain.
   events at a time for each service. It waits for the tick only when the
   service has reached the end that the loop saw, so a new or returning
   service does not wait between two reads.
+  Between two reads that found nothing to send it rests as long as the read
+  took, at most 25 ms, so a long history takes at most half of one core.
 - **The process stops.** Outbox rows, unsent push rows and cursors are in
   the store. The in-memory state is lost. The push and appservice backoff
   start again. Each queued push notification gets all its tries
