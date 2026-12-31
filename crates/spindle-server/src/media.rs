@@ -1941,4 +1941,124 @@ mod tests {
             r#"inline; filename="cat.png""#
         );
     }
+
+    fn as_jpeg(image: impl Into<image::DynamicImage>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .into()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut bytes, 92,
+            ))
+            .unwrap();
+        bytes
+    }
+
+    /// Black lines and small squares on white, which JPEG treats worst.
+    fn drawing() -> Vec<u8> {
+        as_jpeg(image::RgbImage::from_fn(800, 600, |x, y| {
+            let line = x % 40 < 3 || y % 40 < 3 || (x / 6 + y / 6) % 5 == 0;
+            image::Rgb([if line { 0 } else { 255 }; 3])
+        }))
+    }
+
+    /// Every sort of JPEG gets a thumbnail that looks like the exact one:
+    /// the sources a phone does not make too, such as the four inks of a
+    /// print file. The two files are generated gradients.
+    #[test]
+    fn a_jpeg_thumbnail_is_close_to_the_exact_one_for_every_sort_of_jpeg() {
+        let gray = as_jpeg(image::GrayImage::from_fn(300, 200, |x, y| {
+            image::Luma([u8::try_from((x + y) % 256).unwrap()])
+        }));
+        let sources: [(&str, &[u8], f64); 4] = [
+            (
+                "cmyk",
+                include_bytes!("../tests/fixtures/media/cmyk.jpg"),
+                2.0,
+            ),
+            (
+                "progressive, subsampled",
+                include_bytes!("../tests/fixtures/media/progressive.jpg"),
+                2.0,
+            ),
+            ("gray", &gray, 2.0),
+            ("a drawing", &drawing(), 6.0),
+        ];
+        for (name, source, most) in sources {
+            for (width, height, crop) in [(96, 96, true), (320, 240, false)] {
+                let bytes = render_thumbnail(
+                    source,
+                    width,
+                    height,
+                    crop,
+                    DEFAULT_MAX_THUMBNAIL_PIXELS,
+                    &AtomicU64::new(0),
+                )
+                .unwrap_or_else(|_| panic!("{name}: no thumbnail"));
+                assert_eq!(thumbnail_type(&bytes), "image/jpeg", "{name}");
+                let made = image::load_from_memory(&bytes).unwrap();
+                assert_eq!(
+                    made.color().has_color(),
+                    name != "gray",
+                    "{name}: {:?}",
+                    made.color()
+                );
+                let source = image::load_from_memory(source).unwrap();
+                let filter = image::imageops::FilterType::Triangle;
+                let exact = if crop {
+                    source.resize_to_fill(width, height, filter)
+                } else {
+                    source.resize(width, height, filter)
+                }
+                .into_rgb8();
+                let made = made.into_rgb8();
+                assert_eq!(made.dimensions(), exact.dimensions(), "{name}");
+                let off: u64 = made
+                    .as_raw()
+                    .iter()
+                    .zip(exact.as_raw())
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum();
+                #[allow(clippy::cast_precision_loss, reason = "a small image")]
+                let mean = off as f64 / made.as_raw().len() as f64;
+                eprintln!("{name} at {width}x{height}: off by {mean:.2} of 255 on average");
+                assert!(mean <= most, "{name} at {width}x{height}: off by {mean}");
+            }
+        }
+    }
+
+    /// Anything that is not a JPEG stays exact, pixel for pixel, whatever
+    /// its uploader called it.
+    #[test]
+    fn a_thumbnail_of_anything_else_stays_exact() {
+        let picture = image::RgbaImage::from_fn(300, 200, |x, y| {
+            let [x, y] = [x, y].map(|at| u8::try_from(at % 256).unwrap());
+            image::Rgba([x, y, 40, x.wrapping_add(y)])
+        });
+        for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let mut source = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::from(picture.clone())
+                .write_to(&mut source, format)
+                .unwrap();
+            let bytes = render_thumbnail(
+                source.get_ref(),
+                96,
+                96,
+                false,
+                DEFAULT_MAX_THUMBNAIL_PIXELS,
+                &AtomicU64::new(0),
+            )
+            .unwrap_or_else(|_| panic!("{format:?}: no thumbnail"));
+            assert_eq!(thumbnail_type(&bytes), "image/png");
+            let exact = image::DynamicImage::from(picture.clone()).resize(
+                96,
+                96,
+                image::imageops::FilterType::Triangle,
+            );
+            assert_eq!(
+                image::load_from_memory(&bytes).unwrap(),
+                exact,
+                "{format:?}"
+            );
+        }
+    }
 }
