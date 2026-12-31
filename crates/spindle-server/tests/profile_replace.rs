@@ -305,6 +305,62 @@ async fn msc4437_sends_one_member_event_per_room_when_both_fields_change() {
     assert_eq!(joins(room_a).await, a0 + 1);
 }
 
+/// Setting the name a user already has adds nothing to any room, and a room
+/// that does not show it yet still gets it.
+#[tokio::test]
+async fn setting_the_same_name_again_adds_no_member_event() {
+    let server = Instance::start().await;
+    let alice = server.register("alice").await;
+    let user = format!("@alice:{}", server.name);
+    let rooms = [
+        server.create_room(&alice).await,
+        server.create_room(&alice).await,
+    ];
+    let set_name = async |name: &str| {
+        let (status, body) = server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_matrix/client/v3/profile/{user}/displayname"),
+                Some(&alice),
+                Some(&json!({ "displayname": name })),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    };
+    set_name("Bot").await;
+    for room in &rooms {
+        assert_eq!(server.member_events(&alice, room, &user).await.len(), 2);
+    }
+
+    for _ in 0..3 {
+        set_name("Bot").await;
+    }
+    for room in &rooms {
+        let events = server.member_events(&alice, room, &user).await;
+        assert_eq!(events.len(), 2, "the join and one rename: {events:?}");
+    }
+
+    // One room says something else, as after a change that stopped halfway.
+    let (status, body) = server
+        .request(
+            reqwest::Method::PUT,
+            &format!(
+                "/_matrix/client/v3/rooms/{}/state/m.room.member/{user}",
+                rooms[0]
+            ),
+            Some(&alice),
+            Some(&json!({ "membership": "join", "displayname": "Other" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    set_name("Bot").await;
+    let events = server.member_events(&alice, &rooms[0], &user).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[3]["content"]["displayname"], "Bot", "{events:?}");
+    let events = server.member_events(&alice, &rooms[1], &user).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+}
+
 /// A literal PUT that takes the profile over the cap answers as the generic
 /// field PUT does, stores nothing and sends no member event.
 async fn literal_put_is_held_to_the_size_cap(key: &str) {

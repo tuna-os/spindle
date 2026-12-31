@@ -400,6 +400,11 @@ async fn delete_profile_field(
 /// event — the propagation the spec asks for, and the step that carries a
 /// renamed user across federation, because member events fan out and
 /// profile rows do not.
+///
+/// A room whose member event already says all of this gets no new one. A
+/// bot that sets its name each time it starts would otherwise add an event,
+/// and wait for a disk sync, in every room it is in. The rooms are asked,
+/// not the profile, so repeating a change that stopped halfway finishes it.
 pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result<(), MatrixError> {
     let profile = state
         .profiles
@@ -411,6 +416,12 @@ pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let content = member_content(&profile);
     for room_id in rooms {
+        let shown = state
+            .rooms
+            .state_event_full(&room_id, "m.room.member", user_id);
+        if shown.is_ok_and(|event| event["sender"] == user_id && event["content"] == content) {
+            continue;
+        }
         state
             .rooms
             .set_state_checked(
