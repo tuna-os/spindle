@@ -530,4 +530,102 @@ mod tests {
         assert_eq!(sent, 2_000);
         assert!(bodies(&store).is_empty());
     }
+
+    /// The destinations that have a row in the store, read the slow way.
+    fn with_rows(store: &FjallStore) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        ReadView::visit_prefix(store, &keys::edu_outbox_all(), &mut |key, _| {
+            found.extend(keys::edu_outbox_parts(key).map(|(destination, _)| destination));
+            Ok(())
+        })
+        .unwrap();
+        found
+    }
+
+    /// The list against the store after every one of many steps in a mixed
+    /// order: queued, queued twice, superseded, acknowledged in part, whole
+    /// and twice over, looked at while empty, and restarted. A destination
+    /// with a row is always listed, and one without is not once a pass has
+    /// looked.
+    #[test]
+    fn the_list_agrees_with_the_store_after_any_order_of_steps() {
+        const PEERS: [&str; 4] = ["a", "ab", "b.example", "b.example:8448"];
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FjallStore::open(dir.path()).unwrap();
+        let mut outbox = EduOutbox::default();
+        let mut taken: HashMap<&str, Vec<Carried>> = HashMap::new();
+        let mut random = 7_u64;
+        let mut below = |bound: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (random >> 33) % bound
+        };
+        for step in 0..3_000 {
+            let peer = PEERS[usize::try_from(below(4)).unwrap()];
+            match below(12) {
+                0..4 => {
+                    let edu = to_device(&format!("m{}", below(40)));
+                    outbox.push(&store, peer, &edu).unwrap();
+                }
+                4 => {
+                    let edu = serde_json::json!({
+                        "edu_type": "m.signing_key_update",
+                        "content": { "user_id": "@alice:example.org", "step": step },
+                    });
+                    outbox.push(&store, peer, &edu).unwrap();
+                }
+                // A transaction is planned now and answered some steps on.
+                5..7 => {
+                    let mut head: Vec<Carried> = outbox
+                        .head(&store, peer)
+                        .iter()
+                        .map(|(seq, edu)| (*seq, identity(edu).map(|(name, _)| name)))
+                        .collect();
+                    if below(2) == 0 {
+                        head.truncate(3);
+                    }
+                    taken.insert(peer, head);
+                }
+                7..11 => {
+                    // Now and then left in place, to be answered again.
+                    let carried = if below(4) == 0 {
+                        taken.get(peer).cloned()
+                    } else {
+                        taken.remove(peer)
+                    };
+                    outbox.acknowledge(&store, peer, &carried.unwrap_or_default());
+                }
+                _ => {
+                    if below(5) == 0 {
+                        outbox = EduOutbox::default();
+                    }
+                }
+            }
+            let rows = with_rows(&store);
+            let listed = outbox.destinations(&store);
+            assert!(rows.is_subset(&listed), "step {step}: {rows:?}, {listed:?}");
+            for peer in listed.difference(&rows) {
+                outbox.forget_if_drained(&store, peer);
+            }
+            assert_eq!(outbox.destinations(&store), rows, "step {step}");
+        }
+    }
+
+    /// Were a name ever lost all the same, its rows wait for the next scan
+    /// and no longer.
+    #[test]
+    fn the_scan_finds_a_destination_that_was_lost_from_the_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = FjallStore::open(dir.path()).unwrap();
+        let outbox = EduOutbox::default();
+        outbox.push(&store, "peer", &to_device("m1")).unwrap();
+        assert!(outbox.destinations(&store).contains("peer"));
+        outbox.lock().waiting.clear();
+        assert!(outbox.destinations(&store).is_empty(), "not due yet");
+        // `None` if this machine has not been up that long, which is as due.
+        outbox.lock().scanned = Instant::now().checked_sub(RESCAN_EVERY);
+        assert!(outbox.destinations(&store).contains("peer"));
+        assert_eq!(outbox.head(&store, "peer").len(), 1);
+    }
 }
