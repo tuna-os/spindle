@@ -5381,13 +5381,46 @@ impl Rooms {
     /// Returns [`RoomError::UnknownRoom`] if the room does not exist, or
     /// [`RoomError::Build`] if the snapshot cannot be rebuilt.
     fn state_as_of(&self, room_id: &str, li: i64) -> Result<Vec<Value>, RoomError> {
-        let root = self.with_room_read(room_id, |_, log| {
-            Ok(log.entry_at_or_before(li).map(|entry| entry.state_root))
+        self.state_as_of_where(room_id, li, |_| true)
+    }
+
+    /// [`Self::state_as_of`], keeping the keys `want` admits: decided on the
+    /// key, before the body is read, as [`Self::state_where`] does.
+    ///
+    /// When the state at `li` is the room's state now -- which a client's
+    /// newest sync token almost always names -- the snapshot in memory is
+    /// that state, and walking it saves a store read for every node of the
+    /// persisted one.
+    fn state_as_of_where(
+        &self,
+        room_id: &str,
+        li: i64,
+        want: impl Fn(&StateKey) -> bool,
+    ) -> Result<Vec<Value>, RoomError> {
+        let found = self.with_room_read(room_id, |_, log| {
+            Ok(log.entry_at_or_before(li).map(|entry| {
+                let root = entry.state_root;
+                let held = log
+                    .current_state()
+                    .filter(|current| current.root() == root)
+                    .cloned();
+                (root, held)
+            }))
         })?;
-        let Some(root) = root else {
+        let Some((root, held)) = found else {
             return Ok(Vec::new());
         };
-        self.state_at(room_id, root)
+        let snapshot = match held {
+            Some(current) => current,
+            None => self.snapshot_at(root)?,
+        };
+        let mut ids = Vec::new();
+        snapshot.for_each(|key, event_id| {
+            if want(key) {
+                ids.push(event_id.to_owned());
+            }
+        });
+        ids.iter().map(|id| self.event(room_id, id)).collect()
     }
 
     /// One state event's content as it stood at position `li`, the
@@ -5558,27 +5591,23 @@ impl Rooms {
     /// index the sync answered from ([`Self::room_slice`]) or the two
     /// disagree at exactly the moment a member joins: the sync says the
     /// event is after the token, the roster says they are in. The room's
-    /// rows are in stream order, so this is a scan to the token and one
-    /// step back.
+    /// rows are in stream order, so this is one step back from just past
+    /// the token, however long the room is.
     ///
     /// # Errors
     ///
     /// Returns [`RoomError`] if the index cannot be read.
     pub fn li_at_stream(&self, room_id: &str, position: u64) -> Result<Option<i64>, RoomError> {
-        let rows = spindle_store::ReadView::scan_prefix(
-            self.store.as_ref(),
-            &spindle_core::keys::room_stream_prefix(room_id),
-        )?;
-        let mut last = None;
-        for (key, raw) in rows {
-            if spindle_core::keys::room_stream_from_key(&key).is_some_and(|id| id > position) {
-                break;
-            }
-            if let Ok(bytes) = <[u8; 8]>::try_from(raw.as_slice()) {
-                last = Some(i64::from_be_bytes(bytes));
-            }
-        }
-        Ok(last)
+        let prefix = spindle_core::keys::room_stream_prefix(room_id);
+        // The bound is exclusive and the token is not, so it is the row's
+        // own key with one byte more: the next key there could be.
+        let mut end = spindle_core::keys::room_stream(room_id, position);
+        end.push(0);
+        Ok(
+            spindle_store::ReadView::last_before(self.store.as_ref(), &prefix, &end)?
+                .and_then(|(_, raw)| <[u8; 8]>::try_from(raw.as_slice()).ok())
+                .map(i64::from_be_bytes),
+        )
     }
 
     /// The events a room contributed to a stream range, as bodies.
