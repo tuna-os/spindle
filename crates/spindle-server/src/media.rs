@@ -925,7 +925,7 @@ impl Media {
         );
         let cache_hash = blake3::hash(cache_key.as_bytes()).to_hex().to_string();
         if let Some(bytes) = self.blobs.get(&cache_hash).await? {
-            return Ok(("image/png".to_owned(), bytes));
+            return Ok((thumbnail_type(&bytes).to_owned(), bytes));
         }
 
         let source = self
@@ -949,7 +949,7 @@ impl Media {
         // (rename locally, atomic object PUT on S3) means a concurrent
         // request never reads a half-written thumbnail.
         self.blobs.put(&cache_hash, &bytes).await?;
-        Ok(("image/png".to_owned(), bytes))
+        Ok((thumbnail_type(&bytes).to_owned(), bytes))
     }
 
     /// Decode `source` and render the thumbnail, off the async workers and
@@ -1372,6 +1372,11 @@ pub const DEFAULT_MAX_THUMBNAIL_PIXELS: u64 = 40_000_000;
 /// compressible file can declare a huge canvas; decoding it first would
 /// allocate the canvas before any error. The decoder limits back that up for
 /// formats whose header can lie about the allocation it needs.
+///
+/// The thumbnail of a JPEG is a JPEG, and of anything else a PNG. PNG keeps
+/// every pixel exactly, which for a photograph costs five to nine times the
+/// bytes and shows nothing a JPEG source had not already lost. Any other
+/// source may be a drawing, or transparent, and JPEG serves neither.
 fn render_thumbnail(
     source: &[u8],
     width: u32,
@@ -1405,6 +1410,7 @@ fn render_thumbnail(
     limits.max_alloc = Some(max_pixels.saturating_mul(8));
     let mut reader = reader()?;
     reader.limits(limits);
+    let photo = reader.format() == Some(image::ImageFormat::Jpeg);
     started.fetch_add(1, Ordering::Relaxed);
     let decoded = reader.decode().map_err(|error| unreadable(&error))?;
     let resized = if crop {
@@ -1413,13 +1419,37 @@ fn render_thumbnail(
         decoded.resize(width, height, image::imageops::FilterType::Triangle)
     };
     let mut bytes = Vec::new();
-    resized
-        .write_to(
+    if photo {
+        // The encoder takes eight bits a sample, gray or colour.
+        let resized = match resized {
+            gray @ image::DynamicImage::ImageLuma8(_) => gray,
+            other => image::DynamicImage::ImageRgb8(other.into_rgb8()),
+        };
+        resized.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes,
+            THUMBNAIL_JPEG_QUALITY,
+        ))
+    } else {
+        resized.write_to(
             &mut std::io::Cursor::new(&mut bytes),
             image::ImageFormat::Png,
         )
-        .map_err(|error| unreadable(&error))?;
+    }
+    .map_err(|error| unreadable(&error))?;
     Ok(bytes)
+}
+
+/// The quality JPEG thumbnails are made at, of 100. Synapse uses 80.
+const THUMBNAIL_JPEG_QUALITY: u8 = 80;
+
+/// The type of a thumbnail this server made, read from its bytes: the cache
+/// holds PNG thumbnails of JPEG files from before those were made as JPEG.
+fn thumbnail_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else {
+        "image/png"
+    }
 }
 
 /// An opaque, unguessable media ID.
@@ -1910,5 +1940,125 @@ mod tests {
             record.content_disposition(),
             r#"inline; filename="cat.png""#
         );
+    }
+
+    fn as_jpeg(image: impl Into<image::DynamicImage>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image
+            .into()
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut bytes, 92,
+            ))
+            .unwrap();
+        bytes
+    }
+
+    /// Black lines and small squares on white, which JPEG treats worst.
+    fn drawing() -> Vec<u8> {
+        as_jpeg(image::RgbImage::from_fn(800, 600, |x, y| {
+            let line = x % 40 < 3 || y % 40 < 3 || (x / 6 + y / 6) % 5 == 0;
+            image::Rgb([if line { 0 } else { 255 }; 3])
+        }))
+    }
+
+    /// Every sort of JPEG gets a thumbnail that looks like the exact one:
+    /// the sources a phone does not make too, such as the four inks of a
+    /// print file. The two files are generated gradients.
+    #[test]
+    fn a_jpeg_thumbnail_is_close_to_the_exact_one_for_every_sort_of_jpeg() {
+        let gray = as_jpeg(image::GrayImage::from_fn(300, 200, |x, y| {
+            image::Luma([u8::try_from((x + y) % 256).unwrap()])
+        }));
+        let sources: [(&str, &[u8], f64); 4] = [
+            (
+                "cmyk",
+                include_bytes!("../tests/fixtures/media/cmyk.jpg"),
+                2.0,
+            ),
+            (
+                "progressive, subsampled",
+                include_bytes!("../tests/fixtures/media/progressive.jpg"),
+                2.0,
+            ),
+            ("gray", &gray, 2.0),
+            ("a drawing", &drawing(), 6.0),
+        ];
+        for (name, source, most) in sources {
+            for (width, height, crop) in [(96, 96, true), (320, 240, false)] {
+                let bytes = render_thumbnail(
+                    source,
+                    width,
+                    height,
+                    crop,
+                    DEFAULT_MAX_THUMBNAIL_PIXELS,
+                    &AtomicU64::new(0),
+                )
+                .unwrap_or_else(|_| panic!("{name}: no thumbnail"));
+                assert_eq!(thumbnail_type(&bytes), "image/jpeg", "{name}");
+                let made = image::load_from_memory(&bytes).unwrap();
+                assert_eq!(
+                    made.color().has_color(),
+                    name != "gray",
+                    "{name}: {:?}",
+                    made.color()
+                );
+                let source = image::load_from_memory(source).unwrap();
+                let filter = image::imageops::FilterType::Triangle;
+                let exact = if crop {
+                    source.resize_to_fill(width, height, filter)
+                } else {
+                    source.resize(width, height, filter)
+                }
+                .into_rgb8();
+                let made = made.into_rgb8();
+                assert_eq!(made.dimensions(), exact.dimensions(), "{name}");
+                let off: u64 = made
+                    .as_raw()
+                    .iter()
+                    .zip(exact.as_raw())
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum();
+                #[allow(clippy::cast_precision_loss, reason = "a small image")]
+                let mean = off as f64 / made.as_raw().len() as f64;
+                eprintln!("{name} at {width}x{height}: off by {mean:.2} of 255 on average");
+                assert!(mean <= most, "{name} at {width}x{height}: off by {mean}");
+            }
+        }
+    }
+
+    /// Anything that is not a JPEG stays exact, pixel for pixel, whatever
+    /// its uploader called it.
+    #[test]
+    fn a_thumbnail_of_anything_else_stays_exact() {
+        let picture = image::RgbaImage::from_fn(300, 200, |x, y| {
+            let [x, y] = [x, y].map(|at| u8::try_from(at % 256).unwrap());
+            image::Rgba([x, y, 40, x.wrapping_add(y)])
+        });
+        for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let mut source = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::from(picture.clone())
+                .write_to(&mut source, format)
+                .unwrap();
+            let bytes = render_thumbnail(
+                source.get_ref(),
+                96,
+                96,
+                false,
+                DEFAULT_MAX_THUMBNAIL_PIXELS,
+                &AtomicU64::new(0),
+            )
+            .unwrap_or_else(|_| panic!("{format:?}: no thumbnail"));
+            assert_eq!(thumbnail_type(&bytes), "image/png");
+            let exact = image::DynamicImage::from(picture.clone()).resize(
+                96,
+                96,
+                image::imageops::FilterType::Triangle,
+            );
+            assert_eq!(
+                image::load_from_memory(&bytes).unwrap(),
+                exact,
+                "{format:?}"
+            );
+        }
     }
 }
