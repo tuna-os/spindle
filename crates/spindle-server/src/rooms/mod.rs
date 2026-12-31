@@ -3688,6 +3688,8 @@ impl Rooms {
         if !pending {
             return Ok(());
         }
+        // For the user's other clients, as in `forget`.
+        let _position = self.reserve_stream_id();
         spindle_store::Store::delete(
             self.store.as_ref(),
             &spindle_core::keys::user_room(
@@ -3704,7 +3706,6 @@ impl Rooms {
                 room_id,
             ),
         )?;
-        self.wake_sync_waiters();
         Ok(())
     }
 
@@ -4448,6 +4449,12 @@ impl Rooms {
                 "{user_id} is still in {room_id} and cannot forget it"
             )));
         }
+        // No append says that the room is gone, and a sliding sync looks for
+        // nothing while the stream stands still. The position is what shows
+        // the user's other clients that their list is shorter. It is
+        // finished, and the waiters woken, when this returns, so the marker
+        // is there to be read.
+        let _position = self.reserve_stream_id();
         spindle_store::Store::put(
             self.store.as_ref(),
             &spindle_core::keys::user_room(
@@ -4457,9 +4464,6 @@ impl Rooms {
             ),
             &[],
         )?;
-        // The user's other clients list the room until their next sync, and
-        // no append says that it is gone.
-        self.wake_sync_waiters();
         Ok(())
     }
 
