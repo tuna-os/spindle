@@ -721,7 +721,8 @@ text = "A request with no account adds to it."
 "federation.rs Federation.negative" = { caps = ["MAX_KEY_FETCH_ORIGINS"], test = "saturated_origin_cache_and_fetch_slots_refuse_before_network_io", shared_by = "all", at_cap = "refuse", accepted = "Refusing a new origin at the cap is the design: it keeps a live throttle from being evicted, and a semaphore bounds the fetches that a miss makes." }
 "federation.rs Federation.notary_asked" = { sweep = "notary_turn", untested = true, shared_by = "origin", at_cap = "expire" }
 "federation.rs Federation.receipt_queue" = { sweep = "take_edus", untested = true, shared_by = "origin", at_cap = "expire" }
-"federation/edu_outbox.rs EduOutbox.queues" = { none = "peer" }
+"federation/edu_outbox.rs State.queues" = { none = "peer" }
+"federation/edu_outbox.rs State.waiting" = { none = "follows" }
 "federation/outbox.rs State.queues" = { none = "follows" }
 "federation/outbox.rs State.shedding" = { none = "follows" }
 "hub/mod.rs Hub.anchored" = { none = "one-per" }
