@@ -600,14 +600,18 @@ impl FjallStore {
             // Hands any bytes the engine still buffers to the kernel, and
             // refuses if an earlier failure has poisoned it.
             self.db.persist(PersistMode::Buffer)?;
-            // Any failure is put to the engine's own sync, whose answer is
-            // the one that counts: the kernel reports a failed write-back
-            // to every open handle, so if this one was told of it the
-            // engine's will be too, and that poisons the engine as it must.
-            // If the engine can sync, this failed for a reason of its own,
-            // such as no file handle to spare, and the bytes are safe.
-            if !matches!(self.journal.sync(), Ok(true)) {
-                self.db.persist(Durability::Group.persist_mode())?;
+            match self.journal.sync() {
+                Ok(true) => {}
+                // It could not tell which file to sync, so the engine does.
+                Ok(false) => self.db.persist(Durability::Group.persist_mode())?,
+                // Final, whatever the engine's own sync says: a kernel may
+                // report a failed write-back once and then success. Asked
+                // all the same, because where every handle is told, as on
+                // Linux, this is what makes the engine refuse further work.
+                Err(failed) => {
+                    let _ = self.db.persist(Durability::Group.persist_mode());
+                    return Err(StoreError::Backend(format!("journal sync: {failed}")));
+                }
             }
             // A journal rotation that failed meanwhile poisons the engine.
             self.db.persist(PersistMode::Buffer)?;
@@ -650,6 +654,16 @@ impl FjallStore {
     #[doc(hidden)]
     pub fn before_each_sync(&self, before: impl Fn() + Send + Sync + 'static) {
         let _ = self.journal.before.set(Box::new(before));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn own_journal_sync(&self) -> std::io::Result<bool> {
+        self.journal.sync()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_own_sync(&self) {
+        self.journal.fail_next();
     }
 
     /// Fail, and latch, if [`Self::inject_fault`] refuses this write or
