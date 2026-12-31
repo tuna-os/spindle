@@ -19,7 +19,7 @@ use serde_json::Value;
 use spindle_core::EventId;
 
 use super::class::HUB_EVENT_TYPE;
-use super::{ClientTransaction, RoomError, Rooms, edge_ids};
+use super::{ClientTransaction, FanOut, RoomError, Rooms, edge_ids};
 
 /// One live log entry as the hub attests it: position, event, the chain
 /// value recorded when this server sequenced it, and the state root after
@@ -153,7 +153,7 @@ impl Rooms {
                     return Ok(Sequenced::WrongFinal { last });
                 }
             }
-            rooms.ingest(log, room_id, event_id, json, false)?;
+            rooms.ingest(log, room_id, event_id, json, FanOut::Nobody)?;
             let entry = log
                 .get(&EventId::new(event_id))
                 .ok_or_else(|| RoomError::Append(format!("{event_id} was not appended")))?;
@@ -197,9 +197,17 @@ impl Rooms {
                         &transaction.rows(event_id),
                     )?;
                 }
-                return rooms.enqueue_outbound(log, room_id, event_id, json);
+                return rooms.enqueue_outbound(log, room_id, event_id, json, None);
             }
-            rooms.ingest_checked(log, room_id, event_id, json, true, false, transaction)
+            rooms.ingest_checked(
+                log,
+                room_id,
+                event_id,
+                json,
+                FanOut::Room,
+                false,
+                transaction,
+            )
         })
     }
 

@@ -7969,7 +7969,7 @@ impl Rooms {
             },
         )?;
         self.prune_stuck_extremities(log, room_id, &entry.event_id, &json);
-        self.enqueue_outbound(log, room_id, &event_id, &json)?;
+        self.enqueue_outbound(log, room_id, &event_id, &json, None)?;
         Ok(event_id)
     }
 
@@ -7981,12 +7981,16 @@ impl Rooms {
     /// Membership is checked per member — a domain whose only members have
     /// left or been banned gets nothing, because "we used to share a room"
     /// is not an entitlement to what is said now.
+    ///
+    /// `held_by` is a server that already has the event, because it made it
+    /// and handed it here to pass on. It is left out.
     fn enqueue_outbound(
         &self,
         log: &RoomLog,
         room_id: &str,
         event_id: &str,
         json: &Value,
+        held_by: Option<&str>,
     ) -> Result<(), RoomError> {
         let live = self.destinations_in(log, room_id)?;
 
@@ -8041,7 +8045,7 @@ impl Rooms {
             .iter()
             .map(String::as_str)
             .chain(departing)
-            .filter(|domain| admitted(domain))
+            .filter(|domain| Some(*domain) != held_by && admitted(domain))
             .collect();
         // Nothing to queue is not a batch: a room with no remote member
         // writes nothing, so an event stays one batch (`append_batch.rs`).
@@ -8248,7 +8252,7 @@ impl Rooms {
         room_id: &str,
         event_id: &str,
         json: &Value,
-        fan_out: bool,
+        fan_out: FanOut<'_>,
     ) -> Result<(), RoomError> {
         self.ingest_checked(log, room_id, event_id, json, fan_out, false, None)
     }
@@ -8264,7 +8268,7 @@ impl Rooms {
         room_id: &str,
         event_id: &str,
         json: &Value,
-        fan_out: bool,
+        fan_out: FanOut<'_>,
         live_policy: bool,
         transaction: Option<&ClientTransaction<'_>>,
     ) -> Result<(), RoomError> {
@@ -8420,8 +8424,12 @@ impl Rooms {
                 self.note_unheld_redaction(log, room_id, &target, event_id, json)?;
             }
         }
-        if fan_out {
-            self.enqueue_outbound(log, room_id, event_id, json)?;
+        match fan_out {
+            FanOut::Nobody => {}
+            FanOut::Room => self.enqueue_outbound(log, room_id, event_id, json, None)?,
+            FanOut::AllBut(server) => {
+                self.enqueue_outbound(log, room_id, event_id, json, Some(server))?;
+            }
         }
         Ok(())
     }
@@ -9277,6 +9285,18 @@ struct Settling {
     moved: BTreeSet<StateKey>,
     changes: Vec<(StateKey, String)>,
     resolved: bool,
+}
+
+/// Which servers an accepted event is queued for.
+#[derive(Clone, Copy)]
+enum FanOut<'a> {
+    /// None: the event's own server sends it to the room.
+    Nobody,
+    /// Every server in the room.
+    Room,
+    /// Every server in the room but the one that made the event and handed
+    /// it here to pass on.
+    AllBut(&'a str),
 }
 
 /// The room's current state and forward extremities as they stood before
