@@ -6997,32 +6997,12 @@ impl Rooms {
         room_id: &str,
         load: impl FnOnce() -> Result<RoomLog, RoomError>,
     ) -> Result<Arc<RwLock<RoomLog>>, RoomError> {
-        let slot = loop {
-            match self.claim_load(room_id) {
-                Claim::Resident(room) => return Ok(room),
-                Claim::Lead(slot) => break slot,
-                Claim::Follow(slot) => {
-                    let outcome = crate::blocking::section(
-                        &self.metrics,
-                        crate::metrics::BlockingTask::LockWait,
-                        || slot.wait(),
-                    );
-                    if let Some(room) = outcome {
-                        return Ok(room);
-                    }
-                    // The leader's load failed: claim again, which loads
-                    // here unless another waiter got there first.
-                }
-            }
-        };
         // Retires the slot however this ends -- an error or a panic in
         // `load` included -- so no waiter is left waiting for a load that
         // is no longer running.
-        let mut leader = Lead {
-            rooms: self,
-            room_id,
-            slot,
-            outcome: None,
+        let mut leader = match self.claim_or_wait(room_id) {
+            Ok(leader) => leader,
+            Err(room) => return Ok(room),
         };
         let room = Arc::new(RwLock::new(load()?));
         self.metrics.record_registry_lock(true);
@@ -7039,6 +7019,42 @@ impl Rooms {
         leader.outcome = Some(Arc::clone(&room));
         self.enforce_resident_budget();
         Ok(room)
+    }
+
+    /// The turn to load `room_id`, once nobody else is loading it, or the
+    /// room if it is resident by then.
+    fn claim_or_wait<'a>(&'a self, room_id: &'a str) -> Result<Lead<'a>, Arc<RwLock<RoomLog>>> {
+        loop {
+            match self.claim_load(room_id) {
+                Claim::Resident(room) => return Err(room),
+                Claim::Lead(slot) => {
+                    return Ok(Lead {
+                        rooms: self,
+                        room_id,
+                        slot,
+                        outcome: None,
+                    });
+                }
+                Claim::Follow(slot) => {
+                    let outcome = crate::blocking::section(
+                        &self.metrics,
+                        crate::metrics::BlockingTask::LockWait,
+                        || slot.wait(),
+                    );
+                    if let Some(room) = outcome {
+                        return Err(room);
+                    }
+                    // The leader's load failed: claim again, which loads
+                    // here unless another waiter got there first.
+                }
+            }
+        }
+    }
+
+    /// [`Self::claim_or_wait`] for a caller that puts a new room here:
+    /// `None` if the room is resident.
+    fn lead_load<'a>(&'a self, room_id: &'a str) -> Option<Lead<'a>> {
+        self.claim_or_wait(room_id).ok()
     }
 
     /// Who loads `room_id`: nobody, because it is resident; this caller,

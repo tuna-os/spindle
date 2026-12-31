@@ -1601,19 +1601,24 @@ impl Rooms {
         join_id: &str,
         partial: Option<&super::PartialState>,
     ) -> Result<(), RoomError> {
-        let mut open = self
-            .open
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let already_held = open.contains_key(room_id)
-            || RoomStore::new(self.store.as_ref(), room_id)
+        // The seeding is this room's load: whoever asks for the room
+        // meanwhile waits for it, as for any cold load, and never reads a
+        // log that is half there. The registry itself is taken only to
+        // register the room at the end. It used to be held throughout, and
+        // every request that touches any room takes it, so a join of 30,000
+        // members stopped the whole server for as long as it seeded.
+        let mut leader = self.lead_load(room_id);
+        let already_held = match &leader {
+            None => true,
+            Some(_) => RoomStore::new(self.store.as_ref(), room_id)
                 .load()?
-                .is_some();
-        if already_held {
+                .is_some(),
+        };
+        let Some(leader) = leader.as_mut().filter(|_| !already_held) else {
             return Err(RoomError::Append(format!(
                 "{room_id} is already on this server"
             )));
-        }
+        };
 
         // The room's version is the create event's to state, and it
         // decides how every other event here is named. The old code hashed
@@ -1879,8 +1884,12 @@ impl Rooms {
         }
 
         self.attach_log_reader(room_id, &mut log);
-        open.insert(room_id.to_owned(), self.slot(Arc::new(RwLock::new(log))));
-        drop(open);
+        let room = Arc::new(RwLock::new(log));
+        self.open
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(room_id.to_owned(), self.slot(Arc::clone(&room)));
+        leader.outcome = Some(room);
         drop(seeding);
         self.enforce_resident_budget();
         Ok(())

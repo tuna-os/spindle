@@ -252,3 +252,79 @@ async fn rooms_are_locked_but_the_registry_is_not() {
          request for every other room -- which is the thing per-room locks removed"
     );
 }
+
+/// A remote join writes the room's whole state, seconds of it for a large
+/// room. Every request that touches any room reads the registry, so the
+/// registry has to stay readable meanwhile: `resident_count` is `None`
+/// while someone holds it exclusively.
+#[test]
+fn seeding_a_joined_room_leaves_the_registry_free() {
+    use spindle_server::rooms::Rooms;
+    use spindle_server::signing::ServerKey;
+
+    let resident_dir = TempDir::new().unwrap();
+    let resident_store = Arc::new(FjallStore::open(resident_dir.path()).unwrap());
+    let key = ServerKey::load_or_create(resident_store.as_ref()).unwrap();
+    let resident = Rooms::new(Arc::clone(&resident_store), "resident.example");
+    let alice = "@alice:resident.example";
+    let nothing = serde_json::Map::new();
+    let room = resident
+        .create(
+            alice,
+            key.pair(),
+            None,
+            None,
+            Some("public_chat"),
+            &[],
+            &[],
+            Some("11"),
+            None,
+            None,
+            &nothing,
+        )
+        .unwrap();
+    let mut join_id = String::new();
+    for index in 0..200 {
+        let user = format!("@m{index}:resident.example");
+        join_id = resident
+            .set_membership(&room, &user, &user, "join", None, key.pair())
+            .unwrap();
+    }
+    let (state, auth) = resident.federation_state(&room, &join_id).unwrap();
+    let bodies = |events: Vec<(String, Value)>| -> Vec<Value> {
+        events.into_iter().map(|(_, body)| body).collect()
+    };
+    let (state, auth) = (bodies(state), bodies(auth));
+    let join = resident.pdu(&room, &join_id).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let joining = Rooms::new(Arc::clone(&store), "joining.example");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let free_while_seeding = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut free = 0;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                // The room's rows are arriving and it is not registered yet.
+                let before = store.journalled();
+                if before > 0 && joining.resident_count() == Some(0) && store.journalled() > before
+                {
+                    free += 1;
+                }
+                std::thread::yield_now();
+            }
+            free
+        });
+        joining
+            .join_remote(&room, &state, &auth, &join, &join_id, None)
+            .unwrap();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        watcher.join().unwrap()
+    });
+    assert!(
+        free_while_seeding > 0,
+        "the registry was held for the whole of the seeding"
+    );
+    assert_eq!(joining.resident_count(), Some(1));
+    assert_eq!(joining.state(&room).unwrap().len(), state.len() + 1);
+}
