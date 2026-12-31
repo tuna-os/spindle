@@ -10,12 +10,19 @@
 //! page of each ([`head`]).
 //!
 //! The index is a hint about where rows are, never the rows themselves:
-//! every row stays in the store, so a restart loses nothing. It can be a
-//! little high (a row put after the count) but never low for a row written
-//! through [`OutboxIndex::enqueue`], because the count is raised before the
-//! row is put. A row written any other way (an import, a test) is found by
-//! the rescan ([`OutboxIndex::rescan`]) the loop runs when the index is
-//! empty and every [`RESCAN_EVERY`].
+//! every row stays in the store, so a restart loses nothing. A destination
+//! with rows written through [`OutboxIndex::enqueue`] is always listed: it
+//! is listed before its row is put, and forgotten only when a read that no
+//! enqueue overlapped found nothing ([`OutboxIndex::found_empty`]). Its
+//! count is only a count, and does not decide that.
+//!
+//! The loop rescans the store every [`RESCAN_EVERY`] all the same
+//! ([`OutboxIndex::rescan`]), and after a scan that failed. It does not
+//! rescan because the index is empty: that is what a server with nothing to
+//! send looks like, and the scan costs what the server ever delivered, since
+//! the engine steps over the marker of every deleted row until a compaction
+//! removes it. No other process can write the store while a server has it
+//! open, so rows put by an offline tool are found by the scan at start-up.
 //!
 //! A row holds a reference to the event, not a copy of it ([`reference`]):
 //! the room already stores the body once, with the event, and a pass reads
@@ -34,7 +41,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use spindle_core::keys;
 use spindle_store::{BatchOp, Durability, FjallStore, ReadView, Store, StoreError};
@@ -47,8 +54,7 @@ use crate::metrics::Metrics;
 /// has no patience setting. Past it the oldest are dropped.
 pub const MAX_QUEUED_PER_DESTINATION: usize = 5_000;
 
-/// How often the loop looks for rows the index was not told about, on top
-/// of looking whenever the index is empty.
+/// How often the loop looks for rows the index was not told about.
 pub(super) const RESCAN_EVERY: Duration = Duration::from_secs(300);
 
 /// The two lists a pass picks destinations from, each with its own place
@@ -69,6 +75,9 @@ pub(super) struct Queue {
     /// Changes whenever a row is queued, so a pass that found nothing can
     /// tell that nothing has been queued since it looked.
     pub generation: u64,
+    /// Enqueues that have counted their row and may not have put it yet: a
+    /// read meanwhile can miss it.
+    pub writing: u32,
 }
 
 #[derive(Default)]
@@ -79,6 +88,8 @@ struct State {
     shedding: HashSet<String>,
     /// Where the last pass stopped, per [`Turn`].
     cursors: [Option<String>; 2],
+    /// When a scan last read the whole outbox; `None` until one has.
+    scanned: Option<Instant>,
 }
 
 /// See the module documentation.
@@ -95,10 +106,12 @@ pub(super) const PAGE_FULL: &str = "outbox page full";
 
 /// The first `limit` rows queued for `destination`, oldest first. Reads
 /// only those: the scan stops at the page, however long the queue is.
-pub(super) fn head(store: &FjallStore, destination: &str, limit: usize) -> Vec<OutboxRow> {
+/// `None` when the store could not be read, which says nothing about
+/// whether there are rows.
+pub(super) fn head(store: &FjallStore, destination: &str, limit: usize) -> Option<Vec<OutboxRow>> {
     let mut rows = Vec::new();
     if limit == 0 {
-        return rows;
+        return Some(rows);
     }
     let read = ReadView::visit_prefix(
         store,
@@ -114,9 +127,12 @@ pub(super) fn head(store: &FjallStore, destination: &str, limit: usize) -> Vec<O
     match read {
         Ok(()) => {}
         Err(StoreError::Backend(reason)) if reason == PAGE_FULL => {}
-        Err(error) => tracing::warn!(destination, "cannot read the outbox: {error}"),
+        Err(error) => {
+            tracing::warn!(destination, "cannot read the outbox: {error}");
+            return None;
+        }
     }
-    rows
+    Some(rows)
 }
 
 /// The first byte of a row that refers to a stored event. A row from
@@ -263,16 +279,32 @@ impl OutboxIndex {
             return;
         }
         let mut state = self.lock();
+        state.scanned = Some(Instant::now());
+        let mut raised = false;
         for (destination, rows) in found {
             let queue = state.queues.entry(destination).or_insert(Queue {
                 rows: 0,
                 generation: 0,
+                writing: 0,
             });
             if rows > queue.rows {
                 queue.rows = rows;
                 queue.generation += 1;
+                raised = true;
             }
         }
+        drop(state);
+        if raised {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Whether the store is due another scan: [`RESCAN_EVERY`] after the
+    /// last, or at once when the last could not read it all.
+    pub(super) fn rescan_due(&self) -> bool {
+        self.lock()
+            .scanned
+            .is_none_or(|scanned| scanned.elapsed() >= RESCAN_EVERY)
     }
 
     /// Wait until rows are queued. An enqueue that happened while nobody
@@ -283,6 +315,7 @@ impl OutboxIndex {
     }
 
     /// Whether no destination has rows.
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.lock().queues.is_empty()
     }
@@ -299,8 +332,9 @@ impl OutboxIndex {
     ///
     /// # Errors
     ///
-    /// Returns the store's error if the rows cannot be written; the counts
-    /// are undone.
+    /// Returns the store's error if the rows cannot be written, and the
+    /// counts are undone; or if they cannot be made durable, and the counts
+    /// stay, as the rows do.
     pub fn enqueue(
         &self,
         store: &FjallStore,
@@ -308,39 +342,23 @@ impl OutboxIndex {
         queued: &[(&str, u64)],
         row: &[u8],
     ) -> Result<(), StoreError> {
-        let excess: Vec<(&str, usize)> = {
-            let mut state = self.lock();
-            let mut excess = Vec::new();
-            for (destination, _) in queued {
-                let bounded = state.shedding.contains(*destination);
-                let queue = state
-                    .queues
-                    .entry((*destination).to_owned())
-                    .or_insert(Queue {
-                        rows: 0,
-                        generation: 0,
-                    });
-                queue.rows += 1;
-                queue.generation += 1;
-                let rows = usize::try_from(queue.rows).unwrap_or(usize::MAX);
-                if bounded && rows > self.cap {
-                    excess.push((*destination, rows - self.cap + self.cap / 10));
-                }
-            }
-            excess
-        };
+        let excess = self.announce(queued);
         let ops: Vec<BatchOp> = queued
             .iter()
             .map(|(destination, seq)| {
                 BatchOp::Put(keys::federation_outbox(destination, *seq), row.to_vec())
             })
             .collect();
-        if let Err(error) = Store::commit_ops(store, &ops, Durability::Group) {
+        let put = Store::commit_ops_deferred(store, &ops);
+        // Every read from here on sees the rows, synced or not.
+        self.written(queued);
+        if let Err(error) = put {
             for (destination, _) in queued {
                 self.release(destination, 1);
             }
             return Err(error);
         }
+        Store::sync(store, Durability::Group)?;
         for (destination, excess) in excess {
             self.shed(store, metrics, destination, excess);
         }
@@ -350,11 +368,48 @@ impl OutboxIndex {
         Ok(())
     }
 
+    /// Count the rows about to be put and list their destinations. Returns
+    /// how many of the oldest to drop for each queue now past its bound.
+    fn announce<'a>(&self, queued: &[(&'a str, u64)]) -> Vec<(&'a str, usize)> {
+        let mut state = self.lock();
+        let mut excess = Vec::new();
+        for (destination, _) in queued {
+            let bounded = state.shedding.contains(*destination);
+            let queue = state
+                .queues
+                .entry((*destination).to_owned())
+                .or_insert(Queue {
+                    rows: 0,
+                    generation: 0,
+                    writing: 0,
+                });
+            queue.rows += 1;
+            queue.generation += 1;
+            queue.writing += 1;
+            let rows = usize::try_from(queue.rows).unwrap_or(usize::MAX);
+            if bounded && rows > self.cap {
+                excess.push((*destination, rows - self.cap + self.cap / 10));
+            }
+        }
+        excess
+    }
+
+    /// The rows [`Self::enqueue`] counted for `queued` are put, or never will
+    /// be.
+    fn written(&self, queued: &[(&str, u64)]) {
+        let mut state = self.lock();
+        for (destination, _) in queued {
+            if let Some(queue) = state.queues.get_mut(*destination) {
+                queue.writing = queue.writing.saturating_sub(1);
+            }
+        }
+    }
+
     /// Drop the oldest `excess` rows of `destination`'s queue and count
     /// them.
     fn shed(&self, store: &FjallStore, metrics: &Metrics, destination: &str, excess: usize) {
         let mut dropped = 0_u64;
-        for (key, _) in head(store, destination, excess) {
+        for (key, _) in head(store, destination, excess).unwrap_or_default() {
             if Store::delete(store, &key).is_ok() {
                 dropped += 1;
             }
@@ -373,22 +428,38 @@ impl OutboxIndex {
     }
 
     /// `rows` rows of `destination` are gone: delivered or dropped.
+    ///
+    /// At zero the destination stays listed until a read finds it empty. A
+    /// count can be short of the rows: when a full queue drops its oldest
+    /// while a transaction carries the same ones, both release them.
     pub(super) fn release(&self, destination: &str, rows: u64) {
-        let mut state = self.lock();
-        let Some(queue) = state.queues.get_mut(destination) else {
-            return;
-        };
-        queue.rows = queue.rows.saturating_sub(rows);
-        if queue.rows == 0 {
-            state.queues.remove(destination);
+        if let Some(queue) = self.lock().queues.get_mut(destination) {
+            queue.rows = queue.rows.saturating_sub(rows);
+        }
+    }
+
+    /// [`Self::release`] after a delivery, and forget `destination` if that
+    /// was the last of its queue, so that the next pass does not spend a
+    /// slot on finding out.
+    pub(super) fn delivered(&self, store: &FjallStore, destination: &str, rows: u64) {
+        self.release(destination, rows);
+        let seen = self.lock().queues.get(destination).copied();
+        if let Some(seen) = seen
+            && seen.rows == 0
+            && seen.writing == 0
+            && let Some(rows) = head(store, destination, 1)
+            && rows.is_empty()
+        {
+            self.found_empty(destination, seen);
         }
     }
 
     /// A read of `destination` found no rows. Forget it, unless a row was
-    /// queued since `seen` was taken.
+    /// queued since `seen` was taken, or was counted before that and may
+    /// have been put after the read.
     pub(super) fn found_empty(&self, destination: &str, seen: Queue) {
         let mut state = self.lock();
-        if state.queues.get(destination) == Some(&seen) {
+        if seen.writing == 0 && state.queues.get(destination) == Some(&seen) {
             state.queues.remove(destination);
         }
     }
@@ -438,6 +509,8 @@ fn rotated(sorted: Vec<String>, after: Option<&str>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future as _;
+
     use super::*;
 
     fn store() -> (tempfile::TempDir, FjallStore) {
@@ -505,7 +578,7 @@ mod tests {
         }
         Store::put(&store, &keys::federation_outbox("b.example", 1), b"{}").unwrap();
         let before = store.scanned();
-        let page = head(&store, "a.example", 50);
+        let page = head(&store, "a.example", 50).unwrap();
         assert_eq!(page.len(), 50);
         assert_eq!(store.scanned() - before, 50);
         assert_eq!(
@@ -535,6 +608,124 @@ mod tests {
         assert_eq!(index.queued("a.example"), 0);
     }
 
+    /// Send everything listed for "peer", the way passes and deliveries do,
+    /// and say how many rows that was.
+    fn send_all(store: &FjallStore, index: &OutboxIndex) -> usize {
+        let mut sent = 0;
+        while let Some(seen) = index.snapshot().get("peer").copied() {
+            let rows = head(store, "peer", 50).unwrap();
+            if rows.is_empty() {
+                index.found_empty("peer", seen);
+                continue;
+            }
+            for (key, _) in &rows {
+                Store::delete(store, key).unwrap();
+            }
+            sent += rows.len();
+            index.delivered(store, "peer", rows.len() as u64);
+        }
+        sent
+    }
+
+    /// A pass can look between the count and the row, and find nothing. The
+    /// row must stay listed, since nothing else looks for it.
+    #[test]
+    fn a_row_counted_but_not_yet_put_is_not_forgotten() {
+        let (_dir, store) = store();
+        let index = OutboxIndex::load(&store);
+        let queued = [("peer", 1)];
+        index.announce(&queued);
+        let seen = index.snapshot()["peer"];
+        assert!(head(&store, "peer", 50).unwrap().is_empty());
+        index.found_empty("peer", seen);
+        Store::put(&store, &keys::federation_outbox("peer", 1), b"{}").unwrap();
+        index.written(&queued);
+        // Nor by that same look, arriving late.
+        index.found_empty("peer", seen);
+        assert_eq!(send_all(&store, &index), 1);
+        assert!(index.is_empty());
+    }
+
+    /// The same from threads: queueing races passes and deliveries.
+    #[test]
+    fn a_row_queued_while_a_pass_looks_is_never_left_unlisted() {
+        let (_dir, store) = store();
+        let metrics = Metrics::default();
+        let index = OutboxIndex::load(&store);
+        let sent = std::thread::scope(|scope| {
+            let queueing: Vec<_> = (0..4_u64)
+                .map(|writer| {
+                    let (store, index, metrics) = (&store, &index, &metrics);
+                    scope.spawn(move || {
+                        for number in 0..500 {
+                            let seq = number * 4 + writer;
+                            index
+                                .enqueue(store, metrics, &[("peer", seq)], b"{}")
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let mut sent = 0;
+            loop {
+                let last = queueing
+                    .iter()
+                    .all(std::thread::ScopedJoinHandle::is_finished);
+                sent += send_all(&store, &index);
+                if last {
+                    return sent;
+                }
+            }
+        });
+        assert_eq!(sent, 2_000);
+        assert!(index.is_empty());
+    }
+
+    /// A full queue drops its oldest rows while a transaction carries the
+    /// same ones: they are released twice, and the rest are still sent.
+    #[test]
+    fn a_count_short_of_the_rows_does_not_hide_them() {
+        let (_dir, store) = store();
+        let metrics = Metrics::default();
+        let index = OutboxIndex::with_cap(&store, 60);
+        for seq in 1..=60 {
+            index
+                .enqueue(&store, &metrics, &[("peer", seq)], b"{}")
+                .unwrap();
+        }
+        let in_flight = head(&store, "peer", 50).unwrap();
+        index.set_shedding(["peer".to_owned()]);
+        for seq in 61..=70 {
+            index
+                .enqueue(&store, &metrics, &[("peer", seq)], b"{}")
+                .unwrap();
+        }
+        for (key, _) in &in_flight {
+            Store::delete(&store, key).unwrap();
+        }
+        index.delivered(&store, "peer", in_flight.len() as u64);
+        // More of the same, until the count is spent.
+        index.delivered(&store, "peer", index.queued("peer"));
+        assert_eq!(index.queued("peer"), 0);
+        assert_eq!(send_all(&store, &index), 20);
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn a_scan_that_finds_a_row_wakes_the_loop_and_is_not_due_again() {
+        let (_dir, store) = store();
+        let index = OutboxIndex::load(&store);
+        assert!(!index.rescan_due(), "the scan at start-up counts");
+        index.lock().scanned = None;
+        assert!(index.rescan_due(), "a scan that failed is tried again");
+        Store::put(&store, &keys::federation_outbox("late.example", 1), b"{}").unwrap();
+        index.rescan(&store);
+        assert!(!index.rescan_due());
+        let mut woken = std::pin::pin!(index.enqueued());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(woken.as_mut().poll(&mut context).is_ready());
+    }
+
     #[test]
     fn a_full_queue_drops_the_oldest_and_counts_them() {
         let (_dir, store) = store();
@@ -546,7 +737,7 @@ mod tests {
                 .enqueue(&store, &metrics, &[("dead.example", seq)], b"{}")
                 .unwrap();
         }
-        let left = head(&store, "dead.example", 100);
+        let left = head(&store, "dead.example", 100).unwrap();
         assert!(left.len() <= 20, "{} rows left", left.len());
         assert_eq!(left.len() as u64, index.queued("dead.example"));
         assert_eq!(

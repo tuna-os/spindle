@@ -907,14 +907,19 @@ async fn a_live_peer_is_not_kept_waiting_behind_dead_servers() {
 
     for seq in 0..3_u64 {
         let dead = hanging_server().await;
-        spindle_store::Store::put(
-            harness.store.as_ref(),
-            &spindle_core::keys::federation_outbox(&dead, u64::MAX - seq),
-            json!({ "type": "m.room.message", "content": {} })
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap();
+        harness
+            .state
+            .rooms
+            .outbox()
+            .enqueue(
+                &harness.store,
+                &harness.state.metrics,
+                &[(&dead, u64::MAX - seq)],
+                json!({ "type": "m.room.message", "content": {} })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
     }
     // Let the drain loop pick the dead destinations up and start waiting.
     tokio::time::sleep(Duration::from_millis(500)).await;

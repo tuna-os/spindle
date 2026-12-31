@@ -234,9 +234,12 @@ pub(super) fn catch_up(rows: Vec<OutboxRow>) -> (Vec<OutboxRow>, Vec<Vec<u8>>) {
     (kept, dropped)
 }
 
-/// What the store has queued for `destination`, oldest first.
-pub(super) fn queued(store: &FjallStore, destination: &str) -> Vec<OutboxRow> {
-    ReadView::scan_prefix(store, &keys::federation_outbox_prefix(destination)).unwrap_or_default()
+/// What the store has queued for `destination`, oldest first; `None` when
+/// it could not be read.
+pub(super) fn queued(store: &FjallStore, destination: &str) -> Option<Vec<OutboxRow>> {
+    ReadView::scan_prefix(store, &keys::federation_outbox_prefix(destination))
+        .inspect_err(|error| tracing::warn!(destination, "cannot read the outbox: {error}"))
+        .ok()
 }
 
 /// Cut `rows`, `destination`'s queue, for a catch-up: delete what it will
