@@ -158,7 +158,7 @@ async fn serve() -> ExitCode {
         Arc::clone(&wedged),
         federation_handle,
     );
-    let served = axum::serve(listener, service)
+    let served = axum::serve(without_delay(listener), service)
         .with_graceful_shutdown(stop)
         .await;
     if let Some(listener) = federation {
@@ -474,7 +474,8 @@ async fn serve_federation(
     let task = tokio::spawn({
         let handle = handle.clone();
         async move {
-            if let Err(error) = axum_server::bind_rustls(address, tls)
+            if let Err(error) = axum_server::bind(address)
+                .acceptor(federation_acceptor(tls))
                 .handle(handle)
                 .serve(service)
                 .await
@@ -484,6 +485,32 @@ async fn serve_federation(
         }
     });
     Some(FederationListener { handle, task })
+}
+
+/// Send each write as it is made (`TCP_NODELAY`) on every connection that
+/// `listener` accepts.
+///
+/// Without it the kernel holds a small write back while an earlier one is
+/// unacknowledged, and the client's kernel holds that acknowledgement back
+/// too, for 40 ms on Linux. HTTP/2 writes an answer in several pieces, and
+/// the last one often waited for that timer. The server's own buffers
+/// already join what belongs together.
+fn without_delay(
+    listener: TcpListener,
+) -> axum::serve::TapIo<TcpListener, fn(&mut tokio::net::TcpStream)> {
+    axum::serve::ListenerExt::tap_io(listener, |stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!("cannot set TCP_NODELAY on a connection: {error}");
+        }
+    })
+}
+
+/// [`without_delay`] and then TLS, for the federation listener.
+fn federation_acceptor(
+    tls: axum_server::tls_rustls::RustlsConfig,
+) -> axum_server::tls_rustls::RustlsAcceptor<axum_server::accept::NoDelayAcceptor> {
+    axum_server::tls_rustls::RustlsAcceptor::new(tls)
+        .acceptor(axum_server::accept::NoDelayAcceptor::new())
 }
 
 /// Resolve on the first shutdown signal.
@@ -570,5 +597,60 @@ fn warn_if_proxy_unset(bind: &str, trusted: &[spindle_server::client_addr::Trust
             "listening on loopback with no [server] trusted_proxies: behind a reverse proxy \
              all clients share one source address and one login and registration limit"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::serve::Listener as _;
+    use axum_server::accept::Accept as _;
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_to_the_main_listener_sends_without_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut listener = without_delay(listener);
+        let _client = TcpStream::connect(address).await.unwrap();
+        let (accepted, _) = listener.accept().await;
+        assert!(accepted.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    #[expect(deprecated, reason = "ring, as in serve_federation")]
+    async fn a_connection_to_the_federation_listener_sends_without_delay() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+            issued.cert.pem().into_bytes(),
+            issued.signing_key.serialize_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(issued.cert.der().clone()).unwrap();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connected = tokio::spawn(async move {
+            client
+                .connect(
+                    "localhost".try_into().unwrap(),
+                    TcpStream::connect(address).await.unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let (accepted, _) = federation_acceptor(tls).accept(stream, ()).await.unwrap();
+        assert!(accepted.get_ref().0.nodelay().unwrap());
+        connected.await.unwrap();
     }
 }
