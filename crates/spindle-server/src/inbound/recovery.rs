@@ -43,6 +43,10 @@ use crate::signing::ServerKey;
 
 const MAX_RECOVERED_EVENTS: usize = 512;
 const MAX_RECOVERED_BYTES: usize = 16 * 1024 * 1024;
+/// How many events one `get_missing_events` asks for.
+const MISSING_EVENTS_LIMIT: usize = 100;
+/// How many ends of one window the next one is asked from.
+const MAX_WINDOW_ENDS: usize = 20;
 /// One predecessor recovery attempt against one peer.
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The whole of a gap acceptance: `/state_ids`, the missing bodies, and the
@@ -1682,33 +1686,74 @@ async fn recover(
     missing: (Vec<String>, Vec<String>),
     keys: &mut HashMap<String, PeerKeys>,
 ) -> Result<(), Failure> {
-    let mut offered = BTreeMap::new();
-    if !missing.0.is_empty() {
-        let heads = state.rooms.remote_recovery_heads(room_id)?;
-        let events = state
-            .federation
-            .remote_missing_events(peer, room_id, &heads, std::slice::from_ref(&latest.id), 100)
-            .await
-            .map_err(|error| Failure::from_peer(&error))?;
-        for event in events {
-            // Name the response before selecting the ancestors actually cited
-            // by this event. Unrelated response events never reach storage.
-            let CanonicalJsonValue::Object(canonical) = CanonicalJsonValue::try_from(event.clone())
-                .map_err(|error| Failure::Invalid(error.to_string()))?
-            else {
-                return Err(Failure::Invalid(
-                    "missing-events response contains a non-object".to_owned(),
-                ));
-            };
-            let parsed = spindle_core::Pdu::from_remote(version.clone(), canonical)
-                .map_err(|error| Failure::Invalid(format!("missing event: {error:?}")))?;
-            offered.insert(parsed.event_id().as_str().to_owned(), event);
-        }
-    }
+    let heads = if missing.0.is_empty() {
+        Vec::new()
+    } else {
+        state.rooms.remote_recovery_heads(room_id)?
+    };
+    let mut offered = if missing.0.is_empty() {
+        BTreeMap::new()
+    } else {
+        let latest = std::slice::from_ref(&latest.id);
+        name_window(
+            version,
+            state
+                .federation
+                .remote_missing_events(peer, room_id, &heads, latest, MISSING_EVENTS_LIMIT)
+                .await
+                .map_err(|error| Failure::from_peer(&error))?,
+        )?
+    };
     let mut pending: BTreeSet<String> = missing.0.into_iter().collect();
     let mut predecessors = BTreeMap::new();
+    let mut waiting_on = BTreeMap::new();
+    // What the last window did not hold, with a recovered event citing it.
+    let mut beyond: BTreeMap<String, String> = BTreeMap::new();
+    let mut citing: HashMap<String, String> = HashMap::new();
+    let mut windowed = true;
+    let mut had = 0;
     let mut bytes = 0;
-    while let Some(id) = pending.pop_first() {
+    loop {
+        let Some(id) = pending.pop_first() else {
+            let Some((first, _)) = beyond.first_key_value() else {
+                break;
+            };
+            if windowed && predecessors.len() > had {
+                // The peer's window was shorter than the gap: Synapse gives
+                // 20 events however many are asked for. Ask from where it
+                // ended. One `/event` for each event past it is a round
+                // trip each, in a row, and a few hundred of them outlast
+                // `RECOVERY_TIMEOUT`.
+                had = predecessors.len();
+                let from: BTreeSet<&String> = beyond.values().take(MAX_WINDOW_ENDS).collect();
+                let from: Vec<String> = from.into_iter().cloned().collect();
+                offered = match state
+                    .federation
+                    .remote_missing_events(peer, room_id, &heads, &from, MISSING_EVENTS_LIMIT)
+                    .await
+                {
+                    Ok(events) => name_window(version, events)?,
+                    // The first window was answered, so this is about this
+                    // question: `/event` may still answer.
+                    Err(_) => BTreeMap::new(),
+                };
+                pending.extend(std::mem::take(&mut beyond).into_keys());
+            } else {
+                // A window with nothing in it that was needed: the peer has
+                // no more to offer this way.
+                windowed = false;
+                let first = first.clone();
+                beyond.remove(&first);
+                let body = state
+                    .federation
+                    .remote_event(peer, &first)
+                    .await
+                    .map_err(|error| Failure::from_peer(&error))?;
+                offered.insert(first.clone(), body);
+                pending.insert(first);
+            }
+            continue;
+        };
         if predecessors.contains_key(&id) || !predecessor_missing(state, room_id, &id)? {
             continue;
         }
@@ -1720,13 +1765,10 @@ async fn recover(
                 "dependency recovery event budget exceeded".to_owned(),
             ));
         }
-        let body = match offered.remove(&id) {
-            Some(body) => body,
-            None => state
-                .federation
-                .remote_event(peer, &id)
-                .await
-                .map_err(|error| Failure::from_peer(&error))?,
+        let Some(body) = offered.remove(&id) else {
+            let child = citing.get(&id).unwrap_or(&latest.id).clone();
+            beyond.insert(id, child);
+            continue;
         };
         charge(&body, &mut bytes, MAX_RECOVERED_BYTES)?;
         let event = verify(state, room_id, version, &body, Some(&id), keys)
@@ -1740,7 +1782,11 @@ async fn recover(
         let (parents, _) = state
             .rooms
             .missing_remote_dependencies(room_id, &event.body)?;
-        pending.extend(parents);
+        for parent in &parents {
+            citing.entry(parent.clone()).or_insert_with(|| id.clone());
+        }
+        pending.extend(parents.iter().cloned());
+        waiting_on.insert(id.clone(), parents);
         predecessors.insert(id, event.body);
     }
     state
@@ -1759,37 +1805,84 @@ async fn recover(
     .await?;
     // Pushed events must have real predecessor state. Never seed their state
     // from a peer's claimed current snapshot when its predecessors are absent.
-    while !predecessors.is_empty() {
-        let mut ready = Vec::new();
-        for (id, body) in &predecessors {
-            if state
-                .rooms
-                .missing_remote_dependencies(room_id, body)?
-                .0
-                .is_empty()
-            {
-                ready.push(id.clone());
-            }
-        }
-        if ready.is_empty() {
-            return Err(Failure::Invalid(
-                "recovered predecessor graph is incomplete or cyclic".to_owned(),
-            ));
-        }
-        for id in ready {
-            let body = predecessors
-                .remove(&id)
-                .expect("ready predecessor is pending");
-            if let Err(error) = state.rooms.receive_remote(room_id, &id, &body)
-                && predecessor_missing(state, room_id, &id)?
-            {
-                return Err(Failure::Invalid(format!(
-                    "recovered predecessor refused: {error}"
-                )));
-            }
+    for id in parents_first(&waiting_on)? {
+        let Some(body) = predecessors.get(&id) else {
+            continue;
+        };
+        if let Err(error) = state.rooms.receive_remote(room_id, &id, body)
+            && predecessor_missing(state, room_id, &id)?
+        {
+            return Err(Failure::Invalid(format!(
+                "recovered predecessor refused: {error}"
+            )));
         }
     }
     Ok(())
+}
+
+/// Name each event of a missing-events window by its own hash, before the
+/// ancestors actually cited are taken from it. Unrelated events in the
+/// answer never reach storage.
+fn name_window(
+    version: &RoomVersionId,
+    events: Vec<Value>,
+) -> Result<BTreeMap<String, Value>, Failure> {
+    let mut offered = BTreeMap::new();
+    for event in events {
+        let CanonicalJsonValue::Object(canonical) = CanonicalJsonValue::try_from(event.clone())
+            .map_err(|error| Failure::Invalid(error.to_string()))?
+        else {
+            return Err(Failure::Invalid(
+                "missing-events response contains a non-object".to_owned(),
+            ));
+        };
+        let parsed = spindle_core::Pdu::from_remote(version.clone(), canonical)
+            .map_err(|error| Failure::Invalid(format!("missing event: {error:?}")))?;
+        offered.insert(parsed.event_id().as_str().to_owned(), event);
+    }
+    Ok(offered)
+}
+
+/// The recovered events, each after the ones it waits on, from the parents
+/// each was found to lack. A parent that is not among them has been placed
+/// since. Each event is looked at once: asking the room again which are
+/// ready, after each, is quadratic in a gap that is one long line.
+fn parents_first(waiting_on: &BTreeMap<String, Vec<String>>) -> Result<Vec<String>, Failure> {
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut left: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, parents) in waiting_on {
+        let parents: BTreeSet<&String> = parents
+            .iter()
+            .filter(|parent| waiting_on.contains_key(*parent))
+            .collect();
+        left.insert(id.clone(), parents.len());
+        for parent in parents {
+            children.entry(parent.clone()).or_default().push(id.clone());
+        }
+    }
+    let mut ready: VecDeque<String> = left
+        .iter()
+        .filter(|(_, waits)| **waits == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut ordered = Vec::with_capacity(left.len());
+    while let Some(id) = ready.pop_front() {
+        for child in children.remove(&id).into_iter().flatten() {
+            if let Some(waits) = left.get_mut(&child) {
+                *waits -= 1;
+                if *waits == 0 {
+                    ready.push_back(child);
+                }
+            }
+        }
+        ordered.push(id);
+    }
+    if ordered.len() < left.len() {
+        return Err(Failure::Invalid(
+            "recovered predecessor graph is incomplete or cyclic".to_owned(),
+        ));
+    }
+    Ok(ordered)
 }
 
 fn predecessor_missing(state: &Peers<'_>, room_id: &str, id: &str) -> Result<bool, Failure> {
