@@ -21,6 +21,9 @@ pub struct Devices {
     /// the same `prev_id`, or reach a peer's queue in the opposite order to
     /// their ids, and the peer would see a gap that is not one and refetch.
     chain: std::sync::Mutex<()>,
+    /// Held while one one-time key is picked and deleted. Not across the
+    /// sync, so claims do not wait for each other's disk.
+    taking: std::sync::Mutex<()>,
     /// One turn per remote user whose device-list update is being applied,
     /// held across the refetch a gap triggers. Updates that arrive while a
     /// refetch is in flight wait for it and then find themselves covered by
@@ -65,6 +68,7 @@ impl Devices {
         Self {
             store,
             chain: std::sync::Mutex::new(()),
+            taking: std::sync::Mutex::new(()),
             turns: std::sync::Mutex::new(HashMap::new()),
             refetches: std::sync::Mutex::new(HashMap::new()),
             reset_approvals: std::sync::Mutex::new(HashMap::new()),
@@ -204,17 +208,13 @@ impl Devices {
         Ok(counts)
     }
 
-    /// Take one one-time key of `algorithm`, deleting it as it is handed out.
+    /// Take one one-time key of `algorithm`, deleting it.
     ///
     /// The delete is the point: a one-time key used twice is the compromise
-    /// Olm's forward secrecy exists to prevent, so the hand-out and the
-    /// removal are one operation, and a second claim gets a different key or
-    /// none.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] if the scan or delete fails.
-    pub fn claim_one_time_key(
+    /// Olm's forward secrecy exists to prevent, so a second claim gets a
+    /// different key or none. The delete is not on disk yet: only
+    /// [`Self::claim_keys`], which sees to that, may hand the key out.
+    fn take_one_time_key(
         &self,
         user_id: &str,
         device_id: &str,
@@ -226,6 +226,10 @@ impl Devices {
             device_id,
             format!("{algorithm}:").as_bytes(),
         );
+        let _taking = self
+            .taking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((key, bytes)) = ReadView::scan_prefix(self.store.as_ref(), &prefix)?
             .into_iter()
             .next()
@@ -233,9 +237,6 @@ impl Devices {
             return Ok(None);
         };
         Store::delete(self.store.as_ref(), &key)?;
-        // Before the key is handed out: a claim that a crash undoes would
-        // serve the same one-time key to a second sender (#810).
-        Store::sync(self.store.as_ref(), spindle_store::Durability::Group)?;
         let device_prefix = keys::device_scoped(Keyspace::OneTimeKeys, user_id, device_id, &[]);
         let key_id = String::from_utf8(key[device_prefix.len()..].to_vec()).unwrap_or_default();
         Ok(Some((
@@ -338,7 +339,9 @@ impl Devices {
         Ok(algorithms)
     }
 
-    /// Claim a key: a one-time key if any remains, else the fallback.
+    /// Claim one key for each `(user_id, device_id, algorithm)` of `wanted`,
+    /// answered in that order: a one-time key if any remains, else the
+    /// fallback, else `None`.
     ///
     /// The two tiers have opposite lifetimes and that is the design. A
     /// one-time key is deleted as it is handed out; the fallback is *kept*
@@ -346,18 +349,43 @@ impl Devices {
     /// deletable keys have run out — deleting it would turn "low on keys"
     /// into "unreachable for new sessions".
     ///
+    /// The deletes share one disk sync, which runs before any key leaves
+    /// here. The first encrypted message in a room claims a key for every
+    /// device in it, and one sync each made that wait thousands of them.
+    ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if the scan or write fails.
-    pub fn claim_key(
+    /// Returns [`StoreError`] if a scan, a write or the sync fails. No key
+    /// is then handed out, and those already taken are spent.
+    pub fn claim_keys<'a>(
+        &self,
+        wanted: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Result<Vec<Option<(String, Value)>>, StoreError> {
+        let mut deleted = false;
+        let mut claimed = Vec::new();
+        for (user_id, device_id, algorithm) in wanted {
+            let one_time = self.take_one_time_key(user_id, device_id, algorithm)?;
+            deleted |= one_time.is_some();
+            claimed.push(match one_time {
+                Some(key) => Some(key),
+                None => self.use_fallback_key(user_id, device_id, algorithm)?,
+            });
+        }
+        if deleted {
+            // Before a key is handed out: a claim that a crash undoes would
+            // serve the same one-time key to a second sender (#810).
+            Store::sync(self.store.as_ref(), spindle_store::Durability::Group)?;
+        }
+        Ok(claimed)
+    }
+
+    /// The device's fallback key of `algorithm`, marked used.
+    fn use_fallback_key(
         &self,
         user_id: &str,
         device_id: &str,
         algorithm: &str,
     ) -> Result<Option<(String, Value)>, StoreError> {
-        if let Some(claimed) = self.claim_one_time_key(user_id, device_id, algorithm)? {
-            return Ok(Some(claimed));
-        }
         let key = keys::device_scoped(
             Keyspace::FallbackKeys,
             user_id,
