@@ -604,6 +604,40 @@ async fn the_benchmark_cells_do_not_read_a_resident_log_from_the_store() {
     );
 }
 
+#[tokio::test]
+#[ignore = "release-mode CI performance gate"]
+async fn a_lazy_context_does_not_read_the_roster() {
+    // What Element Web and matrix-rust-sdk send when a permalink, a reply or
+    // a search result is opened: a window of events and the lazy filter. The
+    // filter was ignored, so the answer carried every member of the room.
+    let filter = "%7B%22lazy_load_members%22%3Atrue%7D";
+    let mut counts = Vec::new();
+    for (members, tag) in [(SMALL, "cs"), (LARGE, "cl")] {
+        let harness = Harness::new();
+        let (room, observer, alice) = harness.room_with(members, tag).await;
+        let room = urlencode(&room);
+        let sent = harness
+            .request(
+                "PUT",
+                &format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/here"),
+                Some(&alice),
+                &json!({ "msgtype": "m.text", "body": "here" }),
+            )
+            .await;
+        let event = sent["event_id"].as_str().unwrap();
+        let uri =
+            format!("/_matrix/client/v3/rooms/{room}/context/{event}?limit=0&filter={filter}");
+        counts.push(reads_for(&harness, "GET", &uri, &observer, &json!({})).await);
+    }
+    assert!(
+        counts[1] <= counts[0] + FLAT_SLACK,
+        "a /context that lazy-loads members reads {} rows at {SMALL} members and {} \
+         at {LARGE}",
+        counts[0],
+        counts[1]
+    );
+}
+
 fn urlencode(value: &str) -> String {
     value
         .replace('%', "%25")
