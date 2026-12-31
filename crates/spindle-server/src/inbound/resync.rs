@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use ruma::RoomVersionId;
 use serde_json::Value;
 
+use super::backfill::GapBackfill;
 use super::gap::fetch_state;
 use super::recovery::{
     Endpoint, Failure, Peers, RecoveryGate, Refusal, check_signed, identify, signing_keys,
@@ -92,6 +93,9 @@ pub struct Sources {
     pub key: Weak<ServerKey>,
     pub metrics: Weak<Metrics>,
     pub recovery: Weak<RecoveryGate>,
+    /// Woken after each attempt: a room's history waits for its first
+    /// ([`Rooms::awaits_resync`]).
+    pub backfill: Weak<GapBackfill>,
     /// Rung by every partial join ([`Rooms::partial_state_wake`]).
     pub wake: Arc<tokio::sync::Notify>,
     pub server_name: String,
@@ -171,12 +175,18 @@ pub async fn run(sources: Sources) {
                 }
                 Err(failure) => {
                     retry.failed(&record.room_id, sources.retry);
+                    if let Some(rooms) = sources.rooms.upgrade() {
+                        rooms.resync_failed(&record.room_id);
+                    }
                     tracing::info!(
                         room = %record.room_id,
                         "cannot resync a partial-state room yet: {}",
                         failure.message()
                     );
                 }
+            }
+            if let Some(backfill) = sources.backfill.upgrade() {
+                backfill.wake();
             }
         }
         // A tick at most, so a loop whose router is gone returns within one
