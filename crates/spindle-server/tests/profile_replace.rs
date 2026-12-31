@@ -23,7 +23,8 @@ impl Instance {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         let config = spindle_server::Config::parse(&format!(
-            "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n",
+            "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n\
+             [federation]\ninsecure_http = true\nallow_internal = [\"127.0.0.0/8\"]\n",
         ))
         .unwrap();
         let app = spindle_server::app(config, store).expect("the app builds");
@@ -359,6 +360,58 @@ async fn setting_the_same_name_again_adds_no_member_event() {
     assert_eq!(events[3]["content"]["displayname"], "Bot", "{events:?}");
     let events = server.member_events(&alice, &rooms[1], &user).await;
     assert_eq!(events.len(), 2, "{events:?}");
+}
+
+/// A member event is stored before it is queued for other servers, so the
+/// copy here does not show they were sent it. Where one is in the room,
+/// setting the same name again sends it again.
+#[tokio::test]
+async fn setting_the_same_name_again_still_reaches_another_server() {
+    let server = Instance::start().await;
+    let other = Instance::start().await;
+    let alice = server.register("alice").await;
+    let bob = other.register("bob").await;
+    let user = format!("@alice:{}", server.name);
+    let local = server.create_room(&alice).await;
+    let (status, body) = server
+        .request(
+            reqwest::Method::POST,
+            "/_matrix/client/v3/createRoom",
+            Some(&alice),
+            Some(&json!({ "preset": "public_chat" })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let shared = body["room_id"].as_str().unwrap().to_owned();
+    let (status, body) = other
+        .request(
+            reqwest::Method::POST,
+            &format!(
+                "/_matrix/client/v3/join/{shared}?server_name={}",
+                server.name
+            ),
+            Some(&bob),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    for _ in 0..2 {
+        let (status, body) = server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/_matrix/client/v3/profile/{user}/displayname"),
+                Some(&alice),
+                Some(&json!({ "displayname": "Bot" })),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    let events = server.member_events(&alice, &shared, &user).await;
+    assert_eq!(events.len(), 3, "the join and both renames: {events:?}");
+    let events = server.member_events(&alice, &local, &user).await;
+    assert_eq!(events.len(), 2, "the join and one rename: {events:?}");
 }
 
 /// A literal PUT that takes the profile over the cap answers as the generic

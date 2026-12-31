@@ -401,10 +401,15 @@ async fn delete_profile_field(
 /// renamed user across federation, because member events fan out and
 /// profile rows do not.
 ///
-/// A room whose member event already says all of this gets no new one. A
-/// bot that sets its name each time it starts would otherwise add an event,
-/// and wait for a disk sync, in every room it is in. The rooms are asked,
-/// not the profile, so repeating a change that stopped halfway finishes it.
+/// A room with no other server in it, whose member event already says all
+/// of this, gets no new one. A bot that sets its name each time it starts
+/// would otherwise add an event, and wait for a disk sync, in every room it
+/// is in. The rooms are asked, not the profile, so repeating a change that
+/// stopped halfway finishes it.
+///
+/// A room other servers are in always gets one: the event is stored before
+/// it is queued for them, so the copy here does not show they were sent it,
+/// and setting the name again is what sends it.
 pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result<(), MatrixError> {
     let profile = state
         .profiles
@@ -419,7 +424,12 @@ pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result
         let shown = state
             .rooms
             .state_event_full(&room_id, "m.room.member", user_id);
-        if shown.is_ok_and(|event| event["sender"] == user_id && event["content"] == content) {
+        if shown.is_ok_and(|event| event["sender"] == user_id && event["content"] == content)
+            && !state
+                .rooms
+                .reaches_other_servers(&room_id)
+                .map_err(room_error)?
+        {
             continue;
         }
         state
