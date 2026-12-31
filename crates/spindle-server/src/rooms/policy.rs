@@ -1,5 +1,7 @@
 //! Prepare under the room guard, ask outside it, then recheck before commit.
-use super::{ClientTransaction, Ed25519KeyPair, RoomError, RoomLog, Rooms, StateKey, Value};
+use super::{
+    ClientTransaction, Ed25519KeyPair, FanOut, RoomError, RoomLog, Rooms, StateKey, Value,
+};
 use crate::policy::{PolicyServer, STABLE_TYPE, UNSTABLE_TYPE};
 use std::sync::Arc;
 
@@ -449,7 +451,7 @@ impl Rooms {
             if log.get(&super::EventId::new(event_id)).is_some() {
                 return Ok(());
             }
-            rooms.ingest_checked(log, room_id, event_id, event, false, true, None)
+            rooms.ingest_checked(log, room_id, event_id, event, FanOut::Nobody, true, None)
         }) {
             Err(RoomError::UnknownRoom(_)) => self.receive_remote(room_id, event_id, event),
             result => result,

@@ -546,3 +546,37 @@ async fn a_second_knock_does_not_replace_the_first_in_the_fan_out() {
         ]
     );
 }
+
+/// A server that joins is not sent its own join.
+///
+/// It made the event and got the accepted copy in the `send_join` answer.
+/// A second copy a moment later can land after the joiner has already built
+/// on the join: Complement's server takes any event it is sent as the
+/// room's newest, so its next event cited the join again and left out what
+/// it had said since (`TestGetMissingEventsGapFilling`).
+#[tokio::test]
+async fn a_joining_server_is_not_sent_its_own_join() {
+    let joiner = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    harness.room_with_joined_peer(&alice, &joiner).await;
+
+    // The queue for one server is in order, so a later event that arrived
+    // says the join would have.
+    assert!(
+        joiner
+            .wait_for(|pdus| pdus.iter().any(|pdu| pdu["type"] == "m.room.join_rules"))
+            .await,
+        "the joiner is not in the fan-out at all; saw {:?}",
+        manifest(&joiner.received())
+    );
+    let received = joiner.received();
+    assert!(
+        !received
+            .iter()
+            .any(|pdu| pdu["state_key"] == joiner.user().as_str()
+                && pdu["content"]["membership"] == "join"),
+        "the joiner was sent its own join; saw {:?}",
+        manifest(&received)
+    );
+}
