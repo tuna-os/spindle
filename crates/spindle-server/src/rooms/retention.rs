@@ -185,7 +185,11 @@ impl Rooms {
             {
                 rooms.begin_truncation(room_id, log, floor)?;
             }
-            rooms.finish_truncation(room_id, log, delete_floor)
+            let done = rooms.finish_truncation(room_id, log, delete_floor);
+            if !matches!(&done, Ok(report) if report.entries == 0) {
+                rooms.recount_after_purge(room_id);
+            }
+            done
         })
     }
 

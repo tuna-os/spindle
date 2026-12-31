@@ -258,6 +258,9 @@ pub struct Rooms {
     /// Lock order: `open` before `unread_index`, always. The fast path takes
     /// only `unread_index`; the build and append paths already hold `open`.
     unread_index: Mutex<HashMap<String, UnreadIndex>>,
+    /// Rooms that lost messages to a purge since [`Self::take_purged`] was
+    /// last asked. Taken on its own, briefly.
+    purged: Mutex<HashSet<String>>,
     /// Per `(room, reader)`; taken on its own, never under `open`.
     highlights: Mutex<HashMap<(String, String), ScoreTally>>,
     /// Head-event timestamp per room, kept warm on append.
@@ -771,6 +774,7 @@ impl Rooms {
             touch_clock: std::sync::atomic::AtomicU64::new(0),
             loading: Mutex::new(HashMap::new()),
             unread_index: Mutex::new(HashMap::new()),
+            purged: Mutex::new(HashSet::new()),
             highlights: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
             departures: Mutex::new(HashMap::new()),

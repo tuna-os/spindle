@@ -769,6 +769,7 @@ text = "A request with no account adds to it."
 "rooms/mod.rs Rooms.member_ids" = { none = "follows" }
 "rooms/mod.rs Rooms.open" = { caps = ["[storage] max_resident_rooms"], test = "resident_rooms_stay_within_the_budget_and_each_reloads_exactly", shared_by = "all", at_cap = "evict", accepted = "The cap is on rooms held in memory. A room that goes reloads exactly (test), and the cost is one reload." }
 "rooms/mod.rs Rooms.participants" = { none = "follows" }
+"rooms/mod.rs Rooms.purged" = { none = "one-per" }
 "rooms/mod.rs Rooms.receipt_marks" = { none = "one-per" }
 "rooms/mod.rs Rooms.room_versions" = { none = "follows" }
 "rooms/mod.rs Rooms.roster_turns" = { none = "in-flight" }
