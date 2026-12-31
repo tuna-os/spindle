@@ -38,7 +38,18 @@ pub struct Devices {
     /// The newest rows of [`Keyspace::DeviceListChange`], in stream order.
     /// Every write of one goes through [`Self::mark_device_list_changed`].
     recent_changes: std::sync::Mutex<crate::device_changes::RecentChanges>,
+    /// The most to-device rows each device's queue can hold now, by the
+    /// queue's key prefix: what [`Self::queue_to_device_capped`] found when
+    /// it last read the queue, and one for each message it has written
+    /// since. Rows a sync drops are not taken off, so the number is never
+    /// too low for want of hearing of one; at the cap the queue is read
+    /// again and the number is made exact.
+    to_device_held: std::sync::Mutex<HashMap<Vec<u8>, usize>>,
 }
+
+/// Queues [`Devices::to_device_held`] keeps a number for. Past it all are
+/// forgotten, and each costs one read of its queue to know again.
+const MAX_TO_DEVICE_HELD: usize = 16_384;
 
 /// The most device-list fetches that wait at once, over all remote users:
 /// each is a task and an update's content, and peers choose how many.
@@ -58,6 +69,7 @@ impl Devices {
             refetches: std::sync::Mutex::new(HashMap::new()),
             reset_approvals: std::sync::Mutex::new(HashMap::new()),
             recent_changes: std::sync::Mutex::default(),
+            to_device_held: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -761,6 +773,11 @@ impl Devices {
     /// The keys under one device are in sequence order, so the oldest are
     /// the first in the scan.
     ///
+    /// The queue is read only when it may be at the cap, or when this
+    /// process has not written to it before. A device that is away collects
+    /// a message from every session key shared with it, and reading the
+    /// whole queue for each made the hundredth cost a hundred.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if the scan, a delete or the write fails.
@@ -774,18 +791,19 @@ impl Devices {
         local_server: &str,
     ) -> Result<(), StoreError> {
         let prefix = keys::device_scoped(Keyspace::ToDevice, user_id, device_id, &[]);
-        let mut held: Vec<(Vec<u8>, String)> = ReadView::scan_prefix(self.store.as_ref(), &prefix)?
-            .into_iter()
-            .map(|(key, bytes)| {
-                let writer = serde_json::from_slice::<Value>(&bytes)
-                    .ok()
-                    .and_then(|row| row["sender"].as_str().map(str::to_owned))
-                    .map_or_else(String::new, |sender| {
-                        to_device_writer(&sender, local_server)
-                    });
-                (key, writer)
-            })
-            .collect();
+        if self.to_device_has_room(&prefix, cap) {
+            return self.queue_to_device(user_id, device_id, seq, message);
+        }
+        let mut held: Vec<(Vec<u8>, String)> = Vec::new();
+        ReadView::visit_prefix(self.store.as_ref(), &prefix, &mut |key, bytes| {
+            held.push((
+                key.to_vec(),
+                to_device_sender(bytes).map_or_else(String::new, |sender| {
+                    to_device_writer(&sender, local_server)
+                }),
+            ));
+            Ok(())
+        })?;
         let incoming = message["sender"]
             .as_str()
             .map_or_else(String::new, |sender| to_device_writer(sender, local_server));
@@ -814,7 +832,33 @@ impl Devices {
             let (key, _) = held.remove(at);
             Store::delete(self.store.as_ref(), &key)?;
         }
-        self.queue_to_device(user_id, device_id, seq, message)
+        self.queue_to_device(user_id, device_id, seq, message)?;
+        let mut known = self
+            .to_device_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.len() >= MAX_TO_DEVICE_HELD && !known.contains_key(&prefix) {
+            known.clear();
+        }
+        known.insert(prefix, held.len() + 1);
+        Ok(())
+    }
+
+    /// Whether the queue under `prefix` surely has a slot below `cap`, and
+    /// if so counts the message about to take it.
+    ///
+    /// Two writers that both read a queue for the first time can each miss
+    /// the other's row, so a number can be low by the writers that raced.
+    /// The queue then goes over by as many until the number reaches the cap,
+    /// when the read that follows takes it back below.
+    fn to_device_has_room(&self, prefix: &[u8], cap: usize) -> bool {
+        self.to_device_held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(prefix)
+            .filter(|held| **held < cap)
+            .map(|held| *held += 1)
+            .is_some()
     }
 
     /// Every queued to-device message whose sequence lies in
@@ -988,6 +1032,21 @@ fn device_suffix(key: &[u8], user_prefix: &[u8]) -> Option<String> {
     String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()
 }
 
+/// The `sender` of a stored to-device row, without building the rest: the
+/// ciphertext is nearly all of it, and a queue is read for its senders.
+/// `None` for a row with no sender, or that does not parse.
+fn to_device_sender(row: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow, default)]
+        sender: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_slice::<Row<'_>>(row)
+        .ok()?
+        .sender
+        .map(std::borrow::Cow::into_owned)
+}
+
 /// Who a to-device row counts against at the cap: the sender's server for
 /// a remote sender, the account itself for a local one.
 fn to_device_writer(sender: &str, local_server: &str) -> String {
@@ -1083,6 +1142,100 @@ mod tests {
             .map(|row| row.message["seq"].as_u64().unwrap())
             .collect();
         assert_eq!(kept, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn a_message_for_a_long_queue_does_not_read_the_queue() {
+        let (_dir, devices) = devices();
+        let queue = |seq: u64| {
+            devices
+                .queue_to_device_capped(
+                    "@alice:example.org",
+                    "PHONE",
+                    seq,
+                    &json!({ "seq": seq, "sender": "@bob:example.org" }),
+                    100,
+                    "example.org",
+                )
+                .unwrap();
+        };
+        let rows = || devices.store.scanned();
+        for seq in 1..=60 {
+            queue(seq);
+        }
+        let before = rows();
+        for seq in 61..=80 {
+            queue(seq);
+        }
+        assert_eq!(rows() - before, 0, "rows read to queue 20 messages");
+
+        // The device syncs and drops its queue. The cap still counts what is
+        // there: 100 more all stay, and the next takes the oldest of them.
+        devices
+            .take_pending("@alice:example.org", "PHONE", Some(80))
+            .unwrap();
+        let held = || -> Vec<u64> {
+            devices
+                .pending_to_device_in(0, u64::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.message["seq"].as_u64().unwrap())
+                .collect()
+        };
+        for seq in 81..=180 {
+            queue(seq);
+        }
+        assert_eq!(held(), (81..=180).collect::<Vec<_>>());
+        queue(181);
+        assert_eq!(held(), (82..=181).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn remembered_queue_sizes_are_capped() {
+        let (_dir, devices) = devices();
+        let held = || devices.to_device_held.lock().unwrap();
+        held().extend((0..MAX_TO_DEVICE_HELD).map(|n| (n.to_be_bytes().to_vec(), 1)));
+        devices
+            .queue_to_device_capped(
+                "@alice:example.org",
+                "PHONE",
+                1,
+                &json!({ "seq": 1 }),
+                3,
+                "example.org",
+            )
+            .unwrap();
+        assert_eq!(held().len(), 1, "all forgotten but the newest");
+    }
+
+    #[test]
+    fn a_queue_found_on_disk_is_held_to_the_cap() {
+        let (_dir, devices) = devices();
+        let queue = |devices: &Devices, seq: u64| {
+            devices
+                .queue_to_device_capped(
+                    "@alice:example.org",
+                    "PHONE",
+                    seq,
+                    &json!({ "seq": seq }),
+                    3,
+                    "example.org",
+                )
+                .unwrap();
+        };
+        for seq in 1..=3 {
+            queue(&devices, seq);
+        }
+        // As after a restart: the rows are there and nothing is remembered.
+        let restarted = Devices::new(Arc::clone(&devices.store));
+        queue(&restarted, 4);
+        let kept: Vec<u64> = restarted
+            .pending_to_device_in(0, u64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.message["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(kept, vec![2, 3, 4]);
     }
 
     #[test]
