@@ -35,6 +35,8 @@ struct Delivery {
 struct Bridge {
     deliveries: Arc<Mutex<Vec<Delivery>>>,
     failures_left: Arc<Mutex<u32>>,
+    /// Requests being answered now, and the most there ever were at once.
+    open: Arc<Mutex<(u32, u32)>>,
 }
 
 impl Bridge {
@@ -59,6 +61,14 @@ impl Bridge {
                         let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
                             .await
                             .unwrap_or_default();
+                        {
+                            let mut open = state.open.lock().unwrap();
+                            open.0 += 1;
+                            open.1 = open.1.max(open.0);
+                        }
+                        // Long enough for a second request to show itself.
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        state.open.lock().unwrap().0 -= 1;
                         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                         let delivery = Delivery {
                             txn_id,
@@ -145,9 +155,20 @@ impl Instance {
     }
 
     async fn start_yaml(registration: &str) -> Instance {
+        Self::start_registrations(&[registration]).await
+    }
+
+    async fn start_registrations(registrations: &[&str]) -> Instance {
         let reg_dir = TempDir::new().unwrap();
-        let reg_path = reg_dir.path().join("bridge.yaml");
-        std::fs::write(&reg_path, registration).unwrap();
+        let paths: Vec<String> = registrations
+            .iter()
+            .enumerate()
+            .map(|(number, registration)| {
+                let path = reg_dir.path().join(format!("bridge{number}.yaml"));
+                std::fs::write(&path, registration).unwrap();
+                format!("\"{}\"", path.display())
+            })
+            .collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let dir = TempDir::new().unwrap();
@@ -155,8 +176,8 @@ impl Instance {
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n\
              [federation]\nretry_base_ms = 50\n\
-             [appservices]\nregistrations = [\"{}\"]\n",
-            reg_path.display()
+             [appservices]\nregistrations = [{}]\n",
+            paths.join(", ")
         ))
         .unwrap();
         let app = spindle_server::app(config, store).expect("the app builds");
@@ -429,6 +450,268 @@ async fn uninterested_traffic_is_skipped_not_delivered() {
             .all(|event| event["room_id"] != Value::String(private.clone()))),
         "not even the private room's state events"
     );
+}
+
+/// A service that takes a request and never answers holds its own
+/// transactions back, and nobody else's.
+#[tokio::test]
+async fn a_service_that_never_answers_does_not_hold_up_another() {
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("http://{}", stalled.local_addr().unwrap());
+    let (bridge, as_url) = Bridge::serve().await;
+    let server = Instance::start_registrations(&[
+        // First in the list, and interested in every room.
+        &format!(
+            "id: stalled\nurl: \"{stalled_url}\"\nas_token: stalled_as\nhs_token: stalled_hs\n\
+             sender_localpart: _stalled\nnamespaces:\n  rooms:\n    - exclusive: false\n      regex: \".*\"\n"
+        ),
+        &format!(
+            "id: testbridge\nurl: \"{as_url}\"\nas_token: {AS_TOKEN}\nhs_token: {HS_TOKEN}\n\
+             sender_localpart: _bridge_bot\nnamespaces:\n  users:\n    - exclusive: true\n      regex: \"@_bridge_.*:.*\"\n"
+        ),
+    ])
+    .await;
+    let ghost = format!("@_bridge_dan:{}", server.name);
+    server.ghost_room_with_message(&ghost, "before").await;
+    // The first service's transaction is in flight, and stays there: the
+    // connection is held open and never answered.
+    let _held = stalled.accept().await.unwrap();
+
+    server.ghost_room_with_message(&ghost, "meanwhile").await;
+    // Gives up before the 30 s after which the held request times out.
+    assert!(
+        eventually(|| bodies(&bridge.deliveries()).contains(&"meanwhile".to_owned())).await,
+        "the other service waits for the stalled one: {:?}",
+        bodies(&bridge.deliveries())
+    );
+}
+
+/// A server with more history than one transaction holds, and services
+/// whose cursors can be put back to the start.
+struct History {
+    services: Vec<String>,
+    _dir: TempDir,
+    _app: axum::Router,
+    store: Arc<FjallStore>,
+    state: spindle_server::AppState,
+}
+
+impl History {
+    /// `services` are registrations without their `id`, which this gives.
+    async fn of(messages: usize, retry_base_ms: u64, services: &[String]) -> History {
+        use tower::ServiceExt;
+
+        let dir = TempDir::new().unwrap();
+        let mut ids = Vec::new();
+        let mut paths = Vec::new();
+        for (number, service) in services.iter().enumerate() {
+            let id = format!("far{number}");
+            let path = dir.path().join(format!("{id}.yaml"));
+            std::fs::write(&path, format!("id: {id}\n{service}")).unwrap();
+            paths.push(format!("\"{}\"", path.display()));
+            ids.push(id);
+        }
+        let store = Arc::new(FjallStore::open(dir.path().join("data")).unwrap());
+        let config = spindle_server::Config::parse(&format!(
+            "[server]\nname = \"example.org\"\n[storage]\npath = \"{}\"\n\
+             [ratelimit]\nenabled = false\n[federation]\nretry_base_ms = {retry_base_ms}\n\
+             [appservices]\nregistrations = [{}]\n",
+            dir.path().join("data").display(),
+            paths.join(", ")
+        ))
+        .unwrap();
+        let (app, state) = spindle_server::app_with_state(
+            config,
+            Arc::clone(&store),
+            Arc::new(spindle_server::metrics::Metrics::new()),
+        )
+        .unwrap();
+        let send = |method: &str, path: String, token: String, body: Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let account = send(
+            "POST",
+            "/_matrix/client/v3/register".to_owned(),
+            String::new(),
+            json!({ "username": "alice", "password": "hunter2", "auth": { "type": "m.login.dummy" } }),
+        )
+        .await;
+        let token = account["access_token"].as_str().unwrap().to_owned();
+        let room = send(
+            "POST",
+            "/_matrix/client/v3/createRoom".to_owned(),
+            token.clone(),
+            json!({}),
+        )
+        .await;
+        let room = room["room_id"].as_str().unwrap().to_owned();
+        for number in 0..messages {
+            send(
+                "PUT",
+                format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/t{number}"),
+                token.clone(),
+                json!({ "msgtype": "m.text", "body": format!("m{number}") }),
+            )
+            .await;
+        }
+        History {
+            services: ids,
+            _dir: dir,
+            _app: app,
+            store,
+            state,
+        }
+    }
+
+    /// The cursor of the service furthest behind.
+    fn cursor(&self) -> u64 {
+        let cursor = |id: &String| {
+            spindle_store::ReadView::get(
+                self.store.as_ref(),
+                &spindle_core::keys::appservice_cursor(id),
+            )
+            .unwrap()
+            .map_or(0, |raw| u64::from_be_bytes(raw[..8].try_into().unwrap()))
+        };
+        self.services.iter().map(cursor).min().unwrap()
+    }
+
+    fn position(&self) -> u64 {
+        self.state.rooms.stream_position()
+    }
+
+    async fn caught_up(&self) {
+        while self.cursor() < self.position() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Back to the start of the stream, as a service new to a server is.
+    fn rewind(&self) {
+        for id in &self.services {
+            spindle_store::Store::put(
+                self.store.as_ref(),
+                &spindle_core::keys::appservice_cursor(id),
+                &0_u64.to_be_bytes(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// A service behind the stream passes events that are not for it without
+/// a poll between one hundred and the next. The clock is paused and moves
+/// only when everything waits, so what it shows is a count of polls.
+#[tokio::test(start_paused = true)]
+async fn a_service_far_behind_does_not_poll_between_batches() {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(500);
+    // Nothing listens on port 9, and nothing is ever for the service.
+    let history = History::of(
+        1_500,
+        1000,
+        &[
+            "url: \"http://127.0.0.1:9\"\nas_token: a\nhs_token: h\nsender_localpart: _far\n"
+                .to_owned(),
+        ],
+    )
+    .await;
+    history.caught_up().await;
+    history.rewind();
+    let started = tokio::time::Instant::now();
+    history.caught_up().await;
+    let polls = started.elapsed().as_millis() / POLL.as_millis();
+    assert!(
+        polls <= 2,
+        "{polls} polls to pass {} events, 100 at a time",
+        history.position()
+    );
+}
+
+/// Reading on without the poll changes when a transaction goes, not what is
+/// in it: a catch-up over several transactions, one of them refused first,
+/// still sends every event once acknowledged, in order, one request at a
+/// time, and the retry under the ID it had.
+#[tokio::test]
+async fn a_catch_up_sends_each_range_once_and_in_order() {
+    let (bridge, as_url) = Bridge::serve().await;
+    let history = History::of(350, 50, &[wants_everything(&as_url, 0)]).await;
+    history.caught_up().await;
+    bridge.deliveries.lock().unwrap().clear();
+    bridge.fail_next(1);
+    history.rewind();
+    history.caught_up().await;
+    assert_caught_up_once(&bridge, &history, 1);
+}
+
+/// The same with three services behind together, each refusing its first
+/// transaction a different number of times: none is sent another's place in
+/// the stream, skips a range or gets a second request while one is out.
+#[tokio::test]
+async fn several_services_catch_up_together_without_mixing() {
+    let mut bridges = Vec::new();
+    let mut services = Vec::new();
+    for number in 0..3 {
+        let (bridge, as_url) = Bridge::serve().await;
+        services.push(wants_everything(&as_url, number));
+        bridges.push(bridge);
+    }
+    let history = History::of(350, 50, &services).await;
+    history.caught_up().await;
+    for (refusals, bridge) in (0..).zip(&bridges) {
+        bridge.deliveries.lock().unwrap().clear();
+        bridge.fail_next(refusals);
+    }
+    history.rewind();
+    history.caught_up().await;
+    for (refusals, bridge) in bridges.iter().enumerate() {
+        assert_caught_up_once(bridge, &history, refusals);
+    }
+}
+
+/// A registration, but for its `id`, of a service interested in every room.
+fn wants_everything(as_url: &str, number: usize) -> String {
+    format!(
+        "url: \"{as_url}\"\nas_token: a{number}\nhs_token: h{number}\n\
+         sender_localpart: _far{number}\n\
+         namespaces:\n  rooms:\n    - exclusive: false\n      regex: \".*\"\n"
+    )
+}
+
+/// `bridge` refused its first transaction `refusals` times, got it again
+/// under the same ID each time, and then every range of `history` once, in
+/// order, one request at a time.
+fn assert_caught_up_once(bridge: &Bridge, history: &History, refusals: usize) {
+    let deliveries = bridge.deliveries();
+    for refused in 0..refusals {
+        assert_eq!(deliveries[refused].txn_id, deliveries[refusals].txn_id);
+        assert_eq!(deliveries[refused].raw, deliveries[refusals].raw);
+    }
+    let accepted = &deliveries[refusals..];
+    let mut next = 1;
+    for delivery in accepted {
+        let (from, to) = delivery.txn_id[1..].split_once('-').unwrap();
+        assert_eq!(from.parse::<u64>().unwrap(), next, "{}", delivery.txn_id);
+        next = to.parse::<u64>().unwrap() + 1;
+    }
+    assert_eq!(next, history.position() + 1);
+    let expected: Vec<String> = (0..350).map(|number| format!("m{number}")).collect();
+    assert_eq!(bodies(accepted), expected);
+    assert_eq!(bridge.open.lock().unwrap().1, 1, "one request at a time");
 }
 
 /// The `m.typing` ephemeral entries for one room across all deliveries.

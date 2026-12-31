@@ -528,9 +528,30 @@ impl RoomReader<'_> {
         before: usize,
         after: usize,
     ) -> Result<Context, RoomError> {
-        let mut context =
-            self.rooms
-                .context_visible(&self.room_id, event_id, before, after, &self.scope)?;
+        self.context_with(event_id, before, after, false)
+    }
+
+    /// [`Self::context`], and with `lazy_members` only the membership events
+    /// of the senders in the answer among its state.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::context`].
+    pub fn context_with(
+        &self,
+        event_id: &str,
+        before: usize,
+        after: usize,
+        lazy_members: bool,
+    ) -> Result<Context, RoomError> {
+        let mut context = self.rooms.context_visible(
+            &self.room_id,
+            event_id,
+            before,
+            after,
+            &self.scope,
+            lazy_members,
+        )?;
         // The window's events only. Synapse filters `events_before`,
         // `event` and `events_after` and returns `state` as stored, which is
         // what keeps an erased user's room settings readable.

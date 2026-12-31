@@ -1242,17 +1242,23 @@ async fn finish_join(
             )
         })?;
     let partial = partial_join(server, room_id, join_id, version, response);
-    state
-        .rooms
-        .join_remote(
-            room_id,
-            &seed.state,
-            &seed.rest,
-            &join,
-            join_id,
-            partial.as_ref(),
-        )
-        .map_err(room_error)?;
+    // The room's whole state is written here, seconds of it for a large
+    // room, so the worker's other tasks move to another thread.
+    crate::blocking::section(
+        &state.metrics,
+        crate::metrics::BlockingTask::ColdLoad,
+        || {
+            state.rooms.join_remote(
+                room_id,
+                &seed.state,
+                &seed.rest,
+                &join,
+                join_id,
+                partial.as_ref(),
+            )
+        },
+    )
+    .map_err(room_error)?;
     record_join_history(state, room_id, &join, join_id, server);
     state.rooms.wake_sync_waiters();
     Ok(Json(json!({ "room_id": room_id })))
