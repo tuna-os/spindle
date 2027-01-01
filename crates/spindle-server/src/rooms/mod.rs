@@ -15,7 +15,7 @@
 //! room is loaded once and kept, which is the shape SPEC §15's per-room executor
 //! takes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -123,8 +123,8 @@ enum ServerWitness {
     Nobody([u8; 32]),
 }
 
-/// A room's joined user IDs, with the state root they were read from.
-type MemberIds = ([u8; 32], Arc<Roster>);
+/// A room's roster, with the state it was read from.
+type MemberIds = (StateSnapshot, Arc<Roster>);
 
 /// Who is in a room and who is asked in, read once per state root.
 ///
@@ -145,13 +145,71 @@ pub struct Roster {
     /// order is Synapse's (its room summary sorts by stream ordering), so a
     /// client names an unnamed room alike on both servers.
     pub heroes: Vec<Hero>,
+    /// Where each of `joined`, in the same order, has its member event in
+    /// the room's log, and each of `invited`. What [`Rooms::advance_roster`]
+    /// needs to find the heroes again without reading every member.
+    joined_at: Arc<Vec<i64>>,
+    invited_at: Arc<Vec<i64>>,
 }
+
+/// `ids`, sorted, and the log position of each, after `moved`: for a user
+/// whose member event changed, their new position, or `None` for one who is
+/// not in this list now. The IDs are shared, not copied, when nobody came or
+/// went.
+fn move_members(
+    ids: &Arc<Vec<String>>,
+    at: &[i64],
+    moved: &BTreeMap<&str, Option<i64>>,
+) -> (Arc<Vec<String>>, Arc<Vec<i64>>) {
+    let place = |user: &str| ids.binary_search_by(|held| held.as_str().cmp(user));
+    if moved
+        .iter()
+        .all(|(user, li)| place(user).is_ok() == li.is_some())
+    {
+        let mut at = at.to_vec();
+        for (user, li) in moved {
+            if let (Ok(index), Some(li)) = (place(user), li) {
+                at[index] = *li;
+            }
+        }
+        return (Arc::clone(ids), Arc::new(at));
+    }
+    let mut out = (
+        Vec::with_capacity(ids.len() + moved.len()),
+        Vec::with_capacity(ids.len() + moved.len()),
+    );
+    let mut push = |user: &str, li: i64| {
+        out.0.push(user.to_owned());
+        out.1.push(li);
+    };
+    let mut moved = moved.iter().peekable();
+    for (user, li) in ids.iter().zip(at) {
+        while let Some((newcomer, place)) = moved.next_if(|(other, _)| **other < user.as_str()) {
+            if let Some(place) = place {
+                push(newcomer, *place);
+            }
+        }
+        match moved.next_if(|(other, _)| **other == user.as_str()) {
+            Some((_, Some(place))) => push(user, *place),
+            Some((_, None)) => {}
+            None => push(user, *li),
+        }
+    }
+    for (newcomer, place) in moved {
+        if let Some(place) = place {
+            push(newcomer, *place);
+        }
+    }
+    (Arc::new(out.0), Arc::new(out.1))
+}
+
+/// How many heroes a [`Roster`] holds.
+const HEROES: usize = 6;
 
 /// Keep `hero` among `candidates` if it is one of the six members whose
 /// member events came first: the [`Roster::heroes`] of one membership.
 /// Built only when it is kept, so a large room renders six profiles.
-fn keep_earliest(candidates: &mut Vec<(i64, Hero)>, li: i64, hero: impl FnOnce() -> Hero) {
-    const HEROES: usize = 6;
+fn keep_earliest<T>(candidates: &mut Vec<(i64, T)>, li: i64, hero: impl FnOnce() -> T) {
     if candidates.len() < HEROES {
         candidates.push((li, hero()));
         return;
@@ -174,6 +232,18 @@ pub struct Hero {
     pub displayname: Option<String>,
     pub avatar_url: Option<String>,
 }
+
+impl Hero {
+    /// `user_id` as their member event `event` shows them.
+    fn of(user_id: &str, event: &Value) -> Self {
+        Self {
+            user_id: user_id.to_owned(),
+            displayname: event["content"]["displayname"].as_str().map(str::to_owned),
+            avatar_url: event["content"]["avatar_url"].as_str().map(str::to_owned),
+        }
+    }
+}
+
 /// Remote domains to fan out to, and the state root they were read from.
 type Destinations = ([u8; 32], Arc<Vec<String>>);
 
@@ -2843,7 +2913,7 @@ impl Rooms {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(room_id)
-            .filter(|(built_from, _)| *built_from == root)
+            .filter(|(built_from, _)| *built_from.root().as_bytes() == root)
             .map(|(_, roster)| Arc::clone(roster)))
     }
 
@@ -2908,10 +2978,128 @@ impl Rooms {
         let number = 1 + turn
             .started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Root and members again, under one lock, so the roster is cached
-        // against the state it was built from even if the state moved since.
-        let (root, members) = self.with_room_read(room_id, |_, log| {
-            let root = log.current_state().map(|state| *state.root().as_bytes());
+        let held = self
+            .member_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(room_id)
+            .cloned();
+        let built = match held {
+            Some((state, roster)) => self.advance_roster(room_id, &state, &roster)?,
+            None => self.read_roster(room_id)?,
+        };
+        let Some((state, roster)) = built else {
+            return Ok(Arc::new(Roster::default()));
+        };
+        let roster = Arc::new(roster);
+        self.member_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(room_id.to_owned(), (state, Arc::clone(&roster)));
+        *last = Some((number, Arc::clone(&roster)));
+        Ok(roster)
+    }
+
+    /// The roster of the room as it is now, from `held`, the one of its
+    /// earlier state `was`. `None` is a room with no state.
+    ///
+    /// Reads the member events that differ between the two states and those
+    /// of the heroes, and no others. Every state event makes the held roster
+    /// stale, and reading every member again for each made one join, or one
+    /// change of name, in a large room cost what the whole room did.
+    fn advance_roster(
+        &self,
+        room_id: &str,
+        was: &StateSnapshot,
+        held: &Roster,
+    ) -> Result<Option<(StateSnapshot, Roster)>, RoomError> {
+        let member = |user_id: &str| StateKey::new("m.room.member", user_id);
+        let Some((state, changed)) = self.with_room_read(room_id, |_, log| {
+            let Some(state) = log.current_state() else {
+                return Ok(None);
+            };
+            let mut changed: BTreeMap<String, Option<(String, i64)>> = BTreeMap::new();
+            let placed = |event_id: &str| {
+                let li = log
+                    .get(&EventId::new(event_id))
+                    .map_or(i64::MAX, |entry| entry.li.get());
+                (event_id.to_owned(), li)
+            };
+            for (key, _, now) in was.diff(state) {
+                if key.event_type().as_str() == "m.room.member" {
+                    changed.insert(key.state_key().to_owned(), now.map(placed));
+                }
+            }
+            // An event the log did not hold may have reached it since.
+            for (ids, at) in [
+                (&held.joined, &held.joined_at),
+                (&held.invited, &held.invited_at),
+            ] {
+                for (user_id, _) in ids.iter().zip(at.iter()).filter(|(_, li)| **li == i64::MAX) {
+                    if !changed.contains_key(user_id)
+                        && let Some(event_id) = state.get(&member(user_id))
+                    {
+                        changed.insert(user_id.clone(), Some(placed(event_id)));
+                    }
+                }
+            }
+            Ok(Some((state.clone(), changed)))
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut joined: BTreeMap<&str, Option<i64>> = BTreeMap::new();
+        let mut invited: BTreeMap<&str, Option<i64>> = BTreeMap::new();
+        for (user_id, now) in &changed {
+            let (mut joined_at, mut invited_at) = (None, None);
+            if let Some((event_id, li)) = now {
+                let event = self.read_event(room_id, &EventId::new(event_id.as_str()))?;
+                match event["content"]["membership"].as_str() {
+                    Some(JOIN_STR) => joined_at = Some(*li),
+                    Some(INVITE_STR) => invited_at = Some(*li),
+                    _ => {}
+                }
+            }
+            joined.insert(user_id, joined_at);
+            invited.insert(user_id, invited_at);
+        }
+        let (joined, joined_at) = move_members(&held.joined, &held.joined_at, &joined);
+        let (invited, invited_at) = move_members(&held.invited, &held.invited_at, &invited);
+        let mut heroes = Vec::new();
+        for (ids, at) in [(&joined, &joined_at), (&invited, &invited_at)] {
+            let mut first: Vec<(i64, &String)> = Vec::new();
+            for (user_id, li) in ids.iter().zip(at.iter()) {
+                keep_earliest(&mut first, *li, || user_id);
+            }
+            first.sort_unstable_by_key(|(li, _)| *li);
+            for (_, user_id) in first {
+                if heroes.len() < HEROES
+                    && let Some(event_id) = state.get(&member(user_id))
+                {
+                    let event = self.read_event(room_id, &EventId::new(event_id))?;
+                    heroes.push(Hero::of(user_id, &event));
+                }
+            }
+        }
+        Ok(Some((
+            state,
+            Roster {
+                joined,
+                invited,
+                heroes,
+                joined_at,
+                invited_at,
+            },
+        )))
+    }
+
+    /// The roster of the room as it is now, from every member's event.
+    /// `None` is a room with no state.
+    fn read_roster(&self, room_id: &str) -> Result<Option<(StateSnapshot, Roster)>, RoomError> {
+        // State and members under one lock, so the roster is cached against
+        // the state it was built from even if the state moved since.
+        let (state, members) = self.with_room_read(room_id, |_, log| {
+            let state = log.current_state().cloned();
             let members = current_state(log)
                 .into_iter()
                 .filter(|(key, _)| key.event_type().as_str() == "m.room.member")
@@ -2924,13 +3112,13 @@ impl Rooms {
                     (key.state_key().to_owned(), event_id, li)
                 })
                 .collect::<Vec<_>>();
-            Ok((root, members))
+            Ok((state, members))
         })?;
-        let Some(root) = root else {
-            return Ok(Arc::new(Roster::default()));
+        let Some(state) = state else {
+            return Ok(None);
         };
-        let mut joined = Vec::new();
-        let mut invited = Vec::new();
+        let (mut joined, mut joined_at) = (Vec::new(), Vec::new());
+        let (mut invited, mut invited_at) = (Vec::new(), Vec::new());
         let mut invited_heroes = Vec::new();
         let mut heroes = Vec::new();
         for (user_id, event_id, li) in members {
@@ -2938,19 +3126,17 @@ impl Rooms {
             // established above, and `event` re-proves it under the room
             // lock once per member.
             let event = self.read_event(room_id, &EventId::new(event_id.as_str()))?;
-            let hero = || Hero {
-                user_id: user_id.clone(),
-                displayname: event["content"]["displayname"].as_str().map(str::to_owned),
-                avatar_url: event["content"]["avatar_url"].as_str().map(str::to_owned),
-            };
+            let hero = || Hero::of(&user_id, &event);
             match event["content"]["membership"].as_str() {
                 Some(JOIN_STR) => {
                     keep_earliest(&mut heroes, li, hero);
                     joined.push(user_id);
+                    joined_at.push(li);
                 }
                 Some(INVITE_STR) => {
                     keep_earliest(&mut invited_heroes, li, hero);
                     invited.push(user_id);
+                    invited_at.push(li);
                 }
                 _ => {}
             }
@@ -2962,18 +3148,17 @@ impl Rooms {
             .chain(invited_heroes)
             .map(|(_, hero)| hero)
             .collect();
-        heroes.truncate(6);
-        let roster = Arc::new(Roster {
-            joined: Arc::new(joined),
-            invited: Arc::new(invited),
-            heroes,
-        });
-        self.member_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(room_id.to_owned(), (root, Arc::clone(&roster)));
-        *last = Some((number, Arc::clone(&roster)));
-        Ok(roster)
+        heroes.truncate(HEROES);
+        Ok(Some((
+            state,
+            Roster {
+                joined: Arc::new(joined),
+                invited: Arc::new(invited),
+                heroes,
+                joined_at: Arc::new(joined_at),
+                invited_at: Arc::new(invited_at),
+            },
+        )))
     }
 
     /// Whether the rules would let `sender` set this state event now. The
@@ -11923,6 +12108,135 @@ mod hero_order_tests {
             kept.iter()
                 .all(|(li, hero)| hero.user_id == format!("@{li}:x"))
         );
+    }
+}
+
+/// A roster carried over from the room's last state has to be the one a
+/// reading of every member gives.
+#[cfg(test)]
+mod roster_advance_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use serde_json::{Map, Value};
+    use spindle_store::FjallStore;
+    use tempfile::TempDir;
+
+    use super::{Rooms, move_members};
+    use crate::signing::ServerKey;
+
+    const OWNER: &str = "@owner:example.org";
+
+    #[test]
+    fn members_moved_in_a_sorted_list_keep_it_sorted() {
+        let ids = |list: &[&str]| Arc::new(list.iter().map(ToString::to_string).collect());
+        let held = ids(&["b", "d", "f"]);
+        let at = [2, 4, 6];
+
+        // Someone in place, and somebody absent who stays so.
+        let moved = BTreeMap::from([("d", Some(40)), ("x", None)]);
+        let (same, places) = move_members(&held, &at, &moved);
+        assert!(Arc::ptr_eq(&same, &held), "nobody came or went");
+        assert_eq!(*places, [2, 40, 6]);
+
+        // First, middle and last come; one goes; one moves; one is no news.
+        let moved = BTreeMap::from([
+            ("a", Some(1)),
+            ("b", None),
+            ("c", Some(3)),
+            ("d", Some(40)),
+            ("e", None),
+            ("g", Some(7)),
+        ]);
+        let (now, places) = move_members(&held, &at, &moved);
+        assert_eq!(now, ids(&["a", "c", "d", "f", "g"]));
+        assert_eq!(*places, [1, 3, 40, 6, 7]);
+    }
+
+    /// Joins, invites, leaves, bans, names and state that is nobody's, each
+    /// followed by both ways to the roster.
+    #[test]
+    fn a_carried_roster_is_the_one_every_member_gives() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let key = ServerKey::load_or_create(store.as_ref()).unwrap();
+        let rooms = Rooms::new(Arc::clone(&store), "example.org");
+        let room = rooms
+            .create(
+                OWNER,
+                key.pair(),
+                None,
+                None,
+                Some("public_chat"),
+                &[],
+                &[],
+                Some("11"),
+                None,
+                None,
+                &Map::new(),
+            )
+            .unwrap();
+        let check = |step: &str| {
+            let carried = rooms.roster(&room).unwrap();
+            let (_, read) = rooms.read_roster(&room).unwrap().unwrap();
+            assert_eq!(carried.joined, read.joined, "{step}");
+            assert_eq!(carried.invited, read.invited, "{step}");
+            assert_eq!(carried.heroes, read.heroes, "{step}");
+            assert_eq!(carried.joined_at, read.joined_at, "{step}");
+            assert_eq!(carried.invited_at, read.invited_at, "{step}");
+        };
+        let set = |by: &str, whom: &str, membership: &str| {
+            rooms
+                .set_membership(&room, by, whom, membership, None, key.pair())
+                .unwrap();
+            check(&format!("{membership} {whom} by {by}"));
+        };
+        check("new");
+        // Not in the order of their names, which is the order of the lists.
+        let users: Vec<String> = [7, 2, 9, 4, 1, 8, 3, 6, 5]
+            .iter()
+            .map(|index| format!("@m{index}:example.org"))
+            .collect();
+        for user in &users[..3] {
+            set(OWNER, user, "invite");
+        }
+        for user in &users {
+            set(user, user, "join");
+        }
+        // A hero goes, and the seventh to come takes the place.
+        set(&users[0], &users[0], "leave");
+        set(OWNER, &users[1], "ban");
+        set(&users[0], &users[0], "join");
+        set(OWNER, "@late:example.org", "invite");
+        for round in 0..3 {
+            let named: Value = serde_json::json!({
+                "membership": "join",
+                "displayname": format!("name {round}"),
+            });
+            rooms
+                .set_state(
+                    &room,
+                    &users[2],
+                    key.pair(),
+                    "m.room.member",
+                    &users[2],
+                    &named,
+                )
+                .unwrap();
+            check("a new name");
+            let topic = serde_json::json!({ "topic": format!("{round}") });
+            rooms
+                .set_state(&room, OWNER, key.pair(), "m.room.topic", "", &topic)
+                .unwrap();
+            check("a topic");
+        }
+        // Several changes between two askings.
+        for user in &users[3..] {
+            rooms
+                .set_membership(&room, user, user, "leave", None, key.pair())
+                .unwrap();
+        }
+        check("many at once");
     }
 }
 

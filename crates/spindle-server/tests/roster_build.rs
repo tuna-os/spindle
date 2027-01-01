@@ -2,7 +2,8 @@
 //!
 //! The roster is cached against the room's state, so any state event makes
 //! the held one stale, and right after the event is when every waiting
-//! `/sync` in the room asks for it. Building it reads each member's event.
+//! `/sync` in the room asks for it. Building it from nothing reads each
+//! member's event; carrying the held one over a change reads what changed.
 //! Counted in reads, not timed.
 
 use std::sync::{Arc, Barrier};
@@ -106,6 +107,70 @@ async fn many_who_ask_at_once_share_one_build() {
         assert!(
             reads < 2 * MEMBERS as u64,
             "round {round}: {ASKERS} at once read {reads} events for a roster of {MEMBERS}"
+        );
+    }
+}
+
+/// One state event must not cost a read of every member: a large room has
+/// joins, leaves and new names all the time, and each makes the held roster
+/// stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_change_does_not_read_every_member() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let config = spindle_server::Config::parse(
+        "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
+    )
+    .unwrap();
+    let (app, state) =
+        spindle_server::app_with_state(config, Arc::clone(&store), Arc::new(Metrics::new()))
+            .unwrap();
+    let owner = register(&app, "owner").await;
+    let guest = register(&app, "guest").await;
+    let public = json!({ "preset": "public_chat" });
+    let path = "/_matrix/client/v3/createRoom";
+    let created = call(&app, "POST", path, &owner, public).await;
+    let room = created["room_id"].as_str().unwrap().to_owned();
+    let key = spindle_server::signing::ServerKey::load_or_create(store.as_ref()).unwrap();
+    for index in 1..MEMBERS * 4 {
+        let user = format!("@member{index}:example.org");
+        state
+            .rooms
+            .set_membership(&room, &user, &user, "join", None, key.pair())
+            .unwrap();
+    }
+    assert_eq!(state.rooms.roster(&room).unwrap().joined.len(), MEMBERS * 4);
+
+    let at = format!("/_matrix/client/v3/rooms/{room}");
+    for (method, path, token, body, joined) in [
+        (
+            "PUT",
+            "state/m.room.topic",
+            &owner,
+            json!({"topic": "t"}),
+            0,
+        ),
+        ("POST", "join", &guest, json!({}), 1),
+        (
+            "PUT",
+            "state/m.room.member/@guest:example.org",
+            &guest,
+            json!({"membership": "join", "displayname": "G"}),
+            1,
+        ),
+        ("POST", "leave", &guest, json!({}), 0),
+    ] {
+        call(&app, method, &format!("{at}/{path}"), token, body).await;
+        let before = store.reads();
+        let roster = state.rooms.roster(&room).unwrap();
+        let reads = store.reads() - before;
+        assert_eq!(roster.joined.len(), MEMBERS * 4 + joined, "{path}");
+        // What changed and the six heroes, and room for whatever else the
+        // server reads meanwhile.
+        assert!(
+            reads < MEMBERS as u64,
+            "{path}: read {reads} events for a roster of {}",
+            MEMBERS * 4
         );
     }
 }
