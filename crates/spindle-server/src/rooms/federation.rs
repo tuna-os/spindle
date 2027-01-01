@@ -2101,7 +2101,13 @@ impl Rooms {
                 true,
                 None,
             )
-        })
+        })?;
+        // The peer's retry finds the event its first request stored, and
+        // writes nothing itself, while that one still waits for the disk.
+        if self.outbox.unsynced() {
+            self.sync_or_hold()?;
+        }
+        Ok(())
     }
 
     /// Append an event this server authored but a peer completed.

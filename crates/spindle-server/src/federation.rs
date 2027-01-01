@@ -3644,10 +3644,6 @@ pub async fn drain_outbox(
             let (Some(store), Some(federation)) = (store.upgrade(), federation.upgrade()) else {
                 return;
             };
-            if let Err(error) = outbox.sync_queued(&store) {
-                tracing::warn!("queued events are not sent, as they cannot be synced: {error}");
-                continue;
-            }
             take_resets(&store, &federation, &mut backoff, retry_base);
             bound_queues(&federation, &outbox, &backoff);
             let retrying_in_flight = busy
@@ -3661,10 +3657,17 @@ pub async fn drain_outbox(
             };
             // The registry is not something the store's close waits on,
             // so holding it across a send is as harmless as the request.
-            (
-                plan_transactions(&store, &federation, &outbox, &backoff, &slots),
-                Arc::clone(&federation.metrics),
-            )
+            let mut transactions =
+                plan_transactions(&store, &federation, &outbox, &backoff, &slots);
+            // After the rows are read and not before: one queued in between
+            // would be sent without a sync.
+            if transactions.iter().any(|planned| !planned.keys.is_empty())
+                && let Err(error) = outbox.sync_queued(&store)
+            {
+                tracing::warn!("queued events are not sent, as they cannot be synced: {error}");
+                transactions.retain(|planned| planned.keys.is_empty());
+            }
+            (transactions, Arc::clone(&federation.metrics))
         };
         for transaction in transactions {
             let name = transaction.destination.clone();
