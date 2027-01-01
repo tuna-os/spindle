@@ -619,8 +619,43 @@ impl RoomReader<'_> {
         limit: usize,
         plan: &super::SearchPlan<'_>,
     ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
+        let mut hits = Vec::new();
+        let next = self.rooms.search(
+            &self.user_id,
+            &self.room_id,
+            from,
+            limit,
+            &self.scope,
+            plan,
+            &mut |event| hits.push(event),
+        )?;
+        Ok((hits, next))
+    }
+
+    /// Every event that [`Self::search_planned`] would find below `from`,
+    /// given to `hit` one at a time: for a caller that looks at all of them
+    /// and keeps few.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::search`].
+    pub fn search_each(
+        &self,
+        from: Option<i64>,
+        plan: &super::SearchPlan<'_>,
+        hit: &mut dyn FnMut(TimelineEvent),
+    ) -> Result<(), RoomError> {
         self.rooms
-            .search(&self.user_id, &self.room_id, from, limit, &self.scope, plan)
+            .search(
+                &self.user_id,
+                &self.room_id,
+                from,
+                usize::MAX,
+                &self.scope,
+                plan,
+                hit,
+            )
+            .map(drop)
     }
 
     /// Whether event `event_id` is inside what this caller may see.

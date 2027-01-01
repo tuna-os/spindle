@@ -698,6 +698,7 @@ text = "A request with no account adds to it."
 "Keyspace::RoomClassTransition" = { none = "history" }
 "Keyspace::RecoveredRoom" = { none = "one-per" }
 "backups.rs Backups.known" = { none = "one-per" }
+"blocking.rs ReadTurns.callers" = { sweep = "of", test = "a_caller_that_goes_and_asks_again_has_no_more_than_its_turns", shared_by = "account", at_cap = "expire" }
 "delayed.rs Counts.per_room" = { none = "follows" }
 "delayed.rs Counts.per_user" = { none = "follows" }
 "delayed.rs Delayed.restarts" = { none = "follows" }

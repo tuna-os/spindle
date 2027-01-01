@@ -855,7 +855,7 @@ pub(crate) async fn room_state(
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
     let origin = federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&origin);
     reads
         .answer(move || {
             // Settled again: the wait for a turn can be long.
@@ -892,7 +892,7 @@ pub(crate) async fn room_state_ids(
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
     let origin = federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&origin);
     reads
         .answer(move || {
             // Settled again: the wait for a turn can be long.

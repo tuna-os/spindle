@@ -8,7 +8,7 @@ use crate::pushers::Pushers;
 use crate::routes::{
     RoomRuleContext, RoomStreamOrder, SEARCH_LIMIT_MAX, SearchHit, account_data_error,
     limit_exceeded, origin_server_ts, page_by_stream, parse_stream_cursor, room_error, ruleset_of,
-    stream_cursor,
+    shed_beyond_page, stream_cursor,
 };
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
@@ -469,7 +469,7 @@ async fn notifications(
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<NotificationsQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || notifications_page(&state, &identity, &query))
         .await
@@ -543,6 +543,7 @@ fn notifications_page(
                 },
             )
         }));
+        more |= shed_beyond_page(&mut hits, limit);
         rooms.insert(room_id, room);
     }
     more |= page_by_stream(&mut hits, limit, &mut cursor);

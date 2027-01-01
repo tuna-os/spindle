@@ -1858,12 +1858,7 @@ pub(crate) fn page_by_stream(
     limit: usize,
     cursor: &mut BTreeMap<String, i64>,
 ) -> bool {
-    hits.sort_by(|(a_key, a), (b_key, b)| {
-        b_key
-            .cmp(a_key)
-            .then_with(|| a.room_id.cmp(&b.room_id))
-            .then_with(|| b.event.li.cmp(&a.event.li))
-    });
+    newest_first(hits);
     let more = hits.len() > limit;
     hits.truncate(limit);
     for (_, hit) in hits.iter() {
@@ -1873,6 +1868,33 @@ pub(crate) fn page_by_stream(
             .or_insert(hit.event.li);
     }
     more
+}
+
+/// The order that [`page_by_stream`] cuts in.
+fn newest_first(hits: &mut [(u64, SearchHit)]) {
+    hits.sort_by(|(a_key, a), (b_key, b)| {
+        b_key
+            .cmp(a_key)
+            .then_with(|| a.room_id.cmp(&b.room_id))
+            .then_with(|| b.event.li.cmp(&a.event.li))
+    });
+}
+
+/// Drop the hits that the page of `limit` cannot have, while the rooms are
+/// still being walked, and say whether any were: then a further page
+/// exists. Each room gives up to a page of hits, so without this a walk of
+/// a thousand rooms holds a thousand pages to serve one. Two pages are kept
+/// before a cut, so that the sorts cost little.
+///
+/// The page is the same: a hit that `limit` others come before now is not
+/// on it, whatever the later rooms hold.
+pub(crate) fn shed_beyond_page(hits: &mut Vec<(u64, SearchHit)>, limit: usize) -> bool {
+    if hits.len() <= limit.saturating_mul(2) {
+        return false;
+    }
+    newest_first(hits);
+    hits.truncate(limit);
+    true
 }
 
 /// What the evaluator needs of a room, gathered once per room per page.
@@ -2074,7 +2096,10 @@ mod stream_order_tests {
 
     use serde_json::json;
 
-    use super::{RoomStreamOrder, SearchHit, page_by_stream, parse_stream_cursor, stream_cursor};
+    use super::{
+        RoomStreamOrder, SearchHit, page_by_stream, parse_stream_cursor, shed_beyond_page,
+        stream_cursor,
+    };
 
     /// One stored event: its room, position, stream id and timestamp.
     #[derive(Clone)]
@@ -2168,6 +2193,8 @@ mod stream_order_tests {
                 let (found, next) = walk(&store, room, from, limit);
                 more |= next;
                 hits.extend(found.iter().map(|e| (order.key(e.li), hit(e))));
+                more |= shed_beyond_page(&mut hits, limit);
+                assert!(hits.len() <= 2 * limit, "a page for each room is held");
             }
             more |= page_by_stream(&mut hits, limit, &mut cursor);
             served.extend(hits.iter().map(|(key, _)| *key));

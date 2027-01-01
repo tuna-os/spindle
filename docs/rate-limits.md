@@ -117,7 +117,7 @@ usual path costs no account read.
 
 **No budget** applies to these writes: device registration, profile
 changes, `PUT /typing`, receipts, account data and to-device messages.
-Sync and all other reads have no limit. That is a decision:
+Sync and all other reads have no rate limit. That is a decision:
 the benchmark rig measures reads, and the caps below limit what an
 account can make the server *hold*.
 
@@ -153,6 +153,7 @@ account can make the server *hold*.
 | Wait between delivery attempts to a failing destination | 64× `retry_base_ms` (about a minute) for the first ten minutes, then as long as the outage so far, up to 24 h | `federation::retry::MAX_BACKOFF`, `[federation] peers.max_backoff_ms` | a request from the destination ends the wait; kept in the store, so a restart does not retry every dead server at once |
 | Durable EDUs (to-device, device-list, cross-signing) per outbound transaction | 50 of the spec's 100 | `federation::edu_outbox::PER_TRANSACTION` | the rest wait, in order, for the next transaction; ephemeral EDUs fill the remaining slots |
 | Push notifications waiting per gateway URL | 10,000 | `push::QUEUE_CAP` | oldest dropped, with its stored row; each is stored until its gateway answers, so a restart resumes them |
+| Long reads (searches, rosters, room state, history pages, key backup downloads and the like) | 16 at once for the whole process, 4 of them for one account or peer server; 256 running and waiting for one | `blocking::READ_TURNS`, `READ_TURNS_EACH`, `READS_HELD_EACH` | past 256, 429 `M_LIMIT_EXCEEDED` with `retry_after_ms`, at once. The rest wait, and one that hangs up leaves the line. Requests without an account share one allowance |
 | Password hashes (login, registration, password change), for the whole process | 2 at once; 32 more wait | `[limits] password_hashes_at_once`, `password_hashes_waiting` | 429 `M_LIMIT_EXCEEDED` with `retry_after_ms`, at once, when the queue is full. Each hash at once keeps a 19 MiB workspace for reuse (#571). |
 
 Every configurable cap refuses zero at startup. A zero would reject every

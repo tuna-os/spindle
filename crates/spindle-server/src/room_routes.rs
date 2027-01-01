@@ -1685,7 +1685,7 @@ async fn room_members(
     // resync lands, and an E2EE client encrypts for the roster it is given:
     // the roster waits, as Synapse's does (`rooms::partial`).
     state.rooms.await_full_state(&room_id).await;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             let reader = state
@@ -1738,7 +1738,7 @@ async fn room_joined_members(
     // As `/members`: the roster of a partial-state room waits for its
     // resync.
     state.rooms.await_full_state(&room_id).await;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             // Settled again: the wait for a turn can be long.
@@ -2045,7 +2045,7 @@ async fn room_state(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     let body = reads
         .run(move || {
             state
@@ -2559,6 +2559,7 @@ async fn room_hierarchy(
         identity.user_id, query.suggested_only
     );
 
+    let reads = state.reads.of(&identity.user_id);
     let mut walk =
         HierarchyWalk::from_root(&identity.user_id, &room_id, max_depth, query.suggested_only);
     let start = HierarchyStart {
@@ -2571,9 +2572,7 @@ async fn room_hierarchy(
     // asking a peer about the others happens between them, in no turn.
     let first = state.clone();
     let (kept, mut ask);
-    (kept, walk, ask) = state
-        .reads
-        .clone()
+    (kept, walk, ask) = reads
         .run(move || {
             let kept = start.kept(&first)?;
             let ask = match kept {
@@ -2595,9 +2594,7 @@ async fn room_hierarchy(
         )
         .await;
         let next = state.clone();
-        (walk, ask) = state
-            .reads
-            .clone()
+        (walk, ask) = reads
             .run(move || {
                 if let Some(level) = level {
                     walk.add_remote(&next, pending.depth, level.room, level.children);
@@ -2609,9 +2606,7 @@ async fn room_hierarchy(
     }
     let used_remote = budget < crate::remote_space::MAX_REMOTE_FETCHES;
 
-    state
-        .reads
-        .clone()
+    reads
         .answer(move || {
             let (ordered, snapshot_id) = if let Some(kept) = kept {
                 (kept, snapshot_id)
