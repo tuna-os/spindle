@@ -103,6 +103,30 @@ fn eventually(done: impl Fn() -> bool) -> bool {
     done()
 }
 
+/// A server on `store`, and alice's access token.
+async fn server(store: &Arc<FjallStore>) -> (axum::Router, String) {
+    let config = spindle_server::Config::parse(
+        "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
+    )
+    .unwrap();
+    let app = spindle_server::app(config, Arc::clone(store)).unwrap();
+
+    let (_, registered) = call(
+        app.clone(),
+        "POST",
+        "/_matrix/client/v3/register".to_owned(),
+        None,
+        json!({
+            "username": "alice",
+            "password": "hunter2",
+            "auth": { "type": "m.login.dummy", "session": "register" },
+        }),
+    )
+    .await;
+    let token = registered["access_token"].as_str().unwrap().to_owned();
+    (app, token)
+}
+
 /// A new room, with someone from another server in it if `federated`.
 async fn room(app: &axum::Router, token: &str, federated: bool) -> String {
     let mut initial_state = Vec::new();
@@ -142,25 +166,7 @@ async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64, federated: bool) {
         let disk = Arc::clone(&disk);
         move || disk.sync_begins()
     });
-    let config = spindle_server::Config::parse(
-        "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
-    )
-    .unwrap();
-    let app = spindle_server::app(config, Arc::clone(&store)).unwrap();
-
-    let (_, registered) = call(
-        app.clone(),
-        "POST",
-        "/_matrix/client/v3/register".to_owned(),
-        None,
-        json!({
-            "username": "alice",
-            "password": "hunter2",
-            "auth": { "type": "m.login.dummy", "session": "register" },
-        }),
-    )
-    .await;
-    let token = registered["access_token"].as_str().unwrap().to_owned();
+    let (app, token) = server(&store).await;
     let mut room_ids = Vec::new();
     for _ in 0..rooms {
         room_ids.push(room(&app, &token, federated).await);
@@ -277,4 +283,59 @@ async fn a_room_is_synced_before_its_creator_is_told() {
         )
         .unwrap();
     assert_eq!(store.barriers() - barriers, 1);
+}
+
+/// A request that writes to many rooms, or to one room many times, waited
+/// for a sync after each write. They share one, which runs before the
+/// answer.
+#[tokio::test]
+async fn the_room_writes_of_one_request_share_a_sync() {
+    const ROOMS: u64 = 30;
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let (app, token) = server(&store).await;
+    for n in 0..ROOMS {
+        room(&app, &token, n % 2 == 0).await;
+    }
+    let invite: Vec<_> = (0..ROOMS)
+        .map(|n| format!("@guest{n}:example.org"))
+        .collect();
+    for (method, uri, body) in [
+        (
+            "PUT",
+            "/_matrix/client/v3/profile/@alice:example.org/displayname",
+            json!({ "displayname": "Alice" }),
+        ),
+        (
+            "POST",
+            "/_matrix/client/v3/createRoom",
+            json!({ "invite": invite }),
+        ),
+        (
+            "POST",
+            "/_matrix/client/v3/account/deactivate",
+            json!({ "auth": {
+                "type": "m.login.password",
+                "identifier": { "type": "m.id.user", "user": "alice" },
+                "password": "hunter2",
+            } }),
+        ),
+    ] {
+        let (barriers, journalled) = (store.barriers(), store.journalled());
+        let (status, answer) = call(
+            app.clone(),
+            method,
+            uri.to_owned(),
+            Some(token.clone()),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
+        assert!(store.journalled() - journalled >= ROOMS, "{uri}");
+        let syncs = store.barriers() - barriers;
+        assert!(
+            (1..=ROOMS / 3).contains(&syncs),
+            "{uri}: {syncs} syncs for {ROOMS} writes"
+        );
+    }
 }

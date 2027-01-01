@@ -2546,32 +2546,49 @@ pub(crate) async fn shutdown_room(
 
     let mut kicked = Vec::new();
     let mut failed = Vec::new();
-    for user in &locals {
-        if let (Some(new_room), Some(creator)) = (&new_room, &request.new_room_user_id)
-            && user != creator
-        {
-            // Best-effort: an invite the new room refuses must not stop
-            // the eviction from the old one.
-            let _ = state
-                .rooms
-                .set_membership_checked(new_room, creator, user, "invite", None, state.key.pair())
-                .await;
-        }
-        match state
+    // They share their disk syncs, rather than wait for one or two each.
+    for users in locals.chunks(crate::rooms::WRITES_A_SYNC) {
+        let evicting = async {
+            for user in users {
+                if let (Some(new_room), Some(creator)) = (&new_room, &request.new_room_user_id)
+                    && user != creator
+                {
+                    // Best-effort: an invite the new room refuses must not stop
+                    // the eviction from the old one.
+                    let _ = state
+                        .rooms
+                        .set_membership_checked(
+                            new_room,
+                            creator,
+                            user,
+                            "invite",
+                            None,
+                            state.key.pair(),
+                        )
+                        .await;
+                }
+                match state
+                    .rooms
+                    .set_membership_checked(
+                        room_id,
+                        user,
+                        user,
+                        "leave",
+                        request.message.as_deref(),
+                        state.key.pair(),
+                    )
+                    .await
+                {
+                    Ok(_) => kicked.push(user.clone()),
+                    Err(_) => failed.push(user.clone()),
+                }
+            }
+        };
+        state
             .rooms
-            .set_membership_checked(
-                room_id,
-                user,
-                user,
-                "leave",
-                request.message.as_deref(),
-                state.key.pair(),
-            )
+            .share_sync(Box::pin(evicting))
             .await
-        {
-            Ok(_) => kicked.push(user.clone()),
-            Err(_) => failed.push(user.clone()),
-        }
+            .map_err(crate::routes::room_error)?;
     }
 
     if request.purge {

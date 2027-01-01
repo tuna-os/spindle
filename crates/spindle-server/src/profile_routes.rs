@@ -5,6 +5,7 @@ use crate::accounts::{AccountError, Accounts};
 use crate::auth::Authenticated;
 use crate::errors::MatrixError;
 use crate::profiles::{FieldRefusal, Profile, Profiles};
+use crate::rooms::WRITES_A_SYNC;
 use crate::routes::{internal, room_error};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use serde::Deserialize;
@@ -410,6 +411,9 @@ async fn delete_profile_field(
 /// A room other servers are in always gets one: the event is stored before
 /// it is queued for them, so the copy here does not show they were sent it,
 /// and setting the name again is what sends it.
+///
+/// The rooms share their disk syncs: one each made a change of name take as
+/// many as its user has rooms.
 pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result<(), MatrixError> {
     let profile = state
         .profiles
@@ -420,14 +424,34 @@ pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result
         .joined(user_id)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let content = member_content(&profile);
+    for rooms in rooms.chunks(WRITES_A_SYNC) {
+        let showing = Box::pin(show_profile(state, user_id, rooms, &content));
+        state
+            .rooms
+            .share_sync(showing)
+            .await
+            .map_err(room_error)??;
+    }
+    state.rooms.wake_sync_waiters();
+    Ok(())
+}
+
+/// Put `content` in the member event of `user_id` in each of `rooms` that
+/// does not show it.
+async fn show_profile(
+    state: &AppState,
+    user_id: &str,
+    rooms: &[String],
+    content: &Value,
+) -> Result<(), MatrixError> {
     for room_id in rooms {
         let shown = state
             .rooms
-            .state_event_full(&room_id, "m.room.member", user_id);
-        if shown.is_ok_and(|event| event["sender"] == user_id && event["content"] == content)
+            .state_event_full(room_id, "m.room.member", user_id);
+        if shown.is_ok_and(|event| event["sender"] == user_id && event["content"] == *content)
             && !state
                 .rooms
-                .reaches_other_servers(&room_id)
+                .reaches_other_servers(room_id)
                 .map_err(room_error)?
         {
             continue;
@@ -435,17 +459,16 @@ pub(crate) async fn propagate_profile(state: &AppState, user_id: &str) -> Result
         state
             .rooms
             .set_state_checked(
-                &room_id,
+                room_id,
                 user_id,
                 state.key.pair(),
                 "m.room.member",
                 user_id,
-                &content,
+                content,
             )
             .await
             .map_err(room_error)?;
     }
-    state.rooms.wake_sync_waiters();
     Ok(())
 }
 
