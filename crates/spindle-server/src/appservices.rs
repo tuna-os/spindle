@@ -996,8 +996,10 @@ async fn deliver(
         .send()
         .await
         .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("answered {}", response.status()));
+    let status = response.status();
+    crate::federation::discard(response).await;
+    if !status.is_success() {
+        return Err(format!("answered {status}"));
     }
     Ok(())
 }
@@ -1570,6 +1572,31 @@ pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transactions_to_a_service_share_a_connection() {
+        use crate::federation::late_body;
+
+        let (port, connections) = late_body::peer(late_body::OK, Some("{}")).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for n in 0..4 {
+            let push = PendingPush {
+                txn_id: format!("t{n}"),
+                events: Vec::new(),
+                ephemeral: Vec::new(),
+                device_lists_changed: Vec::new(),
+                otk_counts: Value::Null,
+                fallback_keys: Value::Null,
+                to_device: Vec::new(),
+                to_device_keys: Vec::new(),
+                advance_to: 0,
+                cut_short: false,
+            };
+            let url = format!("http://127.0.0.1:{port}");
+            deliver(&client, &url, "token", &push).await.unwrap();
+        }
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn namespace_regexes_match_the_whole_id_not_a_substring() {
