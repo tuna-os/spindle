@@ -1371,6 +1371,15 @@ pub fn delayed_event_due_end(now_ms: u64) -> Vec<u8> {
     key
 }
 
+/// The time a [`delayed_event`] key fires at.
+#[must_use]
+pub fn delayed_event_fire_at(key: &[u8]) -> Option<u64> {
+    key.strip_prefix(delayed_event_prefix().as_slice())?
+        .first_chunk()
+        .copied()
+        .map(u64::from_be_bytes)
+}
+
 /// The `delay_id` a [`delayed_event`] key ends in.
 #[must_use]
 pub fn delayed_event_id_from_key(key: &[u8]) -> Option<String> {
@@ -2293,6 +2302,16 @@ pub fn finalised_delay(user_id: &str, position: u64, delay_id: &str) -> Vec<u8> 
 #[must_use]
 pub fn finalised_delay_prefix(user_id: &str) -> Vec<u8> {
     user_prefix(Keyspace::FinalisedDelay, user_id)
+}
+
+/// Where one user's finalised delays after `position` start, and where those
+/// up to and including it end: the exclusive bound of the one range and the
+/// first key of the other.
+///
+/// Saturating, as [`delayed_event_due_end`] is.
+#[must_use]
+pub fn finalised_delay_after(user_id: &str, position: u64) -> Vec<u8> {
+    finalised_delay(user_id, position.saturating_add(1), "")
 }
 
 /// The position a [`finalised_delay`] key encodes, given the user it belongs
