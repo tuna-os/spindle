@@ -9,6 +9,9 @@
 //! `include=participated` is the spec's definition and Synapse's: the viewer
 //! replied in the thread, **or** sent the root. Both halves are tested,
 //! because either one alone passes a test that only exercises the other.
+//!
+//! What the server remembers of a long thread must be what reading it again
+//! would give, and must save reading it again.
 
 use std::sync::Arc;
 
@@ -22,18 +25,28 @@ use tower::ServiceExt;
 struct Harness {
     _dir: TempDir,
     app: axum::Router,
+    store: Arc<FjallStore>,
 }
 
 impl Harness {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let app = Self::serve(&store);
+        Self {
+            _dir: dir,
+            app,
+            store,
+        }
+    }
+
+    /// A server over `store` that remembers nothing yet.
+    fn serve(store: &Arc<FjallStore>) -> axum::Router {
         let config = spindle_server::Config::parse(
             "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
         )
         .unwrap();
-        let app = spindle_server::app(config, store).expect("a signing key is established");
-        Self { _dir: dir, app }
+        spindle_server::app(config, Arc::clone(store)).expect("a signing key is established")
     }
 
     async fn call(&self, request: Request<Body>) -> (StatusCode, Value) {
@@ -464,6 +477,229 @@ async fn an_unreadable_room_is_not_an_empty_thread_list() {
         .get("/_matrix/client/v1/rooms/!nope:example.org/threads", &token)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+impl Harness {
+    /// What the store is asked for to answer `path`: point reads and rows.
+    async fn cost(&self, token: &str, path: &str) -> (u64, u64) {
+        let (reads, rows) = (self.store.reads(), self.store.scanned());
+        let (status, body) = self.get(path, token).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        (self.store.reads() - reads, self.store.scanned() - rows)
+    }
+
+    /// Everything the server says about the room's threads to one reader,
+    /// checked against a server that has just started and remembers nothing.
+    async fn checked(&self, token: &str, room: &str, target: &str, step: &str) -> Vec<Value> {
+        let fresh = Self {
+            _dir: TempDir::new().unwrap(),
+            app: Self::serve(&self.store),
+            store: Arc::clone(&self.store),
+        };
+        let mut kept = Vec::new();
+        for path in [
+            format!("/_matrix/client/v1/rooms/{room}/threads"),
+            format!("/_matrix/client/v1/rooms/{room}/threads?limit=1"),
+            format!("/_matrix/client/v1/rooms/{room}/threads?include=participated"),
+            format!("/_matrix/client/v3/rooms/{room}/event/{target}"),
+        ] {
+            let answer = self.get(&path, token).await;
+            assert_eq!(
+                answer,
+                fresh.get(&path, token).await,
+                "after {step}, {path}: as remembered, then read afresh"
+            );
+            kept.push(answer.1);
+        }
+        kept
+    }
+}
+
+/// The `m.thread` aggregate of the event route's answer in
+/// [`Harness::checked`].
+fn summary(answers: &[Value]) -> &Value {
+    &answers[3]["unsigned"]["m.relations"]["m.thread"]
+}
+
+/// Listing threads took a read of every reply in the room, whatever the page
+/// asked for.
+#[tokio::test]
+async fn a_page_of_threads_does_not_read_the_replies_of_the_others() {
+    let mut measured = Vec::new();
+    for replies in [1, 6] {
+        let harness = Harness::new();
+        let alice = harness.register("alice").await;
+        let room = harness.room(&alice).await;
+        for thread in 0..12 {
+            let target = harness
+                .send(
+                    &room,
+                    &alice,
+                    "m.room.message",
+                    &format!("r{thread}"),
+                    &text("root"),
+                )
+                .await;
+            // The newest two, which are the page, are the same in both rooms.
+            for reply in 0..if thread < 10 { replies } else { 1 } {
+                harness
+                    .reply(&room, &alice, &target, &format!("a{thread}-{reply}"))
+                    .await;
+            }
+        }
+        let path = format!("/_matrix/client/v1/rooms/{room}/threads?limit=2");
+        harness.cost(&alice, &path).await;
+        measured.push(harness.cost(&alice, &path).await.0);
+    }
+    assert_eq!(
+        measured[0], measured[1],
+        "a page of two threads took {} reads beside 10 replies and {} beside 60",
+        measured[0], measured[1]
+    );
+}
+
+/// A long thread's replies are read once, and then only the new ones, by the
+/// list and by every other route that serves the root.
+#[tokio::test]
+async fn a_long_thread_is_not_read_again_for_each_answer() {
+    for path in [
+        "/_matrix/client/v1/rooms/{room}/threads",
+        "/_matrix/client/v1/rooms/{room}/threads?include=participated",
+        "/_matrix/client/v3/rooms/{room}/event/{root}",
+    ] {
+        let mut measured = Vec::new();
+        for replies in [10, 60] {
+            let harness = Harness::new();
+            let alice = harness.register("alice").await;
+            let room = harness.room(&alice).await;
+            let target = harness
+                .send(&room, &alice, "m.room.message", "r", &text("root"))
+                .await;
+            for reply in 0..replies {
+                harness
+                    .reply(&room, &alice, &target, &format!("a{reply}"))
+                    .await;
+            }
+            let path = path.replace("{room}", &room).replace("{root}", &target);
+            harness.cost(&alice, &path).await;
+            let again = harness.cost(&alice, &path).await.0;
+            harness.reply(&room, &alice, &target, "one-more").await;
+            measured.push((again, harness.cost(&alice, &path).await.0));
+        }
+        assert_eq!(
+            measured[0], measured[1],
+            "{path}: reads for a repeat and after one more reply, at 10 replies and at 60"
+        );
+    }
+}
+
+/// Every way what is remembered of a thread can go wrong, one after another.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one story, in order")]
+async fn a_remembered_thread_is_what_reading_it_afresh_gives() {
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let bob = harness.register("bob").await;
+    let carol = harness.register("carol").await;
+    let room = harness.room(&alice).await;
+    harness.admit(&room, &alice, &bob, "@bob:example.org").await;
+    // A state event, so that the purge at the end leaves it.
+    let topic = format!("/_matrix/client/v3/rooms/{room}/state/m.room.topic");
+    let (_, body) = harness.put(&topic, &alice, &json!({ "topic": "t" })).await;
+    let target = body["event_id"].as_str().unwrap().to_owned();
+    let other = harness
+        .send(&room, &alice, "m.room.message", "o", &text("other"))
+        .await;
+    let mut replies = Vec::new();
+    for n in 0..12 {
+        let sender = if n % 3 == 0 { &bob } else { &alice };
+        replies.push(harness.reply(&room, sender, &target, &format!("a{n}")).await);
+        if n == 9 {
+            harness.reply(&room, &alice, &other, "b").await;
+        }
+    }
+    let redact = async |target: &str, txn: &str| {
+        let path = format!("/_matrix/client/v3/rooms/{room}/redact/{target}/{txn}");
+        let (status, body) = harness.put(&path, &alice, &json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+
+    let first = harness.checked(&bob, &room, &target, "the first ask").await;
+    assert_eq!(summary(&first)["count"], 12);
+    assert_eq!(ids(&first[0]), [target.clone(), other.clone()]);
+
+    replies.push(harness.reply(&room, &bob, &target, "a12").await);
+    let added = harness.checked(&bob, &room, &target, "a reply").await;
+    assert_eq!(summary(&added)["count"], 13);
+    assert_eq!(summary(&added)["latest_event"]["event_id"], replies[12]);
+
+    redact(&replies[4], "x4").await;
+    let middle = harness.checked(&bob, &room, &target, "a redaction").await;
+    assert_eq!(summary(&middle)["count"], 12);
+
+    // The newest replies of the thread, down past the other thread's.
+    for n in [12, 11, 10] {
+        redact(&replies[n], &format!("x{n}")).await;
+    }
+    let newest = harness.checked(&bob, &room, &target, "newest redacted").await;
+    assert_eq!(summary(&newest)["count"], 9);
+    assert_eq!(summary(&newest)["latest_event"]["event_id"], replies[9]);
+    assert_eq!(ids(&newest[0]), [other.clone(), target.clone()]);
+
+    // Ignoring is the reader's own: it changes nothing for the others.
+    let ignored = "/_matrix/client/v3/user/@bob:example.org/account_data/m.ignored_user_list";
+    let list = json!({ "ignored_users": { "@alice:example.org": {} } });
+    harness.put(ignored, &bob, &list).await;
+    let ignoring = harness.checked(&bob, &room, &target, "ignoring").await;
+    assert_eq!(summary(&ignoring)["count"], 4, "bob's own replies");
+    let alices = harness.checked(&alice, &room, &target, "ignoring").await;
+    assert_eq!(summary(&alices)["count"], 9);
+    harness
+        .put(ignored, &bob, &json!({ "ignored_users": {} }))
+        .await;
+
+    // Erased, bob's replies are redacted for carol, who came later, and
+    // stand for alice, who was there.
+    harness
+        .admit(&room, &alice, &carol, "@carol:example.org")
+        .await;
+    let before = harness
+        .checked(&carol, &room, &target, "a third member")
+        .await;
+    assert_eq!(summary(&before)["count"], 9);
+    let accounts = spindle_server::accounts::Accounts::new(harness.store.as_ref(), "example.org");
+    accounts.set_erased("bob", true).unwrap();
+    let carols = harness.checked(&carol, &room, &target, "an erasure").await;
+    assert_eq!(summary(&carols)["count"], 5);
+    assert_eq!(summary(&carols)["latest_event"]["event_id"], replies[8]);
+    let alices = harness.checked(&alice, &room, &target, "an erasure").await;
+    assert_eq!(summary(&alices)["count"], 9);
+    accounts.set_erased("bob", false).unwrap();
+
+    // A purge takes the bodies and leaves the index rows.
+    accounts.set_admin("alice", true).unwrap();
+    let admin = format!("/_spindle/admin/v1/rooms/{room}");
+    let (_, timeline) = harness
+        .get(&format!("{admin}/timeline?limit=100"), &alice)
+        .await;
+    let kept_from = timeline["chunk"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["event_id"] == replies[7])
+        .unwrap()["li"]
+        .clone();
+    let (status, body) = harness
+        .post(
+            &format!("{admin}/purge_history"),
+            &alice,
+            &json!({ "before_li": kept_from }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let purged = harness.checked(&alice, &room, &target, "a purge").await;
+    assert_eq!(summary(&purged)["count"], 3, "replies 7, 8 and 9");
+    assert_eq!(ids(&purged[0]), [target], "the other root is gone");
 }
 
 fn text(body: &str) -> Value {

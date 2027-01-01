@@ -197,6 +197,7 @@ mod server_visibility;
 mod state_delta;
 pub(crate) mod sticky;
 mod synapse_positions;
+mod threads;
 mod unread;
 
 pub use admin::AdminTimelineEntry;
@@ -267,6 +268,9 @@ pub struct Rooms {
     /// The redactions each tally in [`Self::highlights`] has yet to take in.
     /// Taken on its own, briefly.
     rewrites: Mutex<HashMap<String, Rewrites>>,
+    /// What was read of the replies of each long thread. Checked against
+    /// [`Self::rewrites`]; taken on its own, briefly.
+    thread_tallies: Mutex<threads::ThreadTallies>,
     /// Head-event timestamp per room, kept warm on append.
     ///
     /// The sliding-sync room list sorts by recency, so every request reads
@@ -802,6 +806,7 @@ impl Rooms {
             purged: Mutex::new(HashSet::new()),
             highlights: Mutex::new(HashMap::new()),
             rewrites: Mutex::new(HashMap::new()),
+            thread_tallies: Mutex::new(threads::ThreadTallies::default()),
             last_activity: Mutex::new(HashMap::new()),
             departures: Mutex::new(HashMap::new()),
             bump_stamps: Mutex::new(HashMap::new()),
@@ -3157,6 +3162,12 @@ impl Rooms {
     ///
     /// Returns [`RoomError`] if the room or the event is unknown.
     pub fn event(&self, room_id: &str, event_id: &str) -> Result<Value, RoomError> {
+        let raw = self.served_body(room_id, event_id)?;
+        Ok(stamp(serde_json::from_slice(&raw)?, event_id))
+    }
+
+    /// The stored body of an event that clients may be served, unparsed.
+    fn served_body(&self, room_id: &str, event_id: &str) -> Result<Vec<u8>, RoomError> {
         // The room has to exist before its events can be looked up, or an
         // unknown room would answer "no such event" and a client could not
         // tell the two apart.
@@ -3179,11 +3190,8 @@ impl Rooms {
             }
             Ok(())
         })?;
-        let mut event = self.read_event(room_id, &EventId::new(event_id))?;
-        if let Some(object) = event.as_object_mut() {
-            object.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
-        }
-        Ok(event)
+        spindle_store::ReadView::get(self.store.as_ref(), &event_body_key(room_id, event_id))?
+            .ok_or_else(|| RoomError::MissingBody(event_id.to_owned()))
     }
 
     /// One event as a federation peer must see it: the stored PDU, exactly
@@ -3394,7 +3402,7 @@ impl Rooms {
             if rel_type.is_some_and(|wanted| stored_type != wanted) {
                 continue;
             }
-            let event = self.event(room_id, &event_id)?;
+            let event = self.event(room_id, event_id)?;
 
             // Redacted: `m.relates_to` is gone from content, so this is no
             // longer a relation to anything.
@@ -3418,120 +3426,6 @@ impl Rooms {
             next,
             first,
         })
-    }
-
-    /// A room's thread roots, most recently active first.
-    ///
-    /// The ordering the spec asks for is by *latest activity in the thread*,
-    /// not by when the root was sent, so the sort key is the highest `li`
-    /// among a root's live `m.thread` children. That key is free here: the
-    /// relation index is keyed by room and ends in `li`, so one prefix scan
-    /// over the room hands back every relation already in log order and the
-    /// last row for a target is that thread's latest reply. No `latest_event`
-    /// column has to be maintained, and nothing can drift out of step with
-    /// the events themselves.
-    ///
-    /// **The root comes out of the child's `content`, not out of the key.**
-    /// Both name the same event, but reading it from content makes redaction
-    /// handle itself: redaction strips `m.relates_to`, so a redacted reply
-    /// stops counting toward the thread it was in — the same rule
-    /// [`Rooms::relations`] and [`Rooms::bundle_relations`] apply, and the
-    /// reason all three agree about what a thread contains.
-    ///
-    /// `participated` is the spec's definition and Synapse's: the viewer sent
-    /// a reply in the thread, **or** sent the root itself. Applied here rather
-    /// than by the caller so that the filter and the
-    /// `current_user_participated` flag the bundle carries cannot disagree.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RoomError`] if the room is unknown or the index cannot be
-    /// read.
-    pub fn threads(
-        &self,
-        room_id: &str,
-        viewer: &str,
-        participated_only: bool,
-        from: Option<i64>,
-        limit: usize,
-    ) -> Result<(Vec<Value>, Option<i64>), RoomError> {
-        // The room has to exist, for the reason `relations` gives: an unknown
-        // room must not answer "no threads".
-        self.with_room_read(room_id, |_, _| Ok(()))?;
-
-        let prefix =
-            spindle_core::keys::room_prefix(spindle_core::keys::Keyspace::Relation, room_id);
-        let rows = spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?;
-        let erased = self.erased_users()?;
-
-        // root event id -> (latest reply's li, viewer replied in it)
-        let mut roots: HashMap<String, (i64, bool)> = HashMap::new();
-        for (key, value) in rows {
-            let Some(li) = spindle_core::keys::li_from_key(&key) else {
-                continue;
-            };
-            let Some((rel_type, event_id)) = decode_relation(&value) else {
-                continue;
-            };
-            // Filtered off the index value before the body is read, so a room
-            // full of reactions costs one comparison each rather than a load.
-            if rel_type != "m.thread" {
-                continue;
-            }
-            let reply = match self.event(room_id, &event_id) {
-                Ok(reply) => reply,
-                // A purged reply cannot say what it replied to. Skipped, not
-                // an error -- the thread's other replies still describe it.
-                Err(RoomError::MissingBody(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            let reply = match &erased {
-                Some(erased) => self.prune_erased_with(erased, viewer, room_id, reply)?,
-                None => reply,
-            };
-            let Some((_, root)) = relates_to(&reply["content"]) else {
-                continue;
-            };
-            let replied = reply["sender"].as_str() == Some(viewer);
-            let entry = roots.entry(root).or_insert((li, false));
-            entry.0 = entry.0.max(li);
-            entry.1 |= replied;
-        }
-
-        // Descending by latest reply. No tie-break is needed and none would
-        // ever fire: an `li` names one event, so two threads cannot share a
-        // latest reply.
-        let mut ordered: Vec<(i64, String, bool)> = roots
-            .into_iter()
-            .map(|(root, (li, replied))| (li, root, replied))
-            .collect();
-        ordered.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-
-        let mut out = Vec::new();
-        let mut next = None;
-        for (li, root, replied) in ordered {
-            // Mirrors `relations`, reflected: that scan runs forward and
-            // resumes above the token, this one runs backward and resumes
-            // below it.
-            if from.is_some_and(|from| li >= from) {
-                continue;
-            }
-            let event = match self.event(room_id, &root) {
-                Ok(event) => event,
-                // A thread whose root has been purged has nothing to list.
-                Err(RoomError::MissingBody(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            if participated_only && !replied && event["sender"].as_str() != Some(viewer) {
-                continue;
-            }
-            if out.len() == limit {
-                next = Some(li + 1);
-                break;
-            }
-            out.push(event);
-        }
-        Ok((out, next))
     }
 
     /// The events around one event, and the room's state as it stood there.
@@ -5933,12 +5827,11 @@ impl Rooms {
     ///   listed — a client that needs them pages `/relations`.
     /// - `m.thread`: count and the latest event, whole, plus whether the
     ///   asking user has participated — which is why this takes `viewer`.
+    ///   Made by [`Self::thread_summary`].
     ///
     /// "Participated" is the spec's definition, which the `/threads`
     /// endpoint states outright and this aggregate only implies: the viewer
-    /// sent an event in the thread, **or** sent the thread root itself. The
-    /// root's sender costs a read the replies do not, so it is only consulted
-    /// when the replies have not already settled the question.
+    /// sent an event in the thread, **or** sent the thread root itself.
     ///
     /// A redacted relation stops relating here for the same reason it does in
     /// `/relations`: `m.relates_to` lives in content and redaction strips it,
@@ -5977,21 +5870,28 @@ impl Rooms {
 
         let mut latest_edit: Option<Value> = None;
         let mut annotations: Vec<(String, String, u64)> = Vec::new();
-        let mut thread_count: u64 = 0;
-        let mut thread_latest: Option<Value> = None;
-        let mut viewer_in_thread = false;
+        let mut replies: Vec<(i64, String)> = Vec::new();
 
         for (key, value) in rows {
-            if !spindle_core::keys::li_from_key(&key).is_some_and(|li| scope.admits(li)) {
+            let Some(li) = spindle_core::keys::li_from_key(&key) else {
                 continue;
-            }
+            };
             let Some((rel_type, event_id)) = decode_relation(&value) else {
                 continue;
             };
+            // Replies are remembered for every reader at once, so what this
+            // one may see of them is settled in the summary.
+            if rel_type == "m.thread" {
+                replies.push((li, event_id.to_owned()));
+                continue;
+            }
+            if !scope.admits(li) {
+                continue;
+            }
             // A purged child cannot contribute to an aggregate — its
             // content is gone, so counting or previewing it would invent
             // what was deleted. Skipped, not an error.
-            let event = match self.event(room_id, &event_id) {
+            let event = match self.event(room_id, event_id) {
                 Ok(event) => event,
                 Err(RoomError::MissingBody(_)) => continue,
                 Err(error) => return Err(error),
@@ -6005,18 +5905,9 @@ impl Rooms {
             if relates_to(&event["content"]).is_none() {
                 continue;
             }
-            match rel_type.as_str() {
+            match rel_type {
                 "m.replace" => latest_edit = Some(event),
                 "m.annotation" => count_annotation(&mut annotations, &event),
-                // The spec leaves ignored users out of a thread's summary.
-                "m.thread" if ignored.hides(&event) => {}
-                "m.thread" => {
-                    thread_count += 1;
-                    if event["sender"].as_str() == Some(viewer) {
-                        viewer_in_thread = true;
-                    }
-                    thread_latest = Some(event);
-                }
                 _ => {}
             }
         }
@@ -6037,28 +5928,16 @@ impl Rooms {
                 serde_json::json!({ "chunk": chunk }),
             );
         }
-        if let Some(latest) = thread_latest {
-            // Starting a thread is participating in it. Checked last and only
-            // when no reply has already answered it, so the common case pays
-            // nothing: a thread the viewer is in is settled by the replies.
-            if !viewer_in_thread {
-                viewer_in_thread = match self.event(room_id, target) {
-                    Ok(root) => root["sender"].as_str() == Some(viewer),
-                    // A root whose body is gone cannot name its sender. Not
-                    // participating is the answer that shows the viewer less,
-                    // which is the right way to be wrong here.
-                    Err(RoomError::MissingBody(_)) => false,
-                    Err(error) => return Err(error),
-                };
+        if !replies.is_empty() {
+            let reader = threads::ThreadReader {
+                viewer,
+                scope: &scope,
+                ignored: &ignored,
+                erased: erased.as_deref(),
+            };
+            if let Some(thread) = self.thread_summary(room_id, target, &replies, &reader)? {
+                bundle.insert("m.thread".to_owned(), thread);
             }
-            bundle.insert(
-                "m.thread".to_owned(),
-                serde_json::json!({
-                    "count": thread_count,
-                    "latest_event": latest,
-                    "current_user_participated": viewer_in_thread,
-                }),
-            );
         }
         Ok((!bundle.is_empty()).then_some(Value::Object(bundle)))
     }
@@ -7356,6 +7235,10 @@ impl Rooms {
         clear(&self.room_versions, room_id);
         clear(&self.auth_graphs, room_id);
         clear(&self.rewrites, room_id);
+        self.thread_tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_room(room_id);
         self.highlights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7383,6 +7266,11 @@ impl Rooms {
             || has(&self.room_versions, room_id)
             || has(&self.auth_graphs, room_id)
             || has(&self.rewrites, room_id)
+            || self
+                .thread_tallies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holds(room_id)
             || self
                 .highlights
                 .lock()
@@ -9580,10 +9468,10 @@ fn count_annotation(annotations: &mut Vec<(String, String, u64)>, event: &Value)
 }
 
 /// Read back the `(rel_type, event_id)` a relation row stores.
-fn decode_relation(value: &[u8]) -> Option<(String, String)> {
+fn decode_relation(value: &[u8]) -> Option<(&str, &str)> {
     let len = usize::from(u16::from_be_bytes(value.get(..2)?.try_into().ok()?));
-    let rel_type = String::from_utf8(value.get(2..2 + len)?.to_vec()).ok()?;
-    let event_id = String::from_utf8(value.get(2 + len..)?.to_vec()).ok()?;
+    let rel_type = std::str::from_utf8(value.get(2..2 + len)?).ok()?;
+    let event_id = std::str::from_utf8(value.get(2 + len..)?).ok()?;
     Some((rel_type, event_id))
 }
 
