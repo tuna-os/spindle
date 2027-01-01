@@ -613,7 +613,11 @@ async fn a_remembered_thread_is_what_reading_it_afresh_gives() {
     let mut replies = Vec::new();
     for n in 0..12 {
         let sender = if n % 3 == 0 { &bob } else { &alice };
-        replies.push(harness.reply(&room, sender, &target, &format!("a{n}")).await);
+        replies.push(
+            harness
+                .reply(&room, sender, &target, &format!("a{n}"))
+                .await,
+        );
         if n == 9 {
             harness.reply(&room, &alice, &other, "b").await;
         }
@@ -641,7 +645,9 @@ async fn a_remembered_thread_is_what_reading_it_afresh_gives() {
     for n in [12, 11, 10] {
         redact(&replies[n], &format!("x{n}")).await;
     }
-    let newest = harness.checked(&bob, &room, &target, "newest redacted").await;
+    let newest = harness
+        .checked(&bob, &room, &target, "newest redacted")
+        .await;
     assert_eq!(summary(&newest)["count"], 9);
     assert_eq!(summary(&newest)["latest_event"]["event_id"], replies[9]);
     assert_eq!(ids(&newest[0]), [other.clone(), target.clone()]);

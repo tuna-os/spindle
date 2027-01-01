@@ -269,7 +269,7 @@ pub struct Rooms {
     /// Taken on its own, briefly.
     rewrites: Mutex<HashMap<String, Rewrites>>,
     /// What was read of the replies of each long thread. Checked against
-    /// [`Self::rewrites`]; taken on its own, briefly.
+    /// [`Self::rewrites`], which is taken inside it; held briefly.
     thread_tallies: Mutex<threads::ThreadTallies>,
     /// Head-event timestamp per room, kept warm on append.
     ///
@@ -7234,11 +7234,16 @@ impl Rooms {
         clear(&self.participants, room_id);
         clear(&self.room_versions, room_id);
         clear(&self.auth_graphs, room_id);
-        clear(&self.rewrites, room_id);
-        self.thread_tallies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .forget_room(room_id);
+        {
+            // Together, so that no summary checks a tally from before
+            // against the empty list and misses a redaction.
+            let mut tallies = self
+                .thread_tallies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            clear(&self.rewrites, room_id);
+            tallies.forget_room(room_id);
+        }
         self.highlights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -14,7 +14,7 @@
 //! tallies hear of it ([`Rooms::note_rewrite`]).
 
 use std::borrow::Cow;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, PoisonError};
 
 use serde_json::Value;
@@ -31,6 +31,9 @@ const WORTH_KEEPING: usize = 8;
 /// some 16 MB, plus the names of at most `REPLIES_KEPT / WORTH_KEEPING`
 /// threads.
 const REPLIES_KEPT: usize = 500_000;
+
+/// How many of the rooms last dropped are known by name.
+const DROPS_KEPT: usize = 1024;
 
 /// What a thread summary needs of one reply's body, whoever is asking.
 #[derive(Clone)]
@@ -61,6 +64,11 @@ pub(super) struct ThreadTallies {
     /// against is dropped with the room, so a tally that was being made
     /// meanwhile must not be filed afterwards.
     epoch: u64,
+    /// The rooms dropped last, newest at the back. A server with more rooms
+    /// than it keeps open drops one for each that it loads, and a long
+    /// thread takes longer to read than that: refused for any room's drop,
+    /// its tally would never be filed.
+    dropped: VecDeque<String>,
 }
 
 impl ThreadTallies {
@@ -69,7 +77,7 @@ impl ThreadTallies {
     }
 
     fn put(&mut self, epoch: u64, room_id: &str, root: &str, tally: &Arc<Tally>) {
-        if epoch != self.epoch || tally.replies.len() > REPLIES_KEPT {
+        if self.dropped_since(epoch, room_id) || tally.replies.len() > REPLIES_KEPT {
             return;
         }
         self.remove(room_id, root);
@@ -84,6 +92,19 @@ impl ThreadTallies {
             .insert(root.to_owned(), Arc::clone(tally));
     }
 
+    /// Whether `room_id` was dropped since `epoch`; yes if that can no
+    /// longer be told.
+    fn dropped_since(&self, epoch: u64, room_id: &str) -> bool {
+        let drops = usize::try_from(self.epoch - epoch).unwrap_or(usize::MAX);
+        drops > self.dropped.len()
+            || self
+                .dropped
+                .iter()
+                .rev()
+                .take(drops)
+                .any(|id| id == room_id)
+    }
+
     fn remove(&mut self, room_id: &str, root: &str) {
         if let Some(tally) = self
             .rooms
@@ -96,6 +117,10 @@ impl ThreadTallies {
 
     pub(super) fn forget_room(&mut self, room_id: &str) {
         self.epoch += 1;
+        if self.dropped.len() == DROPS_KEPT {
+            self.dropped.pop_front();
+        }
+        self.dropped.push_back(room_id.to_owned());
         for tally in self.rooms.remove(room_id).unwrap_or_default().into_values() {
             self.held -= tally.replies.len();
         }
@@ -471,25 +496,25 @@ impl Rooms {
         rows: &[(i64, String)],
     ) -> Result<(Arc<Tally>, Option<(i64, Vec<u8>)>), RoomError> {
         let keep = rows.len() >= WORTH_KEEPING;
-        let (epoch, held) = {
+        let (epoch, rewrites, held) = {
+            // Held for all of it, as a room's unloading holds it to drop
+            // both: a tally is never checked against a list begun anew.
             let tallies = self
                 .thread_tallies
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let held = if keep {
-                tallies.get(room_id, root)
-            } else {
-                None
-            };
-            (tallies.epoch, held)
+            // Counted before any body is read: a redaction that lands during
+            // the reads is then one this tally has yet to take in.
+            let rewrites = self.rewrite_count(room_id);
+            let held = keep
+                .then(|| tallies.get(room_id, root))
+                .flatten()
+                .and_then(|tally| {
+                    let redacted = self.rewrites_since(room_id, tally.rewrites)?;
+                    Some((tally, redacted.into_iter().collect::<HashSet<String>>()))
+                });
+            (tallies.epoch, rewrites, held)
         };
-        // Counted before any body is read: a redaction that lands during the
-        // reads is then one this tally has yet to take in.
-        let rewrites = self.rewrite_count(room_id);
-        let held = held.and_then(|tally| {
-            let redacted = self.rewrites_since(room_id, tally.rewrites)?;
-            Some((tally, redacted.into_iter().collect::<HashSet<String>>()))
-        });
         if let Some((tally, redacted)) = &held
             && redacted.is_empty()
             && tally.replies.len() == rows.len()
@@ -503,8 +528,15 @@ impl Rooms {
         }
 
         let (known, redacted) = held.unwrap_or_default();
+        // One copy of each name, because a long thread has few senders. The
+        // names already held too: a thread is mostly asked about after each
+        // new reply, and each would bring a copy.
+        let mut senders: HashSet<Arc<str>> = known
+            .replies
+            .iter()
+            .map(|reply| Arc::clone(&reply.sender))
+            .collect();
         let mut known = known.replies.iter().peekable();
-        let mut senders: HashMap<String, Arc<str>> = HashMap::new();
         let mut replies = Vec::with_capacity(rows.len());
         let mut newest = None;
         for (li, event_id) in rows {
@@ -521,12 +553,11 @@ impl Rooms {
                 Err(error) => return Err(error),
             };
             let (sender, is_state, stands) = read_reply(&raw)?;
-            // One copy of each name, because a long thread has few senders.
-            let sender = Arc::clone(
-                senders
-                    .entry(sender)
-                    .or_insert_with_key(|name| Arc::from(name.as_str())),
-            );
+            let sender = senders.get(sender.as_str()).cloned().unwrap_or_else(|| {
+                let sender: Arc<str> = Arc::from(sender);
+                senders.insert(Arc::clone(&sender));
+                sender
+            });
             replies.push(Reply {
                 li: *li,
                 sender,
@@ -550,4 +581,90 @@ impl Rooms {
 fn reply_id(rows: &[(i64, String)], li: i64) -> Option<&str> {
     let at = rows.binary_search_by_key(&li, |row| row.0).ok()?;
     rows.get(at).map(|row| row.1.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, PoisonError};
+
+    use serde_json::json;
+    use spindle_store::FjallStore;
+    use tempfile::TempDir;
+
+    use super::{DROPS_KEPT, Tally, ThreadTallies, WORTH_KEEPING};
+    use crate::rooms::Rooms;
+
+    /// A tally made while a room was dropped is filed unless it was its own
+    /// room, or so many were that nobody can say.
+    #[test]
+    fn a_tally_outlives_the_dropping_of_other_rooms() {
+        let mut tallies = ThreadTallies::default();
+        let tally = Arc::new(Tally::default());
+        let epoch = tallies.epoch;
+        tallies.forget_room("!other:t");
+        tallies.put(epoch, "!room:t", "$root", &tally);
+        assert!(tallies.holds("!room:t"));
+
+        let epoch = tallies.epoch;
+        tallies.forget_room("!room:t");
+        tallies.forget_room("!other:t");
+        tallies.put(epoch, "!room:t", "$root", &tally);
+        assert!(!tallies.holds("!room:t"));
+
+        let epoch = tallies.epoch;
+        for _ in 0..=DROPS_KEPT {
+            tallies.forget_room("!other:t");
+        }
+        tallies.put(epoch, "!room:t", "$root", &tally);
+        assert!(!tallies.holds("!room:t"));
+    }
+
+    /// Each reply of a long thread costs what `REPLIES_KEPT` is priced at,
+    /// also when the thread is asked about after each of them.
+    #[test]
+    fn a_growing_thread_keeps_one_copy_of_each_sender() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = Rooms::new(store, "example.org");
+        let document = ruma::signatures::Ed25519KeyPair::generate();
+        let key = ruma::signatures::Ed25519KeyPair::from_der(&document, "0".to_owned()).unwrap();
+        let alice = "@alice:example.org";
+        let room = rooms
+            .create(
+                alice,
+                &key,
+                None,
+                None,
+                Some("public_chat"),
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        let send = |content: serde_json::Value| {
+            rooms
+                .send(&room, alice, &key, "m.room.message", &content)
+                .unwrap()
+        };
+        let start = send(json!({ "body": "root" }));
+        for _ in 0..WORTH_KEEPING + 3 {
+            send(json!({
+                "body": "reply",
+                "m.relates_to": { "rel_type": "m.thread", "event_id": start },
+            }));
+            rooms.bundle_relations(&room, &start, alice).unwrap();
+        }
+        let tally = rooms
+            .thread_tallies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&room, &start)
+            .unwrap();
+        assert_eq!(tally.replies.len(), WORTH_KEEPING + 3);
+        let first = &tally.replies[0].sender;
+        assert!(tally.replies.iter().all(|r| Arc::ptr_eq(&r.sender, first)));
+    }
 }
