@@ -50,16 +50,6 @@ impl Departure {
 pub type DepartedWindow = (Vec<Value>, bool, Option<i64>);
 
 impl Rooms {
-    /// The rooms `user_id` left or was banned from, from their membership
-    /// index.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RoomError`] if the index cannot be read.
-    pub fn departed(&self, user_id: &str) -> Result<Vec<String>, RoomError> {
-        Ok(self.memberships(user_id)?.departed)
-    }
-
     /// How `user_id` came to be out of `room_id`, or `None` if they are not
     /// out of it, or the room has no log here to say (an invite from
     /// another server refused without joining).

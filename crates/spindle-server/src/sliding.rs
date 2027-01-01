@@ -1412,15 +1412,20 @@ pub fn live_tail<S: std::hash::BuildHasher>(window: &[Value], live: &HashSet<Str
 #[must_use]
 pub fn indices_in_view(ranges: &[(usize, usize)], len: usize) -> Vec<usize> {
     let mut indices = Vec::new();
-    for &(start, end) in ranges {
-        for index in start..=end.min(len.saturating_sub(1)) {
-            if index < len && !indices.contains(&index) {
-                indices.push(index);
-            }
-        }
-        if len == 0 {
-            break;
-        }
+    for (turn, &(start, end)) in ranges.iter().enumerate() {
+        // Once each, though ranges overlap. The earlier ranges say whether
+        // it is there already; looking through the indices for it took a
+        // window of thousands of rooms millions of comparisons.
+        let earlier = &ranges[..turn];
+        indices.extend(
+            (start..=end)
+                .take_while(|index| *index < len)
+                .filter(|index| {
+                    !earlier
+                        .iter()
+                        .any(|&(start, end)| (start..=end).contains(index))
+                }),
+        );
     }
     indices
 }
@@ -1539,6 +1544,11 @@ mod tests {
 
     #[test]
     fn ranges_are_inclusive_and_clipped() {
+        assert_eq!(
+            indices_in_view(&[(2, 4), (3, 9), (0, 2)], 6),
+            [2, 3, 4, 5, 0, 1]
+        );
+        assert_eq!(indices_in_view(&[(4, 2), (7, usize::MAX)], 6), [0_usize; 0]);
         assert_eq!(indices_in_view(&[(0, 2)], 10), vec![0, 1, 2]);
         assert_eq!(indices_in_view(&[(0, 19)], 3), vec![0, 1, 2]);
         assert_eq!(indices_in_view(&[(0, 0)], 0), Vec::<usize>::new());

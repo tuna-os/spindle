@@ -733,6 +733,10 @@ fn sliding_answer(
             receipts: previous.map(|held| &held.receipts),
             account_data: previous.map(|held| &held.account_data),
             typing: previous.map(|held| &held.typing),
+            known: crate::routes::KnownRooms {
+                joined: &order.memberships.joined,
+                departed: &order.memberships.departed,
+            },
         },
     )?;
     state.metrics.observe_sync_phase(
@@ -1084,6 +1088,8 @@ struct ExtensionInputs<'a> {
     account_data: Option<&'a std::collections::HashMap<String, u64>>,
     /// Who the connection holds as typing, by room.
     typing: Option<&'a std::collections::HashMap<String, Vec<String>>>,
+    /// The user's rooms, as the room order read them.
+    known: crate::routes::KnownRooms<'a>,
 }
 
 /// What the client holds as of the answer's position once it has it, by
@@ -1130,6 +1136,7 @@ fn sliding_extensions(
         receipts,
         account_data,
         typing,
+        known,
     } = inputs;
 
     let mut out = serde_json::Map::new();
@@ -1162,7 +1169,7 @@ fn sliding_extensions(
         out.insert("org.matrix.msc4538.to_device".to_owned(), to_device);
     }
     if extensions.e2ee.on() {
-        let (e2ee, changed, holds_keys) = e2ee_extension(state, identity, since, position)?;
+        let (e2ee, changed, holds_keys) = e2ee_extension(state, identity, since, position, known)?;
         news.news |= changed;
         news.rooms_wake = holds_keys;
         out.insert("e2ee".to_owned(), e2ee);
@@ -1171,7 +1178,14 @@ fn sliding_extensions(
         let scope = extensions
             .account_data
             .scope(&account_selection.windows, &account_selection.subscribed);
-        let (body, any) = account_data_extension(state, identity, &scope, account_data, position)?;
+        let (body, any) = account_data_extension(
+            state,
+            identity,
+            &scope,
+            account_data,
+            position,
+            known.joined.len(),
+        )?;
         news.news |= any;
         out.insert("account_data".to_owned(), body);
         current.account_data = std::iter::once("")
@@ -1389,9 +1403,16 @@ fn e2ee_extension(
     identity: &crate::accounts::Identity,
     since: Option<u64>,
     position: u64,
+    known: crate::routes::KnownRooms<'_>,
 ) -> Result<(Value, bool, bool), MatrixError> {
     let updates = match since {
-        Some(since) => Some(device_list_updates(state, identity, since, position, None)?),
+        Some(since) => Some(device_list_updates(
+            state,
+            identity,
+            since,
+            position,
+            Some(known),
+        )?),
         None => None,
     };
     let key_counts = state
@@ -1420,6 +1441,11 @@ fn e2ee_extension(
     Ok((body, any, holds_keys))
 }
 
+/// How many of a user's account-data marks can be read in the time one room's
+/// account data is asked for; a user has about one mark for each room, the
+/// fully-read marker.
+const ACCOUNT_DATA_MARKS_PER_SCAN: usize = 8;
+
 /// The account-data extension, and whether it says anything: the global
 /// events, and each room in scope that has any.
 ///
@@ -1438,11 +1464,34 @@ fn account_data_extension(
     scope: &std::collections::BTreeSet<&str>,
     held: Option<&std::collections::HashMap<String, u64>>,
     position: u64,
+    joined: usize,
 ) -> Result<(Value, bool), MatrixError> {
     let held_since = |room_id: &str| held.and_then(|held| held.get(room_id)).copied();
     let global = sync_account_data(state, identity, None, held_since(""), position)?;
+    // A client that grows its window to the whole list asks about every
+    // room it has, each of them a scan. The user's stream marks say in one
+    // scan which rooms changed since the oldest position any of these is
+    // held at. They are all the user's marks, so a window of a few rooms
+    // in a large account is cheaper asked room by room.
+    let held_at: Vec<u64> = scope.iter().filter_map(|room| held_since(room)).collect();
+    let moved = match held_at.iter().min() {
+        Some(&oldest) if held_at.len().saturating_mul(ACCOUNT_DATA_MARKS_PER_SCAN) >= joined => {
+            Some(
+                state
+                    .account_data
+                    .rooms_changed_between(&identity.user_id, oldest, position)
+                    .map_err(|error| account_data_error(&error))?,
+            )
+        }
+        _ => None,
+    };
     let mut rooms = serde_json::Map::new();
     for &room_id in scope {
+        if held_since(room_id).is_some()
+            && moved.as_ref().is_some_and(|moved| !moved.contains(room_id))
+        {
+            continue;
+        }
         let data = state
             .account_data
             .between(&identity.user_id, room_id, held_since(room_id), position)
@@ -1552,6 +1601,9 @@ struct SlidingRoomOrder {
     invited: std::collections::HashSet<String>,
     /// The rooms among them the user is out of, and how they came to be.
     departed: std::collections::HashMap<String, crate::rooms::Departure>,
+    /// Every room the user has a membership in, in the list or not: one
+    /// read of the index for everything the answer asks of it.
+    memberships: crate::rooms::Memberships,
 }
 
 impl SlidingRoomOrder {
@@ -1585,28 +1637,29 @@ fn sliding_room_order(
     previous: Option<&crate::sliding::Connection>,
     position: u64,
 ) -> Result<SlidingRoomOrder, MatrixError> {
-    let joined = state.rooms.joined(&identity.user_id).map_err(room_error)?;
+    let memberships = state
+        .rooms
+        .memberships(&identity.user_id)
+        .map_err(room_error)?;
     // Invites are rooms in the list too (MSC4186), or a client has no way
     // to show one: there is no separate section, the way classic sync has.
     // The entry differs -- stripped state, no timeline -- so which rooms
     // are invites is remembered for the render below.
-    let mut invited: std::collections::HashSet<String> = state
-        .rooms
-        .invited(&identity.user_id)
-        .map_err(room_error)?
-        .into_iter()
-        .collect();
+    let mut invited: std::collections::HashSet<String> =
+        memberships.invited.iter().cloned().collect();
     // MSC4380: blocked invites are not served over MSC4186 either. Checked
     // only when there are invites, to keep the read budget flat.
     if !invited.is_empty() && state.account_data.invites_blocked(&identity.user_id) {
         invited.clear();
     }
     drop_ignored_invites(state, &identity.user_id, &mut invited);
-    let mut ordered: Vec<(String, i64)> = Vec::with_capacity(joined.len() + invited.len());
-    for room_id in joined {
-        let activity = state.rooms.last_activity(&room_id).map_err(room_error)?;
-        ordered.push((room_id, activity));
-    }
+    let mut ordered: Vec<(String, i64)> =
+        Vec::with_capacity(memberships.joined.len() + invited.len());
+    let activities = state
+        .rooms
+        .last_activities(&memberships.joined)
+        .map_err(room_error)?;
+    ordered.extend(memberships.joined.iter().cloned().zip(activities));
     for room_id in &invited {
         // A room this server holds has a newest event to date the invite
         // by. One it does not (a federated invite, no log here) is dated
@@ -1617,7 +1670,7 @@ fn sliding_room_order(
             .unwrap_or_else(|_| now_ms());
         ordered.push((room_id.clone(), activity));
     }
-    let departed = sliding_departed(state, identity, previous, position)?;
+    let departed = sliding_departed(state, identity, &memberships.departed, previous, position)?;
     for (room_id, departure) in &departed {
         // MSC4186 dates a room the user is out of by when they went, and
         // Synapse sorts it by that event's position.
@@ -1628,6 +1681,7 @@ fn sliding_room_order(
         ordered,
         invited,
         departed,
+        memberships,
     })
 }
 
@@ -1641,38 +1695,35 @@ fn sliding_room_order(
 fn sliding_departed(
     state: &AppState,
     identity: &crate::accounts::Identity,
+    rooms: &[String],
     previous: Option<&crate::sliding::Connection>,
     position: u64,
 ) -> Result<std::collections::HashMap<String, crate::rooms::Departure>, MatrixError> {
     let mut departed = std::collections::HashMap::new();
-    for room_id in state
-        .rooms
-        .departed(&identity.user_id)
-        .map_err(room_error)?
-    {
+    for room_id in rooms {
         let Some(departure) = state
             .rooms
-            .departure_of(&identity.user_id, &room_id)
+            .departure_of(&identity.user_id, room_id)
             .map_err(room_error)?
         else {
             continue;
         };
         let news = match previous {
-            Some(held) if held.rooms.contains_key(&room_id) => state
+            Some(held) if held.rooms.contains_key(room_id) => state
                 .rooms
-                .in_stream_range(&room_id, departure.li, held.stream, position)
+                .in_stream_range(room_id, departure.li, held.stream, position)
                 .map_err(room_error)?,
             _ => false,
         };
         if !(news || departure.listed_for_good())
             || state
                 .rooms
-                .is_forgotten(&identity.user_id, &room_id)
+                .is_forgotten(&identity.user_id, room_id)
                 .map_err(room_error)?
         {
             continue;
         }
-        departed.insert(room_id, departure);
+        departed.insert(room_id.clone(), departure);
     }
     Ok(departed)
 }
