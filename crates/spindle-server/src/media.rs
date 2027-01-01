@@ -804,13 +804,13 @@ impl Media {
                 continue;
             };
             // The plan may be older than this item's last change. One that
-            // was fetched again is no longer the oldest, and a quarantined
-            // one is evidence, whenever it became that.
+            // was fetched again is no longer the oldest, and a held one is
+            // kept, whenever it became that.
             let Some(record) = self.record(&id)? else {
                 continue;
             };
             if id == keep
-                || record.quarantined_by.is_some()
+                || record.held()
                 || record.created_ts != planned.created_ts
                 || record.hash != planned.hash
             {
@@ -824,10 +824,7 @@ impl Media {
                 .into_iter()
                 .collect();
             // The delete takes the bytes off the running total itself.
-            if self
-                .delete_counted(&id, &record, &mut counts, false)
-                .await?
-            {
+            if self.delete_counted(&id, &record, &mut counts, true).await? {
                 Self::discount(&mut self.eviction_plan().counts, &record.hash);
             }
         }
@@ -853,11 +850,10 @@ impl Media {
         let mut counts = Self::hash_counts(&records);
         let mut cached: Vec<_> = records
             .into_iter()
-            // A quarantined item is evidence, so the cap spares it as the
-            // age purge does, and may be left over the cap by it.
-            .filter(|(id, record)| {
-                id.contains('/') && id != keep && record.quarantined_by.is_none()
-            })
+            // A quarantined item is evidence and a protected one was kept
+            // on purpose, so the cap spares both as the age purge does, and
+            // may be left over the cap by them.
+            .filter(|(id, record)| id.contains('/') && id != keep && !record.held())
             .collect();
         cached.sort_by_cached_key(|(id, record)| (record.created_ts.unwrap_or(0), id.clone()));
         cached.truncate(EVICTION_PLAN_ITEMS);
@@ -2038,6 +2034,42 @@ mod tests {
             scanned <= 2 * (LOCAL + CACHED + 1) as u64,
             "{FETCHED} fetches into a full cache scanned {scanned} media rows"
         );
+    }
+
+    /// A protected item outlives the cap, whether it was protected before
+    /// the evictions were planned or after.
+    #[tokio::test]
+    async fn the_remote_cap_never_evicts_protected_media() {
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(50));
+        let protect = |id: &str| {
+            let id = format!("remote.example/{id}");
+            assert!(
+                media
+                    .set_protected(&id, Some("@admin:example.org"))
+                    .unwrap()
+            );
+        };
+        for index in 0..10 {
+            cache(
+                &media,
+                &format!("i{index}"),
+                format!("{index:010}").as_bytes(),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            match index {
+                0 => protect("i0"),
+                // The sixth item planned the evictions, i3's among them.
+                5 => protect("i3"),
+                _ => {}
+            }
+        }
+        for id in ["i0", "i3"] {
+            let id = format!("remote.example/{id}");
+            assert!(media.bytes(&id).await.is_ok(), "{id} is kept");
+        }
+        assert_eq!(media.records().unwrap().len(), 5, "and the cap holds");
     }
 
     /// The plan outlives the fetch that made it, so what happens to a
