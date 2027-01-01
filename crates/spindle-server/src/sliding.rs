@@ -1411,21 +1411,22 @@ pub fn live_tail<S: std::hash::BuildHasher>(window: &[Value], live: &HashSet<Str
 /// 3-room account means the 3 rooms.
 #[must_use]
 pub fn indices_in_view(ranges: &[(usize, usize)], len: usize) -> Vec<usize> {
+    // Once each, though ranges overlap. Marked, because looking for an index
+    // among the others is quadratic in the rooms, and looking for it in the
+    // earlier ranges is quadratic in the ranges.
+    let mut listed = vec![false; len];
     let mut indices = Vec::new();
-    for (turn, &(start, end)) in ranges.iter().enumerate() {
-        // Once each, though ranges overlap. The earlier ranges say whether
-        // it is there already; looking through the indices for it took a
-        // window of thousands of rooms millions of comparisons.
-        let earlier = &ranges[..turn];
-        indices.extend(
-            (start..=end)
-                .take_while(|index| *index < len)
-                .filter(|index| {
-                    !earlier
-                        .iter()
-                        .any(|&(start, end)| (start..=end).contains(index))
-                }),
-        );
+    for &(start, end) in ranges {
+        for (index, listed) in listed
+            .iter_mut()
+            .enumerate()
+            .take(end.saturating_add(1))
+            .skip(start)
+        {
+            if !std::mem::replace(listed, true) {
+                indices.push(index);
+            }
+        }
     }
     indices
 }
@@ -1554,6 +1555,15 @@ mod tests {
         assert_eq!(indices_in_view(&[(0, 0)], 0), Vec::<usize>::new());
         // Two ranges, overlapping: each index once.
         assert_eq!(indices_in_view(&[(0, 2), (2, 4)], 10), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// A range costs the rooms in it and nothing for the other ranges, or
+    /// this test runs for minutes.
+    #[test]
+    fn many_ranges_are_not_compared_with_each_other() {
+        let mut ranges = vec![(99, 99); 100_000];
+        ranges.extend(vec![(0, 9); 100_000]);
+        assert_eq!(indices_in_view(&ranges, 10), (0..10).collect::<Vec<_>>());
     }
 
     fn request(body: Value) -> SlidingRequest {
