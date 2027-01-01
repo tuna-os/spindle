@@ -30,6 +30,8 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use spindle_store::Durability;
+
 use super::{RoomError, Rooms};
 
 /// How long a journalled write may wait for its sync while the work goes
@@ -83,8 +85,19 @@ impl Rooms {
         .unwrap_or_else(|_| self.sync_now())
     }
 
-    fn sync_now(&self) -> Result<(), RoomError> {
-        spindle_store::Store::sync(self.store.as_ref(), self.store.durability())
+    /// Sync, and wake the federation delivery loop if that covered events
+    /// queued for other servers.
+    pub(super) fn sync_now(&self) -> Result<(), RoomError> {
+        self.outbox
+            .sync_with(|queued| {
+                let durability = match self.store.durability() {
+                    // `relaxed` accepts losing an event, but not one that
+                    // other servers have been sent.
+                    Durability::Relaxed if queued => Durability::Group,
+                    configured => configured,
+                };
+                spindle_store::Store::sync(self.store.as_ref(), durability)
+            })
             .map_err(RoomError::from)
     }
 

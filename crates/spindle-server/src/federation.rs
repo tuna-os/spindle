@@ -3644,6 +3644,10 @@ pub async fn drain_outbox(
             let (Some(store), Some(federation)) = (store.upgrade(), federation.upgrade()) else {
                 return;
             };
+            if let Err(error) = outbox.sync_queued(&store) {
+                tracing::warn!("queued events are not sent, as they cannot be synced: {error}");
+                continue;
+            }
             take_resets(&store, &federation, &mut backoff, retry_base);
             bound_queues(&federation, &outbox, &backoff);
             let retrying_in_flight = busy
@@ -4917,6 +4921,9 @@ mod outbox_wake_tests {
         index
             .enqueue(&store, &metrics, &[("a.example", 1)], b"{}")
             .unwrap();
+        index
+            .sync_with(|_| store.sync(spindle_store::Durability::Group))
+            .unwrap();
         let start = tokio::time::Instant::now();
         assert!(
             next_pass(&index, &edu_wake, poll, &mut in_flight)
@@ -4929,7 +4936,11 @@ mod outbox_wake_tests {
         let start = tokio::time::Instant::now();
         let (finished, queued) =
             tokio::join!(next_pass(&index, &edu_wake, poll, &mut in_flight), async {
-                index.enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+                index
+                    .enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+                    .and_then(|()| {
+                        index.sync_with(|_| store.sync(spindle_store::Durability::Group))
+                    })
             });
         queued.unwrap();
         assert!(finished.is_none());
