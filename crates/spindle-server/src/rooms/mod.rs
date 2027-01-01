@@ -8526,7 +8526,14 @@ impl Rooms {
         // Taken out, so that one a read failed on is not kept.
         let audience = match held.take() {
             Some(mut audience) => {
-                audience.advance(state, &self.server_name, indexed)?;
+                let wrong = audience.follow(state, &self.server_name, indexed)?;
+                if !wrong.is_empty() {
+                    tracing::error!(
+                        room = room_id,
+                        servers = ?wrong,
+                        "the servers a room's events go to were out of date"
+                    );
+                }
                 audience
             }
             None => audience::Audience::walk(state, &self.server_name, indexed)?,

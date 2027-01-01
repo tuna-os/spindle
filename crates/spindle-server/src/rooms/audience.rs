@@ -13,14 +13,24 @@
 //! [`Audience::touched`]. Judging those users again and nobody else
 //! therefore gives what the walk would.
 //!
+//! A server wrongly left out would hear nothing, and nobody would be told.
+//! So the walk is made again every [`WALK_AGAIN`] all the same, and a
+//! difference is logged and put right.
+//!
 //! [`Rooms::index_membership`]: super::Rooms::index_membership
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use spindle_core::{StateKey, StateSnapshot};
 
 const MEMBER: &str = "m.room.member";
+
+/// How long an audience is carried before it is read from every member
+/// again. One walk an hour costs a large room nothing, where one for every
+/// state event was most of what the event cost.
+const WALK_AGAIN: Duration = Duration::from_secs(3600);
 
 /// The other servers with a live user in a room, and what it takes to
 /// follow them over a change.
@@ -33,6 +43,8 @@ pub(super) struct Audience {
     names: Arc<Vec<String>>,
     /// Users whose row in the membership index was written since.
     touched: BTreeSet<String>,
+    /// When to walk again.
+    pub(super) walk_at: Instant,
 }
 
 /// One server in the audience. Users are the ids the state's key table gave
@@ -95,7 +107,35 @@ impl Audience {
             names: Arc::new(servers.keys().cloned().collect()),
             servers,
             touched: BTreeSet::new(),
+            walk_at: Instant::now() + WALK_AGAIN,
         })
+    }
+
+    /// Bring it to `state` as [`Self::advance`] does, and when it is due,
+    /// walk again and keep that. Returns the servers it had wrong, which is
+    /// none unless a membership is written without a [`Self::touch`].
+    pub(super) fn follow<E>(
+        &mut self,
+        state: &StateSnapshot,
+        own: &str,
+        mut indexed: impl FnMut(&str) -> Result<bool, E>,
+    ) -> Result<Vec<String>, E> {
+        self.advance(state, own, &mut indexed)?;
+        if Instant::now() < self.walk_at {
+            return Ok(Vec::new());
+        }
+        let walked = Self::walk(state, own, indexed)?;
+        let carried = std::mem::replace(self, walked);
+        let wrong = |one: &Self, other: &Self| -> Vec<String> {
+            let names = one.servers.keys();
+            names
+                .filter(|name| !other.servers.contains_key(*name))
+                .cloned()
+                .collect()
+        };
+        let mut differs = wrong(self, &carried);
+        differs.extend(wrong(&carried, self));
+        Ok(differs)
     }
 
     /// The servers, in the order of their names.
@@ -357,6 +397,32 @@ mod tests {
         }
         assert!(reads <= asked * 3, "{reads} reads for {asked} departures");
         assert!(held.names().is_empty());
+    }
+
+    /// A membership written past [`Audience::touch`] is the mistake that
+    /// would leave a server out for good. It lasts until the next walk.
+    #[test]
+    fn a_missed_change_is_put_right_by_the_next_walk() {
+        let mut room = Room::new();
+        room.member("@a:a.example", true);
+        room.member("@b:b.example", false);
+        let mut held = room.walk();
+        room.index.insert("@a:a.example".to_owned(), false);
+        room.index.insert("@b:b.example".to_owned(), true);
+        let follow = |held: &mut Audience| {
+            held.follow(&room.state, OWN, |user| {
+                Ok::<_, Infallible>(room.indexed(user))
+            })
+            .unwrap()
+        };
+        let before = room.reads.get();
+        assert!(follow(&mut held).is_empty());
+        assert_eq!(room.reads.get(), before, "not due, so nothing is read");
+
+        held.walk_at = std::time::Instant::now();
+        assert_eq!(follow(&mut held), ["b.example", "a.example"]);
+        assert_eq!(*held.names(), room.truth());
+        assert!(held.walk_at > std::time::Instant::now(), "and not at once");
     }
 
     /// A row of the index written with no change of state, as a resync that
