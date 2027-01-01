@@ -2192,6 +2192,33 @@ pub(crate) async fn read_bounded(
     Ok(bytes)
 }
 
+/// The most of an answer [`discard`] reads, and the longest it waits for it.
+const DISCARD_BYTES: usize = 64 * 1024;
+const DISCARD_WAIT: Duration = Duration::from_secs(1);
+
+/// Read the rest of an answer whose status already said all there is to
+/// know.
+///
+/// A connection can carry the next request only once this answer has been
+/// read to its end. Dropping it instead closed the connection whenever the
+/// body came after the headers, and the next send paid for a new one: a
+/// round trip for TCP and one or two more for TLS.
+///
+/// Nothing about the body can fail the request it answers: one that is
+/// long, slow or broken costs only the connection.
+pub(crate) async fn discard(mut response: reqwest::Response) {
+    let rest = async {
+        let mut left = DISCARD_BYTES;
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let Some(remaining) = left.checked_sub(chunk.len()) else {
+                break;
+            };
+            left = remaining;
+        }
+    };
+    let _ = tokio::time::timeout(DISCARD_WAIT, rest).await;
+}
+
 impl Federation {
     /// Ask a resident server for a join template — the client half of the
     /// handshake our own `make_join` route serves.
@@ -3428,12 +3455,13 @@ async fn deliver_once(
             );
         }
     };
-    if !response.status().is_success() {
+    let status = response.status();
+    discard(response).await;
+    if !status.is_success() {
         return (
             TxnResult::HttpError,
             Err(FederationError::Refused(format!(
-                "{destination} answered {}",
-                response.status()
+                "{destination} answered {status}"
             ))),
         );
     }
@@ -5175,5 +5203,136 @@ mod outbox_planning_tests {
             .collect();
         assert_eq!(delivered, expected);
         assert_eq!(outbox.queued("peer.example"), 0);
+    }
+}
+
+/// A peer whose answers have their body some time after their headers, as
+/// one behind a proxy or a slow link does.
+#[cfg(test)]
+pub(crate) mod late_body {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    /// Its port, and how many connections were made to it. `body` is what
+    /// follows `head`; with `None` nothing does, and the peer just waits.
+    pub(crate) async fn peer(
+        head: &'static str,
+        body: Option<&'static str>,
+    ) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    loop {
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end().to_ascii_lowercase();
+                            if let Some(value) = line.strip_prefix("content-length: ") {
+                                length = value.parse().unwrap();
+                            }
+                            if line.is_empty() {
+                                break;
+                            }
+                        }
+                        let mut request = vec![0; length];
+                        stream.read_exact(&mut request).await.unwrap();
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        let Some(body) = body else {
+                            return std::future::pending().await;
+                        };
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        if stream.write_all(body.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, connections)
+    }
+
+    pub(crate) const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n";
+    pub(crate) const BUSY: &str = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 2\r\n\r\n";
+}
+
+#[cfg(test)]
+mod delivery_connection_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::metrics::TxnResult;
+
+    /// Send `count` transactions, one after another; how each ended, and
+    /// how many connections they took.
+    async fn deliveries(
+        count: usize,
+        head: &'static str,
+        body: Option<&'static str>,
+    ) -> (Vec<TxnResult>, usize) {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(directory.path()).unwrap());
+        let key = Arc::new(ServerKey::load_or_create(store.as_ref()).unwrap());
+        let federation =
+            Federation::new(store, "example.org", key, true, &["127.0.0.0/8".to_owned()]).unwrap();
+        let (port, connections) = late_body::peer(head, body).await;
+        let destination = format!("127.0.0.1:{port}");
+        let mut results = Vec::new();
+        for n in 0..count {
+            let request = federation
+                .transaction_request(&destination, &format!("t{n}"), &serde_json::json!({}))
+                .unwrap();
+            let (result, outcome) = deliver_once(request, &destination).await;
+            assert_eq!(outcome.is_ok(), result == TxnResult::Success);
+            results.push(result);
+        }
+        (results, connections.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn transactions_to_one_peer_share_a_connection() {
+        assert_eq!(
+            deliveries(4, late_body::OK, Some("{}")).await,
+            (vec![TxnResult::Success; 4], 1)
+        );
+        assert_eq!(
+            deliveries(4, late_body::BUSY, Some("{}")).await,
+            (vec![TxnResult::HttpError; 4], 1)
+        );
+    }
+
+    /// The peer has said that it took the transaction, so what becomes of
+    /// the body must not make the outbox send it again.
+    #[tokio::test]
+    async fn an_answer_whose_body_fails_is_still_an_acknowledgement() {
+        // Never comes, breaks off, and never ends.
+        for (head, body) in [
+            (late_body::OK, None),
+            (
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+                Some("no chunk\r\n"),
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 100000000\r\n\r\n",
+                Some("{}"),
+            ),
+        ] {
+            let started = Instant::now();
+            let (results, _) = deliveries(1, head, body).await;
+            assert_eq!(results, [TxnResult::Success], "{head}");
+            assert!(started.elapsed() < Duration::from_secs(20), "{head}");
+        }
     }
 }
