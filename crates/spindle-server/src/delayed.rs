@@ -30,6 +30,14 @@
 //! its row would send a caller looking for something that is not there, and a
 //! row outliving its index would be unreachable until it fired.
 //!
+//! # Where the front of the queue is
+//!
+//! Every delay that fired, was cancelled or was requeued left a marker where
+//! its row was, until the engine compacts it away, and all of them are at
+//! the front: a tick that read from the start of the keyspace stepped over
+//! every delay there ever was, ten times a second. [`Front`] remembers a time
+//! that no row is due before, and a tick starts there.
+//!
 //! [`Keyspace::DelayedEventById`]: spindle_core::keys::Keyspace::DelayedEventById
 
 use std::sync::{Arc, Weak};
@@ -340,6 +348,9 @@ pub struct Delayed {
     /// with everyone else's calls. Built from one scan the first time it is
     /// needed and kept in step by every write and erase after that.
     counts: std::sync::Mutex<Option<Counts>>,
+    /// Where the queue starts. Zero at startup: the first tick reads from
+    /// the beginning, past whatever earlier processes left.
+    front: std::sync::Mutex<Front>,
     /// How many finalised delays are kept per user; see
     /// [`DEFAULT_MAX_FINALISED_PER_USER`].
     max_finalised: usize,
@@ -373,6 +384,22 @@ pub const DEFAULT_MAX_PER_USER: usize = 1_000;
 struct Counts {
     per_room: std::collections::HashMap<(String, String), usize>,
     per_user: std::collections::HashMap<String, usize>,
+}
+
+/// Where a tick starts to read: no row in the queue is due before `at`.
+///
+/// A delay must never be passed over, so the time moves by two rules. Every
+/// write of a row takes it back to that row's own time *before* the row is
+/// put, whatever the clock has done since. And a tick moves it on only to
+/// what it read, and only if no write began before the read and had not
+/// finished, or began since: such a row could be one the read did not see.
+#[derive(Default)]
+struct Front {
+    at: u64,
+    /// Writes that took `at` back and may not have put their row yet.
+    writing: u32,
+    /// Writes begun since startup.
+    writes: u64,
 }
 
 impl Counts {
@@ -437,6 +464,7 @@ impl Delayed {
             max_per_room,
             max_per_user: DEFAULT_MAX_PER_USER.max(max_per_room),
             counts: std::sync::Mutex::new(None),
+            front: std::sync::Mutex::new(Front::default()),
             max_finalised: DEFAULT_MAX_FINALISED_PER_USER,
             restarts: std::sync::Mutex::new(std::collections::HashMap::new()),
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -581,13 +609,72 @@ impl Delayed {
         self.with_counts(|counts| counts.add(&event.sender, &event.room_id))
     }
 
-    /// Write both rows for one delay.
-    fn write(&self, event: &DelayedEvent) -> Result<(), DelayError> {
+    fn front(&self) -> std::sync::MutexGuard<'_, Front> {
+        self.front
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Take the start of the queue back to a row that is about to be put, and
+    /// hold it there until the caller lowers `writing` again.
+    fn about_to_put(&self, fire_at_ms: u64) {
+        let mut front = self.front();
+        front.at = front.at.min(fire_at_ms);
+        front.writing += 1;
+        front.writes += 1;
+    }
+
+    /// Put one delay's queue row, with the start of the queue taken back to
+    /// it first ([`Front`]).
+    fn put_queued(&self, event: &DelayedEvent) -> Result<(), StoreError> {
         let encoded = serde_json::to_vec(event).unwrap_or_default();
-        self.store.put(
+        self.about_to_put(event.fire_at_ms);
+        let put = self.store.put(
             &spindle_core::keys::delayed_event(event.fire_at_ms, &event.delay_id),
             &encoded,
+        );
+        self.front().writing -= 1;
+        put
+    }
+
+    /// The queue rows due at or before `now_ms`, oldest first, read from
+    /// where the queue starts.
+    fn due_rows(&self, now_ms: u64) -> Result<Vec<spindle_store::Record>, StoreError> {
+        let (start, settled, writes) = {
+            let front = self.front();
+            (front.at, front.writing == 0, front.writes)
+        };
+        // Nothing is due before `start`. The clock can be behind it after it
+        // was set back, and the range would then be upside down.
+        if start > now_ms {
+            return Ok(Vec::new());
+        }
+        // Bounded at `now`, not run to the end of the queue: the deadline
+        // leads the key, so everything due is a range, and scanning past
+        // it read every pending delay on a tick with nothing to do (#348).
+        let rows = self.store.scan_until(
+            &spindle_core::keys::delayed_event_prefix(),
+            &spindle_core::keys::delayed_event(start, ""),
+            &spindle_core::keys::delayed_event_due_end(now_ms),
         )?;
+        let next = match rows.first() {
+            Some((key, _)) => spindle_core::keys::delayed_event_fire_at(key),
+            None => Some(now_ms.saturating_add(1)),
+        };
+        if let Some(next) = next
+            && settled
+        {
+            let mut front = self.front();
+            if front.writes == writes {
+                front.at = front.at.max(next);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Write both rows for one delay.
+    fn write(&self, event: &DelayedEvent) -> Result<(), DelayError> {
+        self.put_queued(event)?;
         self.store.put(
             &spindle_core::keys::delayed_event_by_id(&event.delay_id),
             &event.fire_at_ms.to_be_bytes(),
@@ -857,34 +944,16 @@ impl Delayed {
     /// Everything due at or before `now`, oldest first.
     ///
     /// The rows are ordered by their firing time, so this reads the front of
-    /// the keyspace and stops at the first row that is not due yet — a tick
-    /// with nothing to do costs one row, whatever else is pending.
+    /// the queue and stops at the first row that is not due yet — a tick
+    /// with nothing to do reads no row, whatever else is pending and however
+    /// many delays came before ([`Front`]).
     ///
     /// # Errors
     ///
     /// Returns a store error if the keyspace cannot be read.
     pub fn due(&self, now_ms: u64) -> Result<Vec<DelayedEvent>, DelayError> {
-        let prefix = spindle_core::keys::delayed_event_prefix();
-        // Bounded at `now`, not run to the end of the queue: the deadline
-        // leads the key, so everything due is a range, and scanning past
-        // it read every pending delay on a tick with nothing to do (#348).
-        let rows = self.store.scan_until(
-            &prefix,
-            &prefix,
-            &spindle_core::keys::delayed_event_due_end(now_ms),
-        )?;
         let mut out = Vec::new();
-        for (key, raw) in rows {
-            let Some(fire_at) = key
-                .get(2..10)
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                .map(u64::from_be_bytes)
-            else {
-                continue;
-            };
-            if fire_at > now_ms {
-                break;
-            }
+        for (_, raw) in self.due_rows(now_ms)? {
             let Ok(event) = serde_json::from_slice::<DelayedEvent>(&raw) else {
                 continue;
             };
@@ -1045,9 +1114,21 @@ impl Delayed {
         since: Option<u64>,
         until: u64,
     ) -> Result<Vec<FinalisedDelay>, DelayError> {
-        let rows = self
-            .store
-            .scan_prefix(&spindle_core::keys::finalised_delay_prefix(user_id))?;
+        // The window alone: this runs on every sync, and most windows hold
+        // nothing where the user keeps up to a hundred outcomes.
+        if since.is_some_and(|since| since >= until) {
+            return Ok(Vec::new());
+        }
+        let prefix = spindle_core::keys::finalised_delay_prefix(user_id);
+        let start = since.map_or_else(
+            || prefix.clone(),
+            |since| spindle_core::keys::finalised_delay_after(user_id, since),
+        );
+        let rows = self.store.scan_until(
+            &prefix,
+            &start,
+            &spindle_core::keys::finalised_delay_after(user_id, until),
+        )?;
         let mut out = Vec::new();
         for (key, raw) in rows {
             let Some(position) = spindle_core::keys::finalised_delay_position(user_id, &key) else {
@@ -1532,6 +1613,200 @@ mod restart_hot_path_tests {
             delayed.list("@alice:example.org").unwrap().is_empty(),
             "nothing is listed"
         );
+    }
+
+    /// Each finished delay leaves a marker at the front of the queue, and a
+    /// tick must not step over all of them again.
+    #[test]
+    fn a_tick_does_not_start_behind_the_delays_that_are_gone() {
+        let (_dir, store, delayed) = delayed();
+        let mut gone = Vec::new();
+        for _ in 0..500 {
+            let id = schedule(&delayed, 1_000);
+            gone.push(delayed.queued_at(&id).unwrap().unwrap());
+            delayed
+                .act(&id, "@alice:example.org", Action::Cancel)
+                .unwrap();
+        }
+        let waiting = schedule(&delayed, 60_000);
+        let waits_until = delayed.queued_at(&waiting).unwrap().unwrap();
+        let now = gone.iter().max().unwrap() + 1;
+        // What the next tick steps over, of the 500 that are gone.
+        let behind = |delayed: &Delayed| {
+            let start = delayed.front().at;
+            gone.iter().filter(|at| **at >= start).count()
+        };
+        assert!(delayed.due(now).unwrap().is_empty());
+        assert_eq!(behind(&delayed), 0);
+        // A new process learns it on its first tick.
+        let reopened = Delayed::new(Arc::clone(&store));
+        assert_eq!(behind(&reopened), 500);
+        assert!(reopened.due(now).unwrap().is_empty());
+        assert_eq!(behind(&reopened), 0);
+        assert_eq!(reopened.due(waits_until).unwrap().len(), 1);
+    }
+
+    /// A delay with a deadline, as `schedule` would store it.
+    fn event(id: usize, fire_at_ms: u64) -> DelayedEvent {
+        DelayedEvent {
+            delay_id: format!("d{id}"),
+            room_id: "!room:example.org".to_owned(),
+            sender: "@alice:example.org".to_owned(),
+            event_type: "m.room.message".to_owned(),
+            state_key: None,
+            content: serde_json::json!({}),
+            delay_ms: 1,
+            fire_at_ms,
+            sticky_ms: None,
+        }
+    }
+
+    /// A delay put back after its moment, or scheduled after the clock was
+    /// set back, is due before where the last tick got to.
+    #[test]
+    fn a_deadline_the_ticks_have_passed_still_fires() {
+        let (_dir, _store, delayed) = delayed();
+        assert!(delayed.due(10_000).unwrap().is_empty());
+        delayed.reinstate(&event(1, 4_000)).unwrap();
+        assert!(delayed.due(3_999).unwrap().is_empty());
+        assert_eq!(delayed.due(4_000).unwrap().len(), 1);
+        assert_eq!(delayed.due(20_000).unwrap().len(), 1, "until it is taken");
+    }
+
+    /// A tick can read between the two halves of a write, and must not move
+    /// past a row it could not see.
+    #[test]
+    fn a_tick_during_a_write_does_not_move_past_it() {
+        let (_dir, store, delayed) = delayed();
+        let late = event(1, 4_000);
+        delayed.about_to_put(late.fire_at_ms);
+        assert!(delayed.due(10_000).unwrap().is_empty());
+        store
+            .put(
+                &spindle_core::keys::delayed_event(late.fire_at_ms, &late.delay_id),
+                &serde_json::to_vec(&late).unwrap(),
+            )
+            .unwrap();
+        delayed.front().writing -= 1;
+        assert_eq!(delayed.due(10_000).unwrap().len(), 1);
+    }
+
+    /// Writes race ticks, with deadlines just behind, at and ahead of the
+    /// clock. Every delay must come up, however the two interleave.
+    #[test]
+    fn a_delay_written_during_a_tick_is_never_passed_over() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (_dir, _store, delayed) = delayed();
+        let clock = AtomicU64::new(1_000);
+        let fired = std::thread::scope(|scope| {
+            let writing: Vec<_> = (0..4)
+                .map(|writer| {
+                    let (delayed, clock) = (&delayed, &clock);
+                    scope.spawn(move || {
+                        for number in 0..500 {
+                            let at = clock.load(Ordering::Relaxed) + number as u64 % 5 - 2;
+                            delayed.reinstate(&event(number * 4 + writer, at)).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let mut fired = 0;
+            loop {
+                let last = writing
+                    .iter()
+                    .all(std::thread::ScopedJoinHandle::is_finished);
+                let now = clock.fetch_add(1, Ordering::Relaxed) + if last { 10 } else { 1 };
+                for event in delayed.due(now).unwrap() {
+                    // Put, and not yet indexed: the next tick takes it.
+                    fired += usize::from(delayed.take(&event).is_ok());
+                }
+                if last {
+                    return fired;
+                }
+            }
+        });
+        assert_eq!(fired, 2_000);
+    }
+
+    /// Many steps in a mixed order, at times that go back as well as on: a
+    /// tick finds exactly the rows the store holds that are due.
+    #[test]
+    fn a_tick_finds_every_due_row_after_any_order_of_steps() {
+        let (_dir, store, delayed) = delayed();
+        let mut random = 5_u64;
+        let mut below = |bound: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (random >> 33) % bound
+        };
+        let mut now = 1_000_u64;
+        for step in 0..3_000 {
+            match below(8) {
+                0..3 => delayed
+                    .reinstate(&event(step, (now + below(60)).saturating_sub(20)))
+                    .unwrap(),
+                3 => now = now.saturating_sub(below(40)),
+                4 => {
+                    // One taken, due or not, as a cancel takes it.
+                    let all = delayed.list("@alice:example.org").unwrap();
+                    if !all.is_empty() {
+                        let at = usize::try_from(below(all.len() as u64)).unwrap();
+                        delayed.take(&all[at]).unwrap();
+                    }
+                }
+                5 => {
+                    let all = delayed.list("@alice:example.org").unwrap();
+                    if let Some(event) = all.first() {
+                        delayed.requeue(event, now + below(30)).unwrap();
+                    }
+                }
+                _ => now += below(30),
+            }
+            let held: Vec<Vec<u8>> = store
+                .scan_prefix(&spindle_core::keys::delayed_event_prefix())
+                .unwrap()
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| spindle_core::keys::delayed_event_fire_at(key).unwrap() <= now)
+                .collect();
+            let found: Vec<Vec<u8>> = delayed
+                .due_rows(now)
+                .unwrap()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(found, held, "step {step} at {now}");
+        }
+    }
+
+    /// A sync reads the outcomes in its own window, not all that are kept.
+    #[test]
+    fn a_sync_reads_only_the_outcomes_in_its_window() {
+        let (_dir, store, delayed) = delayed();
+        let user = "@alice:example.org";
+        for position in 1..=50 {
+            let event = event(usize::try_from(position).unwrap(), position);
+            let record = FinalisedDelay::of(&event, Ok(format!("$e{position}")));
+            delayed.finalise(user, position, &record).unwrap();
+        }
+        let window = |since, until| {
+            let before = store.scanned();
+            let found: Vec<String> = delayed
+                .finalised_between(user, since, until)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.delay_id)
+                .collect();
+            (found, store.scanned() - before)
+        };
+        assert_eq!(window(Some(50), 50), (vec![], 0), "nothing new");
+        assert_eq!(window(Some(50), 90), (vec![], 0), "nor of this kind");
+        let two = vec!["d48".to_owned(), "d49".to_owned()];
+        assert_eq!(window(Some(47), 49), (two, 2));
+        assert_eq!(window(None, u64::MAX).0.len(), 50, "a first sync gets all");
+        assert_eq!(window(None, 3).0.len(), 3);
+        assert_eq!(window(Some(60), 50), (vec![], 0), "a token from ahead");
     }
 
     /// An idle tick reads what is due, not what is pending (#348).

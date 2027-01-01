@@ -18,10 +18,10 @@ use spindle_core::{
     LinearIndex,
     keys::{
         Keyspace, account_data, account_data_type, alias, alias_from_key, delayed_event,
-        delayed_event_id_from_key, device_list_change, device_list_change_user, finalised_delay,
-        finalised_delay_position, li_from_key, media, media_id, room_from_prefixed,
-        room_from_user_room, room_li, room_prefix, room_stream, room_stream_from_key, stream,
-        stream_from_key, user_room,
+        delayed_event_fire_at, delayed_event_id_from_key, device_list_change,
+        device_list_change_user, finalised_delay, finalised_delay_position, li_from_key, media,
+        media_id, room_from_prefixed, room_from_user_room, room_li, room_prefix, room_stream,
+        room_stream_from_key, stream, stream_from_key, user_room,
     },
 };
 
@@ -36,6 +36,7 @@ fn decode_every_way(key: &[u8]) {
 
     let _ = std::hint::black_box(room_from_prefixed(key));
     let _ = std::hint::black_box(stream_from_key(key));
+    let _ = std::hint::black_box(delayed_event_fire_at(key));
     let _ = std::hint::black_box(delayed_event_id_from_key(key));
     let _ = std::hint::black_box(room_stream_from_key(key));
     let _ = std::hint::black_box(li_from_key(key));
@@ -152,6 +153,10 @@ proptest! {
         prop_assert_eq!(
             li_from_key(&room_li(Keyspace::Log, &room, LinearIndex::from_raw(index))),
             Some(index)
+        );
+        prop_assert_eq!(
+            delayed_event_fire_at(&delayed_event(number, &text)),
+            Some(number)
         );
         prop_assert_eq!(
             delayed_event_id_from_key(&delayed_event(number, &text)),
