@@ -234,11 +234,6 @@ pub(super) fn catch_up(rows: Vec<OutboxRow>) -> (Vec<OutboxRow>, Vec<Vec<u8>>) {
     (kept, dropped)
 }
 
-/// What the store has queued for `destination`, oldest first.
-pub(super) fn queued(store: &FjallStore, destination: &str) -> Vec<OutboxRow> {
-    ReadView::scan_prefix(store, &keys::federation_outbox_prefix(destination)).unwrap_or_default()
-}
-
 /// Cut `rows`, `destination`'s queue, for a catch-up: delete what it will
 /// not be sent and count it. Returns what is left.
 pub(super) fn cut(

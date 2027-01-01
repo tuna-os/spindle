@@ -21,7 +21,10 @@ use serde_json::Value;
 use spindle_core::keys;
 use spindle_store::{FjallStore, ReadView, Store, StoreError};
 
-use super::outbox::{PAGE_FULL, RESCAN_EVERY};
+use super::outbox::RESCAN_EVERY;
+
+/// Stops a [`ReadView::visit_prefix`] once a page is read.
+const PAGE_FULL: &str = "outbox page full";
 
 /// Durable EDUs one transaction carries at most: half the spec's hundred,
 /// so typing and receipts riding along always have room, and a fixed

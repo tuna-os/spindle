@@ -15,6 +15,7 @@ use spindle_core::{
     CONTENT_DIGEST_VERSION, LogReader, MemStateKeyTable, StateKeyTable, StateSnapshot,
     keys::{KEY_SCHEMA_VERSION, state_key_intern, state_key_intern_prefix, store_marker},
 };
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -243,6 +244,49 @@ impl FjallStore {
     #[must_use]
     pub fn scans(&self) -> u64 {
         self.scans.load(Ordering::Relaxed)
+    }
+
+    /// The first `limit` rows whose key starts with `prefix` and sorts at or
+    /// after `start`, in key order.
+    ///
+    /// [`ReadView::scan_from`] that stops at a page. For a queue read from
+    /// the front: a scan from the start of its prefix steps over the marker
+    /// of every row ever deleted there, until a compaction removes them, and
+    /// a caller who knows where the first row left is can start at it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a backend error if the read fails.
+    pub fn page_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Record>, StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        // Ended at the prefix's own end, not at the first row past it: with
+        // nothing left here that row can be behind the markers of every
+        // queue that sorts after this one.
+        let start = start.max(prefix).to_vec();
+        let end = match prefix_ceiling(prefix) {
+            Some(end) if end <= start => return Ok(Vec::new()),
+            Some(end) => Bound::Excluded(end),
+            None => Bound::Unbounded,
+        };
+        let mut out = Vec::new();
+        for pair in self
+            .partition
+            .range((Bound::Included(start), end))
+            .take(limit)
+        {
+            let (key, value) = pair.into_inner()?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            out.push((key.to_vec(), value.to_vec()));
+        }
+        self.scanned.fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
     }
 
     /// Up to `limit` rows with keys in `start..=end`, from `start`

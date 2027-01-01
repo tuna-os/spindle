@@ -3500,9 +3500,11 @@ struct Delivered {
 ///
 /// A polling loop that an enqueue also wakes: of a PDU, or of an EDU that
 /// cannot wait ([`wakes_delivery`]). The poll stays for retries that fall
-/// due, for receipts and presence, and for rows the index was not told
-/// about: the scan of an empty keyspace is a bounded prefix read. Rows are
-/// deleted only after the destination acknowledged the transaction carrying
+/// due, and for receipts and presence. The outbox itself is read when the
+/// server starts and every [`outbox::RESCAN_EVERY`], on the blocking pool,
+/// and never because there is nothing to send: a scan steps over every row
+/// delivered since the last compaction, so on a poll it would cost what the
+/// server has ever sent. Rows are deleted only after the destination acknowledged the transaction carrying
 /// them — a crash between send and delete re-sends, and the transaction ID
 /// being derived from the rows it carries lets the peer's replay table absorb
 /// the duplicate.
@@ -3543,7 +3545,7 @@ pub async fn drain_outbox(
         }
         (stored, Arc::clone(&federation.edu_wake))
     };
-    let mut rescanned = Instant::now();
+    let mut rescan: Option<tokio::task::JoinHandle<()>> = None;
     let mut in_flight: tokio::task::JoinSet<Delivered> = tokio::task::JoinSet::new();
     let mut busy: HashMap<tokio::task::Id, String> = HashMap::new();
     let poll = retry_base
@@ -3594,6 +3596,7 @@ pub async fn drain_outbox(
                 return;
             }
         }
+        rescan_if_due(&store, &outbox, &mut rescan);
         if in_flight.len() >= MAX_IN_FLIGHT {
             continue;
         }
@@ -3602,7 +3605,7 @@ pub async fn drain_outbox(
                 return;
             };
             take_resets(&store, &federation, &mut backoff, retry_base);
-            refresh_outbox_index(&store, &federation, &outbox, &backoff, &mut rescanned);
+            bound_queues(&federation, &outbox, &backoff);
             let retrying_in_flight = busy
                 .values()
                 .filter(|destination| backoff.contains_key(*destination))
@@ -3648,22 +3651,32 @@ async fn next_pass(
     }
 }
 
-/// Keep the index true to the store and say which queues are bounded.
-///
-/// Rows the index was not told about (written outside the send path) are
-/// found when it has nothing to go on, and now and then. A destination
-/// down a long time, with no patience setting, has its queue bounded.
-fn refresh_outbox_index(
-    store: &FjallStore,
+/// Read the outbox for rows the index was not told about, if that is due and
+/// the last read is over. On the blocking pool: deliveries go on meanwhile,
+/// and what it finds wakes the loop.
+fn rescan_if_due(
+    store: &Weak<FjallStore>,
+    outbox: &Arc<outbox::OutboxIndex>,
+    running: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    if !outbox.rescan_due() || running.as_ref().is_some_and(|rescan| !rescan.is_finished()) {
+        return;
+    }
+    let (store, outbox) = (Weak::clone(store), Arc::clone(outbox));
+    *running = Some(tokio::task::spawn_blocking(move || {
+        if let Some(store) = store.upgrade() {
+            outbox.rescan(&store);
+        }
+    }));
+}
+
+/// Say which queues are bounded: those of destinations down a long time,
+/// with no patience setting.
+fn bound_queues(
     federation: &Federation,
     outbox: &outbox::OutboxIndex,
     backoff: &HashMap<String, retry::Backoff>,
-    rescanned: &mut Instant,
 ) {
-    if outbox.is_empty() || rescanned.elapsed() >= outbox::RESCAN_EVERY {
-        outbox.rescan(store);
-        *rescanned = Instant::now();
-    }
     outbox.set_shedding(
         backoff
             .iter()
@@ -3768,7 +3781,7 @@ fn settle(
             for key in &keys {
                 let _ = Store::delete(store.as_ref(), key);
             }
-            outbox.release(&destination, keys.len() as u64);
+            outbox.delivered(&store, &destination, keys.len() as u64);
             if backoff.remove(&destination).is_some() {
                 retry::forget(&store, &destination);
             }
@@ -3806,14 +3819,11 @@ fn settle(
             retry::save(&store, &destination, &entry);
             // Cut the queue as soon as the outage is long, not only at the
             // next attempt a day away: the rows stop piling up meanwhile.
-            if entry.long && patient.is_none() {
-                retry::cut(
-                    &store,
-                    federation.metrics(),
-                    outbox,
-                    &destination,
-                    retry::queued(&store, &destination),
-                );
+            if entry.long
+                && patient.is_none()
+                && let Some(rows) = outbox.head(&store, &destination, usize::MAX)
+            {
+                retry::cut(&store, federation.metrics(), outbox, &destination, rows);
             }
             backoff.insert(destination, entry);
         }
@@ -3996,15 +4006,15 @@ fn load_batch(
     // lost some is read again until it is full or the queue is short.
     loop {
         let rows = if catching_up {
-            retry::cut(
-                store,
-                federation.metrics(),
-                outbox,
-                destination,
-                retry::queued(store, destination),
-            )
+            outbox
+                .head(store, destination, usize::MAX)
+                .map(|rows| retry::cut(store, federation.metrics(), outbox, destination, rows))
         } else {
-            outbox::head(store, destination, PDUS_PER_TRANSACTION)
+            outbox.head(store, destination, PDUS_PER_TRANSACTION)
+        };
+        // Unreadable is not empty: the destination stays listed.
+        let Some(rows) = rows else {
+            return Vec::new();
         };
         let read = rows.len();
         let page: Vec<OutboxRow> = rows.into_iter().take(PDUS_PER_TRANSACTION).collect();
@@ -5044,6 +5054,37 @@ mod outbox_planning_tests {
             scanned, 5,
             "rows read for 4,000 queued for backed-off destinations"
         );
+    }
+
+    /// A server with nothing to send does not read the outbox to learn so.
+    /// The clock is paused, so ten seconds are four hundred passes.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_loop_does_not_read_the_outbox_on_every_pass() {
+        let mut rig = Rig::new();
+        rig.queue("peer.example", 100);
+        for seq in 1..=100 {
+            Store::delete(
+                rig.store.as_ref(),
+                &keys::federation_outbox("peer.example", seq),
+            )
+            .unwrap();
+        }
+        let outbox = Arc::new(outbox::OutboxIndex::load(&rig.store));
+        let federation = Arc::new(rig.federation);
+
+        let before = rig.store.scans();
+        let drain = tokio::spawn(drain_outbox(
+            Arc::downgrade(&rig.store),
+            Arc::downgrade(&federation),
+            outbox,
+            Duration::from_millis(25),
+        ));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let scans = rig.store.scans() - before;
+        drain.abort();
+
+        // The stored backoffs and the durable EDUs, once each.
+        assert_eq!(scans, 2, "scans of the store in 400 idle passes");
     }
 
     #[test]

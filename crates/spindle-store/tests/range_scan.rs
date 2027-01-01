@@ -134,3 +134,34 @@ fn the_last_entry_before_a_point_reads_one_row_and_stays_in_its_prefix() {
     assert_eq!(snapshot.last_before(&[2], &key(2, 0)).unwrap(), None);
     assert_eq!(snapshot.last_before(&[2], &[1]).unwrap(), None);
 }
+
+/// A page starts at `start`, holds `limit` rows, and stays in its prefix,
+/// whatever sorts on either side.
+#[test]
+fn a_page_starts_at_the_key_and_ends_at_the_limit_or_the_prefix() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = FjallStore::open(dir.path()).unwrap();
+    for key in [b"a1".as_slice(), b"b1", b"b3", b"b5", b"c1"] {
+        store.put(key, b"v").unwrap();
+    }
+    let page = |start: &[u8], limit| -> Vec<Vec<u8>> {
+        store
+            .page_from(b"b", start, limit)
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    };
+    assert_eq!(page(b"b", 2), [b"b1", b"b3"]);
+    assert_eq!(page(b"b2", 9), [b"b3", b"b5"]);
+    assert_eq!(page(b"b3", 1), [b"b3"]);
+    assert_eq!(
+        page(b"a", 9).len(),
+        3,
+        "a start below the prefix is all of it"
+    );
+    assert!(page(b"b6", 9).is_empty());
+    assert!(page(b"c", 9).is_empty());
+    assert!(page(b"d", 9).is_empty());
+    assert!(page(b"b", 0).is_empty());
+}

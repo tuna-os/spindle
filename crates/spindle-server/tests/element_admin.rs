@@ -116,11 +116,17 @@ struct Instance {
 
 impl Instance {
     async fn start() -> Instance {
+        Self::start_over(|_| ()).await
+    }
+
+    /// A server started over a store that `fill` wrote first.
+    async fn start_over(fill: impl FnOnce(&FjallStore)) -> Instance {
         let provider = Provider::serve().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        fill(&store);
         let config = spindle_server::Config::parse(&format!(
             "[server]\nname = \"{name}\"\n[ratelimit]\nenabled = false\n\
              [federation]\nretry_base_ms = 50\n\
@@ -866,16 +872,17 @@ async fn a_task_a_restart_interrupted_reads_as_failed() {
 /// reaches for when a peer comes back.
 #[tokio::test]
 async fn the_federation_page_shows_delivery_and_resets_a_destination() {
-    let server = Instance::start().await;
-    // A PDU queued for a peer that never answers, as the send path queues
-    // it; the outbox tries, fails, and backs off.
-    server
-        .store
-        .put(
-            &keys::federation_outbox(DEAD_PEER, 1),
-            br#"{"type":"m.room.message","content":{"body":"queued"}}"#,
-        )
-        .unwrap();
+    // A PDU an earlier process queued for a peer that never answers; the
+    // outbox tries, fails, and backs off.
+    let server = Instance::start_over(|store| {
+        store
+            .put(
+                &keys::federation_outbox(DEAD_PEER, 1),
+                br#"{"type":"m.room.message","content":{"body":"queued"}}"#,
+            )
+            .unwrap();
+    })
+    .await;
     let mut row = Value::Null;
     for _ in 0..200 {
         let (status, body) = server
