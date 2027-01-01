@@ -743,9 +743,6 @@ text = "A request with no account adds to it."
 "inbound/recovery.rs RecoveryGate.inflight" = { caps = ["MAX_ROOM_RECOVERIES"], test = "a_room_holds_two_recoveries_and_a_retry_joins_its_own", shared_by = "room", at_cap = "refuse", accepted = "The cap is for one room, so a full room costs only that room a recovery." }
 "inbound/recovery.rs RecoveryGate.rooms" = { sweep = "enter", untested = true, shared_by = "room", at_cap = "expire" }
 "livekit.rs Minter.unreachable" = { caps = ["MAX_UNREACHABLE"], untested = true, shared_by = "all", at_cap = "refuse", accepted = "A cache of servers that did not answer. An entry only skips a retry, and a live entry is never evicted." }
-"media.rs EvictionPlan.counts" = { caps = ["EVICTION_PLAN_ITEMS"], test = "a_full_remote_cache_does_not_read_every_record_for_each_new_item", shared_by = "all", at_cap = "evict", accepted = "Derived from the media records. An eviction with no count reads the records instead." }
-"media.rs EvictionPlan.queue" = { caps = ["EVICTION_PLAN_ITEMS"], test = "a_full_remote_cache_does_not_read_every_record_for_each_new_item", shared_by = "all", at_cap = "evict", accepted = "Derived from the media records. What does not fit is planned by the next pass over them." }
-"media.rs EvictionPlan.touched" = { sweep = "plan_eviction", untested = true, shared_by = "all", at_cap = "expire" }
 "media.rs Media.decode_failures" = { caps = ["DECODE_FAILURE_CAP"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache. A lost entry costs one more decode attempt." }
 "media.rs Media.usage" = { none = "one-per" }
 "metrics.rs Metrics.federation_queue" = { caps = ["DESTINATION_CAP"], test = "the_federation_queue_gauge_caps_its_label_set", shared_by = "all", at_cap = "evict", accepted = "A cap on the labels of a gauge. A destination past the cap folds into one row, and no caller loses state." }
