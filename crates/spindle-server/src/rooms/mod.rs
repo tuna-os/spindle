@@ -244,10 +244,15 @@ impl Hero {
     }
 }
 
-/// Remote domains to fan out to, and the state root they were read from.
-type Destinations = ([u8; 32], Arc<Vec<String>>);
+/// Remote domains with joined members, and the state root they were read from.
+type Participants = ([u8; 32], Arc<Vec<String>>);
+
+/// A room's audience, or `None` until it is first read. Locked only under
+/// the room's own lock or none, and nothing under it takes a room's lock.
+type HeldAudience = Arc<Mutex<Option<audience::Audience>>>;
 
 mod admin;
+mod audience;
 pub mod class;
 mod commit_times;
 mod departure;
@@ -431,27 +436,23 @@ pub struct Rooms {
     /// this server accepts -- the same "narrow question answered with a
     /// whole read" shape that #172, #173 and #175 were about, freshly
     /// introduced.
-    /// Which remote servers an event in this room must be sent to, keyed by
-    /// the state root the answer was read from.
+    /// Which remote servers an event in this room must be sent to.
     ///
-    /// The audience is a function of membership, and membership is part of
-    /// the state -- so the root is the answer's identity here exactly as it
-    /// is for `state_render` and `member_ids`.
+    /// Answering it from nothing walks every member in the room and then
+    /// does a **point read per member** into the membership index, and it is
+    /// asked on every single append, under the room's write lock. So the
+    /// answer is kept with the state it was read from. An event that is not
+    /// state leaves that state as it was, and one that is has the answer
+    /// carried over the members it changed ([`audience`]), not read again.
     ///
-    /// What makes this one worth caching is the shape of the miss. Answering
-    /// it walks every member in the room and then does a **point read per
-    /// member** into the membership index, and that ran on every single
-    /// append: an N-member room paid N store reads to send one message. The
-    /// hit rate is the good part -- a non-state event leaves the state root
-    /// untouched, so every message between two membership changes shares a
-    /// root, and a busy room recomputes only when who-is-in-it actually
-    /// moves.
-    destinations: Mutex<HashMap<String, Destinations>>,
+    /// Each room has a lock of its own, so that reading one room's members
+    /// holds up no other room.
+    destinations: Mutex<HashMap<String, HeldAudience>>,
     /// The remote servers with joined members, most-joined first, keyed by
     /// the state root they were read from, for the same reason as
     /// `destinations`: a point read per member, asked per received PDU
     /// that needs recovery ([`Self::participating_servers`]).
-    participants: Mutex<HashMap<String, Destinations>>,
+    participants: Mutex<HashMap<String, Participants>>,
     room_versions: Mutex<HashMap<String, RoomVersionId>>,
     /// The forward extremities of each state-DAG room's state DAG
     /// (MSC4242): the accepted state events no later accepted state event
@@ -8464,8 +8465,9 @@ impl Rooms {
     ///
     /// Domains come from member state keys; liveness from the membership
     /// index — a point read per member, no body parses. That per-member read
-    /// is why the answer is cached against the state root: it ran on every
-    /// append, so an N-member room paid N reads to send one message.
+    /// is why the answer is kept and carried over each change ([`audience`]):
+    /// it is asked on every append, and an N-member room paid N reads to send
+    /// one message, and later to take one join.
     ///
     /// Takes the log rather than reaching for it, because [`Self::append`]
     /// calls this from inside [`Self::with_room`] and the `open` lock is not
@@ -8498,51 +8500,39 @@ impl Rooms {
         let Some(state) = log.current_state() else {
             return Ok(Arc::new(Vec::new()));
         };
-        let root = *state.root().as_bytes();
-        if let Some((cached, domains)) = self
-            .destinations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(room_id)
-            && *cached == root
-        {
-            return Ok(Arc::clone(domains));
-        }
-
-        let mut members = Vec::new();
-        state.for_each(|state_key, _| {
-            if state_key.event_type().as_str() == "m.room.member" {
-                members.push(state_key.state_key().to_owned());
-            }
-        });
-        let mut domains = std::collections::BTreeSet::new();
-        for user_id in members {
-            let Some((_, domain)) = user_id.split_once(':') else {
-                continue;
-            };
-            if domain == self.server_name || domains.contains(domain) {
-                continue;
-            }
+        let indexed = |user_id: &str| -> Result<bool, RoomError> {
             let membership = spindle_store::ReadView::get(
                 self.store.as_ref(),
                 &spindle_core::keys::user_room(
                     spindle_core::keys::Keyspace::Membership,
-                    &user_id,
+                    user_id,
                     room_id,
                 ),
             )?;
-            let live = membership.as_deref().is_some_and(|value| {
+            Ok(membership.as_deref().is_some_and(|value| {
                 value == JOIN_STR.as_bytes() || value == INVITE_STR.as_bytes()
-            });
-            if live {
-                domains.insert(domain.to_owned());
-            }
-        }
-        let domains = Arc::new(domains.into_iter().collect::<Vec<_>>());
-        self.destinations
+            }))
+        };
+        let held = Arc::clone(
+            self.destinations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(room_id.to_owned())
+                .or_default(),
+        );
+        let mut held = held
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(room_id.to_owned(), (root, Arc::clone(&domains)));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Taken out, so that one a read failed on is not kept.
+        let audience = match held.take() {
+            Some(mut audience) => {
+                audience.advance(state, &self.server_name, indexed)?;
+                audience
+            }
+            None => audience::Audience::walk(state, &self.server_name, indexed)?,
+        };
+        let domains = audience.names();
+        *held = Some(audience);
         Ok(domains)
     }
 
@@ -9284,9 +9274,28 @@ impl Rooms {
             return Ok(());
         };
         self.forget_departure(user_id, room_id);
-        for (key, value) in membership_rows(room_id, user_id, membership, li) {
-            spindle_store::Store::put(self.store.as_ref(), &key, &value)?;
+        let written = membership_rows(room_id, user_id, membership, li)
+            .iter()
+            .try_for_each(|(key, value)| {
+                spindle_store::Store::put(self.store.as_ref(), key, value)
+            });
+        // After the write, so that whoever reads the audience next reads the
+        // new row, and on a failure too: the first row may be in.
+        let audience = self
+            .destinations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(room_id)
+            .cloned();
+        if let Some(audience) = audience
+            && let Some(audience) = audience
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+        {
+            audience.touch(user_id);
         }
+        written?;
         // Being brought back into a room undoes forgetting it, and this is the
         // one place every member event passes through -- doing it in the
         // `/join` handler instead would miss an invite, a third-party join and
