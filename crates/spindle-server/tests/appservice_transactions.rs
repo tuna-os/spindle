@@ -491,16 +491,17 @@ async fn a_service_that_never_answers_does_not_hold_up_another() {
 struct History {
     services: Vec<String>,
     _dir: TempDir,
-    _app: axum::Router,
+    app: axum::Router,
     store: Arc<FjallStore>,
     state: spindle_server::AppState,
+    /// Alice, who made the room and speaks in it.
+    token: String,
+    room: String,
 }
 
 impl History {
     /// `services` are registrations without their `id`, which this gives.
     async fn of(messages: usize, retry_base_ms: u64, services: &[String]) -> History {
-        use tower::ServiceExt;
-
         let dir = TempDir::new().unwrap();
         let mut ids = Vec::new();
         let mut paths = Vec::new();
@@ -526,56 +527,75 @@ impl History {
             Arc::new(spindle_server::metrics::Metrics::new()),
         )
         .unwrap();
-        let send = |method: &str, path: String, token: String, body: Value| {
-            let request = Request::builder()
-                .method(method)
-                .uri(path)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let app = app.clone();
-            async move {
-                let response = app.oneshot(request).await.unwrap();
-                assert_eq!(response.status(), 200);
-                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<Value>(&bytes).unwrap()
-            }
-        };
-        let account = send(
-            "POST",
-            "/_matrix/client/v3/register".to_owned(),
-            String::new(),
-            json!({ "username": "alice", "password": "hunter2", "auth": { "type": "m.login.dummy" } }),
-        )
-        .await;
-        let token = account["access_token"].as_str().unwrap().to_owned();
-        let room = send(
-            "POST",
-            "/_matrix/client/v3/createRoom".to_owned(),
-            token.clone(),
-            json!({}),
-        )
-        .await;
-        let room = room["room_id"].as_str().unwrap().to_owned();
-        for number in 0..messages {
-            send(
-                "PUT",
-                format!("/_matrix/client/v3/rooms/{room}/send/m.room.message/t{number}"),
-                token.clone(),
-                json!({ "msgtype": "m.text", "body": format!("m{number}") }),
-            )
-            .await;
-        }
-        History {
+        let mut history = History {
             services: ids,
             _dir: dir,
-            _app: app,
+            app,
             store,
             state,
+            token: String::new(),
+            room: String::new(),
+        };
+        let account = history
+            .send(
+                "POST",
+                "register",
+                json!({ "username": "alice", "password": "hunter2", "auth": { "type": "m.login.dummy" } }),
+            )
+            .await;
+        account["access_token"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut history.token);
+        let room = history.send("POST", "createRoom", json!({})).await;
+        room["room_id"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut history.room);
+        for number in 0..messages {
+            history.say(&format!("m{number}")).await;
         }
+        history
+    }
+
+    /// A client request of Alice's, which has to succeed.
+    async fn send(&self, method: &str, path: &str, body: Value) -> Value {
+        use tower::ServiceExt;
+
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/_matrix/client/v3/{path}"))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn say(&self, text: &str) {
+        self.send(
+            "PUT",
+            &format!("rooms/{}/send/m.room.message/{text}", self.room),
+            json!({ "msgtype": "m.text", "body": text }),
+        )
+        .await;
+    }
+
+    /// How many times the push loop has looked at what the services are owed.
+    fn passes(&self) -> u64 {
+        let metrics = self.state.metrics.render();
+        let line = metrics
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("spindle_blocking_tasks_total{task=\"appservice_push\"} ")
+            })
+            .unwrap();
+        line.parse().unwrap()
     }
 
     /// The cursor of the service furthest behind.
@@ -640,6 +660,116 @@ async fn a_service_far_behind_does_not_poll_between_batches() {
         "{polls} polls to pass {} events, 100 at a time",
         history.position()
     );
+}
+
+/// A service that nothing in these tests is for, but which asked for
+/// everything there is, so its loop has all of it to look at.
+const UNCONCERNED: &str = "url: \"http://127.0.0.1:9\"\nas_token: a\nhs_token: h\n\
+                           sender_localpart: _far\nreceive_ephemeral: true\n";
+
+/// An event and a to-device message each start a look at the stream by
+/// themselves. The clock is paused, so the tenth of a poll that each is
+/// given is exact: a loop that only polls looks once in the whole test.
+#[tokio::test(start_paused = true)]
+async fn news_is_read_without_the_poll() {
+    const TENTH: std::time::Duration = std::time::Duration::from_millis(50);
+    let history = History::of(0, 1000, &[UNCONCERNED.to_owned()]).await;
+    let whoami = history.send("GET", "account/whoami", json!({})).await;
+    let device = whoami["device_id"].as_str().unwrap();
+    history.caught_up().await;
+    let mut late = Vec::new();
+    for round in 0..3 {
+        tokio::time::sleep(TENTH).await;
+        history.say(&format!("e{round}")).await;
+        tokio::time::sleep(TENTH).await;
+        if history.cursor() < history.position() {
+            late.push(format!("event {round}"));
+        }
+        let path = format!("sendToDevice/m.dummy/t{round}");
+        let body = json!({ "messages": { "@alice:example.org": { device: {} } } });
+        history.send("PUT", &path, body).await;
+        tokio::time::sleep(TENTH).await;
+        if history.cursor() < history.position() {
+            late.push(format!("to-device message {round}"));
+        }
+    }
+    assert!(late.is_empty(), "left for the poll: {late:?}");
+}
+
+/// A burst costs passes by the clock and not by the event, and the last of
+/// it is not left to the poll.
+#[tokio::test(start_paused = true)]
+async fn a_burst_shares_its_passes() {
+    let history = History::of(0, 1000, &[UNCONCERNED.to_owned()]).await;
+    history.caught_up().await;
+    let mut passes = 0;
+    let mut at = history.cursor();
+    for number in 0..200 {
+        history.say(&format!("b{number}")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        // Every pass over a stream that moved moves the cursor.
+        passes += u32::from(history.cursor() != at);
+        at = history.cursor();
+    }
+    // 200 ms at one in 25, the one that starts it, and a tick.
+    assert!(
+        (4..=10).contains(&passes),
+        "{passes} passes for 200 events in 200 ms"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(history.cursor(), history.position(), "the end of the burst");
+}
+
+/// The most ticks there can have been since `started`, at half a second.
+fn ticks(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap() / 500 + 1
+}
+
+/// Somebody who starts or stops typing starts a pass. Typing has no place in
+/// the stream, so this counts the passes, which only the runtime with a
+/// blocking pool does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_starts_a_pass_without_the_poll() {
+    let history = History::of(0, 1000, &[UNCONCERNED.to_owned()]).await;
+    history.caught_up().await;
+    let (started, before) = (std::time::Instant::now(), history.passes());
+    for round in 0..20 {
+        let path = format!("rooms/{}/typing/@alice:example.org", history.room);
+        let body = json!({ "typing": round % 2 == 0, "timeout": 30_000 });
+        history.send("PUT", &path, body).await;
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    }
+    let (passes, polls) = (history.passes() - before, ticks(started));
+    assert!(
+        passes >= polls + 10,
+        "{passes} passes for 20 changes, up to {polls} of them polls"
+    );
+}
+
+/// News does not end a failing service's backoff, and while nobody could be
+/// sent anything it does not start a pass either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn news_does_not_hurry_a_service_that_is_backing_off() {
+    let (bridge, as_url) = Bridge::serve().await;
+    bridge.fail_next(u32::MAX);
+    // Two seconds from the first failure to the retry.
+    let history = History::of(0, 1000, &[wants_everything(&as_url, 0)]).await;
+    assert!(eventually(|| !bridge.deliveries().is_empty()).await);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (attempts, before) = (bridge.deliveries().len(), history.passes());
+    let started = std::time::Instant::now();
+    for number in 0..40 {
+        history.say(&format!("w{number}")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (passes, polls) = (history.passes() - before, ticks(started));
+    assert!(
+        passes <= polls,
+        "{passes} passes, up to {polls} of them polls, for a service that cannot be sent anything"
+    );
+    if started.elapsed() < std::time::Duration::from_millis(1_500) {
+        assert_eq!(bridge.deliveries().len(), attempts, "the backoff was cut");
+    }
 }
 
 /// Reading on without the poll changes when a transaction goes, not what is

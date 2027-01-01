@@ -30,8 +30,9 @@ out.
    starts. That caller gets a router that serves and never sends.
 5. **A short tick in every loop.** Each loop scans a bounded prefix on a
    short tick, which finds a retry that fell due. For the appservice loop,
-   the tick is also the floor of the retry backoff. That loop starts a pass
-   early only when a service has more of the stream to read already. The push loop reads the stream only on the tick, but
+   the tick is also the floor of the retry backoff. That loop also starts a
+   pass when the stream moves, when somebody starts or stops typing, and when
+   a service has more of the stream to read already. The push loop reads the stream only on the tick, but
    sends the next notification as soon as a gateway answers. The federation
    outbox also starts a pass when `OutboxIndex::enqueue` queues a PDU, when
    `Federation::queue_edu` queues a to-device message, a device or signing key
@@ -51,7 +52,7 @@ drops the router while each loop is idle and while each is mid-request.
 | Reads | the outbox rows and the retry rows | the room stream from the push cursor, the pushers and the push rules | the room stream from each service's cursor, typing, device lists, to-device queue |
 | Writes | deletes outbox rows after an acknowledgement; saves and forgets retry rows | the pending-notification rows and the push cursor; deletes a row once it is answered; removes a pusher that a gateway rejected | each service's cursor, after an acknowledgement; deletes the to-device rows that were delivered |
 | Order | one transaction at a time for each destination | one notification at a time for each device, oldest first | one transaction at a time for each service |
-| Tick | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when a PDU, a to-device message, a key update or typing is queued, or when a delivery finishes | 100 ms (`TICK`) | `retry_base_ms`, from 25 ms to 500 ms; no wait for a service that is behind the stream |
+| Tick | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when a PDU, a to-device message, a key update or typing is queued, or when a delivery finishes | 100 ms (`TICK`) | `retry_base_ms`, from 25 ms to 500 ms; a pass starts early when the stream moves or typing changes, at least 25 ms after the last one that found the stream moved; no wait for a service that is behind the stream |
 | Backoff | grows with the outage, up to one day; ends early when the peer sends a request; survives a restart | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory | `retry_base_ms` doubled for each failure, to 64 times the base; kept in memory |
 | Bounds | 64 sends in flight, 48 of them to destinations that are retrying | 64 sends in flight, 48 of them to gateways that are retrying, 16 to one gateway, and 8 for one account to gateways that are not answering yet; 10,000 queued per gateway, oldest dropped first | one transaction in flight for each service |
 | Gives up | never; a long outage bounds the queue of a destination that has no patience setting | a notification after 8 failed tries, or at once on a 4xx answer other than 429 | never |
@@ -77,6 +78,15 @@ setting to explain.
 - **A service hangs.** Requests to different services are in flight at the
   same time. A service that takes a request and does not answer holds back
   only its own transactions until the 30 s timeout.
+- **A service is busy or backing off when its news comes.** The news does not
+  start a pass if no other service could be sent anything, and does not end
+  the backoff. A pass that left the service out is made up for when the
+  service acknowledges a transaction.
+- **A burst.** The first event after a quiet spell goes at once. The rest
+  share transactions: the loop rests at least 25 ms, and four times as long as
+  the last pass took, but never longer than the tick. A typing notice waits
+  25 ms even after a quiet spell, so that one that ends as the message is sent
+  goes in the same transaction.
 - **A service is far behind.** The appservice loop reads the stream 100
   events at a time for each service. It waits for the tick only when the
   service has reached the end that the loop saw, so a new or returning

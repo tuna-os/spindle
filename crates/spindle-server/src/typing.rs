@@ -14,7 +14,7 @@
 //! bounded by the number of users who have ever typed in it.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::wakes::Missed;
@@ -32,7 +32,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Who is typing where.
 pub struct Typing {
     active: Mutex<HashMap<String, HashMap<String, Instant>>>,
-    changed: crate::wakes::Wakes,
+    changed: Arc<crate::wakes::Wakes>,
     max_timeout: Duration,
 }
 
@@ -59,7 +59,7 @@ impl Typing {
     pub fn with_max_timeout(max_timeout: Duration) -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
-            changed: crate::wakes::Wakes::default(),
+            changed: Arc::default(),
             max_timeout,
         }
     }
@@ -131,6 +131,12 @@ impl Typing {
         let mut users: Vec<String> = room.keys().cloned().collect();
         users.sort();
         users
+    }
+
+    /// The signal behind [`Self::wait`], for a loop that reads this weakly.
+    #[must_use]
+    pub fn wakes(&self) -> Arc<crate::wakes::Wakes> {
+        Arc::clone(&self.changed)
     }
 
     /// Where the changes stand, for [`Self::wait`]. Take it before the read
