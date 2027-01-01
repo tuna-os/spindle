@@ -291,3 +291,76 @@ async fn a_read_that_is_refused_says_so() {
         assert_eq!(server.state.reads.free(), READ_TURNS);
     }
 }
+
+impl Harness {
+    async fn room(&self, token: &str) -> String {
+        let public = json!({ "preset": "public_chat" });
+        let created = self
+            .ok("POST", "/_matrix/client/v3/createRoom", token, public)
+            .await;
+        created["room_id"].as_str().unwrap().to_owned()
+    }
+}
+
+/// The wait for a turn can be long, so what the caller may read is settled
+/// in the turn: someone removed while their read waits is answered as
+/// someone who was removed, not as the member who asked.
+#[tokio::test]
+async fn a_read_that_waited_shows_nothing_from_after_a_removal() {
+    const C: &str = "/_matrix/client/v3";
+    let reads = [
+        "messages?dir=b&limit=50",
+        "messages?dir=f&limit=50",
+        "context/{first}?limit=20",
+        "initialSync",
+        "members",
+        "joined_members",
+        "threads",
+    ];
+    for read in reads {
+        let server = Harness::new();
+        let owner = server.register("owner").await;
+        let leaver = server.register("leaver").await;
+        let late = server.register("latecomer").await;
+        let room = server.room(&owner).await;
+        let join = format!("{C}/rooms/{room}/join");
+        server.ok("POST", &join, &leaver, json!({})).await;
+        let send = format!("{C}/rooms/{room}/send/m.room.message");
+        let text = |body: &str| json!({ "msgtype": "m.text", "body": body });
+        let first = server
+            .ok("PUT", &format!("{send}/m1"), &owner, text("before"))
+            .await["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let path = match read {
+            "threads" => format!("/_matrix/client/v1/rooms/{room}/threads"),
+            _ => format!("{C}/rooms/{room}/{}", read.replace("{first}", &first)),
+        };
+        let held = server.state.reads.hold_all();
+        let request = request("GET", &path, &leaver, &json!({}));
+        let mut response = Box::pin(server.app.clone().oneshot(request));
+        for _ in 0..50 {
+            let polled = std::future::poll_fn(|context| {
+                Poll::Ready(Future::poll(response.as_mut(), context).is_pending())
+            });
+            assert!(polled.await, "{read} answered without a turn");
+            tokio::task::yield_now().await;
+        }
+
+        let kick = format!("{C}/rooms/{room}/kick");
+        let who = json!({ "user_id": "@leaver:example.org" });
+        server.ok("POST", &kick, &owner, who).await;
+        server.ok("POST", &join, &late, json!({})).await;
+        let mut reply = text("after the removal");
+        reply["m.relates_to"] = json!({ "rel_type": "m.thread", "event_id": first });
+        server.ok("PUT", &format!("{send}/m2"), &owner, reply).await;
+
+        drop(held);
+        let (_, body) = answer(response.await.unwrap()).await;
+        let body = body.to_string();
+        assert!(!body.contains("after the removal"), "{read}: {body}");
+        assert!(!body.contains("latecomer"), "{read}: {body}");
+    }
+}
