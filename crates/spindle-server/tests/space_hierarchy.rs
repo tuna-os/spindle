@@ -17,6 +17,7 @@ use tower::ServiceExt;
 struct Harness {
     _dir: TempDir,
     app: axum::Router,
+    store: Arc<FjallStore>,
 }
 
 impl Harness {
@@ -24,7 +25,8 @@ impl Harness {
         let dir = TempDir::new().unwrap();
         let store = Arc::new(FjallStore::open(dir.path()).unwrap());
         Self {
-            app: Self::build(store),
+            app: Self::build(Arc::clone(&store)),
+            store,
             _dir: dir,
         }
     }
@@ -431,5 +433,55 @@ async fn a_deep_chain_stops_at_the_servers_cap() {
     assert!(
         seen < chain.len(),
         "the walk followed the client's depth past the server's cap: {seen} rooms"
+    );
+}
+
+/// The walk reads a space's children, not its members. Counted, not timed.
+#[tokio::test]
+async fn a_hierarchy_does_not_read_the_members_of_the_space() {
+    let mut measured = Vec::new();
+    for members in [2usize, 12] {
+        let harness = Harness::new();
+        let alice = harness.register("alice").await;
+        let (_, space) = harness
+            .request(
+                "POST",
+                "/_matrix/client/v3/createRoom",
+                Some(&alice),
+                &json!({
+                    "preset": "public_chat",
+                    "creation_content": { "type": "m.space" },
+                }),
+            )
+            .await;
+        let space = space["room_id"].as_str().unwrap().to_owned();
+        for n in 0..3 {
+            let child = harness.plain_room(&alice, n > 0).await;
+            harness.add_child(&alice, &space, &child).await;
+        }
+        for n in 0..members {
+            let member = harness.register(&format!("m{n}")).await;
+            let (status, body) = harness
+                .request(
+                    "POST",
+                    &format!("/_matrix/client/v3/join/{space}"),
+                    Some(&member),
+                    &json!({}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        // The first walk warms what a room keeps in memory.
+        harness.hierarchy(&alice, &space, "").await;
+        let before = harness.store.reads();
+        let (status, body) = harness.hierarchy(&alice, &space, "").await;
+        measured.push(harness.store.reads() - before);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(walked(&body).len(), 4);
+    }
+    assert_eq!(
+        measured[0], measured[1],
+        "a hierarchy read {} rows with 2 members in the space and {} with 12",
+        measured[0], measured[1]
     );
 }

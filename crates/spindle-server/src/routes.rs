@@ -2004,12 +2004,16 @@ pub(crate) fn may_read_room(
 /// with no explicit order still has to paginate stably -- the same argument
 /// the room directory makes.
 pub(crate) fn space_children(state: &AppState, room_id: &str, suggested_only: bool) -> Vec<Value> {
-    let Ok(events) = state.rooms.state_unscoped(room_id) else {
+    // Asked for by key: a space's members are state too, and reading each
+    // of their events to throw it away made the walk cost the membership.
+    let Ok(events) = state
+        .rooms
+        .state_where(room_id, |key| key.event_type().as_str() == "m.space.child")
+    else {
         return Vec::new();
     };
     let mut children: Vec<Value> = events
         .into_iter()
-        .filter(|event| event["type"] == "m.space.child")
         // A child with no `via` is not a child: the spec says an
         // `m.space.child` without it is to be ignored, and that is also how a
         // child is *removed* -- by replacing its content with an empty one.
