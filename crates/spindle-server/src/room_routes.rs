@@ -14,10 +14,12 @@ use crate::routes::{
     DelayQuery, chunk_of, delay_error, directory_error, may_read_room, optional_body, room_error,
     space_children,
 };
+use crate::staggered::Staggered;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Creating a room, getting in and out of one, and who else is there.
 pub fn routes() -> Router<AppState> {
@@ -745,12 +747,9 @@ async fn knock_remote(
     // "no" and a network that says nothing reach the client identically,
     // and only one of them is worth retrying.
     let mut answered: Option<MatrixError> = None;
-    for server in &candidates {
-        let (mut template, version) = match state
-            .federation
-            .remote_make_knock(server, room_id, user_id)
-            .await
-        {
+    let mut templates = ask_for_templates(state, candidates, room_id, user_id, Template::Knock);
+    while let Some((server, made)) = templates.next().await {
+        let (mut template, version) = match made {
             Ok(body) => {
                 let named = body["room_version"].as_str().unwrap_or_default();
                 match ruma::RoomVersionId::try_from(named) {
@@ -804,7 +803,7 @@ async fn knock_remote(
 
         let response = match state
             .federation
-            .remote_send_knock(server, room_id, &knock_id, &knock)
+            .remote_send_knock(&server, room_id, &knock_id, &knock)
             .await
         {
             Ok(body) => body,
@@ -825,7 +824,7 @@ async fn knock_remote(
             .unwrap_or_default();
         state
             .rooms
-            .record_pending_knock(user_id, room_id, server, &knock_state)
+            .record_pending_knock(user_id, room_id, &server, &knock_state)
             .map_err(room_error)?;
         state.rooms.wake_sync_waiters();
         return Ok(Json(json!({ "room_id": room_id })));
@@ -1096,6 +1095,52 @@ fn invite_origin(state: &AppState, user_id: &str, room_id: &str) -> Option<Strin
         .and_then(|record| record["origin"].as_str().map(ToOwned::to_owned))
 }
 
+/// The membership a template is asked for.
+#[derive(Clone, Copy)]
+enum Template {
+    Join,
+    Knock,
+    Leave,
+}
+
+/// Ask `candidates` for a template to enter or leave `room_id` with. A
+/// candidate that is silent does not hold up the next: see [`Staggered`].
+/// The templates change nothing on the servers asked, so more than one may
+/// be asked at once; what is signed from one is sent only where it came from.
+fn ask_for_templates(
+    state: &AppState,
+    candidates: Vec<String>,
+    room_id: &str,
+    user_id: &str,
+    template: Template,
+) -> Staggered<Result<Value, crate::federation::FederationError>> {
+    let federation = Arc::clone(&state.federation);
+    let (room_id, user_id) = (room_id.to_owned(), user_id.to_owned());
+    Staggered::new(candidates, move |server| {
+        let federation = Arc::clone(&federation);
+        let (room_id, user_id) = (room_id.clone(), user_id.clone());
+        async move {
+            match template {
+                Template::Join => {
+                    federation
+                        .remote_make_join(&server, &room_id, &user_id)
+                        .await
+                }
+                Template::Knock => {
+                    federation
+                        .remote_make_knock(&server, &room_id, &user_id)
+                        .await
+                }
+                Template::Leave => {
+                    federation
+                        .remote_make_leave(&server, &room_id, &user_id)
+                        .await
+                }
+            }
+        }
+    })
+}
+
 /// Walk the `make_join`/`send_join` handshake as the joining server.
 async fn join_remote(
     state: &AppState,
@@ -1122,12 +1167,9 @@ async fn join_remote(
     // refused this user -- and outranks whatever a later candidate does. See
     // `knock_remote`, which has the same loop for the same reason.
     let mut answered: Option<MatrixError> = None;
-    for server in &candidates {
-        let (template, version) = match state
-            .federation
-            .remote_make_join(server, room_id, user_id)
-            .await
-        {
+    let mut templates = ask_for_templates(state, candidates, room_id, user_id, Template::Join);
+    while let Some((server, made)) = templates.next().await {
+        let (template, version) = match made {
             Ok(body) => {
                 // The resident names the room's version, and this server
                 // asked only for versions it speaks -- but a peer is not
@@ -1169,7 +1211,7 @@ async fn join_remote(
 
         let response = match state
             .federation
-            .remote_send_join(server, room_id, &join_id, &join, true)
+            .remote_send_join(&server, room_id, &join_id, &join, true)
             .await
         {
             Ok(body) => body,
@@ -1185,7 +1227,7 @@ async fn join_remote(
         };
 
         return finish_join(
-            state, server, room_id, user_id, &version, &response, join, &join_id,
+            state, &server, room_id, user_id, &version, &response, join, &join_id,
         )
         .await;
     }
@@ -1554,12 +1596,10 @@ fn only_an_out_of_band_invite(
 /// side only in the case where the resident is unreachable — the one case
 /// where it cannot be helped.
 async fn leave_remote(state: &AppState, user_id: &str, room_id: &str, origin: Option<&str>) {
-    for server in join_candidates(&state.config.server.name, room_id, &[], origin) {
-        let (template, version) = match state
-            .federation
-            .remote_make_leave(&server, room_id, user_id)
-            .await
-        {
+    let candidates = join_candidates(&state.config.server.name, room_id, &[], origin);
+    let mut templates = ask_for_templates(state, candidates, room_id, user_id, Template::Leave);
+    while let Some((server, made)) = templates.next().await {
+        let (template, version) = match made {
             Ok(body) => {
                 let named = body["room_version"].as_str().unwrap_or_default();
                 match ruma::RoomVersionId::try_from(named) {

@@ -56,6 +56,7 @@ const LAYERED: &[&str] = &[
     "shared_secret_registration",
     "signing",
     "sliding",
+    "staggered",
     "state_res",
     "state_res_v1",
     "stream",
