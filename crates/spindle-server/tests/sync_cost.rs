@@ -205,6 +205,44 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
+
+    /// A sync of the classic endpoint, or of the sliding one with a list
+    /// that shows `window` rooms.
+    async fn either(&self, token: &str, window: Option<usize>, since: Option<&str>) -> Value {
+        let Some(window) = window else {
+            return self.sync(token, since).await;
+        };
+        let pos = since.map_or_else(String::new, |pos| format!("&pos={pos}"));
+        let on = json!({ "enabled": true });
+        let (status, body) = self
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=0{pos}"
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "lists": { "all": {
+                                "ranges": [[0, window - 1]],
+                                "timeline_limit": 1,
+                                "required_state": [],
+                            }},
+                            "extensions": {
+                                "e2ee": on, "to_device": on, "account_data": on,
+                                "receipts": on, "typing": on,
+                            },
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
 }
 
 /// Reads must not multiply by the number of rooms the user is in.
@@ -492,6 +530,72 @@ async fn a_sync_reads_the_membership_index_once() {
         measured[0],
         measured[1]
     );
+}
+
+/// A sync asks the store about the rooms where something happened, and not
+/// about each room its user is in.
+///
+/// Every joined room was asked for its part of the window, and again for
+/// the members who moved in it, to hear "nothing" from all but one. A client
+/// that waits asks this on every wake. Measured before the fix as the scans
+/// of a sync that carries one message:
+///
+/// ```text
+/// rooms               8    40
+/// classic             28   92
+/// sliding             23   55
+/// sliding, all shown  35   131
+/// ```
+#[tokio::test]
+async fn a_sync_asks_only_the_rooms_where_something_happened() {
+    for (kind, window) in [
+        ("classic", None),
+        ("sliding", Some(2)),
+        ("whole list", Some(100)),
+    ] {
+        let mut measured = Vec::new();
+        for rooms in [8_usize, 40] {
+            let harness = Harness::new();
+            let alice = harness.register("alice").await;
+            let bob = harness.register("bob").await;
+            let mut room = String::new();
+            for _ in 0..rooms {
+                room = harness.room(&alice).await;
+            }
+            harness.invite_and_join(&room, &alice, &bob).await;
+            harness.say(&room, &bob, "before", "before").await;
+            let mut since = None;
+            for _ in 0..2 {
+                since = Some(next(
+                    &harness.either(&alice, window, since.as_deref()).await,
+                ));
+            }
+            harness.say(&room, &bob, "the news", "news").await;
+
+            let before = harness.store.scans();
+            let body = harness.either(&alice, window, since.as_deref()).await;
+            measured.push(harness.store.scans() - before);
+            assert!(body.to_string().contains("the news"), "{kind}: {body}");
+        }
+        // A few apart is the push loop, which reads the same message in the
+        // background. One scan for each room added would be 32 more.
+        assert!(
+            measured[1] <= measured[0] + 8,
+            "{kind}: a sync with one message made {} scans for a user in 8 rooms and {} for \
+             one in 40 -- it is asking every room again",
+            measured[0],
+            measured[1]
+        );
+    }
+}
+
+/// The token an answer of either endpoint carries.
+fn next(body: &Value) -> String {
+    body["next_batch"]
+        .as_str()
+        .or_else(|| body["pos"].as_str())
+        .unwrap()
+        .to_owned()
 }
 
 /// Nor for the rooms the user left long ago.

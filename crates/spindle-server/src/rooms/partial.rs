@@ -277,6 +277,17 @@ impl Rooms {
             .is_some_and(|position| *position > since && *position <= until)
     }
 
+    /// Whether [`Self::resynced_between`] says yes to any room at all: one
+    /// look, for a caller who would ask it of thousands.
+    pub(super) fn any_resynced_between(&self, since: u64, until: u64) -> bool {
+        self.partial
+            .resynced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|position| *position > since && *position <= until)
+    }
+
     /// The resident's `servers_in_room`, while `room_id` is partial: the
     /// servers this one's events must reach although no member event it
     /// holds names them.

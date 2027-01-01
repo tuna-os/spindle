@@ -551,12 +551,12 @@ pub struct SyncResult {
 /// A user's rooms by their membership in each, from one scan of the
 /// membership index.
 #[derive(Default)]
-struct Memberships {
-    joined: Vec<String>,
-    invited: Vec<String>,
+pub(crate) struct Memberships {
+    pub(crate) joined: Vec<String>,
+    pub(crate) invited: Vec<String>,
     knocked: Vec<String>,
     /// Left or banned from: the rooms of the `leave` section.
-    departed: Vec<String>,
+    pub(crate) departed: Vec<String>,
 }
 
 impl SyncResult {
@@ -4981,11 +4981,22 @@ impl Rooms {
         self.checkpoint_stream_position(position)?;
         // One scan of the membership index for every section, not one each.
         let memberships = self.memberships(user_id)?;
-        let invited = self.invited_since(user_id, memberships.invited, since, position)?;
+        // And one look at the stream for which of them to ask at all.
+        let moved = match since {
+            None => None,
+            Some(since) => self.moved_rooms(
+                since,
+                position,
+                memberships.joined.len() + memberships.invited.len() + memberships.departed.len(),
+            )?,
+        };
+        let moved = moved.as_ref();
+        let invited = self.invited_since(user_id, memberships.invited, since, position, moved)?;
 
         // The range each room is asked about. `None` on an initial sync,
         // which reads tails instead and has no range to walk.
         let range = since.map(|since| (since, position));
+        let resynced = range.is_some_and(|(since, until)| self.any_resynced_between(since, until));
 
         let mut rooms = Vec::new();
         for room_id in &memberships.joined {
@@ -5002,6 +5013,9 @@ impl Rooms {
                         self.member_tail(room_id, user_id, timeline_limit)?;
                     (events, limited, prev_batch, true, Vec::new())
                 }
+                // Nothing happened here, as in nearly all of them, and it is
+                // not owed afresh: what `incremental_window` would find.
+                Some(_) if quiet(moved, room_id) && !resynced => continue,
                 Some((since, until)) => {
                     self.incremental_window(room_id, user_id, since, until, timeline_limit)?
                 }
@@ -5043,7 +5057,7 @@ impl Rooms {
             });
         }
 
-        let mut left = self.left_rooms(user_id, memberships.departed, range)?;
+        let mut left = self.left_rooms(user_id, memberships.departed, range, moved)?;
         // The timeline only: Synapse's `filter_events_for_client` sees the
         // timeline, never the state block, and pruning state would serve a
         // later joiner an erased user's `m.room.encryption` as `{}`.
@@ -5128,6 +5142,7 @@ impl Rooms {
         invited: Vec<String>,
         since: Option<u64>,
         until: u64,
+        moved: Option<&HashSet<String>>,
     ) -> Result<Vec<String>, RoomError> {
         let Some(since) = since else {
             return Ok(invited);
@@ -5141,6 +5156,9 @@ impl Rooms {
                 {
                     changed.push(room_id);
                 }
+                continue;
+            }
+            if quiet(moved, &room_id) {
                 continue;
             }
             let Some(membership_li) = self.membership_li(&room_id, user_id)? else {
@@ -5193,9 +5211,13 @@ impl Rooms {
         user_id: &str,
         departed: Vec<String>,
         range: Option<(u64, u64)>,
+        moved: Option<&HashSet<String>>,
     ) -> Result<Vec<SyncRoom>, RoomError> {
         let mut out = Vec::new();
         for room_id in departed {
+            if range.is_some() && quiet(moved, &room_id) {
+                continue;
+            }
             // An incremental sync says nothing about a room the user left
             // long ago, for the same reason it says nothing about a joined
             // room where nothing happened -- and asks that first, as a scan
@@ -5760,6 +5782,58 @@ impl Rooms {
         Ok(out)
     }
 
+    /// The rooms, anybody's, that had an event in `(since, until]`, for a
+    /// caller about to ask [`Self::room_slice`] about `asking` of its own:
+    /// the ones not named here have nothing in the range. `None` when that
+    /// is not worth finding out, or cannot be: then every room is asked.
+    ///
+    /// A waiting sync is a few positions behind the stream, and its user can
+    /// be in thousands of rooms. Asking each room what it did in the range
+    /// is a scan per room, on every wake, to hear "nothing" from all but
+    /// one or two. The stream says it in as many rows as it has positions in
+    /// the range -- and no more: it is other people's traffic, so a range
+    /// with more positions than the scans would cost is not read. That is
+    /// what keeps a client that comes back after a week in a quiet room from
+    /// paying for the week of everybody else.
+    ///
+    /// A room's row and the stream's are written in one batch, and `until`
+    /// is a position the watermark has passed, so a room with a row in the
+    /// range is always named. The other way round does not matter: a room
+    /// named for a row a purge left behind is asked, and has nothing.
+    fn moved_rooms(
+        &self,
+        since: u64,
+        until: u64,
+        asking: usize,
+    ) -> Result<Option<HashSet<String>>, RoomError> {
+        let positions = usize::try_from(until.saturating_sub(since)).unwrap_or(usize::MAX);
+        if positions == 0 {
+            return Ok(Some(HashSet::new()));
+        }
+        if asking < MIN_ROOMS_TO_ASK_THE_STREAM
+            || positions > asking.saturating_mul(STREAM_ROWS_PER_ROOM_SCAN)
+        {
+            return Ok(None);
+        }
+        // Bounded, because the range can end long before the stream does.
+        let rows = self.store.page_from(
+            &spindle_core::keys::stream_prefix(),
+            &spindle_core::keys::stream(since + 1),
+            positions,
+        )?;
+        let mut rooms = HashSet::new();
+        for (key, raw) in rows {
+            if spindle_core::keys::stream_from_key(&key).is_none_or(|id| id > until) {
+                break;
+            }
+            let Some(record) = StreamRecord::decode(&raw) else {
+                return Ok(None);
+            };
+            rooms.insert(record.room_id);
+        }
+        Ok(Some(rooms))
+    }
+
     /// Every `(li, stream id)` pair this room has in the reverse stream
     /// index, in stream order: where each of its events sits in the
     /// server-wide order. `/notifications` orders across rooms by it.
@@ -6197,6 +6271,38 @@ impl Rooms {
             .or_insert(activity))
     }
 
+    /// [`Self::last_activity`] of each of `rooms`, in their order.
+    ///
+    /// The cached keys are taken many to a lock. One lock for each room put
+    /// the waiting sliding syncs of a user in thousands of rooms in a queue
+    /// for it, with every append, each time one event woke them all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] as [`Self::last_activity`] does.
+    pub fn last_activities(&self, rooms: &[String]) -> Result<Vec<i64>, RoomError> {
+        let mut out = Vec::with_capacity(rooms.len());
+        // Let go of in between, so that no append waits for a whole account.
+        for some in rooms.chunks(256) {
+            let cached: Vec<Option<i64>> = {
+                let cache = self
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                some.iter()
+                    .map(|room_id| cache.get(room_id).copied())
+                    .collect()
+            };
+            for (room_id, cached) in some.iter().zip(cached) {
+                out.push(match cached {
+                    Some(activity) => activity,
+                    None => self.last_activity(room_id)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Refresh the cached sort key and bump stamp for an event appended at
     /// the head, so the sliding-sync room list never re-reads a body for
     /// them. Unconditional: an absent entry is filled lazily, a present one
@@ -6459,9 +6565,13 @@ impl Rooms {
         since: u64,
         until: u64,
     ) -> Result<HashSet<String>, RoomError> {
+        let rooms: Vec<&str> = rooms.into_iter().collect();
+        let moved = self.moved_rooms(since, until, rooms.len())?;
         let mut changed = HashSet::new();
         for room_id in rooms {
-            if !self.room_slice(room_id, since, until)?.is_empty() {
+            if !quiet(moved.as_ref(), room_id)
+                && !self.room_slice(room_id, since, until)?.is_empty()
+            {
                 changed.insert(room_id.to_owned());
             }
         }
@@ -6568,8 +6678,12 @@ impl Rooms {
         since: u64,
         until: u64,
     ) -> Result<bool, RoomError> {
+        let rooms: Vec<&str> = rooms.into_iter().collect();
+        let moved = self.moved_rooms(since, until, rooms.len())?;
         for room_id in rooms {
-            if !self.room_slice(room_id, since, until)?.is_empty() {
+            if !quiet(moved.as_ref(), room_id)
+                && !self.room_slice(room_id, since, until)?.is_empty()
+            {
                 return Ok(true);
             }
         }
@@ -6728,23 +6842,32 @@ impl Rooms {
     /// Every room `user_id` has a membership in, split by that membership,
     /// from one scan of their index: what [`Self::membership_rooms`] reads
     /// once per kind.
-    fn memberships(&self, user_id: &str) -> Result<Memberships, RoomError> {
+    pub(crate) fn memberships(&self, user_id: &str) -> Result<Memberships, RoomError> {
         let prefix =
             spindle_core::keys::user_prefix(spindle_core::keys::Keyspace::Membership, user_id);
         let mut out = Memberships::default();
-        for (key, membership) in spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?
-        {
-            let bucket = match membership.as_slice() {
-                JOIN => &mut out.joined,
-                INVITE => &mut out.invited,
-                KNOCK => &mut out.knocked,
-                LEAVE | BAN => &mut out.departed,
-                _ => continue,
-            };
-            if let Some(room_id) = spindle_core::keys::room_from_user_room(user_id, &key) {
-                bucket.push(room_id);
-            }
-        }
+        // Visited and not collected: this is the one read a waiting sync
+        // makes for every room its user is in, on every wake.
+        spindle_store::ReadView::visit_prefix(
+            self.store.as_ref(),
+            &prefix,
+            &mut |key, membership| {
+                let bucket = match membership {
+                    JOIN => &mut out.joined,
+                    INVITE => &mut out.invited,
+                    KNOCK => &mut out.knocked,
+                    LEAVE | BAN => &mut out.departed,
+                    _ => return Ok(()),
+                };
+                if let Some(room_id) = key
+                    .strip_prefix(prefix.as_slice())
+                    .and_then(|room_id| std::str::from_utf8(room_id).ok())
+                {
+                    bucket.push(room_id.to_owned());
+                }
+                Ok(())
+            },
+        )?;
         for rooms in [
             &mut out.joined,
             &mut out.invited,
@@ -10205,6 +10328,21 @@ impl std::fmt::Display for RoomError {
 
 impl std::error::Error for RoomError {}
 
+/// What one room's scan of a stream range costs, in rows of the stream: how
+/// many positions [`Rooms::moved_rooms`] may read for each room it spares.
+/// Starting a scan takes longer than reading eight rows that follow on.
+const STREAM_ROWS_PER_ROOM_SCAN: usize = 8;
+
+/// Fewer rooms than this are asked one by one: there is next to nothing to
+/// spare, and the stream would be one question more.
+const MIN_ROOMS_TO_ASK_THE_STREAM: usize = 4;
+
+/// Whether `moved`, from [`Rooms::moved_rooms`], says that `room_id` had no
+/// event in the range. An unknown answer is no.
+fn quiet(moved: Option<&HashSet<String>>, room_id: &str) -> bool {
+    moved.is_some_and(|moved| !moved.contains(room_id))
+}
+
 /// What the global stream stores at each id: which room, and where in it.
 ///
 /// Deliberately not the event itself. The stream exists to give `/sync` a
@@ -10783,6 +10921,47 @@ mod stream_index_tests {
         });
         assert_eq!(during, before, "a sync was shown part of the room");
         assert!(rooms.stream_position() > before + 2);
+    }
+
+    /// Every room with something in a range is among those the stream names
+    /// for it, whatever the range, and a range too wide to be worth reading
+    /// is answered with "ask them all" and not with a part of it.
+    #[test]
+    fn the_stream_names_every_room_that_moved() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let key = signing_key();
+        let ids: Vec<String> = (0..4).map(|_| create_public(&rooms, &key)).collect();
+        let start = rooms.stream_position();
+        for turn in [0, 2, 2, 1, 0, 3] {
+            // A position that is nobody's event, as a receipt takes one.
+            drop(rooms.reserve_stream_id());
+            rooms
+                .send(
+                    &ids[turn],
+                    "@alice:example.org",
+                    &key,
+                    "m.room.message",
+                    &serde_json::json!({ "body": "x" }),
+                )
+                .unwrap();
+        }
+        let end = rooms.stream_position();
+        for since in start..=end {
+            for until in since..=end {
+                let moved = rooms.moved_rooms(since, until, 1_000).unwrap().unwrap();
+                let asked: std::collections::HashSet<String> = ids
+                    .iter()
+                    .filter(|id| !rooms.room_slice(id, since, until).unwrap().is_empty())
+                    .cloned()
+                    .collect();
+                assert_eq!(moved, asked, "({since}, {until}]");
+            }
+        }
+        let wide = super::MIN_ROOMS_TO_ASK_THE_STREAM;
+        assert!(end > wide as u64 * super::STREAM_ROWS_PER_ROOM_SCAN as u64);
+        assert!(rooms.moved_rooms(0, end, wide).unwrap().is_none());
     }
 
     /// A position covers a join only once the index a sync reads its rooms

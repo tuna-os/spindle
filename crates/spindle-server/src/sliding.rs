@@ -1411,15 +1411,21 @@ pub fn live_tail<S: std::hash::BuildHasher>(window: &[Value], live: &HashSet<Str
 /// 3-room account means the 3 rooms.
 #[must_use]
 pub fn indices_in_view(ranges: &[(usize, usize)], len: usize) -> Vec<usize> {
+    // Once each, though ranges overlap. Marked, because looking for an index
+    // among the others is quadratic in the rooms, and looking for it in the
+    // earlier ranges is quadratic in the ranges.
+    let mut listed = vec![false; len];
     let mut indices = Vec::new();
     for &(start, end) in ranges {
-        for index in start..=end.min(len.saturating_sub(1)) {
-            if index < len && !indices.contains(&index) {
+        for (index, listed) in listed
+            .iter_mut()
+            .enumerate()
+            .take(end.saturating_add(1))
+            .skip(start)
+        {
+            if !std::mem::replace(listed, true) {
                 indices.push(index);
             }
-        }
-        if len == 0 {
-            break;
         }
     }
     indices
@@ -1539,11 +1545,25 @@ mod tests {
 
     #[test]
     fn ranges_are_inclusive_and_clipped() {
+        assert_eq!(
+            indices_in_view(&[(2, 4), (3, 9), (0, 2)], 6),
+            [2, 3, 4, 5, 0, 1]
+        );
+        assert_eq!(indices_in_view(&[(4, 2), (7, usize::MAX)], 6), [0_usize; 0]);
         assert_eq!(indices_in_view(&[(0, 2)], 10), vec![0, 1, 2]);
         assert_eq!(indices_in_view(&[(0, 19)], 3), vec![0, 1, 2]);
         assert_eq!(indices_in_view(&[(0, 0)], 0), Vec::<usize>::new());
         // Two ranges, overlapping: each index once.
         assert_eq!(indices_in_view(&[(0, 2), (2, 4)], 10), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// A range costs the rooms in it and nothing for the other ranges, or
+    /// this test runs for minutes.
+    #[test]
+    fn many_ranges_are_not_compared_with_each_other() {
+        let mut ranges = vec![(99, 99); 100_000];
+        ranges.extend(vec![(0, 9); 100_000]);
+        assert_eq!(indices_in_view(&ranges, 10), (0..10).collect::<Vec<_>>());
     }
 
     fn request(body: Value) -> SlidingRequest {

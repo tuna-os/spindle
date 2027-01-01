@@ -236,7 +236,7 @@ impl Client {
                     &self.token,
                     &json!({
                         "lists": { "all": {
-                            "ranges": [[0, 20]],
+                            "ranges": [[0, 99]],
                             "timeline_limit": 5,
                             "required_state": [["m.room.name", ""]],
                         }},
@@ -338,6 +338,10 @@ async fn every_kind_of_news_still_ends_the_wait() {
 
     for sliding in [false, true] {
         let carol = harness.register(&format!("carol-{sliding}")).await;
+        // Enough rooms that a sync asks the stream which of them moved.
+        for _ in 0..8 {
+            harness.room(&carol, &[]).await;
+        }
         let shared = harness.room(&carol, &[&bob]).await;
         let first = harness
             .say(&shared, &carol, &format!("first-{sliding}"))
@@ -430,6 +434,10 @@ async fn no_message_is_slept_through_while_other_rooms_are_busy() {
     let harness = Harness::new();
     let alice = harness.register("alice").await;
     let carol = harness.register("carol").await;
+    // Enough rooms that a sync asks the stream which of them moved.
+    for _ in 0..40 {
+        harness.room(&carol, &[]).await;
+    }
     let hers = harness.room(&alice, &[&carol]).await;
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -526,4 +534,241 @@ async fn a_room_dropped_on_another_device_leaves_the_list() {
         }
     }
     assert!(missed.is_empty(), "the list kept the room: {missed:?}");
+}
+
+/// A user of many rooms is told what a user of few is.
+///
+/// A sync for somebody in many rooms asks the stream which of them had an
+/// event, and passes over the rest; one for somebody in three rooms asks
+/// each. Both users here are in the same rooms with the news, and one of
+/// them in thirty more, so each answer checks the other.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one step for each kind of change")]
+async fn many_rooms_are_told_what_few_are() {
+    for sliding in [false, true] {
+        let harness = Harness::new();
+        let alice = harness.register("alice").await;
+        let bob = harness.register("bob").await;
+        let eve = harness.register("eve").await;
+        let many = harness.register("many").await;
+        let few = harness.register("few").await;
+        let both = [&many, &few];
+        for _ in 0..30 {
+            harness.room(&many, &[]).await;
+        }
+        let shared = harness.room(&bob, &both).await;
+        let second = harness.room(&bob, &[&eve]).await;
+        let third = harness.room(&bob, &[]).await;
+        let elsewhere = harness.room(&alice, &[]).await;
+        let state =
+            |room: &str, kind: &str| format!("/_matrix/client/v3/rooms/{room}/state/{kind}/");
+        harness
+            .call(
+                "PUT",
+                &state(&third, "m.room.join_rules"),
+                &bob.token,
+                &json!({ "join_rule": "knock" }),
+            )
+            .await;
+        let mut first = harness.say(&shared, &bob, "first").await;
+        let mut clients = [
+            Client::new(&harness, &many, sliding).await,
+            Client::new(&harness, &few, sliding).await,
+        ];
+        let act = async |verb: &str, room: &str, user: &User, body: Value| {
+            let path = format!("/_matrix/client/v3/rooms/{room}/{verb}");
+            harness.call("POST", &path, &user.token, &body).await;
+        };
+        for (step, told) in [
+            ("message", true),
+            ("topic", true),
+            ("typing", true),
+            ("receipt", true),
+            ("own receipt", true),
+            ("room account data", true),
+            ("global account data", true),
+            ("to-device", true),
+            ("device list", true),
+            ("somebody joins", true),
+            ("somebody leaves", true),
+            ("invite", true),
+            ("join", true),
+            ("message there", true),
+            ("kick", true),
+            ("message after the kick", false),
+            ("second invite", true),
+            ("invite refused", true),
+            ("knock", true),
+            ("knock refused", true),
+            ("many messages", true),
+            ("leave", true),
+            ("message after the leave", false),
+            ("nothing", false),
+        ] {
+            let tag = step.replace(' ', "-");
+            harness.say(&elsewhere, &alice, &format!("x-{tag}")).await;
+            match step {
+                "message" => {
+                    first = harness.say(&shared, &bob, "hello").await;
+                }
+                "topic" => {
+                    let body = json!({ "topic": "news" });
+                    let path = state(&shared, "m.room.topic");
+                    harness.call("PUT", &path, &bob.token, &body).await;
+                }
+                "typing" => harness.typing(&shared, &bob, true).await,
+                "receipt" => {
+                    harness.typing(&shared, &bob, false).await;
+                    harness.read(&shared, &bob, &first).await;
+                }
+                "device list" => {
+                    let body = json!({ "device_keys": {
+                        "user_id": bob.id,
+                        "device_id": bob.device,
+                        "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                        "keys": { format!("ed25519:{}", bob.device): "key" },
+                        "signatures": {},
+                    }});
+                    let path = "/_matrix/client/v3/keys/upload";
+                    harness.call("POST", path, &bob.token, &body).await;
+                }
+                "somebody joins" => harness.join(&shared, &alice).await,
+                "somebody leaves" => act("leave", &shared, &alice, json!({})).await,
+                "message there" | "message after the kick" => {
+                    harness.say(&second, &bob, &tag).await;
+                }
+                "message after the leave" => {
+                    harness.say(&shared, &bob, &tag).await;
+                }
+                "many messages" => {
+                    for index in 0..30 {
+                        harness.say(&shared, &bob, &format!("run-{index}")).await;
+                    }
+                }
+                "nothing" => {}
+                _ => {
+                    for user in both {
+                        let whom = json!({ "user_id": user.id });
+                        match step {
+                            "own receipt" => harness.read(&shared, user, &first).await,
+                            "room account data" | "global account data" => {
+                                let of = if step == "room account data" {
+                                    format!("/rooms/{shared}")
+                                } else {
+                                    String::new()
+                                };
+                                let path = format!(
+                                    "/_matrix/client/v3/user/{}{of}/account_data/org.x",
+                                    user.id
+                                );
+                                let body = json!({ "a": 1 });
+                                harness.call("PUT", &path, &user.token, &body).await;
+                            }
+                            "to-device" => {
+                                let path = format!(
+                                    "/_matrix/client/v3/sendToDevice/org.direct/{}",
+                                    user.device
+                                );
+                                let body = json!({
+                                    "messages": { &user.id: { &user.device: { "a": 1 } } }
+                                });
+                                harness.call("PUT", &path, &bob.token, &body).await;
+                            }
+                            "invite" | "second invite" => act("invite", &second, &bob, whom).await,
+                            "join" => harness.join(&second, user).await,
+                            "kick" => act("kick", &second, &bob, whom).await,
+                            "invite refused" => act("leave", &second, user, json!({})).await,
+                            "knock" => {
+                                let path = format!("/_matrix/client/v3/knock/{third}");
+                                harness.call("POST", &path, &user.token, &json!({})).await;
+                            }
+                            "knock refused" => act("kick", &third, &bob, whom).await,
+                            "leave" => act("leave", &shared, user, json!({})).await,
+                            other => unreachable!("{other}"),
+                        }
+                    }
+                }
+            }
+            let mut answers = Vec::new();
+            for (client, user) in clients.iter_mut().zip(both) {
+                answers.push(told_of(&client.sync(0).await, user));
+            }
+            assert_eq!(
+                answers[0], answers[1],
+                "sliding {sliding}, {step}: in many rooms, and in few"
+            );
+            // The list of a sliding sync does not show knocks.
+            let listed = !(sliding && step.starts_with("knock"));
+            // The sliding extension repeats a message until the client hands
+            // its own token back, which this one never does.
+            let news = answers[0]
+                .iter()
+                .any(|line| step == "to-device" || !line.contains("to_device"));
+            assert_eq!(
+                news,
+                told && listed,
+                "sliding {sliding}, {step}: {answers:?}"
+            );
+        }
+    }
+}
+
+/// What a sync tells `user`, in a form two users' answers can be compared
+/// in: one line for each room, section and kind of event, and each name in
+/// the device lists, without what differs from user to user.
+fn told_of(answer: &Value, user: &User) -> std::collections::BTreeSet<String> {
+    fn walk(at: &str, value: &Value, out: &mut std::collections::BTreeSet<String>) {
+        // In every answer, or a measure of the user and not news.
+        if [
+            "_count",
+            "_types",
+            "pos",
+            "next_batch",
+            "prev_batch",
+            "/lists",
+            // Each of the two is told when the other came online.
+            "/presence",
+            "bump_stamp",
+        ]
+        .iter()
+        .any(|ending| at.ends_with(ending))
+            && !at.contains("unread")
+        {
+            return;
+        }
+        match value {
+            Value::Object(object) if object.contains_key("type") => {
+                let content = &value["content"];
+                out.insert(format!(
+                    "{at} {} {} {}",
+                    value["type"], content["membership"], content["body"]
+                ));
+            }
+            Value::Object(object) => {
+                for (key, value) in object {
+                    walk(&format!("{at}/{key}"), value, out);
+                }
+            }
+            Value::Array(list) => {
+                for value in list {
+                    walk(at, value, out);
+                }
+            }
+            Value::Null => {}
+            // The two leave one after the other, and who goes second is out
+            // of a room that the first was no longer in.
+            Value::String(name) if at.ends_with("/left") && name.starts_with("@other") => {}
+            plain => {
+                out.insert(format!("{at} {plain}"));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    let text = answer
+        .to_string()
+        .replace(&user.id, "@me:example.org")
+        .replace("@many:example.org", "@other:example.org")
+        .replace("@few:example.org", "@other:example.org");
+    walk("", &serde_json::from_str(&text).unwrap(), &mut out);
+    out
 }
