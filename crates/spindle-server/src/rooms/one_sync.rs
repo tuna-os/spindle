@@ -135,15 +135,21 @@ impl Rooms {
                 let _on_panic = OnPanic(self);
                 let polled = work.as_mut().poll(context);
                 HELD.with(|held| {
+                    let wrote = held.since.get().is_some();
                     let mut synced = self.sync_held(held);
                     failed |= held.failed.get();
                     let Poll::Ready(result) = polled else {
                         return Poll::Pending;
                     };
                     // An event this work found already stored can be another
-                    // transaction's, still waiting for that one's sync. The
-                    // answer vouches for it too.
-                    if synced.is_ok() && self.held_syncs.load(Ordering::Acquire) > 0 {
+                    // transaction's, still waiting for that one's sync, or
+                    // one made here and queued for other servers, whose sync
+                    // runs after its room is unlocked. The answer vouches for
+                    // it too. A sync that just ran covers the second kind.
+                    if synced.is_ok()
+                        && (self.held_syncs.load(Ordering::Acquire) > 0
+                            || (!wrote && self.outbox.unsynced()))
+                    {
                         synced = self.sync_now();
                     }
                     Poll::Ready(match synced {
@@ -249,6 +255,61 @@ mod tests {
             before + 2,
             "with nothing held, work that writes nothing syncs nothing"
         );
+    }
+
+    /// An event made here is found in its room as soon as the room is
+    /// unlocked, which is before its sync.
+    #[tokio::test]
+    async fn an_answer_waits_for_what_is_queued_and_not_synced() {
+        let (_dir, store, rooms) = rooms();
+        let metrics = crate::metrics::Metrics::default();
+        rooms
+            .outbox()
+            .enqueue(&store, &metrics, &[("peer", 1)], b"{}")
+            .unwrap();
+        let before = store.barriers();
+        rooms.share_sync(async {}).await.unwrap();
+        assert_eq!(store.barriers(), before + 1, "it synced before it answered");
+        rooms.share_sync(async {}).await.unwrap();
+        assert_eq!(store.barriers(), before + 1, "once");
+    }
+
+    /// A peer that repeats a `send_join` is answered from the event its first
+    /// request stored, which may still wait for the disk.
+    #[test]
+    fn a_repeated_handshake_waits_for_the_first_ones_sync() {
+        let (_dir, store, rooms) = rooms();
+        let key = crate::signing::ServerKey::load_or_create(store.as_ref()).unwrap();
+        let extra = serde_json::Map::new();
+        let room = rooms
+            .create(
+                "@a:test",
+                key.pair(),
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                None,
+                &extra,
+            )
+            .unwrap();
+        let stored = rooms.state_event_full(&room, "m.room.create", "").unwrap();
+        let stored = stored["event_id"].as_str().unwrap();
+        let metrics = crate::metrics::Metrics::default();
+        rooms
+            .outbox()
+            .enqueue(&store, &metrics, &[("other", 1)], b"{}")
+            .unwrap();
+        for (syncs, which) in [(1, "the first"), (0, "nothing is left to sync")] {
+            let before = store.barriers();
+            rooms
+                .receive_brokered("peer", &room, stored, &serde_json::json!({}))
+                .unwrap();
+            assert_eq!(store.barriers() - before, syncs, "{which}");
+        }
     }
 
     #[tokio::test]
