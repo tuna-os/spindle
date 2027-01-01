@@ -723,6 +723,7 @@ text = "A request with no account adds to it."
 "federation.rs Federation.receipt_queue" = { sweep = "take_edus", untested = true, shared_by = "origin", at_cap = "expire" }
 "federation/edu_outbox.rs State.queues" = { none = "peer" }
 "federation/edu_outbox.rs State.waiting" = { none = "follows" }
+"federation/outbox.rs State.first" = { none = "peer" }
 "federation/outbox.rs State.queues" = { none = "follows" }
 "federation/outbox.rs State.shedding" = { none = "follows" }
 "hub/mod.rs Hub.anchored" = { none = "one-per" }

@@ -3821,7 +3821,7 @@ fn settle(
             // next attempt a day away: the rows stop piling up meanwhile.
             if entry.long
                 && patient.is_none()
-                && let Some(rows) = retry::queued(&store, &destination)
+                && let Some(rows) = outbox.head(&store, &destination, usize::MAX)
             {
                 retry::cut(&store, federation.metrics(), outbox, &destination, rows);
             }
@@ -4006,10 +4006,11 @@ fn load_batch(
     // lost some is read again until it is full or the queue is short.
     loop {
         let rows = if catching_up {
-            retry::queued(store, destination)
+            outbox
+                .head(store, destination, usize::MAX)
                 .map(|rows| retry::cut(store, federation.metrics(), outbox, destination, rows))
         } else {
-            outbox::head(store, destination, PDUS_PER_TRANSACTION)
+            outbox.head(store, destination, PDUS_PER_TRANSACTION)
         };
         // Unreadable is not empty: the destination stays listed.
         let Some(rows) = rows else {
