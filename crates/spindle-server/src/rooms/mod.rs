@@ -424,7 +424,7 @@ pub struct Rooms {
     /// Woken whenever an event lands, so a long-polling `/sync` does not have
     /// to spin. SPEC §10.3 wants per-room subscriber lists; this is one signal
     /// for the server, with a record of which room each wake was for.
-    wakes: crate::wakes::Wakes,
+    wakes: Arc<crate::wakes::Wakes>,
     /// Rooms joined with `members_omitted` and still resyncing their full
     /// state (`partial`, MSC3706).
     partial: partial::PartialRooms,
@@ -822,7 +822,7 @@ impl Rooms {
             checkpointed_position: std::sync::atomic::AtomicU64::new(checkpointed),
             lease_writes: Mutex::new(()),
             stream: crate::stream::Stream::resuming_at(resume_at),
-            wakes: crate::wakes::Wakes::default(),
+            wakes: Arc::default(),
             partial: partial::PartialRooms::load(store_for_stream.as_ref()),
             held_syncs: std::sync::atomic::AtomicUsize::new(0),
             recovered: recovered::Recovered::load(store_for_stream.as_ref())?,
@@ -4597,6 +4597,13 @@ impl Rooms {
     /// outside any room and would otherwise wait out the full timeout.
     pub fn wake_sync_waiters(&self) {
         self.wakes.everyone();
+    }
+
+    /// The signal behind [`Self::wait_for_news`], for a loop that must not
+    /// hold the rooms, and so the store, while it waits.
+    #[must_use]
+    pub fn wakes(&self) -> Arc<crate::wakes::Wakes> {
+        Arc::clone(&self.wakes)
     }
 
     /// Reserve a side-stream position until its writer finishes.

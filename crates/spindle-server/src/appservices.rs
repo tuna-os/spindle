@@ -22,6 +22,7 @@ use serde_json::Value;
 use spindle_store::{FjallStore, ReadView, Store};
 
 use crate::rooms::Rooms;
+use crate::wakes::{Cursor, Wakes};
 
 /// One namespace claim: a regex over full IDs, and whether the claim is
 /// exclusive to this service.
@@ -1090,6 +1091,10 @@ struct Owed {
     /// The services with a request out. One is not looked at again until it
     /// answers or times out, so it has one transaction at a time.
     in_flight: HashSet<String>,
+    /// The services a pass left out because they were busy or backing off.
+    /// What woke that pass may have been for one of them, and the wake is
+    /// spent, so an acknowledgement from one asks for another pass.
+    passed_over: HashSet<String>,
     /// The last pass read a range that held nothing for a service, and there
     /// is more behind it already.
     behind: bool,
@@ -1101,7 +1106,28 @@ struct Owed {
     ephemeral_txn: u64,
 }
 
+/// When the loop should look again after an answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// At once: the service has more to read already.
+    Now,
+    /// As soon as a wake would: news came while the service was busy.
+    Soon,
+    /// On the tick.
+    Tick,
+}
+
 impl Owed {
+    /// Whether a transaction to this service could go out now.
+    fn free(&self, registration: &Registration) -> bool {
+        registration.url.is_some()
+            && !self.in_flight.contains(&registration.id)
+            && self
+                .backoff
+                .get(&registration.id)
+                .is_none_or(|(_, until)| *until <= std::time::Instant::now())
+    }
+
     /// Compute what each service that is neither backing off nor busy with
     /// a request is owed, and take out the transactions to send.
     fn due(
@@ -1112,14 +1138,14 @@ impl Owed {
         self.behind = false;
         let mut due = Vec::new();
         for registration in appservices.all() {
-            if registration.url.is_none() || self.in_flight.contains(&registration.id) {
+            if registration.url.is_none() {
                 continue;
             }
-            if let Some((_, until)) = self.backoff.get(&registration.id)
-                && *until > std::time::Instant::now()
-            {
+            if !self.free(registration) {
+                self.passed_over.insert(registration.id.clone());
                 continue;
             }
+            self.passed_over.remove(&registration.id);
             let push = self.pending.remove(&registration.id).or_else(|| {
                 let look = compute_pending(
                     sources,
@@ -1139,8 +1165,7 @@ impl Owed {
     }
 
     /// Record what became of one request. `None` when the server has gone
-    /// and there is nowhere to record it; otherwise whether the service has
-    /// more to read already.
+    /// and there is nowhere to record it; otherwise when to look again.
     fn answered(
         &mut self,
         handles: &PushHandles,
@@ -1148,7 +1173,7 @@ impl Owed {
         push: PendingPush,
         outcome: Result<(), String>,
         retry_base: Duration,
-    ) -> Option<bool> {
+    ) -> Option<Next> {
         self.in_flight.remove(&registration.id);
         match outcome {
             Ok(()) => {
@@ -1169,7 +1194,13 @@ impl Owed {
                 }
                 let moved = write_cursor(&store, &registration.id, push.advance_to);
                 self.backoff.remove(&registration.id);
-                Some(moved && push.cut_short)
+                Some(if moved && push.cut_short {
+                    Next::Now
+                } else if self.passed_over.contains(&registration.id) {
+                    Next::Soon
+                } else {
+                    Next::Tick
+                })
             }
             Err(error) => {
                 tracing::debug!("appservice push to {}: {error}", registration.id);
@@ -1194,7 +1225,7 @@ impl Owed {
                     registration.id.clone(),
                     (failures, std::time::Instant::now() + delay),
                 );
-                Some(false)
+                Some(Next::Tick)
             }
         }
     }
@@ -1208,17 +1239,147 @@ impl Owed {
 /// does not bring the wait for the tick back.
 const CATCH_UP_REST: Duration = Duration::from_millis(25);
 
+/// The shortest time between a pass that moved along the stream and one that
+/// a wake starts. The first event after a quiet spell goes at once, and what
+/// follows within this shares a transaction, so a burst costs passes by the
+/// clock and not by the event. A typing notice waits this long even after a
+/// quiet spell: one that ends as the message is sent then rides with it.
+const MERGE: Duration = Duration::from_millis(25);
+
+/// How long after a pass that took `took` a wake may start the next.
+///
+/// Four times as long as the pass, so that wakes take at most a fifth of one
+/// core however busy the server is and however much a pass has to read, but
+/// never longer than the tick, which was the wait before there were wakes.
+fn rest_after(took: Duration, tick: Duration) -> Duration {
+    (took * 4).max(MERGE).min(tick)
+}
+
+/// What tells the loop that there may be something new to push.
+///
+/// Holds the signals and not what they belong to, so waiting on them keeps
+/// nothing open.
+struct News {
+    /// Events, to-device messages and device-list changes: everything that
+    /// has a stream position.
+    stream: Arc<Wakes>,
+    /// Who is typing, when a service asked to be told.
+    typing: Option<Arc<Wakes>>,
+    stream_seen: Cursor,
+    typing_seen: Option<Cursor>,
+    /// Where the stream was when the last pass began.
+    position: u64,
+}
+
+impl News {
+    fn new(rooms: &Rooms, typing: &crate::typing::Typing, services: &[Arc<Registration>]) -> Self {
+        let stream = rooms.wakes();
+        let typing = services
+            .iter()
+            .any(|service| service.url.is_some() && service.receive_ephemeral)
+            .then(|| typing.wakes());
+        Self {
+            stream_seen: stream.cursor(),
+            typing_seen: typing.as_ref().map(|typing| typing.cursor()),
+            stream,
+            typing,
+            position: 0,
+        }
+    }
+
+    /// Note what a pass that starts now will see, and answer whether the
+    /// stream moved since the last. The signals are read before the
+    /// position, and both before the pass reads anything: what comes later
+    /// than this ends the next wait, though the pass may have caught it.
+    fn begin_pass(&mut self, rooms: &Rooms) -> bool {
+        self.typing_seen = self.typing.as_ref().map(|typing| typing.cursor());
+        self.stream_moved(rooms, true)
+    }
+
+    /// Whether the stream is past where the last pass found it. A wake is
+    /// given for news that is not on the stream too, like account data, and
+    /// none of that is for a service.
+    fn stream_moved(&mut self, rooms: &Rooms, passing: bool) -> bool {
+        self.stream_seen = self.stream.cursor();
+        let position = rooms.stream_position();
+        let moved = position > self.position;
+        if passing {
+            self.position = position;
+        }
+        moved
+    }
+
+    async fn stream_wake(&self) {
+        self.stream.wait(self.stream_seen, |_| true).await;
+    }
+
+    async fn typing_wake(&self) {
+        match (&self.typing, self.typing_seen) {
+            (Some(typing), Some(seen)) => typing.wait(seen, |_| true).await,
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+/// Compute what every free service is owed, on the blocking pool: all of it
+/// is synchronous store and room work, so it runs off the async workers, as
+/// push judging does. The strong references are gone before anything is
+/// sent: a registration is the operator's file, so a request in flight holds
+/// nothing the store's close could wait on.
+///
+/// Answers with what to send and whether the stream moved since the last
+/// pass, or `None` when the server has gone.
+async fn run_pass(
+    handles: &PushHandles,
+    news: &mut News,
+    mut owed: Owed,
+    server_name: String,
+) -> Option<(Vec<(Arc<Registration>, PendingPush)>, Owed, bool)> {
+    let store = handles.store.upgrade()?;
+    let appservices = handles.appservices.upgrade()?;
+    let rooms = handles.rooms.upgrade()?;
+    let typing = handles.typing.upgrade()?;
+    let devices = handles.devices.upgrade()?;
+    let metrics = handles.metrics.upgrade()?;
+    let moved = news.begin_pass(&rooms);
+    let pass = crate::blocking::offload(
+        metrics,
+        crate::metrics::BlockingTask::AppservicePush,
+        move || {
+            let sources = PushSources {
+                store: &store,
+                devices: &devices,
+                rooms: &rooms,
+                typing: &typing,
+                server_name: &server_name,
+            };
+            let due = owed.due(&sources, &appservices);
+            Ok((due, owed))
+        },
+    )
+    .await;
+    // An error is a panic in the pass, already logged.
+    let (due, owed) = pass.ok()?;
+    Some((due, owed, moved))
+}
+
 /// Push transactions to every service with a URL, forever.
 ///
-/// A polling loop. Unlike the federation outbox drain, nothing that is
-/// queued wakes it early. The empty-case scan is a bounded read, and the
-/// poll interval doubles as the floor of the retry backoff. A service that
-/// is behind the stream -- new, or back from an outage -- does not wait for
-/// the poll between one [`TRANSACTION_LIMIT`] of events and the next: at two
-/// looks a second it would take minutes to pass a day of events that are
-/// mostly not for it. Requests to different services are out at the same
-/// time, so one that takes a request and never answers it holds up nobody
-/// else for the request's 30 s timeout. The cursor row
+/// A pass looks at what every service is owed. One starts when the stream
+/// moves or somebody starts or stops typing, no sooner than [`rest_after`]
+/// the one before, and on a tick besides: the tick finds the retries that
+/// fell due and the typing notices that ran out, which nothing announces,
+/// and it is the most that a missed wake costs. A wake only brings a pass
+/// forward. It does not end a backoff, and while no service could be sent
+/// anything the loop does not listen for one. A service that was busy when
+/// its news came gets another pass when it answers.
+///
+/// A service that is behind the stream -- new, or back from an outage --
+/// does not wait at all between one [`TRANSACTION_LIMIT`] of events and the
+/// next: at two looks a second it would take minutes to pass a day of events
+/// that are mostly not for it. Requests to different services are out at the
+/// same time, so one that takes a request and never answers it holds up
+/// nobody else for the request's 30 s timeout. The cursor row
 /// advances only on acknowledgement; a batch nothing in which interested
 /// the service still advances the cursor durably — otherwise a service
 /// whose rooms went quiet would re-scan the same dead range every pass,
@@ -1235,78 +1396,75 @@ pub async fn push_loop(handles: PushHandles, server_name: String, retry_base: Du
     let tick = retry_base
         .min(Duration::from_millis(500))
         .max(Duration::from_millis(25));
+    let (services, mut news) = {
+        let (Some(appservices), Some(rooms), Some(typing)) = (
+            handles.appservices.upgrade(),
+            handles.rooms.upgrade(),
+            handles.typing.upgrade(),
+        ) else {
+            return;
+        };
+        let services = appservices.all().to_vec();
+        let news = News::new(&rooms, &typing, &services);
+        (services, news)
+    };
     let mut next_pass = tokio::time::Instant::now() + tick;
+    // No wake starts a pass before this.
+    let mut rested = tokio::time::Instant::now();
+    // Whether the stream, and typing, brought the next pass forward already.
+    let (mut stream_woke, mut typing_woke) = (false, false);
     loop {
+        let listening = !stream_woke && services.iter().any(|service| owed.free(service));
         tokio::select! {
             // Answers first: a catch-up has a pass ready all the time.
             biased;
             Some((registration, push, outcome)) = requests.next() => {
                 match owed.answered(&handles, &registration, push, outcome, retry_base) {
                     None => return,
-                    Some(true) => next_pass = tokio::time::Instant::now(),
-                    Some(false) => {}
+                    Some(Next::Now) => next_pass = tokio::time::Instant::now(),
+                    Some(Next::Soon) => next_pass = next_pass.min(rested),
+                    Some(Next::Tick) => {}
                 }
                 continue;
             }
             () = tokio::time::sleep_until(next_pass) => {}
+            () = news.stream_wake(), if listening => {
+                let Some(rooms) = handles.rooms.upgrade() else {
+                    return;
+                };
+                if news.stream_moved(&rooms, false) {
+                    stream_woke = true;
+                    next_pass = next_pass.min(rested);
+                }
+                continue;
+            }
+            () = news.typing_wake(), if listening && !typing_woke => {
+                typing_woke = true;
+                next_pass = next_pass.min(rested.max(tokio::time::Instant::now() + MERGE));
+                continue;
+            }
         }
-        // The services owed a transaction this pass, each transaction
-        // computed. All of it is synchronous store and room work, so it
-        // runs off the async workers, as push judging does. The strong
-        // references are gone before anything is sent: a registration is
-        // the operator's file, so a request in flight holds nothing the
-        // store's close could wait on.
-        let began;
-        let due = {
-            let (
-                Some(store),
-                Some(appservices),
-                Some(rooms),
-                Some(typing),
-                Some(devices),
-                Some(metrics),
-            ) = (
-                handles.store.upgrade(),
-                handles.appservices.upgrade(),
-                handles.rooms.upgrade(),
-                handles.typing.upgrade(),
-                handles.devices.upgrade(),
-                handles.metrics.upgrade(),
-            )
-            else {
-                return;
-            };
-            let server_name = server_name.clone();
-            began = std::time::Instant::now();
-            let pass = crate::blocking::offload(
-                metrics,
-                crate::metrics::BlockingTask::AppservicePush,
-                move || {
-                    let sources = PushSources {
-                        store: &store,
-                        devices: &devices,
-                        rooms: &rooms,
-                        typing: &typing,
-                        server_name: &server_name,
-                    };
-                    let due = owed.due(&sources, &appservices);
-                    Ok((due, owed))
-                },
-            )
-            .await;
-            // An error is a panic in the pass, already logged.
-            let Ok((due, kept)) = pass else {
-                return;
-            };
-            owed = kept;
-            due
+        (stream_woke, typing_woke) = (false, false);
+        let began = tokio::time::Instant::now();
+        let Some((due, kept, moved)) =
+            run_pass(&handles, &mut news, owed, server_name.clone()).await
+        else {
+            return;
         };
-        next_pass = tokio::time::Instant::now();
-        next_pass += if owed.behind {
-            began.elapsed().min(CATCH_UP_REST)
+        owed = kept;
+        let took = began.elapsed();
+        let now = tokio::time::Instant::now();
+        rested = if moved {
+            now + rest_after(took, tick)
         } else {
-            tick
+            now
         };
+        next_pass = now
+            + if owed.behind {
+                took.min(CATCH_UP_REST)
+            } else {
+                tick
+            };
         for (registration, push) in due {
             let client = client.clone();
             requests.push(async move {
@@ -1525,5 +1683,72 @@ mod tests {
                 "{what} must not load:\n{yaml}"
             );
         }
+    }
+
+    /// A pass that finds a service busy spends the wake that started it, so
+    /// the service's answer asks for another. Without that, what came while
+    /// a request was out waited for the tick.
+    #[tokio::test]
+    async fn an_answer_after_news_that_found_the_service_busy_asks_for_a_pass() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path().join("data")).unwrap());
+        let appservices = Arc::new(
+            load_one(
+                "id: b\nurl: http://127.0.0.1:9\nas_token: a\nhs_token: h\nsender_localpart: bot\n",
+            )
+            .unwrap(),
+        );
+        let rooms = Arc::new(Rooms::new(Arc::clone(&store), "example.org"));
+        let typing = Arc::new(crate::typing::Typing::new());
+        let devices = Arc::new(crate::devices::Devices::new(Arc::clone(&store)));
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+        let handles = PushHandles {
+            store: Arc::downgrade(&store),
+            appservices: Arc::downgrade(&appservices),
+            rooms: Arc::downgrade(&rooms),
+            typing: Arc::downgrade(&typing),
+            devices: Arc::downgrade(&devices),
+            metrics: Arc::downgrade(&metrics),
+        };
+        let sources = PushSources {
+            store: &store,
+            devices: &devices,
+            rooms: &rooms,
+            typing: &typing,
+            server_name: "example.org",
+        };
+        let push = || PendingPush {
+            txn_id: "s1-1".to_owned(),
+            events: vec![serde_json::json!({})],
+            ephemeral: Vec::new(),
+            device_lists_changed: Vec::new(),
+            otk_counts: Value::Null,
+            fallback_keys: Value::Null,
+            to_device: Vec::new(),
+            to_device_keys: Vec::new(),
+            advance_to: 1,
+            cut_short: false,
+        };
+        let service = &appservices.all()[0];
+        let base = Duration::from_secs(60);
+        let mut owed = Owed::default();
+
+        owed.in_flight.insert("b".to_owned());
+        let quiet = owed.answered(&handles, service, push(), Ok(()), base);
+        assert_eq!(quiet, Some(Next::Tick), "nothing came meanwhile");
+
+        owed.in_flight.insert("b".to_owned());
+        assert!(owed.due(&sources, &appservices).is_empty(), "one at a time");
+        let refused = owed.answered(&handles, service, push(), Err(String::new()), base);
+        assert_eq!(refused, Some(Next::Tick), "a refusal waits its backoff");
+        assert!(!owed.free(service));
+        assert!(owed.due(&sources, &appservices).is_empty(), "backing off");
+
+        owed.in_flight.insert("b".to_owned());
+        let answered = owed.answered(&handles, service, push(), Ok(()), base);
+        assert_eq!(answered, Some(Next::Soon), "the pass left it out");
+        assert!(owed.free(service));
+        owed.due(&sources, &appservices);
+        assert!(owed.passed_over.is_empty(), "looked at now");
     }
 }
