@@ -486,7 +486,7 @@ mod tests {
 
         busy.stop.clear();
         Busy::until("the turns come back", || busy.reads.free() == READ_TURNS);
-        assert_eq!(busy.running(), 0);
+        Busy::until("none is counted as running", || busy.running() == 0);
     }
 
     #[test]
@@ -511,7 +511,8 @@ mod tests {
 
         busy.stop.clear();
         Busy::until("the turns come back", || busy.reads.free() == READ_TURNS);
-        assert_eq!(busy.callers(), 0, "nobody is remembered");
+        // A read lets go of its turn just before it lets go of its caller.
+        Busy::until("nobody is remembered", || busy.callers() == 0);
     }
 
     #[test]
