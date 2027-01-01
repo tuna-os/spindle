@@ -1465,6 +1465,17 @@ pub fn relation(room_id: &str, target: &str, li: LinearIndex) -> Vec<u8> {
     key
 }
 
+/// The target a [`relation`] key names. `None` for a key of another
+/// keyspace.
+#[must_use]
+pub fn relation_target(key: &[u8]) -> Option<&str> {
+    if *key.get(1)? != Keyspace::Relation as u8 {
+        return None;
+    }
+    let (_, rest) = take_framed(key.get(2..)?)?;
+    take_framed(rest).map(|(target, _)| target)
+}
+
 /// The prefix every key for one user in one keyspace shares.
 ///
 /// Length-prefixed for the same reason as [`room_prefix`]: `@ab:x` must not
@@ -2429,7 +2440,21 @@ pub fn presence_stream_parts(key: &[u8]) -> Option<(u64, String)> {
 
 #[cfg(test)]
 mod keyspace_all_tests {
-    use super::{Keyspace, member_history, room_of_any_user, store_marker, user_room};
+    use super::{
+        Keyspace, member_history, relation, relation_target, room_of_any_user, store_marker,
+        user_room,
+    };
+    use crate::LinearIndex;
+
+    #[test]
+    fn a_relation_key_gives_back_its_target() {
+        let key = relation("!r:example.org", "$root", LinearIndex::from_raw(-7));
+        assert_eq!(relation_target(&key), Some("$root"));
+        assert_eq!(
+            relation_target(&user_room(Keyspace::Membership, "@a:b", "$root")),
+            None
+        );
+    }
 
     /// `ALL` is a hand-kept list, so a variant added to the enum and left
     /// out of it would be counted under no name by `spindle stats`. The
