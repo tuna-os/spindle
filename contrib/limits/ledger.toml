@@ -707,6 +707,7 @@ text = "A request with no account adds to it."
 "device_changes.rs RecentChanges.latest" = { none = "follows" }
 "devices.rs Devices.refetches" = { caps = ["MAX_WAITING_REFETCHES"], test = "waiting_device_list_fetches_are_capped", shared_by = "all", at_cap = "refuse", accepted = "A row lasts only until its fetch starts. When an update is let go the position of the user does not move, so the next update asks again." }
 "devices.rs Devices.reset_approvals" = { sweep = "approve_cross_signing_reset", untested = true, shared_by = "account", at_cap = "expire" }
+"devices.rs Devices.to_device_cleared" = { caps = ["MAX_TO_DEVICE_CLEARED"], test = "remembered_cleared_positions_are_capped", shared_by = "all", at_cap = "evict", accepted = "A position that only saves a read. A queue whose position was forgotten is read from its start once, on the next sync of its device." }
 "devices.rs Devices.to_device_held" = { caps = ["MAX_TO_DEVICE_HELD"], test = "remembered_queue_sizes_are_capped", shared_by = "all", at_cap = "evict", accepted = "A size that only saves a read. A queue whose size was forgotten is read once, on the next message for it." }
 "devices.rs Devices.turns" = { sweep = "device_list_turn", untested = true, shared_by = "account", at_cap = "expire" }
 "email.rs MemoryMailer.sent" = { none = "operator" }
