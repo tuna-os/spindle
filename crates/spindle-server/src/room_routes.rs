@@ -1635,8 +1635,9 @@ async fn room_members(
             )
         })?
         .position();
-    // Refuses at once. The read settles it again in its turn.
-    state
+    // Refuses at once. The read settles it again in its turn. Bound to a
+    // name because that is the form the authorization rule knows.
+    let _reader = state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
