@@ -5,6 +5,7 @@
 
 mod commands;
 mod migrate_command;
+mod runtime;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -17,12 +18,20 @@ use tokio::signal;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    if let Some(code) = commands::dispatch().await {
-        return code;
-    }
-    serve().await
+fn main() -> ExitCode {
+    let runtime = match runtime::build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("spindle: cannot start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async {
+        if let Some(code) = commands::dispatch().await {
+            return code;
+        }
+        serve().await
+    })
 }
 
 /// Open the configured store, logging why when it will not open.

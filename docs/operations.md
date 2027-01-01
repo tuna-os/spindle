@@ -64,6 +64,9 @@ The v0.1 deployment envelope needs these controls:
   between 32 MiB and 512 MiB. A store of several gigabytes needs a few
   hundred MiB: below that, each row read from disk re-reads the store's
   index.
+  The server runs with eight async worker threads, or one for each core
+  where there are more. Set the environment variable
+  `TOKIO_WORKER_THREADS` for another number.
   A quota prevents runaway growth, but a full disk causes an outage.
   The disk-full drill in CI checks write refusals. It does not prove continued availability.
 - Take stopped-server database backups and separate media backups. Keep
