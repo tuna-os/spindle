@@ -173,6 +173,11 @@ async fn query_keys(
 ) -> Result<Json<Value>, MatrixError> {
     let deadline = crate::e2ee_federation::remote_keys_deadline(request.timeout.as_ref());
     let mut device_keys = serde_json::Map::new();
+    // A user the store knows nothing about, who exists only through an
+    // appservice, gets MSC3984's second chance: the service answers for its
+    // own users' keys. Local keys win when present — the store is what this
+    // server vouched for.
+    let mut from_services = serde_json::Map::new();
     let local = |user_id: &str| is_on(user_id, &state.config.server.name);
     for (user_id, wanted) in &request.device_keys {
         if !local(user_id) {
@@ -182,22 +187,30 @@ async fn query_keys(
             .devices
             .all_device_keys(user_id)
             .map_err(|error| MatrixError::internal(&error.to_string()))?;
-        let mut narrowed = narrow_device_keys(all, wanted);
-        // A user the store knows nothing about, who exists only through
-        // an appservice, gets MSC3984's second chance: the service
-        // answers for its own users' keys. Local keys win when present —
-        // the store is what this server vouched for.
-        if narrowed.is_empty()
-            && let Some(registration) = state.appservices.exclusive_claimant(user_id)
-        {
-            let answer =
-                crate::appservices::proxy_key_query(registration, &json!({ user_id: wanted }))
-                    .await;
-            if let Some(theirs) = answer[user_id].as_object() {
-                narrowed.clone_from(theirs);
-            }
+        let narrowed = narrow_device_keys(all, wanted);
+        if narrowed.is_empty() && state.appservices.exclusive_claimant(user_id).is_some() {
+            from_services.insert(user_id.clone(), wanted.clone());
         }
         device_keys.insert(user_id.clone(), Value::Object(narrowed));
+    }
+    let mut response = serde_json::Map::new();
+    response.insert("device_keys".to_owned(), Value::Object(device_keys));
+    response.insert("failures".to_owned(), json!({}));
+    // Users elsewhere are asked of their servers, one request per server, and
+    // the services of theirs, all at once: neither uses up the other's time.
+    let ((), from_services) = tokio::join!(
+        crate::e2ee_federation::query_remote_keys(
+            &state,
+            &request.device_keys,
+            deadline,
+            &mut response,
+        ),
+        state.appservices.proxy_key_query(from_services, deadline),
+    );
+    for (user_id, theirs) in from_services {
+        if theirs.is_object() {
+            response["device_keys"][user_id] = theirs;
+        }
     }
     // Cross-signing keys ride along for every queried user. The
     // user-signing key is the exception: it exists to sign *other people*,
@@ -230,27 +243,20 @@ async fn query_keys(
             user_signing_keys.insert(user_id.clone(), key);
         }
     }
-    let mut response = serde_json::Map::new();
-    response.insert("device_keys".to_owned(), Value::Object(device_keys));
-    response.insert("master_keys".to_owned(), Value::Object(master_keys));
-    response.insert(
-        "self_signing_keys".to_owned(),
-        Value::Object(self_signing_keys),
-    );
-    response.insert(
-        "user_signing_keys".to_owned(),
-        Value::Object(user_signing_keys),
-    );
-    response.insert("failures".to_owned(), json!({}));
-    // Users elsewhere are asked of their servers, one request per server,
-    // all at once.
-    crate::e2ee_federation::query_remote_keys(
-        &state,
-        &request.device_keys,
-        deadline,
-        &mut response,
-    )
-    .await;
+    for (section, ours) in [
+        ("master_keys", master_keys),
+        ("self_signing_keys", self_signing_keys),
+        ("user_signing_keys", user_signing_keys),
+    ] {
+        // What other servers said of their own users is there already.
+        if let Some(section) = response
+            .entry(section)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            section.extend(ours);
+        }
+    }
     Ok(Json(Value::Object(response)))
 }
 
@@ -287,47 +293,68 @@ async fn claim_keys(
     let deadline = crate::e2ee_federation::remote_keys_deadline(request.timeout.as_ref());
     let mut claimed = serde_json::Map::new();
     let mut failures = serde_json::Map::new();
-    crate::e2ee_federation::claim_remote_keys(
+    let elsewhere = crate::e2ee_federation::claim_remote_keys(
         &state,
         &request.one_time_keys,
         deadline,
         &mut claimed,
         &mut failures,
-    )
-    .await;
-    let mut local = crate::e2ee_federation::claim_local(&state, &request.one_time_keys)?;
-    for (user_id, devices) in &request.one_time_keys {
-        // A device with none left is simply absent from the response,
-        // which is the spec's shape: absence says "no key", and the
-        // caller falls back to the fallback key or fails the session.
-        // Unless the user exists only through an appservice — then
-        // MSC3983 gives that service the chance to hand over a key
-        // directly, because its key store is the real one.
-        if !is_on(user_id, &state.config.server.name) {
+    );
+    let here = claim_here(&state, &request.one_time_keys, deadline);
+    // At once, so that a silent server does not use up a service's time.
+    let ((), local) = tokio::join!(elsewhere, here);
+    let local = local?;
+    claimed.extend(local);
+    Ok(Json(
+        json!({ "one_time_keys": claimed, "failures": failures }),
+    ))
+}
+
+/// Claim keys for this server's users: from the store, and what it has none
+/// of from the services the users belong to.
+async fn claim_here(
+    state: &AppState,
+    requested: &serde_json::Map<String, Value>,
+    deadline: tokio::time::Instant,
+) -> Result<serde_json::Map<String, Value>, MatrixError> {
+    let mut local = crate::e2ee_federation::claim_local(state, requested)?;
+    // A device with none left is simply absent from the response, which is
+    // the spec's shape: absence says "no key", and the caller falls back to
+    // the fallback key or fails the session. Unless the user exists only
+    // through an appservice — then MSC3983 gives that service the chance to
+    // hand over a key directly, because its key store is the real one.
+    let mut missing = serde_json::Map::new();
+    for (user_id, devices) in requested {
+        if !is_on(user_id, &state.config.server.name)
+            || state.appservices.exclusive_claimant(user_id).is_none()
+        {
             continue;
         }
-        let Some(devices) = devices.as_object() else {
-            continue;
-        };
-        let Some(registration) = state.appservices.exclusive_claimant(user_id) else {
-            continue;
-        };
-        for (device_id, algorithm) in devices {
-            let Some(algorithm) = algorithm.as_str() else {
-                continue;
-            };
-            if local
+        let held = local.get(user_id);
+        let wanted: serde_json::Map<String, Value> = devices
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(device_id, algorithm)| {
+                algorithm.is_string()
+                    && held.is_none_or(|keys| keys.get(device_id.as_str()).is_none())
+            })
+            .map(|(device_id, algorithm)| (device_id.clone(), json!([algorithm])))
+            .collect();
+        if !wanted.is_empty() {
+            missing.insert(user_id.clone(), Value::Object(wanted));
+        }
+    }
+    let answer = state
+        .appservices
+        .proxy_otk_claim(missing.clone(), deadline)
+        .await;
+    for (user_id, wanted) in &missing {
+        for device_id in wanted.as_object().into_iter().flatten().map(|(id, _)| id) {
+            let keys = answer
                 .get(user_id)
-                .is_some_and(|keys| keys.get(device_id).is_some())
-            {
-                continue;
-            }
-            let answer = crate::appservices::proxy_otk_claim(
-                registration,
-                &json!({ user_id: { device_id: [algorithm] } }),
-            )
-            .await;
-            if let Some(keys) = answer[user_id][device_id].as_object()
+                .and_then(|devices| devices[device_id].as_object());
+            if let Some(keys) = keys
                 && !keys.is_empty()
             {
                 local.entry(user_id).or_insert_with(|| json!({}))[device_id] =
@@ -335,10 +362,7 @@ async fn claim_keys(
             }
         }
     }
-    claimed.extend(local);
-    Ok(Json(
-        json!({ "one_time_keys": claimed, "failures": failures }),
-    ))
+    Ok(local)
 }
 
 #[derive(Debug, Deserialize)]

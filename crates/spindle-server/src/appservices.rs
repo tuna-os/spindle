@@ -18,7 +18,7 @@ use std::time::Duration;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use regex::Regex;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use spindle_store::{FjallStore, ReadView, Store};
 
 use crate::rooms::Rooms;
@@ -299,6 +299,25 @@ impl std::fmt::Display for AppserviceError {
 #[derive(Default)]
 pub struct Appservices {
     list: Vec<Arc<Registration>>,
+    /// For the key requests of [`Self::proxy_key_query`] and
+    /// [`Self::proxy_otk_claim`].
+    keys_client: KeysClient,
+}
+
+/// One client for every key request to a service, so that they share its
+/// connections and its TLS set-up, which costs more than the request.
+struct KeysClient(reqwest::Client);
+
+impl Default for KeysClient {
+    fn default() -> Self {
+        // Let go of a connection before the service does. Node's HTTP server
+        // closes an idle one after five seconds, and a request sent just then
+        // fails, which would look like a service that has no keys.
+        let client = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(4))
+            .build();
+        Self(client.unwrap_or_default())
+    }
 }
 
 impl Appservices {
@@ -344,7 +363,10 @@ impl Appservices {
             }
             list.push(Arc::new(registration));
         }
-        Ok(Self { list })
+        Ok(Self {
+            list,
+            keys_client: KeysClient::default(),
+        })
     }
 
     /// The service whose MSC4512 prefix claims `rest`, the part of a path
@@ -425,6 +447,98 @@ impl Appservices {
         self.list.iter().find(|registration| {
             registration.url.is_some() && registration.exclusively_claims(user_id)
         })
+    }
+
+    /// MSC3984: ask each service for the device keys of its own users, for a
+    /// `/keys/query` that this server cannot answer. `wanted` is that
+    /// request's `device_keys`, for users with an [`Self::exclusive_claimant`],
+    /// and the answer has the same shape as the response's.
+    pub async fn proxy_key_query(
+        &self,
+        wanted: Map<String, Value>,
+        deadline: tokio::time::Instant,
+    ) -> Map<String, Value> {
+        self.ask_claimants(
+            "org.matrix.msc3984/keys/query",
+            wanted,
+            |users| serde_json::json!({ "device_keys": users }),
+            |mut answer| answer["device_keys"].take(),
+            deadline,
+        )
+        .await
+    }
+
+    /// MSC3983: ask each service for one-time keys that this server does not
+    /// hold. `wanted` maps a user to their devices and a device to a *list*
+    /// of algorithms, per the MSC; the answer is the claim response's
+    /// `one_time_keys` shape.
+    pub async fn proxy_otk_claim(
+        &self,
+        wanted: Map<String, Value>,
+        deadline: tokio::time::Instant,
+    ) -> Map<String, Value> {
+        self.ask_claimants(
+            "org.matrix.msc3983/keys/claim",
+            wanted,
+            Value::Object,
+            // Tolerate both the bare map and a wrapped `one_time_keys` — the
+            // MSC says bare, some implementations echo the claim response.
+            |mut answer| match answer.get_mut("one_time_keys") {
+                Some(wrapped) => wrapped.take(),
+                None => answer,
+            },
+            deadline,
+        )
+        .await
+    }
+
+    /// Ask every service that exclusively claims users of `wanted` about all
+    /// of its users in one request, the services at the same time, until
+    /// `deadline`. A service that does not answer by then has no part in the
+    /// answer, and neither has a user that the service was not asked about.
+    async fn ask_claimants(
+        &self,
+        endpoint: &str,
+        wanted: Map<String, Value>,
+        request: impl Fn(Map<String, Value>) -> Value,
+        useful: impl Fn(Value) -> Value,
+        deadline: tokio::time::Instant,
+    ) -> Map<String, Value> {
+        let mut by_service: Vec<(&Registration, Map<String, Value>)> = Vec::new();
+        for (user_id, about) in wanted {
+            let Some(claimant) = self.exclusive_claimant(&user_id) else {
+                continue;
+            };
+            match by_service
+                .iter_mut()
+                .find(|(service, _)| service.id == claimant.id)
+            {
+                Some((_, users)) => {
+                    users.insert(user_id, about);
+                }
+                None => by_service.push((claimant, Map::from_iter([(user_id, about)]))),
+            }
+        }
+        let asked = by_service.into_iter().map(|(service, users)| {
+            let names: Vec<String> = users.keys().cloned().collect();
+            let body = request(users);
+            async move {
+                let answer = proxy_post(&self.keys_client.0, service, endpoint, &body);
+                let answer = tokio::time::timeout_at(deadline, answer).await;
+                (names, answer.unwrap_or_default())
+            }
+        });
+        let mut found = Map::new();
+        for (names, answer) in futures_util::future::join_all(asked).await {
+            let mut answer = useful(answer);
+            for user_id in names {
+                if let Some(theirs) = answer.get_mut(&user_id) {
+                    let theirs = theirs.take();
+                    found.insert(user_id, theirs);
+                }
+            }
+        }
+        found
     }
 
     /// The classic user query: ask the services claiming `user_id`
@@ -530,8 +644,13 @@ impl Registration {
 /// `endpoint`, answering `{}` on any failure — the callers' own
 /// absence-handling (fallback keys, "unknown device") already covers an
 /// empty answer, so a broken bridge degrades to exactly the behaviour
-/// the server had before these MSCs existed.
-async fn proxy_post(registration: &Registration, endpoint: &str, body: &Value) -> Value {
+/// the server had before these MSCs existed. The caller bounds the wait.
+async fn proxy_post(
+    client: &reqwest::Client,
+    registration: &Registration,
+    endpoint: &str,
+    body: &Value,
+) -> Value {
     let Some(url) = &registration.url else {
         return serde_json::json!({});
     };
@@ -539,11 +658,10 @@ async fn proxy_post(registration: &Registration, endpoint: &str, body: &Value) -
         "{}/_matrix/app/v1/unstable/{endpoint}",
         url.trim_end_matches('/')
     );
-    let response = reqwest::Client::new()
+    let response = client
         .post(target)
         .header("authorization", format!("Bearer {}", registration.hs_token))
         .header("content-type", "application/json")
-        .timeout(Duration::from_secs(10))
         .body(body.to_string())
         .send()
         .await;
@@ -556,33 +674,6 @@ async fn proxy_post(registration: &Registration, endpoint: &str, body: &Value) -
             .unwrap_or_else(|| serde_json::json!({})),
         _ => serde_json::json!({}),
     }
-}
-
-/// MSC3983: ask the claiming service for one-time keys the homeserver
-/// does not hold. `wanted` maps device to a *list* of algorithms, per
-/// the MSC; the answer is the claim response's `one_time_keys` shape.
-pub async fn proxy_otk_claim(registration: &Registration, wanted: &Value) -> Value {
-    let answer = proxy_post(registration, "org.matrix.msc3983/keys/claim", wanted).await;
-    // Tolerate both the bare map and a wrapped `one_time_keys` — the MSC
-    // says bare, some implementations echo the claim response.
-    if answer.get("one_time_keys").is_some() {
-        answer["one_time_keys"].clone()
-    } else {
-        answer
-    }
-}
-
-/// MSC3984: ask the claiming service to answer a `/keys/query` for its
-/// own users. The request and the useful part of the response are the
-/// endpoint's own `device_keys` shape.
-pub async fn proxy_key_query(registration: &Registration, device_keys: &Value) -> Value {
-    let answer = proxy_post(
-        registration,
-        "org.matrix.msc3984/keys/query",
-        &serde_json::json!({ "device_keys": device_keys }),
-    )
-    .await;
-    answer["device_keys"].clone()
 }
 
 /// One existence probe. `id` is percent-encoded for the path — an alias
