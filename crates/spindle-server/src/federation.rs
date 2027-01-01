@@ -127,6 +127,17 @@ const PREFETCH_CONCURRENCY: usize = 16;
 /// How long one key fetch, direct or notary, may take.
 const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long one connection to another server may take to set up: the name,
+/// TCP and TLS. Without a limit of its own a server that is down took the
+/// whole timeout of every request, which is sized for a peer that is
+/// connected and busy -- 30 s for a template, 60 s for a large `send_join`
+/// -- and left none for the next SRV target. Those timeouts are as they
+/// were: this ends when the connection stands.
+///
+/// As long as [`KEY_FETCH_TIMEOUT`], which already covers a connection and
+/// an answer: a server too slow for this could not give us its keys either.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a remote server has to confirm an `OpenID` token. A client is
 /// waiting to join a call on the other end, and a server that takes longer
 /// than this to say who its own user is will not have answered in time to
@@ -3471,6 +3482,7 @@ async fn deliver_once(
 fn client_builder(allowed: &[Cidr]) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
         .dns_resolver(Arc::new(VettingResolver {
             allowed: allowed.to_vec(),
         }))
