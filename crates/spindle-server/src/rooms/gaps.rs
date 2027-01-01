@@ -1408,6 +1408,8 @@ impl Rooms {
             let mut bodies: HashMap<String, Value> = HashMap::new();
             // Placed events whose body a redaction rewrote here.
             let mut rewritten: HashSet<String> = HashSet::new();
+            // Events held before this chunk that a redaction in it rewrites.
+            let mut held_rewrites: Vec<String> = Vec::new();
             if !chunk.events.is_empty() {
                 let mut state = rooms.gap_state(log, room_id, chunk.state_before, &create_id)?;
                 // Only the nodes a stored state lacks: the chunk's state is
@@ -1548,6 +1550,7 @@ impl Rooms {
                             event_body_key(room_id, target),
                             serde_json::to_vec(&redacted)?,
                         ));
+                        held_rewrites.push(target.clone());
                     }
                 }
                 for (event_id, _) in &placed {
@@ -1673,6 +1676,9 @@ impl Rooms {
                 &writes,
                 log.table(),
             )?;
+            for target in &held_rewrites {
+                rooms.note_rewrite(room_id, target);
+            }
             spindle_store::Store::sync(rooms.store.as_ref(), spindle_store::Durability::Group)?;
             // What a batch cannot do is delete: the spent pending rows and a
             // finished marker were written as tombstones above, and go now.

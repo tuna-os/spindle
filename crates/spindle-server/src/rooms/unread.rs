@@ -7,7 +7,7 @@
 //! block (#311), not a new boundary. The receipt row format and the two
 //! in-memory indexes live here with the methods that are their only users.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 
 use serde_json::Value;
@@ -18,6 +18,11 @@ use super::{RoomError, Rooms, now_ms};
 /// The most log entries one [`Rooms::unscored`] call examines, and so the
 /// most event bodies its caller holds at once (#1313).
 const UNSCORED_BATCH: usize = 256;
+
+/// The most redactions remembered for the tallies of one room. A tally that
+/// has more than this to take in is counted afresh, which also bounds the
+/// bodies its first batch reads again.
+const REWRITES_KEPT: usize = 256;
 
 /// Per-room index answering "how many timeline events after `li`, and how
 /// many of them are mine" without reading a single event body.
@@ -120,14 +125,58 @@ impl UnreadIndex {
 /// each belongs to, is a push-rule question answered against the body.
 /// Scoring every unread body on every sync would bring back the walk #81
 /// removed, so the tally remembers the position it was scored to and only
-/// what came after it is read again. It is keyed on the boundary it
-/// counted from: a receipt that moves, or a rejoin, starts a fresh count
-/// over the new unread range.
+/// what came after it is read again. It says which boundary it counted
+/// from. A boundary that moves up, as a receipt does, only takes events
+/// away ([`Rooms::advance_scores`]); one that moves down, or a tally
+/// scored under other facts, starts a fresh count.
 #[derive(Clone)]
-pub(super) struct ScoreTally {
-    boundary: i64,
-    upto: i64,
-    scored: Vec<Scored>,
+pub struct ScoreTally {
+    pub boundary: i64,
+    pub upto: i64,
+    pub scored: Vec<Scored>,
+    /// A digest of what the events were judged by. `None` when some were
+    /// judged by one thing and some by another.
+    pub judged_by: Option<u64>,
+    /// How many of the room's redactions this has taken in
+    /// ([`Unscored::rewrites`]).
+    pub rewrites: u64,
+}
+
+/// The events of one room whose stored bodies were redacted, for the
+/// tallies that scored them before that. A tally remembers how far into
+/// this list it has read.
+#[derive(Default)]
+pub(super) struct Rewrites {
+    /// How many were dropped from the front.
+    dropped: u64,
+    events: VecDeque<String>,
+}
+
+impl Rewrites {
+    fn push(&mut self, event_id: &str) {
+        self.events.push_back(event_id.to_owned());
+        if self.events.len() > REWRITES_KEPT {
+            self.events.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    /// Whatever was scored before now is to be scored again.
+    fn drop_all(&mut self) {
+        self.dropped = self.count() + 1;
+        self.events.clear();
+    }
+
+    fn count(&self) -> u64 {
+        self.dropped + self.events.len() as u64
+    }
+
+    /// The events added since the count was `seen`; `None` if some of them
+    /// are no longer held.
+    fn since(&self, seen: u64) -> Option<Vec<String>> {
+        let skip = usize::try_from(seen.checked_sub(self.dropped)?).ok()?;
+        (skip <= self.events.len()).then(|| self.events.range(skip..).cloned().collect())
+    }
 }
 
 /// One unread event, scored: whether the reader's rules notify or
@@ -147,8 +196,14 @@ pub struct Unscored {
     /// Already scored after the boundary, oldest first. Only the first
     /// batch of a walk carries these.
     pub scored: Vec<Scored>,
-    /// Bodies of this batch, oldest first, none the reader's own, each with
-    /// its position; the caller puts these to the reader's rules.
+    /// What those were judged by ([`ScoreTally::judged_by`]).
+    pub judged_by: Option<u64>,
+    /// The room's redactions that this walk sees, to be recorded with the
+    /// scores. Only the first batch of a walk carries it.
+    pub rewrites: u64,
+    /// Bodies of this batch, none the reader's own, each with its position;
+    /// the caller puts these to the reader's rules. Oldest first, after any
+    /// that were scored before and redacted since.
     pub events: Vec<(i64, Value)>,
     /// The position the tally covers once `events` are scored.
     pub upto: i64,
@@ -461,8 +516,10 @@ impl Rooms {
     /// One batch of what `user_id`'s tally in `room_id` has not scored
     /// yet. With no `walk` this is the first: the events scored so far
     /// after `boundary`, and bodies after the scored position that are not
-    /// the reader's own. A tally counted from another boundary is stale,
-    /// and the range starts over at `boundary`. Pass [`Unscored::next`]
+    /// the reader's own, and of those redacted since they were scored. A
+    /// tally counted from another boundary is not used
+    /// ([`Self::advance_scores`] moves one up), and the range starts over
+    /// at `boundary`. Pass [`Unscored::next`]
     /// back for the following batch; each examines at most
     /// [`UNSCORED_BATCH`] log entries.
     ///
@@ -482,9 +539,17 @@ impl Rooms {
         boundary: i64,
         walk: Option<Walk>,
     ) -> Result<Unscored, RoomError> {
-        let (scored, from, end) = if let Some(walk) = walk {
-            (Vec::new(), walk.after, Some(walk.end))
+        let mut scored = Vec::new();
+        let mut judged_by = None;
+        let mut rewrites = 0;
+        let mut redacted = Vec::new();
+        let (from, end) = if let Some(walk) = walk {
+            (walk.after, Some(walk.end))
         } else {
+            // Read before any body is. A redaction rewrites the body and is
+            // noted after that, so one that lands during this walk is above
+            // this count, and the next walk takes it in.
+            rewrites = self.rewrite_count(room_id);
             let key = (room_id.to_owned(), user_id.to_owned());
             let tally = self
                 .highlights
@@ -493,15 +558,36 @@ impl Rooms {
                 .get(&key)
                 .cloned()
                 .filter(|tally| tally.boundary == boundary);
-            let (scored, from) =
-                tally.map_or((Vec::new(), boundary), |tally| (tally.scored, tally.upto));
-            (scored, from, None)
+            let known = tally
+                .and_then(|tally| Some((self.rewrites_since(room_id, tally.rewrites)?, tally)));
+            let from = known.map_or(boundary, |(since, tally)| {
+                redacted = since;
+                scored = tally.scored;
+                judged_by = tally.judged_by;
+                tally.upto
+            });
+            (from, None)
         };
         let mut upto = from;
         let mut examined = 0;
         let mut pending: Vec<(i64, String)> = Vec::new();
         let end = self.with_room_read(room_id, |_, log| {
             let end = end.unwrap_or_else(|| log.entries().next_back().map_or(from, |e| e.li.get()));
+            for event_id in redacted {
+                if let Some(entry) = log.get(&EventId::new(event_id.as_str()))
+                    && entry.state_key.is_none()
+                    && (boundary < entry.li.get() && entry.li.get() <= from)
+                {
+                    pending.push((entry.li.get(), event_id));
+                }
+            }
+            // One event can be redacted twice.
+            pending.sort_unstable();
+            pending.dedup();
+            if !pending.is_empty() {
+                let again: BTreeSet<i64> = pending.iter().map(|(li, _)| *li).collect();
+                scored.retain(|event: &Scored| !again.contains(&event.li));
+            }
             for entry in log
                 .entries_in((Bound::Excluded(from), Bound::Unbounded))
                 .take_while(|entry| entry.li.get() <= end)
@@ -533,33 +619,88 @@ impl Rooms {
         }
         Ok(Unscored {
             scored,
+            judged_by,
+            rewrites,
             events,
             upto,
             next,
         })
     }
 
-    /// Remember `user_id`'s scored events in `room_id` after `boundary`,
-    /// scored up to `upto`.
-    pub fn record_scores(
-        &self,
-        room_id: &str,
-        user_id: &str,
-        boundary: i64,
-        upto: i64,
-        scored: Vec<Scored>,
-    ) {
+    /// Remember `user_id`'s scored events in `room_id`.
+    pub fn record_scores(&self, room_id: &str, user_id: &str, mut tally: ScoreTally) {
+        // In order already, but for events scored again after a redaction.
+        tally.scored.sort_by_key(|event| event.li);
         self.highlights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                (room_id.to_owned(), user_id.to_owned()),
-                ScoreTally {
-                    boundary,
-                    upto,
-                    scored,
-                },
-            );
+            .insert((room_id.to_owned(), user_id.to_owned()), tally);
+    }
+
+    /// Whether `user_id` has a tally in `room_id` that counts from below
+    /// `boundary`, which [`Self::advance_scores`] may be able to keep.
+    #[must_use]
+    pub fn scores_are_behind(&self, room_id: &str, user_id: &str, boundary: i64) -> bool {
+        self.highlights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(room_id.to_owned(), user_id.to_owned()))
+            .is_some_and(|tally| tally.boundary < boundary)
+    }
+
+    /// The reader's boundary moved up to `boundary`: take what is now read
+    /// out of their tally, and keep the scores of the rest.
+    ///
+    /// Only if all of it was judged by `judged_by`, which is what a fresh
+    /// count would judge by. Some of those facts are the room's (how many
+    /// members, whose power) and move without anyone calling
+    /// [`Self::forget_scores`].
+    pub fn advance_scores(&self, room_id: &str, user_id: &str, boundary: i64, judged_by: u64) {
+        let key = (room_id.to_owned(), user_id.to_owned());
+        let mut tallies = self
+            .highlights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tally) = tallies.get_mut(&key) else {
+            return;
+        };
+        if tally.boundary > boundary || tally.judged_by != Some(judged_by) {
+            tallies.remove(&key);
+            return;
+        }
+        let read = tally.scored.partition_point(|event| event.li <= boundary);
+        tally.scored.drain(..read);
+        tally.boundary = boundary;
+        tally.upto = tally.upto.max(boundary);
+    }
+
+    /// The stored body of `event_id` was redacted, so whoever has scored it
+    /// has to score it again. Call this after the write.
+    pub(super) fn note_rewrite(&self, room_id: &str, event_id: &str) {
+        self.rewrites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(room_id.to_owned())
+            .or_default()
+            .push(event_id);
+    }
+
+    fn rewrite_count(&self, room_id: &str) -> u64 {
+        self.rewrites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(room_id)
+            .map_or(0, Rewrites::count)
+    }
+
+    /// The events of `room_id` redacted since the count was `seen`; `None`
+    /// if that can no longer be told.
+    fn rewrites_since(&self, room_id: &str, seen: u64) -> Option<Vec<String>> {
+        self.rewrites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(room_id)
+            .map_or_else(|| (seen == 0).then(Vec::new), |room| room.since(seen))
     }
 
     /// Messages of `room_id` were purged: what was counted from them is
@@ -574,6 +715,14 @@ impl Rooms {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(room, _), _| room != room_id);
+        // A badge that read the messages before they went is not in the map
+        // yet, and must not be believed when it is.
+        self.rewrites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(room_id.to_owned())
+            .or_default()
+            .drop_all();
         self.purged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

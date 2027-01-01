@@ -100,6 +100,69 @@ impl Badge {
     };
 }
 
+/// What decides whether an event of one room notifies one reader.
+struct Judge {
+    ruleset: std::sync::Arc<Value>,
+    ignored: crate::account_data::IgnoredUsers,
+    display_name: Option<String>,
+    room: RoomRuleContext,
+    /// Equal for two judges that score every event alike.
+    digest: u64,
+}
+
+impl Judge {
+    fn of(state: &AppState, user_id: &str, room_id: &str) -> Result<Self, MatrixError> {
+        let mut judge = Self {
+            ruleset: ruleset_of(state, user_id)?,
+            ignored: state.account_data.ignored_users(user_id),
+            display_name: state
+                .profiles
+                .get(user_id)
+                .map_err(|error| MatrixError::internal(&error.to_string()))?
+                .displayname,
+            room: RoomRuleContext::of(state, room_id)?,
+            digest: 0,
+        };
+        let mut hasher = std::hash::DefaultHasher::new();
+        judge
+            .context(user_id, room_id)
+            .hash_facts(&judge.ruleset, &mut hasher);
+        judge.ignored.hash_users(&mut hasher);
+        judge.digest = std::hash::Hasher::finish(&hasher);
+        Ok(judge)
+    }
+
+    fn context<'a>(&'a self, user_id: &'a str, room_id: &'a str) -> crate::push_rules::Context<'a> {
+        self.room
+            .for_reader(user_id, self.display_name.as_deref(), room_id)
+    }
+
+    fn score(
+        &self,
+        li: i64,
+        event: &Value,
+        context: &crate::push_rules::Context<'_>,
+    ) -> crate::rooms::Scored {
+        // A badge for a message the reader is never shown could not be
+        // cleared by reading it.
+        let actions = (!self.ignored.hides(event))
+            .then(|| crate::push_rules::evaluate(&self.ruleset, event, context))
+            .flatten();
+        let relation = &event["content"]["m.relates_to"];
+        let thread = (relation["rel_type"] == "m.thread")
+            .then(|| relation["event_id"].as_str().map(str::to_owned))
+            .flatten();
+        crate::rooms::Scored {
+            li,
+            notifies: actions.is_some(),
+            highlights: actions
+                .as_deref()
+                .is_some_and(crate::push_rules::is_highlight),
+            thread,
+        }
+    }
+}
+
 /// The reader's badge in `room_id`.
 ///
 /// Scored through the reader's tally ([`crate::rooms::Rooms::unscored`]):
@@ -119,61 +182,65 @@ fn badge(
     if unread.notification_count == 0 {
         return Ok(Badge::NONE);
     }
+    // Read once, and only if there is something to score or to move.
+    let mut judge = None;
+    if state
+        .rooms
+        .scores_are_behind(room_id, &identity.user_id, boundary)
+    {
+        let judge = judge.insert(Judge::of(state, &identity.user_id, room_id)?);
+        state
+            .rooms
+            .advance_scores(room_id, &identity.user_id, boundary, judge.digest);
+    }
     // One batch at a time, so only that many bodies are held together.
     let mut scored = Vec::new();
-    // Read once, and only if some batch has something to score.
-    let mut rules = None;
+    let mut carried = None;
+    let mut rewrites = None;
+    let mut news = false;
     let mut walk = None;
     let upto = loop {
         let pending = state
             .rooms
             .unscored(room_id, &identity.user_id, boundary, walk)
             .map_err(room_error)?;
+        rewrites.get_or_insert(pending.rewrites);
+        if !pending.scored.is_empty() {
+            carried = Some(pending.judged_by);
+        }
         scored.extend(pending.scored);
         if !pending.events.is_empty() {
-            if rules.is_none() {
-                let ruleset = ruleset_of(state, &identity.user_id)?;
-                let ignored = state.account_data.ignored_users(&identity.user_id);
-                let profile = state
-                    .profiles
-                    .get(&identity.user_id)
-                    .map_err(|error| MatrixError::internal(&error.to_string()))?;
-                let room = RoomRuleContext::of(state, room_id)?;
-                rules = Some((ruleset, ignored, profile, room));
-            }
-            if let Some((ruleset, ignored, profile, room)) = &rules {
-                let context =
-                    room.for_reader(&identity.user_id, profile.displayname.as_deref(), room_id);
-                for (li, event) in &pending.events {
-                    // A badge for a message the reader is never shown could
-                    // not be cleared by reading it.
-                    let actions = (!ignored.hides(event))
-                        .then(|| crate::push_rules::evaluate(ruleset, event, &context))
-                        .flatten();
-                    let relation = &event["content"]["m.relates_to"];
-                    let thread = (relation["rel_type"] == "m.thread")
-                        .then(|| relation["event_id"].as_str().map(str::to_owned))
-                        .flatten();
-                    scored.push(crate::rooms::Scored {
-                        li: *li,
-                        notifies: actions.is_some(),
-                        highlights: actions
-                            .as_deref()
-                            .is_some_and(crate::push_rules::is_highlight),
-                        thread,
-                    });
-                }
-            }
+            news = true;
+            let judge = match &judge {
+                Some(judge) => judge,
+                None => judge.insert(Judge::of(state, &identity.user_id, room_id)?),
+            };
+            let context = judge.context(&identity.user_id, room_id);
+            scored.extend(
+                pending
+                    .events
+                    .iter()
+                    .map(|(li, event)| judge.score(*li, event, &context)),
+            );
         }
         walk = pending.next;
         if walk.is_none() {
             break pending.upto;
         }
     };
-    if rules.is_some() {
-        state
-            .rooms
-            .record_scores(room_id, &identity.user_id, boundary, upto, scored.clone());
+    if news && let Some(judge) = &judge {
+        let judged_by = carried.unwrap_or(Some(judge.digest));
+        state.rooms.record_scores(
+            room_id,
+            &identity.user_id,
+            crate::rooms::ScoreTally {
+                boundary,
+                upto,
+                scored: scored.clone(),
+                judged_by: judged_by.filter(|digest| *digest == judge.digest),
+                rewrites: rewrites.unwrap_or_default(),
+            },
+        );
     }
     let floors = state
         .rooms

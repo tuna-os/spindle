@@ -12,6 +12,7 @@
 //! and, in [`evaluate`], what the rules say about one event: the question
 //! `/notifications` asks of every event it walks past.
 
+use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -382,6 +383,38 @@ pub struct Context<'a> {
     /// The room's `m.room.power_levels` content, for
     /// `sender_notification_permission`; an empty object is the defaults.
     pub power_levels: &'a Value,
+}
+
+impl Context<'_> {
+    /// Hash what this context can change in the answers of [`evaluate`]
+    /// under `ruleset`, so that equal hashes mean equal answers for every
+    /// event.
+    ///
+    /// The member count goes in as the outcome of each comparison the rules
+    /// make with it, not as a number: the default rules ask whether it is
+    /// two, and someone joining a large room changes nothing.
+    pub fn hash_facts(&self, ruleset: &Value, hasher: &mut impl Hasher) {
+        ruleset.hash(hasher);
+        self.user_id.hash(hasher);
+        self.display_name.hash(hasher);
+        self.room_id.hash(hasher);
+        for field in ["notifications", "users", "users_default"] {
+            self.power_levels[field].hash(hasher);
+        }
+        for condition in ["override", "underride"]
+            .iter()
+            .filter_map(|kind| ruleset[kind].as_array())
+            .flatten()
+            .filter_map(|rule| rule["conditions"].as_array())
+            .flatten()
+            .filter(|condition| condition["kind"] == "room_member_count")
+        {
+            condition["is"]
+                .as_str()
+                .is_some_and(|is| member_count_is(is, self.member_count))
+                .hash(hasher);
+        }
+    }
 }
 
 /// The actions of the first enabled rule that matches `event`, if they say

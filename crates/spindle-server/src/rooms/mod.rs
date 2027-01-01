@@ -208,8 +208,8 @@ pub use retention::{PassReport, RoomPolicy, TruncationReport};
 pub use retention::{RETENTION_EVENT_TYPE, effective_max_lifetime_ms, retention_loop};
 pub use synapse_positions::SynapseGap;
 
-pub use unread::{Receipt, Scored, Unread, Unscored, Walk};
-use unread::{ScoreTally, UnreadIndex};
+pub use unread::{Receipt, ScoreTally, Scored, Unread, Unscored, Walk};
+use unread::{Rewrites, UnreadIndex};
 
 pub use gaps::{GapChunk, GapChunkOutcome, GapProgress};
 #[cfg(feature = "hub-mode")]
@@ -264,6 +264,9 @@ pub struct Rooms {
     purged: Mutex<HashSet<String>>,
     /// Per `(room, reader)`; taken on its own, never under `open`.
     highlights: Mutex<HashMap<(String, String), ScoreTally>>,
+    /// The redactions each tally in [`Self::highlights`] has yet to take in.
+    /// Taken on its own, briefly.
+    rewrites: Mutex<HashMap<String, Rewrites>>,
     /// Head-event timestamp per room, kept warm on append.
     ///
     /// The sliding-sync room list sorts by recency, so every request reads
@@ -798,6 +801,7 @@ impl Rooms {
             unread_index: Mutex::new(HashMap::new()),
             purged: Mutex::new(HashSet::new()),
             highlights: Mutex::new(HashMap::new()),
+            rewrites: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
             departures: Mutex::new(HashMap::new()),
             bump_stamps: Mutex::new(HashMap::new()),
@@ -3321,6 +3325,7 @@ impl Rooms {
             &event_body_key(room_id, target),
             &serde_json::to_vec(&json)?,
         )?;
+        self.note_rewrite(room_id, target);
         Ok(())
     }
 
@@ -7350,6 +7355,7 @@ impl Rooms {
         clear(&self.participants, room_id);
         clear(&self.room_versions, room_id);
         clear(&self.auth_graphs, room_id);
+        clear(&self.rewrites, room_id);
         self.highlights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7376,6 +7382,7 @@ impl Rooms {
             || has(&self.participants, room_id)
             || has(&self.room_versions, room_id)
             || has(&self.auth_graphs, room_id)
+            || has(&self.rewrites, room_id)
             || self
                 .highlights
                 .lock()
