@@ -48,11 +48,20 @@ pub struct Devices {
     /// too low for want of hearing of one; at the cap the queue is read
     /// again and the number is made exact.
     to_device_held: std::sync::Mutex<HashMap<Vec<u8>, usize>>,
+    /// Per queue, by the same prefix, a position up to which a sync has
+    /// deleted every row: what was acknowledged, and leaves a marker that a
+    /// read from the start of the queue steps over each time. See
+    /// [`Self::take_pending_until`] for why it cannot hide a message.
+    to_device_cleared: std::sync::Mutex<HashMap<Vec<u8>, u64>>,
 }
 
 /// Queues [`Devices::to_device_held`] keeps a number for. Past it all are
 /// forgotten, and each costs one read of its queue to know again.
 const MAX_TO_DEVICE_HELD: usize = 16_384;
+
+/// Queues [`Devices::to_device_cleared`] keeps a position for. Past it all
+/// are forgotten, and the next sync of each reads its queue from the start.
+const MAX_TO_DEVICE_CLEARED: usize = 16_384;
 
 /// The most device-list fetches that wait at once, over all remote users:
 /// each is a task and an update's content, and peers choose how many.
@@ -74,6 +83,7 @@ impl Devices {
             reset_approvals: std::sync::Mutex::new(HashMap::new()),
             recent_changes: std::sync::Mutex::default(),
             to_device_held: std::sync::Mutex::new(HashMap::new()),
+            to_device_cleared: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -965,6 +975,17 @@ impl Devices {
     /// Read only messages covered by this response's published position.
     /// A limited response returns a cursor that acknowledges only its rows.
     ///
+    /// The read starts after the lower of `since` and what an earlier sync
+    /// of this device already cleared, not at the start of the queue. A
+    /// message cannot be missed for it: every row below the start is at or
+    /// below `since`, and such a row is never returned, only deleted. That
+    /// holds for a client that comes back with an older `since`, which lowers
+    /// the start with it, and for one with none, which reads everything. What
+    /// the remembered position decides is only whether there is anything left
+    /// to delete, and it is taken from positions this server has published:
+    /// a position is published once every row at or below it is written, so
+    /// none arrives there later.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if the scan or an acknowledged-row delete fails.
@@ -980,7 +1001,7 @@ impl Devices {
         let mut pending = Vec::new();
         let mut cursor = until;
         let mut last_returned = since.unwrap_or(0);
-        for (key, bytes) in ReadView::scan_prefix(self.store.as_ref(), &prefix)? {
+        for (key, bytes) in self.to_device_rows(&prefix, since, until)? {
             let seq = key[prefix.len()..]
                 .try_into()
                 .map(u64::from_be_bytes)
@@ -1003,7 +1024,57 @@ impl Devices {
                 last_returned = seq;
             }
         }
+        if let Some(since) = since
+            && until != u64::MAX
+        {
+            self.to_device_cleared_to(prefix, since.min(until));
+        }
         Ok((pending, cursor))
+    }
+
+    /// The rows a sync from `since` has to delete or return, in order.
+    fn to_device_rows(
+        &self,
+        prefix: &[u8],
+        since: Option<u64>,
+        until: u64,
+    ) -> Result<Vec<spindle_store::Record>, StoreError> {
+        // No bound is a device being removed: its whole queue goes.
+        if until == u64::MAX {
+            return ReadView::scan_prefix(self.store.as_ref(), prefix);
+        }
+        let cleared = since.and_then(|since| {
+            self.to_device_cleared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(prefix)
+                .map(|cleared| since.min(*cleared))
+        });
+        let after = |position: u64| {
+            let mut key = prefix.to_vec();
+            key.extend_from_slice(&position.saturating_add(1).to_be_bytes());
+            key
+        };
+        ReadView::scan_until(
+            self.store.as_ref(),
+            prefix,
+            &cleared.map_or_else(|| prefix.to_vec(), after),
+            &after(until.max(since.unwrap_or(0))),
+        )
+    }
+
+    /// Remember that no row of the queue under `prefix` is left at or below
+    /// `position`.
+    fn to_device_cleared_to(&self, prefix: Vec<u8>, position: u64) {
+        let mut cleared = self
+            .to_device_cleared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cleared.len() >= MAX_TO_DEVICE_CLEARED && !cleared.contains_key(&prefix) {
+            cleared.clear();
+        }
+        let known = cleared.entry(prefix).or_insert(position);
+        *known = position.max(*known);
     }
 }
 
@@ -1216,6 +1287,147 @@ mod tests {
         assert_eq!(held(), (81..=180).collect::<Vec<_>>());
         queue(181);
         assert_eq!(held(), (82..=181).collect::<Vec<_>>());
+    }
+
+    const ALICE: &str = "@alice:example.org";
+
+    fn mail(devices: &Devices, seq: u64) {
+        devices
+            .queue_to_device(ALICE, "PHONE", seq, &json!({ "seq": seq }))
+            .unwrap();
+    }
+
+    fn sync(devices: &Devices, since: Option<u64>, until: u64) -> Vec<u64> {
+        devices
+            .take_pending_until(ALICE, "PHONE", since, until, None)
+            .unwrap()
+            .0
+            .iter()
+            .map(|message| message["seq"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// Each acknowledged message leaves a marker, and a sync must not step
+    /// over all of them again.
+    #[test]
+    fn a_sync_does_not_start_behind_what_was_acknowledged() {
+        let (_dir, devices) = devices();
+        let prefix = keys::device_scoped(Keyspace::ToDevice, ALICE, "PHONE", &[]);
+        for seq in 1..=500 {
+            mail(&devices, seq);
+            assert_eq!(sync(&devices, Some(seq - 1), seq), [seq]);
+        }
+        assert!(sync(&devices, Some(500), 500).is_empty());
+        let cleared = devices
+            .to_device_cleared
+            .lock()
+            .unwrap()
+            .get(&prefix)
+            .copied()
+            .unwrap_or(0);
+        // What the next sync steps over, of the 500 that are gone.
+        assert_eq!((1..=500).filter(|seq| *seq > cleared).count(), 0);
+    }
+
+    #[test]
+    fn a_client_that_goes_back_gets_what_it_did_not_acknowledge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let devices = Devices::new(Arc::clone(&store));
+        for seq in [3, 5, 8, 9] {
+            mail(&devices, seq);
+        }
+        assert_eq!(sync(&devices, Some(0), 9), [3, 5, 8, 9]);
+        assert_eq!(sync(&devices, Some(5), 9), [8, 9]);
+        // The answer was lost: the same token, an older one, and none.
+        assert_eq!(sync(&devices, Some(5), 9), [8, 9]);
+        assert_eq!(sync(&devices, Some(2), 9), [8, 9]);
+        assert_eq!(sync(&devices, None, 9), [8, 9]);
+        // And from a new process, which remembers nothing.
+        let devices = Devices::new(store);
+        mail(&devices, 12);
+        assert_eq!(sync(&devices, Some(2), 11), [8, 9], "12 is not published");
+        assert_eq!(sync(&devices, Some(8), 12), [9, 12]);
+    }
+
+    /// A token from ahead of the stream, and the removal of a device that
+    /// names the last position there is, clear the queue and do not hide
+    /// what is queued next.
+    #[test]
+    fn a_token_from_ahead_does_not_hide_the_next_message() {
+        let (_dir, devices) = devices();
+        mail(&devices, 4);
+        assert!(sync(&devices, Some(900), 5).is_empty());
+        mail(&devices, 6);
+        assert_eq!(sync(&devices, Some(5), 6), [6]);
+        assert!(sync(&devices, Some(900), 6).is_empty(), "deleted unread");
+        mail(&devices, 7);
+        devices
+            .take_pending(ALICE, "PHONE", Some(u64::MAX))
+            .unwrap();
+        mail(&devices, 8);
+        assert_eq!(sync(&devices, None, 8), [8]);
+        assert!(sync(&devices, Some(8), 8).is_empty());
+        assert!(sync(&devices, None, 8).is_empty(), "8 was acknowledged");
+    }
+
+    /// Many steps in a mixed order, against a plain model of the contract:
+    /// a sync returns what is above `since` and published, and deletes what
+    /// is not above `since`.
+    #[test]
+    fn a_sync_agrees_with_a_plain_read_after_any_order_of_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let mut devices = Devices::new(Arc::clone(&store));
+        let mut random = 3_u64;
+        let mut below = |bound: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (random >> 33) % bound
+        };
+        let mut next = 0_u64;
+        let mut reserved: Vec<u64> = Vec::new();
+        let mut held = std::collections::BTreeSet::new();
+        for step in 0..4_000 {
+            match below(6) {
+                0 | 1 => {
+                    next += 1;
+                    reserved.push(next);
+                }
+                2 if !reserved.is_empty() => {
+                    let at = usize::try_from(below(reserved.len() as u64)).unwrap();
+                    let seq = reserved.swap_remove(at);
+                    mail(&devices, seq);
+                    held.insert(seq);
+                }
+                3 if below(20) == 0 => devices = Devices::new(Arc::clone(&store)),
+                _ => {
+                    // Published: everything below the lowest not yet put.
+                    let until = reserved.iter().min().map_or(next, |seq| seq - 1);
+                    let since = match below(8) {
+                        0 => None,
+                        1 => Some(below(until + 1)),
+                        _ => Some(until.saturating_sub(below(4))),
+                    };
+                    held.retain(|seq| since.is_none_or(|since| *seq > since));
+                    let want: Vec<u64> = held.range(..=until).copied().collect();
+                    assert_eq!(sync(&devices, since, until), want, "step {step}");
+                    let prefix = keys::device_scoped(Keyspace::ToDevice, ALICE, "PHONE", &[]);
+                    let stored = ReadView::scan_prefix(store.as_ref(), &prefix).unwrap();
+                    assert_eq!(stored.len(), held.len(), "step {step}: left in the store");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_cleared_positions_are_capped() {
+        let (_dir, devices) = devices();
+        let cleared = || devices.to_device_cleared.lock().unwrap();
+        cleared().extend((0..MAX_TO_DEVICE_CLEARED).map(|n| (n.to_be_bytes().to_vec(), 1)));
+        sync(&devices, Some(1), 1);
+        assert_eq!(cleared().len(), 1);
     }
 
     #[test]
