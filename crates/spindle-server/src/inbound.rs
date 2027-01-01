@@ -853,9 +853,9 @@ pub(crate) async fn room_state(
         .uri()
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
-    federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
+    let origin = federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&origin);
     reads
         .answer(move || {
             let (pdus, auth_chain) = state
@@ -888,9 +888,9 @@ pub(crate) async fn room_state_ids(
         .uri()
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
-    federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
+    let origin = federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&origin);
     reads
         .answer(move || {
             let (pdus, auth_chain) = state

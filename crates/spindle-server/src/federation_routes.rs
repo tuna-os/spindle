@@ -568,8 +568,8 @@ async fn federation_public_rooms(
     request: axum::http::Request<axum::body::Body>,
 ) -> Result<axum::response::Response, MatrixError> {
     let uri = signed_target(request.uri());
-    federation_origin(&state, &headers, "GET", &uri, None).await?;
-    let reads = state.reads.clone();
+    let origin = federation_origin(&state, &headers, "GET", &uri, None).await?;
+    let reads = state.reads.of(&origin);
     reads
         .answer(move || directory_page(&state, query.limit, query.since.as_deref(), None, &[]))
         .await
@@ -587,10 +587,10 @@ async fn federation_public_rooms_filtered(
         .map_err(|error| MatrixError::bad_json(error.to_string()))?;
     let body: Value =
         serde_json::from_slice(&bytes).map_err(|error| MatrixError::bad_json(error.to_string()))?;
-    federation_origin(&state, &headers, "POST", &uri, Some(&body)).await?;
+    let origin = federation_origin(&state, &headers, "POST", &uri, Some(&body)).await?;
     let filter: PublicRoomsRequest =
         serde_json::from_value(body).map_err(|error| MatrixError::bad_json(error.to_string()))?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&origin);
     reads
         .answer(move || {
             directory_page(

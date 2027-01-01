@@ -252,7 +252,7 @@ async fn relations_all(
     axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<RelationsQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             relations(
@@ -278,7 +278,7 @@ async fn relations_by_type(
     )>,
     axum::extract::Query(query): axum::extract::Query<RelationsQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             relations(
@@ -305,7 +305,7 @@ async fn relations_by_event_type(
     )>,
     axum::extract::Query(query): axum::extract::Query<RelationsQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             relations(
@@ -443,7 +443,7 @@ async fn room_threads(
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
     let scope = reader.into_scope();
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || threads_page(&state, &identity, &room_id, scope, &query))
         .await
@@ -562,7 +562,7 @@ async fn room_context(
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
     let scope = reader.into_scope();
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || context_answer(&state, &identity, &room_id, scope, &event_id, &query))
         .await
@@ -940,7 +940,7 @@ async fn room_initial_sync(
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
     let scope = reader.into_scope();
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || initial_sync_answer(&state, &identity, &room_id, scope, &query))
         .await
@@ -1103,7 +1103,7 @@ async fn room_messages(
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
     let scope = reader.into_scope();
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || messages_page(&state, &identity, &room_id, scope, query))
         .await

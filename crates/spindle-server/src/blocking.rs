@@ -40,10 +40,12 @@
 //! -- is admitted a bounded number at a time (`inbound::INGEST_SLOTS`),
 //! and the rest waits as tasks, not as threads.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::errors::MatrixError;
 use crate::metrics::{BlockingTask, Metrics};
@@ -134,72 +136,79 @@ pub async fn offload<T: Send + 'static>(
 /// what a larger number costs.
 pub const READ_TURNS: usize = 16;
 
-/// Turns at the reads that can take long, [`READ_TURNS`] at once.
+/// How many of the [`READ_TURNS`] one caller has at once: an account, or a
+/// peer server. A caller's own cheap read still passes three long ones, and
+/// it takes four busy callers, not one, to make everybody else wait.
+pub const READ_TURNS_EACH: usize = 4;
+
+/// How many reads one caller may have here, running and waiting together;
+/// one more is refused with 429 `M_LIMIT_EXCEEDED`.
+///
+/// A waiting read holds its parsed request, so the line cannot be endless.
+/// The number is above the 200 requests that one HTTP/2 connection carries
+/// at a time, so a client that opens every room at once does not meet it.
+pub const READS_HELD_EACH: usize = 256;
+
+/// The `retry_after_ms` of that refusal: time for the line to have moved.
+const READS_RETRY_AFTER_MS: u64 = 1_000;
+
+/// Turns at the reads that can take long, [`READ_TURNS`] at once and
+/// [`READ_TURNS_EACH`] for one caller.
 ///
 /// A read is short in a small room and long in a large one, and the handler
 /// cannot tell which it has before it has done the work, so the routes that
 /// can be long always go through here.
 #[derive(Clone)]
 pub struct ReadTurns {
-    turns: Arc<tokio::sync::Semaphore>,
+    turns: Arc<Semaphore>,
+    /// Weak, so a caller with no read here holds nothing; dead entries are
+    /// swept when a read arrives.
+    callers: Arc<Mutex<HashMap<String, Weak<Caller>>>>,
     metrics: Arc<Metrics>,
+}
+
+/// What one caller may have: [`READS_HELD_EACH`] places, and
+/// [`READ_TURNS_EACH`] turns for the reads that have a place.
+struct Caller {
+    places: Arc<Semaphore>,
+    turns: Arc<Semaphore>,
+}
+
+/// [`ReadTurns`] as one caller has them.
+pub struct CallerTurns {
+    reads: ReadTurns,
+    caller: Arc<Caller>,
 }
 
 impl ReadTurns {
     #[must_use]
     pub fn new(metrics: Arc<Metrics>) -> Self {
         Self {
-            turns: Arc::new(tokio::sync::Semaphore::new(READ_TURNS)),
+            turns: Arc::new(Semaphore::new(READ_TURNS)),
+            callers: Arc::default(),
             metrics,
         }
     }
 
-    /// Wait for a turn and run `work` in it with [`offload`].
-    ///
-    /// The turn belongs to the work and not to the request. A client that
-    /// goes away before its turn leaves the queue and costs nothing; one
-    /// that goes away later leaves work that runs to its end, and that work
-    /// keeps its turn, so clients that give up and ask again cannot have
-    /// more than [`READ_TURNS`] running.
-    ///
-    /// # Errors
-    ///
-    /// As [`offload`].
-    pub async fn run<T: Send + 'static>(
-        self,
-        work: impl FnOnce() -> Result<T, MatrixError> + Send + 'static,
-    ) -> Result<T, MatrixError> {
-        // Never closed, so this cannot fail; said rather than unwrapped.
-        let turn = self
-            .turns
-            .acquire_owned()
-            .await
-            .map_err(|_| MatrixError::internal("read admission closed"))?;
-        offload(self.metrics, BlockingTask::Read, move || {
-            let _turn = turn;
-            work()
-        })
-        .await
-    }
-
-    /// [`Self::run`] for a whole answer: `work` gives the body, and it is
-    /// written out as JSON in the same turn. For a large answer that is a
-    /// good part of the work, and `Json` would do it on the worker.
-    ///
-    /// # Errors
-    ///
-    /// As [`offload`], and `M_UNKNOWN` 500 if the body is not JSON.
-    pub async fn answer<T: serde::Serialize>(
-        self,
-        work: impl FnOnce() -> Result<T, MatrixError> + Send + 'static,
-    ) -> Result<Response, MatrixError> {
-        let body = self
-            .run(move || {
-                serde_json::to_vec(&work()?)
-                    .map_err(|error| MatrixError::internal(&error.to_string()))
-            })
-            .await?;
-        Ok(json_answer(body))
+    /// The turns of `caller`: a user ID, the name of a peer server, or ""
+    /// for everyone who did not say who they are.
+    #[must_use]
+    pub fn of(&self, caller: &str) -> CallerTurns {
+        let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+        callers.retain(|_, caller| caller.strong_count() > 0);
+        let known = callers.get(caller).and_then(Weak::upgrade);
+        let caller = known.unwrap_or_else(|| {
+            let new = Arc::new(Caller {
+                places: Arc::new(Semaphore::new(READS_HELD_EACH)),
+                turns: Arc::new(Semaphore::new(READ_TURNS_EACH)),
+            });
+            callers.insert(caller.to_owned(), Arc::downgrade(&new));
+            new
+        });
+        CallerTurns {
+            reads: self.clone(),
+            caller,
+        }
     }
 
     /// Turns nobody holds, for tests.
@@ -221,6 +230,73 @@ impl ReadTurns {
             .try_acquire_many_owned(all)
             .expect("no read is running")
     }
+}
+
+impl CallerTurns {
+    /// Wait for a turn and run `work` in it with [`offload`].
+    ///
+    /// The turn belongs to the work and not to the request. A client that
+    /// goes away before its turn leaves the queue and costs nothing; one
+    /// that goes away later leaves work that runs to its end, and that work
+    /// keeps its turn, so clients that give up and ask again cannot have
+    /// more than [`READ_TURNS_EACH`] running.
+    ///
+    /// The caller's own turn comes first. So a caller has at most
+    /// [`READ_TURNS_EACH`] reads in the line that all callers share, and
+    /// that line is as long as there are callers, not as their requests.
+    ///
+    /// # Errors
+    ///
+    /// As [`offload`], and `M_LIMIT_EXCEEDED` 429 at once when the caller
+    /// has [`READS_HELD_EACH`] reads here already.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, MatrixError> + Send + 'static,
+    ) -> Result<T, MatrixError> {
+        let Self { reads, caller } = self;
+        let place = Arc::clone(&caller.places)
+            .try_acquire_owned()
+            .map_err(|_| MatrixError::limit_exceeded(READS_RETRY_AFTER_MS))?;
+        let own = turn(&caller.turns).await?;
+        let shared = turn(&reads.turns).await?;
+        let (metrics, caller) = (Arc::clone(&reads.metrics), Arc::clone(caller));
+        offload(metrics, BlockingTask::Read, move || {
+            // `caller` too: while it lives, the next read finds these counts
+            // and not new ones.
+            let _held = (shared, own, place, caller);
+            work()
+        })
+        .await
+    }
+
+    /// [`Self::run`] for a whole answer: `work` gives the body, and it is
+    /// written out as JSON in the same turn. For a large answer that is a
+    /// good part of the work, and `Json` would do it on the worker.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`], and `M_UNKNOWN` 500 if the body is not JSON.
+    pub async fn answer<T: serde::Serialize>(
+        &self,
+        work: impl FnOnce() -> Result<T, MatrixError> + Send + 'static,
+    ) -> Result<Response, MatrixError> {
+        let body = self
+            .run(move || {
+                serde_json::to_vec(&work()?)
+                    .map_err(|error| MatrixError::internal(&error.to_string()))
+            })
+            .await?;
+        Ok(json_answer(body))
+    }
+}
+
+/// Wait in `line` for a turn.
+async fn turn(line: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, MatrixError> {
+    // Never closed, so this cannot fail; said rather than unwrapped.
+    Arc::clone(line)
+        .acquire_owned()
+        .await
+        .map_err(|_| MatrixError::internal("read admission closed"))
 }
 
 /// A response whose body is JSON already.
@@ -334,17 +410,30 @@ mod tests {
                 stop: Vec::new(),
                 asked: Vec::new(),
             };
-            for _ in 0..reads {
-                let (stop, stopped) = mpsc::channel::<()>();
-                let reads = busy.reads.clone();
-                busy.stop.push(stop);
-                busy.asked.push(busy.runtime.spawn(reads.run(move || {
+            for index in 0..reads {
+                busy.ask(&format!("@user{}:x", index / READ_TURNS_EACH));
+            }
+            busy
+        }
+
+        /// One read more, for `caller`.
+        fn ask(&mut self, caller: &str) {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let reads = self.reads.of(caller);
+            self.stop.push(stop);
+            self.asked.push(self.runtime.spawn(async move {
+                let work = move || {
                     // Ends when the sender goes.
                     let _ = stopped.recv();
                     Ok(())
-                })));
-            }
-            busy
+                };
+                reads.run(work).await
+            }));
+        }
+
+        fn callers(&self) -> usize {
+            let _ = self.reads.of("sweep");
+            self.reads.callers.lock().unwrap().len() - 1
         }
 
         fn running(&self) -> u64 {
@@ -401,9 +490,35 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_that_goes_and_asks_again_has_no_more_than_its_turns() {
+        let mut busy = Busy::with(0);
+        let each = READ_TURNS_EACH as u64;
+        for _ in 0..3 {
+            for _ in 0..READ_TURNS {
+                busy.ask("@eager:x");
+            }
+            Busy::until("its turns are taken", || busy.running() == each);
+            for asked in busy.asked.drain(..) {
+                asked.abort();
+                let _ = busy.runtime.block_on(asked);
+            }
+        }
+        assert_eq!(busy.running(), each, "its work without a client counts");
+
+        busy.ask("@other:x");
+        Busy::until("another caller reads", || busy.running() == each + 1);
+        assert_eq!(busy.callers(), 2);
+
+        busy.stop.clear();
+        Busy::until("the turns come back", || busy.reads.free() == READ_TURNS);
+        assert_eq!(busy.callers(), 0, "nobody is remembered");
+    }
+
+    #[test]
     fn a_read_that_panics_gives_its_turn_back() {
         let busy = Busy::with(0);
-        let read = busy.reads.clone().run::<()>(|| panic!("on purpose"));
+        let reads = busy.reads.of("@user:x");
+        let read = reads.run::<()>(|| panic!("on purpose"));
         let error = busy.runtime.block_on(read).unwrap_err();
         assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(busy.reads.free(), READ_TURNS);

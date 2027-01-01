@@ -4295,8 +4295,9 @@ impl Rooms {
     }
 
     /// Events in `room_id` that `matches` accepts, newest first, starting
-    /// below `from`, of the positions `visible` admits: at most `limit` of
-    /// them, and the position a following page starts below.
+    /// below `from`, of the positions `visible` admits: `hit` is given at
+    /// most `limit` of them, and the answer is the position a following page
+    /// starts below.
     ///
     /// This is `/search` (#7's "search basics"), and it is a walk: every
     /// body the walk passes is read and put to `matches`, so a search costs
@@ -4315,6 +4316,7 @@ impl Rooms {
     /// # Errors
     ///
     /// Returns [`RoomError::UnknownRoom`] if the room does not exist.
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
         user_id: &str,
@@ -4323,7 +4325,8 @@ impl Rooms {
         limit: usize,
         visible: &ReadScope,
         plan: &SearchPlan<'_>,
-    ) -> Result<(Vec<TimelineEvent>, Option<i64>), RoomError> {
+        hit: &mut dyn FnMut(TimelineEvent),
+    ) -> Result<Option<i64>, RoomError> {
         let SearchPlan { needle, matches } = *plan;
         // Positions below this are still to be walked.
         let mut upper = from.map_or(Bound::Unbounded, Bound::Excluded);
@@ -4331,7 +4334,7 @@ impl Rooms {
         // below it, and the log only gains positions above.
         let mut index = None;
         let mut erased = None;
-        let mut hits = Vec::new();
+        let mut hits = 0;
         loop {
             // A batch is bounded by the entries examined, not the ones
             // admitted, so an unreadable stretch neither holds the lock
@@ -4352,7 +4355,7 @@ impl Rooms {
                 Ok((candidates, lowest))
             })?;
             let Some(lowest) = lowest else {
-                return Ok((hits, None));
+                return Ok(None);
             };
             upper = Bound::Excluded(lowest);
             // The index only marks candidates that cannot match. They stay
@@ -4367,10 +4370,10 @@ impl Rooms {
             let narrowing = index.as_ref().and_then(Option::as_ref);
             let watermark = self.purge_watermark(room_id)?;
             for (li, event_id) in candidates {
-                if hits.len() == limit {
+                if hits == limit {
                     // This candidate is where the next page begins: `from`
                     // is exclusive, so one above it.
-                    return Ok((hits, Some(li + 1)));
+                    return Ok(Some(li + 1));
                 }
                 if narrowing
                     .is_some_and(|(marked, narrowed)| li <= *marked && !narrowed.contains(&li))
@@ -4390,7 +4393,8 @@ impl Rooms {
                     None => json,
                 };
                 if matches(&json) {
-                    hits.push(TimelineEvent { event_id, li, json });
+                    hits += 1;
+                    hit(TimelineEvent { event_id, li, json });
                 }
             }
         }

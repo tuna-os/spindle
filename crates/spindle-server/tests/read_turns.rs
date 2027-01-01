@@ -15,7 +15,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use spindle_server::AppState;
-use spindle_server::blocking::READ_TURNS;
+use spindle_server::blocking::{READ_TURNS, READ_TURNS_EACH, READS_HELD_EACH};
 use spindle_server::metrics::Metrics;
 use spindle_store::FjallStore;
 use tower::ServiceExt;
@@ -99,17 +99,26 @@ impl Harness {
     /// The answer to a request that has to wait while no turn is free.
     async fn in_a_turn(&self, method: &str, path: &str, token: &str, body: Value) -> Value {
         let held = self.state.reads.hold_all();
-        let before = self.rows();
-        let request = request(method, path, token, &body);
-        let mut response = Box::pin(self.app.clone().oneshot(request));
-        for _ in 0..50 {
-            let polled = std::future::poll_fn(|context| {
-                Poll::Ready(Future::poll(response.as_mut(), context).is_pending())
-            });
-            assert!(polled.await, "{method} {path} answered without a turn");
-            tokio::task::yield_now().await;
-        }
-        let read = self.rows() - before;
+        // The count is the store's, and a loop behind the server can read
+        // meanwhile. What the route reads, it reads in every try.
+        let mut tries = 0;
+        let (response, read) = loop {
+            let before = self.rows();
+            let request = request(method, path, token, &body);
+            let mut response = Box::pin(self.app.clone().oneshot(request));
+            for _ in 0..50 {
+                let polled = std::future::poll_fn(|context| {
+                    Poll::Ready(Future::poll(response.as_mut(), context).is_pending())
+                });
+                assert!(polled.await, "{method} {path} answered without a turn");
+                tokio::task::yield_now().await;
+            }
+            let read = self.rows() - before;
+            tries += 1;
+            if read <= BEFORE_THE_TURN || tries == 5 {
+                break (response, read);
+            }
+        };
         assert!(
             read <= BEFORE_THE_TURN,
             "{method} {path} read {read} rows before its turn"
@@ -289,5 +298,122 @@ async fn a_read_that_is_refused_says_so() {
         assert_eq!(got, status, "{path}: {body}");
         assert!(body["errcode"].is_string(), "{path}: {body}");
         assert_eq!(server.state.reads.free(), READ_TURNS);
+    }
+}
+
+/// Polls each of `asked` once and gives the statuses of those that end.
+async fn settle(
+    asked: &mut Vec<std::pin::Pin<Box<dyn Future<Output = StatusCode>>>>,
+) -> Vec<StatusCode> {
+    let mut done = Vec::new();
+    std::future::poll_fn(|context| {
+        asked.retain_mut(|request| match request.as_mut().poll(context) {
+            Poll::Ready(status) => {
+                done.push(status);
+                false
+            }
+            Poll::Pending => true,
+        });
+        Poll::Ready(())
+    })
+    .await;
+    tokio::task::yield_now().await;
+    done
+}
+
+impl Harness {
+    /// `/joined_members` of `room`, not begun yet.
+    fn roster(
+        &self,
+        room: &str,
+        token: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = StatusCode>>> {
+        let path = format!("/_matrix/client/v3/rooms/{room}/joined_members");
+        let request = request("GET", &path, token, &json!({}));
+        let app = self.app.clone();
+        Box::pin(async move { app.oneshot(request).await.unwrap().status() })
+    }
+
+    async fn room(&self, token: &str) -> String {
+        let public = json!({ "preset": "public_chat" });
+        let created = self
+            .ok("POST", "/_matrix/client/v3/createRoom", token, public)
+            .await;
+        created["room_id"].as_str().unwrap().to_owned()
+    }
+}
+
+/// One account asks for a lot, and then another asks for one thing.
+#[tokio::test]
+async fn one_account_does_not_hold_up_another() {
+    let server = Harness::new();
+    let (greedy, other) = (
+        server.register("greedy").await,
+        server.register("other").await,
+    );
+    let (theirs, own) = (server.room(&greedy).await, server.room(&other).await);
+
+    let held = server.state.reads.hold_all();
+    let mut line: Vec<_> = (0..3 * READ_TURNS)
+        .map(|_| server.roster(&theirs, &greedy))
+        .collect();
+    for _ in 0..50 {
+        assert!(settle(&mut line).await.is_empty());
+    }
+    let mut one = vec![server.roster(&own, &other)];
+    for _ in 0..50 {
+        assert!(settle(&mut one).await.is_empty());
+    }
+    drop(held);
+    // Nobody polls the greedy account's requests past their turns: those of
+    // them that were given one keep it, and the other account needs its own.
+    let mut answered = Vec::new();
+    for _ in 0..200 {
+        answered.extend(settle(&mut one).await);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(answered, [StatusCode::OK], "the line is one account's");
+    assert_eq!(server.state.reads.free(), READ_TURNS - READ_TURNS_EACH);
+
+    while !line.is_empty() {
+        for status in settle(&mut line).await {
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    assert_eq!(server.state.reads.free(), READ_TURNS);
+}
+
+/// The line has an end, for the account that fills it only.
+#[tokio::test]
+async fn an_account_that_fills_its_line_is_refused() {
+    let server = Harness::new();
+    let (greedy, other) = (
+        server.register("greedy").await,
+        server.register("other").await,
+    );
+    let (theirs, own) = (server.room(&greedy).await, server.room(&other).await);
+
+    let held = server.state.reads.hold_all();
+    let mut line: Vec<_> = (0..READS_HELD_EACH + 3)
+        .map(|_| server.roster(&theirs, &greedy))
+        .collect();
+    line.push(server.roster(&own, &other));
+    let mut refused = Vec::new();
+    for _ in 0..50 {
+        refused.extend(settle(&mut line).await);
+    }
+    assert_eq!(refused, [StatusCode::TOO_MANY_REQUESTS; 3]);
+
+    // Clients that hang up leave the line, and the account can ask again.
+    line.clear();
+    let mut again = vec![server.roster(&theirs, &greedy)];
+    for _ in 0..50 {
+        assert!(settle(&mut again).await.is_empty());
+    }
+    drop(held);
+    while !again.is_empty() {
+        for status in settle(&mut again).await {
+            assert_eq!(status, StatusCode::OK);
+        }
     }
 }

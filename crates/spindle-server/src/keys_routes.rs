@@ -384,7 +384,7 @@ async fn key_changes(
 ) -> Result<axum::response::Response, MatrixError> {
     let from = resume_position(&query.from)?.unwrap_or(0);
     let to = resume_position(&query.to)?.unwrap_or_else(|| state.rooms.stream_position());
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             let updates = device_list_updates(&state, &identity, from, to, None)?;
@@ -950,7 +950,7 @@ async fn get_backup_keys(
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             let version = require_live_version(&state, &identity.user_id, &query.version)?;
@@ -983,7 +983,7 @@ async fn get_backup_room(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             let version = require_live_version(&state, &identity.user_id, &query.version)?;

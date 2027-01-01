@@ -9,7 +9,7 @@ use crate::rooms::{ReadScope, SearchPlan};
 use crate::routes::{
     ClientAddr, PublicRoomsQuery, PublicRoomsRequest, RoomStreamOrder, SEARCH_LIMIT_MAX, SearchHit,
     as_seen_by, directory_error, directory_page, page_by_stream, parse_stream_cursor, room_error,
-    stream_cursor,
+    shed_beyond_page, stream_cursor,
 };
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get, routing::post};
 use serde::Deserialize;
@@ -410,7 +410,7 @@ async fn public_rooms(
     axum::extract::Query(query): axum::extract::Query<PublicRoomsQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
     refuse_remote_directory(query.server.as_ref(), &state.config.server.name)?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of("");
     reads
         .answer(move || directory_page(&state, query.limit, query.since.as_deref(), None, &[]))
         .await
@@ -423,11 +423,11 @@ async fn public_rooms(
 /// attributable.
 async fn public_rooms_filtered(
     State(state): State<AppState>,
-    Authenticated(_identity): Authenticated,
+    Authenticated(identity): Authenticated,
     Json(request): Json<PublicRoomsRequest>,
 ) -> Result<axum::response::Response, MatrixError> {
     refuse_remote_directory(request.server.as_ref(), &state.config.server.name)?;
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || {
             directory_page(
@@ -744,7 +744,7 @@ async fn search(
     axum::extract::Query(query): axum::extract::Query<SearchQuery>,
     Json(request): Json<SearchRequest>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || search_answer(&state, &identity, &query, request))
         .await
@@ -959,6 +959,7 @@ fn search_rooms(
                 },
             )
         }));
+        more |= shed_beyond_page(&mut hits, limit);
         scopes.insert(room_id, scope);
     }
     more |= page_by_stream(&mut hits, limit, cursor);
@@ -1058,7 +1059,8 @@ struct RankedPage {
 /// search covers, scored, sorted globally and cut to a page by (rank,
 /// position) — the option the issue records as A. Each room is walked
 /// to the snapshot bound with no page limit, because a hit's rank is
-/// only known against all the others; each page then re-walks and
+/// only known against all the others, but only the best page so far is
+/// held ([`shed_beyond_rank`]); each page then re-walks and
 /// re-scores, so a ranked search reads every candidate on every page.
 /// That is the trade A accepts, and the word index is what narrows the
 /// candidates it reads. `recent` keeps the cheap walk in
@@ -1081,6 +1083,7 @@ fn search_rooms_ranked(
     };
     let mut scopes: BTreeMap<String, ReadScope> = BTreeMap::new();
     let mut hits: Vec<RankedHit> = Vec::new();
+    let mut shed = false;
     for room_id in rooms {
         if not_rooms.contains(&room_id) {
             continue;
@@ -1092,40 +1095,35 @@ fn search_rooms_ranked(
         };
         let order = RoomStreamOrder::new(state.rooms.stream_rows(&room_id).map_err(room_error)?);
         let from = order.start(None, snapshot);
-        let (found, _) = state
+        state
             .rooms
             .reader_with(user_id, &room_id, scope.clone())
-            .search_planned(from, usize::MAX, plan)
+            .search_each(from, plan, &mut |event| {
+                hits.push(RankedHit {
+                    score: score_of(&event.json),
+                    key: order.key(event.li),
+                    hit: SearchHit {
+                        room_id: room_id.clone(),
+                        event,
+                    },
+                });
+                shed |= shed_beyond_rank(&mut hits, limit, cut);
+            })
             .map_err(room_error)?;
-        hits.extend(found.into_iter().map(|event| RankedHit {
-            score: score_of(&event.json),
-            key: order.key(event.li),
-            hit: SearchHit {
-                room_id: room_id.clone(),
-                event,
-            },
-        }));
         scopes.insert(room_id, scope);
     }
     let (hits, more, cut) = page_by_rank(&mut hits, limit, cut);
     Ok(RankedPage {
         hits,
         scopes,
-        more,
+        more: more || shed,
         cut,
     })
 }
 
-/// Cut a scored walk to one page: sort by [`rank_key`], drop what the
-/// walk's earlier pages served (everything at or before `cut`), take
-/// `limit`. Returns the page with its scores as the spec's floats,
-/// whether a further page exists, and the cut it resumes from.
-#[allow(clippy::cast_precision_loss)] // A word count in one event is far below 2^52.
-fn page_by_rank(
-    hits: &mut Vec<RankedHit>,
-    limit: usize,
-    cut: Option<&RankCut>,
-) -> (Vec<(SearchHit, f64)>, bool, Option<RankCut>) {
+/// Sort by [`rank_key`] and drop what the walk's earlier pages served:
+/// everything at or before `cut`.
+fn rank_after(hits: &mut Vec<RankedHit>, cut: Option<&RankCut>) {
     hits.sort_by(|a, b| {
         rank_key(a.score, a.key, &a.hit.room_id, a.hit.event.li).cmp(&rank_key(
             b.score,
@@ -1138,6 +1136,31 @@ fn page_by_rank(
         let at = rank_key(cut.score, cut.key, &cut.room_id, cut.li);
         hits.retain(|hit| rank_key(hit.score, hit.key, &hit.hit.room_id, hit.hit.event.li) > at);
     }
+}
+
+/// [`crate::routes::shed_beyond_page`] for a ranked walk. It matters more
+/// here, where a common word hits most of what was ever said.
+fn shed_beyond_rank(hits: &mut Vec<RankedHit>, limit: usize, cut: Option<&RankCut>) -> bool {
+    if hits.len() <= limit.saturating_mul(2) {
+        return false;
+    }
+    rank_after(hits, cut);
+    let more = hits.len() > limit;
+    hits.truncate(limit);
+    more
+}
+
+/// Cut a scored walk to one page: sort by [`rank_key`], drop what the
+/// walk's earlier pages served (everything at or before `cut`), take
+/// `limit`. Returns the page with its scores as the spec's floats,
+/// whether a further page exists, and the cut it resumes from.
+#[allow(clippy::cast_precision_loss)] // A word count in one event is far below 2^52.
+fn page_by_rank(
+    hits: &mut Vec<RankedHit>,
+    limit: usize,
+    cut: Option<&RankCut>,
+) -> (Vec<(SearchHit, f64)>, bool, Option<RankCut>) {
+    rank_after(hits, cut);
     let more = hits.len() > limit;
     hits.truncate(limit);
     let next = hits.last().map(|hit| RankCut {
@@ -1254,7 +1277,7 @@ async fn user_directory_search(
     Authenticated(identity): Authenticated,
     Json(request): Json<UserSearchRequest>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reads = state.reads.clone();
+    let reads = state.reads.of(&identity.user_id);
     reads
         .answer(move || user_search_answer(&state, &identity.user_id, &request))
         .await
@@ -1677,6 +1700,36 @@ mod tests {
         let (second, more, _) = page_by_rank(&mut walk(), 4, cut.as_ref());
         assert!(!more);
         assert_eq!(served(second), [at("!a:x", 2), at("!b:x", 1)]);
+    }
+
+    #[test]
+    fn a_ranked_walk_holds_two_pages_and_serves_the_same_one() {
+        const LIMIT: usize = 10;
+        let all = || {
+            (0..1_000)
+                .map(|n: u64| ranked(n * 7 % 50, n * 13 % 997, "!a:x", i64::try_from(n).unwrap()))
+        };
+        let served = |page: &[(SearchHit, f64)]| -> Vec<String> {
+            let keys = page
+                .iter()
+                .map(|(hit, score)| format!("{score} {}", hit.event.li));
+            keys.collect()
+        };
+        let mut cut = None;
+        for _ in 0..3 {
+            let (mut hits, mut most, mut shed) = (Vec::new(), 0, false);
+            for hit in all() {
+                hits.push(hit);
+                shed |= shed_beyond_rank(&mut hits, LIMIT, cut.as_ref());
+                most = most.max(hits.len());
+            }
+            assert_eq!(most, 2 * LIMIT, "hits held at once");
+            let (page, more, next) = page_by_rank(&mut hits, LIMIT, cut.as_ref());
+            let (whole, whole_more, _) = page_by_rank(&mut all().collect(), LIMIT, cut.as_ref());
+            assert_eq!(served(&page), served(&whole));
+            assert_eq!(more || shed, whole_more);
+            cut = next;
+        }
     }
 
     #[test]
