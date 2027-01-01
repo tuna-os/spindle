@@ -13,6 +13,7 @@ mod federation_auth;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -154,6 +155,7 @@ fn now_millis() -> u64 {
 struct Harness {
     _dir: TempDir,
     app: axum::Router,
+    state: spindle_server::AppState,
     store: Arc<FjallStore>,
 }
 
@@ -166,10 +168,12 @@ impl Harness {
              [federation]\ninsecure_http = true\nallow_internal = [\"127.0.0.0/8\"]\n",
         )
         .unwrap();
-        let app = spindle_server::app(config, store.clone()).expect("the app builds");
+        let (app, state) = spindle_server::app_with_state(config, store.clone(), Arc::default())
+            .expect("the app builds");
         Self {
             _dir: dir,
             app,
+            state,
             store,
         }
     }
@@ -310,6 +314,28 @@ impl Harness {
                 .unwrap(),
         )
         .await
+    }
+}
+
+/// The state of a large room is long work, so it waits for a turn off the
+/// async workers (`blocking::ReadTurns`), as `read_turns.rs` says of the
+/// client's reads.
+#[tokio::test]
+async fn state_is_read_in_a_turn() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let room = harness.shared_room(&alice, &peer).await;
+    let head = harness.head_event(&room, &alice).await;
+    for endpoint in ["state", "state_ids"] {
+        let uri = format!("/_matrix/federation/v1/{endpoint}/{room}?event_id={head}");
+        let every_turn = harness.state.reads.hold_all();
+        let mut asked = Box::pin(harness.federation_get(&peer, &uri));
+        let waited = tokio::time::timeout(Duration::from_millis(500), &mut asked).await;
+        assert!(waited.is_err(), "{endpoint} answered without a turn");
+        drop(every_turn);
+        let (status, body) = asked.await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
     }
 }
 

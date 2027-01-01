@@ -342,6 +342,15 @@ impl Rooms {
 }
 
 impl RoomReader<'_> {
+    /// How much this reader may read, for a reader made elsewhere with
+    /// [`Rooms::reader_with`]: a handler asks here whether the caller may
+    /// read the room at all, and its work on the blocking pool goes on with
+    /// the answer.
+    #[must_use]
+    pub fn into_scope(self) -> ReadScope {
+        self.scope
+    }
+
     fn prune_page(
         &self,
         (mut events, next): (Vec<TimelineEvent>, Option<i64>),

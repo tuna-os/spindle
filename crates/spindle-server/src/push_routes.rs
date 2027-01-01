@@ -468,7 +468,19 @@ async fn notifications(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<NotificationsQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || notifications_page(&state, &identity, &query))
+        .await
+}
+
+/// The body of [`notifications`].
+fn notifications_page(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    query: &NotificationsQuery,
+) -> Result<Value, MatrixError> {
     let limit = query
         .limit
         .unwrap_or(NOTIFICATIONS_LIMIT)
@@ -489,7 +501,7 @@ async fn notifications(
     // A token from before the snapshot existed resumes against the stream
     // as it stands now; the token handed back carries that position.
     let snapshot = snapshot.unwrap_or_else(|| state.rooms.stream_position());
-    let ruleset = ruleset_of(&state, &identity.user_id)?;
+    let ruleset = ruleset_of(state, &identity.user_id)?;
     let ignored = state.account_data.ignored_users(&identity.user_id);
     let profile = state
         .profiles
@@ -504,7 +516,7 @@ async fn notifications(
         let Ok(scope) = state.rooms.read_scope(&identity.user_id, &room_id) else {
             continue;
         };
-        let room = RoomRuleContext::of(&state, &room_id)?;
+        let room = RoomRuleContext::of(state, &room_id)?;
         let context = room.for_reader(&identity.user_id, display_name, &room_id);
         let notifies = |event: &Value| {
             event["sender"] != identity.user_id.as_str()
@@ -537,7 +549,7 @@ async fn notifications(
     let hits: Vec<SearchHit> = hits.into_iter().map(|(_, hit)| hit).collect();
 
     let notifications = render_notifications(
-        &state,
+        state,
         &identity.user_id,
         display_name,
         &ruleset,
@@ -552,7 +564,7 @@ async fn notifications(
             json!(stream_cursor(snapshot, &cursor)),
         );
     }
-    Ok(Json(Value::Object(body)))
+    Ok(Value::Object(body))
 }
 
 /// One `/notifications` entry per hit: the rule's actions, the event with

@@ -408,9 +408,12 @@ fn refuse_remote_directory(server: Option<&String>, ours: &str) -> Result<(), Ma
 async fn public_rooms(
     State(state): State<AppState>,
     axum::extract::Query(query): axum::extract::Query<PublicRoomsQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     refuse_remote_directory(query.server.as_ref(), &state.config.server.name)?;
-    directory_page(&state, query.limit, query.since.as_deref(), None, &[])
+    let reads = state.reads.clone();
+    reads
+        .answer(move || directory_page(&state, query.limit, query.since.as_deref(), None, &[]))
+        .await
 }
 
 /// `POST /_matrix/client/v3/publicRooms`
@@ -422,15 +425,20 @@ async fn public_rooms_filtered(
     State(state): State<AppState>,
     Authenticated(_identity): Authenticated,
     Json(request): Json<PublicRoomsRequest>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     refuse_remote_directory(request.server.as_ref(), &state.config.server.name)?;
-    directory_page(
-        &state,
-        request.limit,
-        request.since.as_deref(),
-        request.filter.generic_search_term.as_deref(),
-        &request.filter.room_types,
-    )
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            directory_page(
+                &state,
+                request.limit,
+                request.since.as_deref(),
+                request.filter.generic_search_term.as_deref(),
+                &request.filter.room_types,
+            )
+        })
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -735,9 +743,22 @@ async fn search(
     Authenticated(identity): Authenticated,
     axum::extract::Query(query): axum::extract::Query<SearchQuery>,
     Json(request): Json<SearchRequest>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || search_answer(&state, &identity, &query, request))
+        .await
+}
+
+/// The body of [`search`].
+fn search_answer(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    query: &SearchQuery,
+    request: SearchRequest,
+) -> Result<Value, MatrixError> {
     let Some(criteria) = request.search_categories.room_events else {
-        return Ok(Json(json!({ "search_categories": {} })));
+        return Ok(json!({ "search_categories": {} }));
     };
     let SearchTerms {
         needle,
@@ -760,10 +781,10 @@ async fn search(
         scopes,
         next_token,
     } = search_page(
-        &state,
+        state,
         &identity.user_id,
         &criteria,
-        &query,
+        query,
         &plan,
         &|event| search_score(event, &needle, &keys),
         limit,
@@ -778,12 +799,12 @@ async fn search(
                 object.insert("event_id".to_owned(), json!(hit.event.event_id));
                 object.insert("room_id".to_owned(), json!(hit.room_id));
             }
-            let event = as_seen_by(&state, &hit.room_id, &identity, event);
+            let event = as_seen_by(state, &hit.room_id, identity, event);
             let mut result = json!({ "rank": rank, "result": event });
             if let Some(wanted) = &criteria.event_context
                 && let Some(scope) = scopes.get(&hit.room_id)
             {
-                result["context"] = search_context(&state, &identity.user_id, hit, wanted, scope);
+                result["context"] = search_context(state, &identity.user_id, hit, wanted, scope);
             }
             result
         })
@@ -802,17 +823,12 @@ async fn search(
     if criteria.include_state {
         room_events.insert(
             "state".to_owned(),
-            Value::Object(search_state(
-                &state,
-                &identity.user_id,
-                &hit_rooms,
-                &scopes,
-            )?),
+            Value::Object(search_state(state, &identity.user_id, &hit_rooms, &scopes)?),
         );
     }
-    Ok(Json(json!({
+    Ok(json!({
         "search_categories": { "room_events": Value::Object(room_events) }
-    })))
+    }))
 }
 
 /// What one page of a search produced, whichever order cut it: the
@@ -1237,11 +1253,23 @@ async fn user_directory_search(
     State(state): State<AppState>,
     Authenticated(identity): Authenticated,
     Json(request): Json<UserSearchRequest>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || user_search_answer(&state, &identity.user_id, &request))
+        .await
+}
+
+/// The body of [`user_directory_search`].
+fn user_search_answer(
+    state: &AppState,
+    searcher: &str,
+    request: &UserSearchRequest,
+) -> Result<Value, MatrixError> {
     let limit = user_search_limit(request.limit);
     let mut results = Vec::new();
     let mut limited = false;
-    for user_id in visible_users(&state, &identity.user_id)? {
+    for user_id in visible_users(state, searcher)? {
         let profile = state.profiles.get(&user_id).unwrap_or_default();
         if !user_matches(
             &request.search_term,
@@ -1260,7 +1288,7 @@ async fn user_directory_search(
         results.push(user_entry(&user_id, &profile));
     }
 
-    Ok(Json(json!({ "results": results, "limited": limited })))
+    Ok(json!({ "results": results, "limited": limited }))
 }
 
 #[cfg(test)]

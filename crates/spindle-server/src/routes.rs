@@ -1641,7 +1641,7 @@ pub(crate) fn directory_page(
     since: Option<&str>,
     term: Option<&str>,
     room_types: &[Option<String>],
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<Value, MatrixError> {
     let limit = limit.unwrap_or(DIRECTORY_PAGE).clamp(1, DIRECTORY_PAGE_MAX);
     let offset: usize = match since {
         Some(token) => token.parse().map_err(|_| {
@@ -1693,7 +1693,7 @@ pub(crate) fn directory_page(
             json!(offset.saturating_sub(limit).to_string()),
         );
     }
-    Ok(Json(Value::Object(body)))
+    Ok(Value::Object(body))
 }
 
 pub(crate) const SEARCH_LIMIT_MAX: usize = 100;

@@ -227,7 +227,7 @@ async fn federation_state(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<FederationStateQuery>,
     request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     crate::inbound::room_state(state, headers, room_id, query, request).await
 }
 
@@ -239,7 +239,7 @@ async fn federation_state_ids(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<FederationStateQuery>,
     request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     crate::inbound::room_state_ids(state, headers, room_id, query, request).await
 }
 
@@ -566,10 +566,13 @@ async fn federation_public_rooms(
     headers: axum::http::HeaderMap,
     axum::extract::Query(query): axum::extract::Query<PublicRoomsQuery>,
     request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let uri = signed_target(request.uri());
     federation_origin(&state, &headers, "GET", &uri, None).await?;
-    directory_page(&state, query.limit, query.since.as_deref(), None, &[])
+    let reads = state.reads.clone();
+    reads
+        .answer(move || directory_page(&state, query.limit, query.since.as_deref(), None, &[]))
+        .await
 }
 
 /// `POST /_matrix/federation/v1/publicRooms`
@@ -577,7 +580,7 @@ async fn federation_public_rooms_filtered(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let uri = signed_target(request.uri());
     let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024)
         .await
@@ -587,13 +590,18 @@ async fn federation_public_rooms_filtered(
     federation_origin(&state, &headers, "POST", &uri, Some(&body)).await?;
     let filter: PublicRoomsRequest =
         serde_json::from_value(body).map_err(|error| MatrixError::bad_json(error.to_string()))?;
-    directory_page(
-        &state,
-        filter.limit,
-        filter.since.as_deref(),
-        filter.filter.generic_search_term.as_deref(),
-        &filter.filter.room_types,
-    )
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            directory_page(
+                &state,
+                filter.limit,
+                filter.since.as_deref(),
+                filter.filter.generic_search_term.as_deref(),
+                &filter.filter.room_types,
+            )
+        })
+        .await
 }
 
 /// [`allowed_room_ids`] of the room's current state. A state that cannot be

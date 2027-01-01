@@ -658,10 +658,13 @@ pub enum BlockingTask {
     PushJudge,
     /// One pass computing what each appservice is owed (`spawn_blocking`).
     AppservicePush,
+    /// A client or federation read that can take long: a search, a roster,
+    /// a room's state (`spawn_blocking`, `blocking::ReadTurns` at once).
+    Read,
 }
 
 impl BlockingTask {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::SlidingSync,
         Self::Sync,
         Self::RoomWarmup,
@@ -671,6 +674,7 @@ impl BlockingTask {
         Self::LockWait,
         Self::PushJudge,
         Self::AppservicePush,
+        Self::Read,
     ];
 
     fn index(self) -> usize {
@@ -688,6 +692,7 @@ impl BlockingTask {
             Self::LockWait => "lock_wait",
             Self::PushJudge => "push_judge",
             Self::AppservicePush => "appservice_push",
+            Self::Read => "read",
         }
     }
 }

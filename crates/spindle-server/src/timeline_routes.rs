@@ -251,16 +251,21 @@ async fn relations_all(
     Authenticated(identity): Authenticated,
     axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<RelationsQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    relations(
-        &state,
-        &identity.user_id,
-        &room_id,
-        &event_id,
-        None,
-        None,
-        &query,
-    )
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            relations(
+                &state,
+                &identity.user_id,
+                &room_id,
+                &event_id,
+                None,
+                None,
+                &query,
+            )
+        })
+        .await
 }
 
 async fn relations_by_type(
@@ -272,16 +277,21 @@ async fn relations_by_type(
         String,
     )>,
     axum::extract::Query(query): axum::extract::Query<RelationsQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    relations(
-        &state,
-        &identity.user_id,
-        &room_id,
-        &event_id,
-        Some(&rel_type),
-        None,
-        &query,
-    )
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            relations(
+                &state,
+                &identity.user_id,
+                &room_id,
+                &event_id,
+                Some(&rel_type),
+                None,
+                &query,
+            )
+        })
+        .await
 }
 
 async fn relations_by_event_type(
@@ -294,16 +304,21 @@ async fn relations_by_event_type(
         String,
     )>,
     axum::extract::Query(query): axum::extract::Query<RelationsQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    relations(
-        &state,
-        &identity.user_id,
-        &room_id,
-        &event_id,
-        Some(&rel_type),
-        Some(&event_type),
-        &query,
-    )
+) -> Result<axum::response::Response, MatrixError> {
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            relations(
+                &state,
+                &identity.user_id,
+                &room_id,
+                &event_id,
+                Some(&rel_type),
+                Some(&event_type),
+                &query,
+            )
+        })
+        .await
 }
 
 /// `GET /_matrix/client/v1/rooms/{room_id}/relations/{event_id}[/{rel_type}[/{event_type}]]`
@@ -315,7 +330,7 @@ fn relations(
     rel_type: Option<&str>,
     event_type: Option<&str>,
     query: &RelationsQuery,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<Value, MatrixError> {
     // Every edit, reply, reaction and thread reply hanging off an event --
     // and an `m.replace` carries the replacement's whole new body, so this
     // reads as much of a private room as `/messages` does.
@@ -354,7 +369,7 @@ fn relations(
         .rooms
         .mark_sticky_events(room_id, &mut chunk)
         .map_err(room_error)?;
-    Ok(Json(batch_body(chunk, next, first)))
+    Ok(batch_body(chunk, next, first))
 }
 
 #[derive(Debug, Deserialize)]
@@ -422,14 +437,30 @@ async fn room_threads(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<ThreadsQuery>,
-) -> Result<Json<Value>, MatrixError> {
-    // `threads` already takes the viewer, which is what made this one look
-    // guarded. It is not: the viewer decides the `participated` filter, and
-    // the only access check underneath is that the room exists.
+) -> Result<axum::response::Response, MatrixError> {
     let reader = state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
+    let scope = reader.into_scope();
+    let reads = state.reads.clone();
+    reads
+        .answer(move || threads_page(&state, &identity, &room_id, scope, &query))
+        .await
+}
+
+/// The body of [`room_threads`].
+fn threads_page(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    room_id: &str,
+    scope: crate::rooms::ReadScope,
+    query: &ThreadsQuery,
+) -> Result<Value, MatrixError> {
+    // `threads` already takes the viewer, which is what made this one look
+    // guarded. It is not: the viewer decides the `participated` filter, and
+    // the only access check underneath is that the room exists.
+    let reader = state.rooms.reader_with(&identity.user_id, room_id, scope);
     let participated_only = participated_only(query.include.as_deref())?;
     // The same `t`-tagged token the rest of the room's pagination uses: this
     // is a position in the same linear index. A Synapse `/threads`
@@ -437,14 +468,14 @@ async fn room_threads(
     // thread rather than failing (#568).
     let from = match query.from.as_deref() {
         Some(token) if is_synapse_threads_token(token) => None,
-        Some(token) => room_page_token(&state, &room_id, token)?,
+        Some(token) => room_page_token(state, room_id, token)?,
         None => None,
     };
     let limit = page_limit(query.limit, 20);
 
     let (roots, next) = state
         .rooms
-        .threads(&room_id, &identity.user_id, participated_only, from, limit)
+        .threads(room_id, &identity.user_id, participated_only, from, limit)
         .map_err(room_error)?;
     // As for relations: a thread root from before the caller's stint is
     // not theirs under `joined` visibility.
@@ -452,18 +483,18 @@ async fn room_threads(
 
     let mut roots = state
         .rooms
-        .prune_erased_events(&identity.user_id, &room_id, roots)
+        .prune_erased_events(&identity.user_id, room_id, roots)
         .map_err(room_error)?;
     state
         .rooms
-        .mark_sticky_events(&room_id, &mut roots)
+        .mark_sticky_events(room_id, &mut roots)
         .map_err(room_error)?;
     let chunk: Vec<Value> = roots
         .into_iter()
-        .map(|root| as_seen_by(&state, &room_id, &identity, root))
+        .map(|root| as_seen_by(state, room_id, identity, root))
         .collect();
 
-    Ok(Json(batch_body(chunk, next, None)))
+    Ok(batch_body(chunk, next, None))
 }
 
 /// `GET /_matrix/client/v3/rooms/{room_id}/event/{event_id}`
@@ -525,14 +556,34 @@ async fn room_context(
     Authenticated(identity): Authenticated,
     axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<ContextQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
+    let reader = state
+        .rooms
+        .reader(&identity.user_id, &room_id)
+        .map_err(room_error)?;
+    let scope = reader.into_scope();
+    let reads = state.reads.clone();
+    reads
+        .answer(move || context_answer(&state, &identity, &room_id, scope, &event_id, &query))
+        .await
+}
+
+/// The body of [`room_context`].
+fn context_answer(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    room_id: &str,
+    scope: crate::rooms::ReadScope,
+    event_id: &str,
+    query: &ContextQuery,
+) -> Result<Value, MatrixError> {
     let (before, after) = context_window(query.limit);
     let lazy_members = wants_lazy_members(query.filter.as_deref());
 
     let mut context = state
         .rooms
-        .reader(&identity.user_id, &room_id)
-        .and_then(|reader| reader.context_with(&event_id, before, after, lazy_members))
+        .reader_with(&identity.user_id, room_id, scope)
+        .context_with(event_id, before, after, lazy_members)
         .map_err(room_error)?;
     // The event itself was asked for by name, so it is answered whoever
     // sent it. Its neighbours were not.
@@ -540,17 +591,17 @@ async fn room_context(
     ignored.strip(&mut context.events_before);
     ignored.strip(&mut context.events_after);
 
-    Ok(Json(json!({
-        "event": as_seen_by(&state, &room_id, &identity, context.event),
+    Ok(json!({
+        "event": as_seen_by(state, room_id, identity, context.event),
         "events_before": context
             .events_before
             .into_iter()
-            .map(|event| with_transaction_id(&state, &identity, event))
+            .map(|event| with_transaction_id(state, identity, event))
             .collect::<Vec<_>>(),
         "events_after": context
             .events_after
             .into_iter()
-            .map(|event| with_transaction_id(&state, &identity, event))
+            .map(|event| with_transaction_id(state, identity, event))
             .collect::<Vec<_>>(),
         "state": context.state,
         // The same `t`-tagged tokens `/messages` pages with, because they are
@@ -558,7 +609,7 @@ async fn room_context(
         // outwards from either edge of the window.
         "start": Pagination(context.start).to_string(),
         "end": Pagination(context.end).to_string(),
-    })))
+    }))
 }
 
 /// `PUT /_matrix/client/v3/rooms/{room_id}/send/{event_type}/{txn_id}`
@@ -883,11 +934,27 @@ async fn room_initial_sync(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<InitialSyncQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let reader = state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
+    let scope = reader.into_scope();
+    let reads = state.reads.clone();
+    reads
+        .answer(move || initial_sync_answer(&state, &identity, &room_id, scope, &query))
+        .await
+}
+
+/// The body of [`room_initial_sync`].
+fn initial_sync_answer(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    room_id: &str,
+    scope: crate::rooms::ReadScope,
+    query: &InitialSyncQuery,
+) -> Result<Value, MatrixError> {
+    let reader = state.rooms.reader_with(&identity.user_id, room_id, scope);
     let (mut events, earlier) = reader
         .page(
             crate::rooms::Page {
@@ -902,7 +969,7 @@ async fn room_initial_sync(
     // The page is newest first. This answer reads in the room's order.
     events.reverse();
     let messages = initial_sync_messages(
-        &shown_events(&state, &identity, &room_id, &events),
+        &shown_events(state, identity, room_id, &events),
         end,
         earlier,
     );
@@ -910,20 +977,20 @@ async fn room_initial_sync(
     let current = reader.state().map_err(room_error)?;
     let published = state
         .directory
-        .is_published(&room_id)
+        .is_published(room_id)
         .map_err(|error| MatrixError::internal(&error.to_string()))?;
     let account_data = state
         .account_data
-        .all(&identity.user_id, &room_id)
+        .all(&identity.user_id, room_id)
         .map_err(|error| crate::routes::account_data_error(&error))?;
-    Ok(Json(initial_sync_body(
-        &room_id,
+    Ok(initial_sync_body(
+        room_id,
         &identity.user_id,
         &messages,
         &current,
         published,
         &account_data,
-    )))
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1030,23 +1097,37 @@ async fn room_messages(
     Authenticated(identity): Authenticated,
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<MessagesQuery>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let reader = state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
+    let scope = reader.into_scope();
+    let reads = state.reads.clone();
+    reads
+        .answer(move || messages_page(&state, &identity, &room_id, scope, query))
+        .await
+}
+
+/// The body of [`room_messages`].
+fn messages_page(
+    state: &AppState,
+    identity: &crate::accounts::Identity,
+    room_id: &str,
+    scope: crate::rooms::ReadScope,
+    query: MessagesQuery,
+) -> Result<Value, MatrixError> {
+    let reader = state.rooms.reader_with(&identity.user_id, room_id, scope);
     // The spec requires `dir`; a request without one is still read as
     // backward, which is what every caller that left it out meant.
     let direction = page_direction(query.dir.as_deref())?;
     let from = match query.from.as_deref() {
-        Some(token) => {
-            room_page_token(&state, &room_id, token)?.or_else(|| unplaced_from(direction))
-        }
+        Some(token) => room_page_token(state, room_id, token)?.or_else(|| unplaced_from(direction)),
         None => None,
     };
     // `to` bounds the page; one this room cannot place bounds nothing.
     let to = match query.to.as_deref() {
-        Some(token) => room_page_token(&state, &room_id, token)?,
+        Some(token) => room_page_token(state, room_id, token)?,
         None => None,
     };
     let limit = page_limit(query.limit, 10);
@@ -1054,9 +1135,9 @@ async fn room_messages(
     // put that room first in the backfill loop's queue (#619). The page
     // itself is served from what is held now; it does not wait.
     if matches!(direction, Direction::Backward)
-        && state.rooms.has_open_gap(&room_id).unwrap_or(false)
+        && state.rooms.has_open_gap(room_id).unwrap_or(false)
     {
-        state.backfill.poke(&room_id);
+        state.backfill.poke(room_id);
     }
 
     let (events, next) = reader
@@ -1070,10 +1151,10 @@ async fn room_messages(
         )
         .map_err(room_error)?;
 
-    let chunk = shown_events(&state, &identity, &room_id, &events);
+    let chunk = shown_events(state, identity, room_id, &events);
 
     let start = start_token(query.from, &events, direction);
-    Ok(Json(messages_body(chunk, start, next)))
+    Ok(messages_body(chunk, start, next))
 }
 
 #[cfg(test)]

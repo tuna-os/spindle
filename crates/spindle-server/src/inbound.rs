@@ -848,24 +848,29 @@ pub(crate) async fn room_state(
     room_id: String,
     query: FederationStateQuery,
     request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let uri = request
         .uri()
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
     federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
-    let (pdus, auth_chain) = state
-        .rooms
-        .federation_state(&room_id, &query.event_id)
-        .map_err(room_error)?;
-    let bodies = |events: Vec<crate::rooms::IdentifiedEvent>| -> Vec<Value> {
-        events.into_iter().map(|(_, event)| event).collect()
-    };
-    Ok(Json(json!({
-        "pdus": bodies(pdus),
-        "auth_chain": bodies(auth_chain),
-    })))
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let (pdus, auth_chain) = state
+                .rooms
+                .federation_state(&room_id, &query.event_id)
+                .map_err(room_error)?;
+            let bodies = |events: Vec<crate::rooms::IdentifiedEvent>| -> Vec<Value> {
+                events.into_iter().map(|(_, event)| event).collect()
+            };
+            Ok(json!({
+                "pdus": bodies(pdus),
+                "auth_chain": bodies(auth_chain),
+            }))
+        })
+        .await
 }
 
 /// `GET /_matrix/federation/v1/state_ids/{roomId}?event_id=`
@@ -878,24 +883,29 @@ pub(crate) async fn room_state_ids(
     room_id: String,
     query: FederationStateQuery,
     request: axum::http::Request<axum::body::Body>,
-) -> Result<Json<Value>, MatrixError> {
+) -> Result<axum::response::Response, MatrixError> {
     let uri = request
         .uri()
         .path_and_query()
         .map_or_else(|| request.uri().path().to_owned(), ToString::to_string);
     federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
-    let (pdus, auth_chain) = state
-        .rooms
-        .federation_state(&room_id, &query.event_id)
-        .map_err(room_error)?;
-    let ids = |events: Vec<crate::rooms::IdentifiedEvent>| -> Vec<String> {
-        events.into_iter().map(|(id, _)| id).collect()
-    };
-    Ok(Json(json!({
-        "pdu_ids": ids(pdus),
-        "auth_chain_ids": ids(auth_chain),
-    })))
+    let reads = state.reads.clone();
+    reads
+        .answer(move || {
+            let (pdus, auth_chain) = state
+                .rooms
+                .federation_state(&room_id, &query.event_id)
+                .map_err(room_error)?;
+            let ids = |events: Vec<crate::rooms::IdentifiedEvent>| -> Vec<String> {
+                events.into_iter().map(|(id, _)| id).collect()
+            };
+            Ok(json!({
+                "pdu_ids": ids(pdus),
+                "auth_chain_ids": ids(auth_chain),
+            }))
+        })
+        .await
 }
 
 /// `GET /_matrix/federation/v1/event/{eventId}`

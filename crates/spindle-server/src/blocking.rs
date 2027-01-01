@@ -24,6 +24,10 @@
 //!   cannot be restructured into a closure the blocking pool can own,
 //!   which is most of the room layer's callers.
 //!
+//! [`ReadTurns`] is [`offload`] for the client and federation reads that
+//! can take long -- a search, a roster, the state of a room -- with a bound
+//! on how many run at once.
+//!
 //! Either way the work still happens and still takes as long; what changes
 //! is that it no longer takes the rest of the server with it.
 //!
@@ -38,7 +42,8 @@
 
 use std::sync::Arc;
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 
 use crate::errors::MatrixError;
 use crate::metrics::{BlockingTask, Metrics};
@@ -120,6 +125,110 @@ pub async fn offload<T: Send + 'static>(
     })?
 }
 
+/// How many long reads run at once ([`ReadTurns`]); the rest wait as tasks.
+///
+/// Far below the blocking pool's 512 threads, which syncs, ingest, media and
+/// every hand-off by [`section`] draw on too, and above the number of cores,
+/// so that a short read is seldom behind the long ones only. Each running
+/// read holds its answer in memory, some megabytes to tens of them, which is
+/// what a larger number costs.
+pub const READ_TURNS: usize = 16;
+
+/// Turns at the reads that can take long, [`READ_TURNS`] at once.
+///
+/// A read is short in a small room and long in a large one, and the handler
+/// cannot tell which it has before it has done the work, so the routes that
+/// can be long always go through here.
+#[derive(Clone)]
+pub struct ReadTurns {
+    turns: Arc<tokio::sync::Semaphore>,
+    metrics: Arc<Metrics>,
+}
+
+impl ReadTurns {
+    #[must_use]
+    pub fn new(metrics: Arc<Metrics>) -> Self {
+        Self {
+            turns: Arc::new(tokio::sync::Semaphore::new(READ_TURNS)),
+            metrics,
+        }
+    }
+
+    /// Wait for a turn and run `work` in it with [`offload`].
+    ///
+    /// The turn belongs to the work and not to the request. A client that
+    /// goes away before its turn leaves the queue and costs nothing; one
+    /// that goes away later leaves work that runs to its end, and that work
+    /// keeps its turn, so clients that give up and ask again cannot have
+    /// more than [`READ_TURNS`] running.
+    ///
+    /// # Errors
+    ///
+    /// As [`offload`].
+    pub async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> Result<T, MatrixError> + Send + 'static,
+    ) -> Result<T, MatrixError> {
+        // Never closed, so this cannot fail; said rather than unwrapped.
+        let turn = self
+            .turns
+            .acquire_owned()
+            .await
+            .map_err(|_| MatrixError::internal("read admission closed"))?;
+        offload(self.metrics, BlockingTask::Read, move || {
+            let _turn = turn;
+            work()
+        })
+        .await
+    }
+
+    /// [`Self::run`] for a whole answer: `work` gives the body, and it is
+    /// written out as JSON in the same turn. For a large answer that is a
+    /// good part of the work, and `Json` would do it on the worker.
+    ///
+    /// # Errors
+    ///
+    /// As [`offload`], and `M_UNKNOWN` 500 if the body is not JSON.
+    pub async fn answer<T: serde::Serialize>(
+        self,
+        work: impl FnOnce() -> Result<T, MatrixError> + Send + 'static,
+    ) -> Result<Response, MatrixError> {
+        let body = self
+            .run(move || {
+                serde_json::to_vec(&work()?)
+                    .map_err(|error| MatrixError::internal(&error.to_string()))
+            })
+            .await?;
+        Ok(json_answer(body))
+    }
+
+    /// Turns nobody holds, for tests.
+    #[must_use]
+    pub fn free(&self) -> usize {
+        self.turns.available_permits()
+    }
+
+    /// Hold every turn until the guard drops, for tests: what a handler does
+    /// meanwhile, it does outside its turn.
+    ///
+    /// # Panics
+    ///
+    /// When a turn is taken already.
+    #[must_use]
+    pub fn hold_all(&self) -> impl Send + use<> {
+        let all = u32::try_from(READ_TURNS).unwrap_or(u32::MAX);
+        Arc::clone(&self.turns)
+            .try_acquire_many_owned(all)
+            .expect("no read is running")
+    }
+}
+
+/// A response whose body is JSON already.
+pub fn json_answer(body: impl Into<axum::body::Body>) -> Response {
+    let json = header::HeaderValue::from_static("application/json");
+    ([(header::CONTENT_TYPE, json)], body.into()).into_response()
+}
+
 /// Drive an async piece of work to completion on the blocking pool.
 ///
 /// For work that is mostly synchronous room work with an `.await` here and
@@ -193,4 +302,110 @@ where
         let _in_flight = metrics.blocking_started(task);
         handle.block_on(work)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// Reads that work until told to stop, on a runtime whose pool has one
+    /// thread more than there are turns.
+    struct Busy {
+        runtime: tokio::runtime::Runtime,
+        reads: ReadTurns,
+        metrics: Arc<Metrics>,
+        stop: Vec<mpsc::Sender<()>>,
+        asked: Vec<tokio::task::JoinHandle<Result<(), MatrixError>>>,
+    }
+
+    impl Busy {
+        fn with(reads: usize) -> Self {
+            let metrics = Arc::new(Metrics::new());
+            let mut busy = Self {
+                runtime: tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .max_blocking_threads(READ_TURNS + 1)
+                    .build()
+                    .unwrap(),
+                reads: ReadTurns::new(Arc::clone(&metrics)),
+                metrics,
+                stop: Vec::new(),
+                asked: Vec::new(),
+            };
+            for _ in 0..reads {
+                let (stop, stopped) = mpsc::channel::<()>();
+                let reads = busy.reads.clone();
+                busy.stop.push(stop);
+                busy.asked.push(busy.runtime.spawn(reads.run(move || {
+                    // Ends when the sender goes.
+                    let _ = stopped.recv();
+                    Ok(())
+                })));
+            }
+            busy
+        }
+
+        fn running(&self) -> u64 {
+            self.metrics.blocking_in_flight(BlockingTask::Read)
+        }
+
+        fn until(what: &str, done: impl Fn() -> bool) {
+            for _ in 0..10_000 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("never: {what}");
+        }
+    }
+
+    #[test]
+    fn a_flood_of_reads_leaves_the_pool_and_the_workers_to_others() {
+        let mut busy = Busy::with(4 * READ_TURNS);
+        let turns = READ_TURNS as u64;
+        Busy::until("every turn is taken", || busy.running() == turns);
+        // The worker is free to run this, and the pool has a thread for it.
+        busy.runtime.block_on(async {
+            tokio::spawn(tokio::task::spawn_blocking(|| ()))
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        assert_eq!(busy.running(), turns, "the rest wait as tasks");
+
+        busy.stop.clear();
+        for asked in busy.asked.drain(..) {
+            busy.runtime.block_on(asked).unwrap().unwrap();
+        }
+        assert_eq!(busy.reads.free(), READ_TURNS);
+    }
+
+    #[test]
+    fn a_read_whose_client_has_gone_keeps_its_turn_until_it_is_done() {
+        let mut busy = Busy::with(READ_TURNS + 1);
+        let turns = READ_TURNS as u64;
+        Busy::until("every turn is taken", || busy.running() == turns);
+        for asked in busy.asked.drain(..) {
+            asked.abort();
+            assert!(busy.runtime.block_on(asked).unwrap_err().is_cancelled());
+        }
+        assert_eq!(busy.running(), turns);
+        assert_eq!(busy.reads.free(), 0, "work without a client still counts");
+
+        busy.stop.clear();
+        Busy::until("the turns come back", || busy.reads.free() == READ_TURNS);
+        assert_eq!(busy.running(), 0);
+    }
+
+    #[test]
+    fn a_read_that_panics_gives_its_turn_back() {
+        let busy = Busy::with(0);
+        let read = busy.reads.clone().run::<()>(|| panic!("on purpose"));
+        let error = busy.runtime.block_on(read).unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(busy.reads.free(), READ_TURNS);
+    }
 }
