@@ -11,9 +11,9 @@
 //! not become an addressing one. The ID is random and opaque, and the mapping
 //! from ID to hash lives in the store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -231,6 +231,43 @@ pub struct Media {
     /// Serialises remote caching, so two fetches cannot each see room that
     /// only one of them can have. Held across blob writes, hence async.
     remote_write: tokio::sync::Mutex<()>,
+    /// What the last look over the records found to evict next, so that a
+    /// full cache does not read every record again for each item it takes
+    /// in. Derived, like `remote_bytes`, and never trusted over the store.
+    eviction: Mutex<EvictionPlan>,
+}
+
+/// Most evictions planned from one pass over the records. It bounds what the
+/// plan holds in memory, and is how many evictions share the cost of a pass.
+const EVICTION_PLAN_ITEMS: usize = 1024;
+
+/// The oldest cached remote items, and what one pass over the records said
+/// about who shares their blobs.
+///
+/// A blob may go only with the last record that names it, and a local upload
+/// may come to name a planned item's blob at any time. So a count here is
+/// kept only while nothing else has happened to its hash: every write or
+/// delete of a record calls [`EvictionPlan::touch`], which drops the count,
+/// and an item without one has the store asked about it instead.
+#[derive(Default)]
+struct EvictionPlan {
+    /// Oldest first.
+    queue: VecDeque<(String, MediaRecord)>,
+    /// How many records name each queued item's blob.
+    counts: HashMap<String, usize>,
+    /// Hashes touched while a pass is reading the records, which may or may
+    /// not have seen the change. `None` when no pass is running.
+    touched: Option<HashSet<String>>,
+}
+
+impl EvictionPlan {
+    /// A record naming `hash` was written or deleted by someone else.
+    fn touch(&mut self, hash: &str) {
+        self.counts.remove(hash);
+        if let Some(touched) = &mut self.touched {
+            touched.insert(hash.to_owned());
+        }
+    }
 }
 
 /// Most image decodes in flight at once.
@@ -277,6 +314,7 @@ impl Media {
             remote_cache_cap: None,
             remote_bytes: Mutex::new(None),
             remote_write: tokio::sync::Mutex::new(()),
+            eviction: Mutex::default(),
         }
     }
 
@@ -424,6 +462,7 @@ impl Media {
             &keys::media(media_id),
             &serde_json::to_vec(record)?,
         )?;
+        self.eviction_plan().touch(&record.hash);
         Ok(())
     }
 
@@ -524,6 +563,7 @@ impl Media {
             &keys::media(media_id),
             &serde_json::to_vec(&record)?,
         )?;
+        self.eviction_plan().touch(&hash);
         Ok(hash)
     }
 
@@ -678,8 +718,9 @@ impl Media {
         // Read before the write: the first read scans the records, and a scan
         // after the write would already count the item being added.
         let held = self.remote_held()?;
-        let prior = self
-            .record(&cache_id)?
+        let replaced = self.record(&cache_id)?;
+        let prior = replaced
+            .as_ref()
             .map_or(0, |record| u64::try_from(record.size).unwrap_or(u64::MAX));
         let hash = blake3::hash(bytes).to_hex().to_string();
         self.blobs.put(&hash, bytes).await?;
@@ -707,6 +748,13 @@ impl Media {
             &keys::media(&cache_id),
             &serde_json::to_vec(&record)?,
         )?;
+        {
+            let mut plan = self.eviction_plan();
+            plan.touch(&record.hash);
+            if let Some(replaced) = &replaced {
+                plan.touch(&replaced.hash);
+            }
+        }
         self.set_remote_held(held.saturating_sub(prior).saturating_add(size));
         self.evict_remote(&cache_id).await
     }
@@ -746,13 +794,62 @@ impl Media {
         let Some(cap) = self.remote_cache_cap else {
             return Ok(());
         };
-        if self.remote_held()? <= cap {
-            return Ok(());
+        while self.remote_held()? > cap {
+            let next = self.eviction_plan().queue.pop_front();
+            let Some((id, planned)) = next else {
+                if self.plan_eviction(keep)? == 0 {
+                    // Only what the cap must spare is left.
+                    break;
+                }
+                continue;
+            };
+            // The plan may be older than this item's last change. One that
+            // was fetched again is no longer the oldest, and a quarantined
+            // one is evidence, whenever it became that.
+            let Some(record) = self.record(&id)? else {
+                continue;
+            };
+            if id == keep
+                || record.quarantined_by.is_some()
+                || record.created_ts != planned.created_ts
+                || record.hash != planned.hash
+            {
+                continue;
+            }
+            // No count means the blob's other names may have changed since
+            // the pass, and then the delete asks the store.
+            let count = self.eviction_plan().counts.get(&record.hash).copied();
+            let mut counts: HashMap<_, _> = count
+                .map(|count| (record.hash.clone(), count))
+                .into_iter()
+                .collect();
+            // The delete takes the bytes off the running total itself.
+            if self
+                .delete_counted(&id, &record, &mut counts, false)
+                .await?
+            {
+                Self::discount(&mut self.eviction_plan().counts, &record.hash);
+            }
         }
-        let records = self.records()?;
-        // Counted from the same pass that lists the cache: asking the
-        // store again for every eviction, whether another record shares
-        // the blob, made evicting a cache cost its square.
+        Ok(())
+    }
+
+    /// Read the records once and plan the next evictions, sparing `keep`.
+    /// Returns how many items there are to evict.
+    fn plan_eviction(&self, keep: &str) -> Result<usize, MediaError> {
+        // From before the pass reads anything, so a change that the pass
+        // may have missed is known to have happened.
+        *self.eviction_plan() = EvictionPlan {
+            touched: Some(HashSet::new()),
+            ..EvictionPlan::default()
+        };
+        let records = match self.records() {
+            Ok(records) => records,
+            Err(error) => {
+                *self.eviction_plan() = EvictionPlan::default();
+                return Err(error);
+            }
+        };
         let mut counts = Self::hash_counts(&records);
         let mut cached: Vec<_> = records
             .into_iter()
@@ -762,16 +859,21 @@ impl Media {
                 id.contains('/') && id != keep && record.quarantined_by.is_none()
             })
             .collect();
-        cached.sort_by_key(|(id, record)| (record.created_ts.unwrap_or(0), id.clone()));
-        for (id, record) in cached {
-            if self.remote_held()? <= cap {
-                break;
-            }
-            // The delete takes the bytes off the running total itself.
-            self.delete_counted(&id, &record, &mut counts, false)
-                .await?;
-        }
-        Ok(())
+        cached.sort_by_cached_key(|(id, record)| (record.created_ts.unwrap_or(0), id.clone()));
+        cached.truncate(EVICTION_PLAN_ITEMS);
+        let mut plan = self.eviction_plan();
+        let touched = plan.touched.take().unwrap_or_default();
+        plan.counts = cached
+            .iter()
+            .filter(|(_, record)| !touched.contains(&record.hash))
+            .filter_map(|(_, record)| counts.remove_entry(&record.hash))
+            .collect();
+        plan.queue = cached.into();
+        Ok(plan.queue.len())
+    }
+
+    fn eviction_plan(&self) -> MutexGuard<'_, EvictionPlan> {
+        self.eviction.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Every blob this store's media records need, and which of them the
@@ -1027,8 +1129,12 @@ impl Media {
                 .await;
         }
         let mut counts = Self::hash_counts(&self.records()?);
-        self.delete_counted(media_id, &record, &mut counts, false)
-            .await
+        let deleted = self
+            .delete_counted(media_id, &record, &mut counts, false)
+            .await;
+        // Whatever it answered: the record goes before the bytes can fail.
+        self.eviction_plan().touch(&record.hash);
+        deleted
     }
 
     /// Delete every ID in `media_ids` that still has a record, and return
@@ -1055,10 +1161,11 @@ impl Media {
             let Some(record) = held.get(media_id.as_str()) else {
                 continue;
             };
-            if self
+            let gone = self
                 .delete_counted(media_id, record, &mut counts, false)
-                .await?
-            {
+                .await;
+            self.eviction_plan().touch(&record.hash);
+            if gone? {
                 deleted.push(media_id.clone());
             }
         }
@@ -1271,14 +1378,14 @@ impl Media {
         let mut purged = Vec::new();
         for (media_id, record) in &records {
             let old = record.created_ts.is_none_or(|ts| ts < before_ts);
-            if media_id.contains('/')
-                && !record.held()
-                && old
-                && self
+            if media_id.contains('/') && !record.held() && old {
+                let gone = self
                     .delete_counted(media_id, record, &mut counts, true)
-                    .await?
-            {
-                purged.push(media_id.clone());
+                    .await;
+                self.eviction_plan().touch(&record.hash);
+                if gone? {
+                    purged.push(media_id.clone());
+                }
             }
         }
         Ok(purged)
@@ -1866,6 +1973,198 @@ mod tests {
         let (record, bytes) = media.bytes(&local).await.unwrap();
         assert_eq!(bytes, b"shared bytes");
         assert!(media.blobs.get(&record.hash).await.unwrap().is_some());
+    }
+
+    async fn cache(media: &Media, id: &str, bytes: &[u8]) {
+        media
+            .put_remote("remote.example", id, bytes, "text/plain", None)
+            .await
+            .unwrap();
+    }
+
+    async fn upload(media: &Media, bytes: &[u8]) -> String {
+        media
+            .put(bytes, "text/plain", None, "@a:example.org", Quota::Exempt)
+            .await
+            .unwrap()
+    }
+
+    /// A full cache evicts for every item it takes in, and that must not
+    /// read every media record, this server's own uploads included, each
+    /// time.
+    #[tokio::test]
+    async fn a_full_remote_cache_does_not_read_every_record_for_each_new_item() {
+        const LOCAL: usize = 300;
+        // More than one pass plans, so the next one is needed too.
+        const CACHED: usize = EVICTION_PLAN_ITEMS + 100;
+        const FETCHED: usize = CACHED;
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(10 * CACHED as u64));
+        let mut local = Vec::new();
+        for index in 0..LOCAL {
+            local.push(upload(&media, format!("local {index}").as_bytes()).await);
+        }
+        for index in 0..CACHED {
+            cache(
+                &media,
+                &format!("old{index}"),
+                format!("{index:010}").as_bytes(),
+            )
+            .await;
+        }
+
+        let scanned = media.store.scanned();
+        for index in 0..FETCHED {
+            cache(
+                &media,
+                &format!("new{index}"),
+                format!("new{index:07}").as_bytes(),
+            )
+            .await;
+            assert!(media.remote_held().unwrap() <= 10 * CACHED as u64);
+            let plan = media.eviction_plan();
+            assert!(plan.queue.len() < EVICTION_PLAN_ITEMS);
+            assert!(plan.counts.len() <= EVICTION_PLAN_ITEMS);
+        }
+        let scanned = media.store.scanned() - scanned;
+
+        let records = media.records().unwrap();
+        assert_eq!(records.len(), LOCAL + CACHED, "one out for each one in");
+        for id in &local {
+            assert!(media.bytes(id).await.is_ok(), "no local upload is evicted");
+        }
+        // Two passes plan all of these evictions.
+        assert!(
+            scanned <= 2 * (LOCAL + CACHED + 1) as u64,
+            "{FETCHED} fetches into a full cache scanned {scanned} media rows"
+        );
+    }
+
+    /// The plan outlives the fetch that made it, so what happens to a
+    /// planned item's bytes in between must still count: a local upload of
+    /// the same bytes keeps them, and so does a quarantine.
+    #[tokio::test]
+    async fn a_planned_eviction_spares_bytes_that_gained_an_owner() {
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(50));
+        for index in 0..6 {
+            cache(
+                &media,
+                &format!("i{index}"),
+                format!("{index:010}").as_bytes(),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // i0 went, and i1 to i4 are next.
+        assert!(media.record("remote.example/i0").unwrap().is_none());
+        let local = upload(&media, b"0000000001").await;
+        media
+            .set_quarantine("remote.example/i2", Some("@admin:example.org"))
+            .unwrap();
+        // Cached again, so it is the newest now and not the third oldest.
+        cache(&media, "i3", b"0000000003").await;
+
+        cache(&media, "i6", b"0000000006").await;
+        assert!(media.record("remote.example/i1").unwrap().is_none());
+        assert_eq!(media.bytes(&local).await.unwrap().1, b"0000000001");
+        cache(&media, "i7", b"0000000007").await;
+        let left: Vec<_> = media
+            .records()
+            .unwrap()
+            .into_iter()
+            .filter_map(|(id, _)| Some(id.strip_prefix("remote.example/")?.to_owned()))
+            .collect();
+        assert_eq!(left, ["i2", "i3", "i5", "i6", "i7"]);
+        assert!(
+            media
+                .blobs
+                .has(&media.record("remote.example/i2").unwrap().unwrap().hash)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Uploads, fetches, deletes and quarantines in a fixed random order,
+    /// over so few different contents that most blobs are shared. After each
+    /// step the cap holds, the oldest went first, every record still has its
+    /// bytes and no bytes are left without a record.
+    #[tokio::test]
+    async fn eviction_keeps_records_and_bytes_in_step_in_any_order() {
+        const CAP: u64 = 120;
+        let (dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(CAP));
+        let mut local: Vec<String> = Vec::new();
+        let mut seed = 0x9e37_79b9_u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for step in 0..3_000_u64 {
+            let bytes = format!("{:010}", random(20));
+            let id = format!("i{}", random(60));
+            let cached = Media::remote_id("remote.example", &id);
+            match random(12) {
+                0 => local.push(upload(&media, bytes.as_bytes()).await),
+                1 if !local.is_empty() => {
+                    let index = usize::try_from(random(local.len() as u64)).unwrap();
+                    assert!(media.delete(&local.swap_remove(index)).await.unwrap());
+                }
+                2 => {
+                    media.delete_many(&[cached]).await.unwrap();
+                }
+                3 if step % 5 == 0 => {
+                    media
+                        .set_quarantine(&cached, Some("@a:example.org"))
+                        .unwrap();
+                }
+                4 | 5 => {
+                    media.set_quarantine(&cached, None).unwrap();
+                }
+                6 if step % 7 == 0 => {
+                    media
+                        .purge_remote(now_millis().saturating_sub(2))
+                        .await
+                        .unwrap();
+                }
+                // As the routes do: what is cached is not fetched.
+                _ if media.record(&cached).unwrap().is_none() => {
+                    cache(&media, &id, bytes.as_bytes()).await;
+                    let remote: Vec<_> = media
+                        .records()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|(id, _)| id.contains('/'))
+                        .collect();
+                    let held: u64 = remote.iter().map(|(_, record)| record.size as u64).sum();
+                    assert_eq!(media.remote_held().unwrap(), held, "step {step}");
+                    let spared = remote
+                        .iter()
+                        .all(|(id, record)| *id == cached || record.quarantined_by.is_some());
+                    assert!(held <= CAP || spared, "step {step}: {held} bytes cached");
+                }
+                _ => {}
+            }
+            let records = media.records().unwrap();
+            for id in &local {
+                assert!(records.iter().any(|(held, _)| held == id), "step {step}");
+            }
+            let wanted: std::collections::BTreeSet<_> =
+                records.into_iter().map(|(_, record)| record.hash).collect();
+            assert_eq!(blob_names(&dir.path().join("media")), wanted, "step {step}");
+        }
+    }
+
+    fn blob_names(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                names.extend(blob_names(&entry.path()));
+            } else {
+                names.insert(entry.file_name().into_string().unwrap());
+            }
+        }
+        names
     }
 
     #[test]
