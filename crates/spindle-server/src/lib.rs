@@ -107,6 +107,7 @@ pub mod server_notices;
 pub mod shared_secret_registration;
 pub mod signing;
 pub mod sliding;
+mod staggered;
 pub mod state_res;
 pub mod state_res_v1;
 pub mod stream;

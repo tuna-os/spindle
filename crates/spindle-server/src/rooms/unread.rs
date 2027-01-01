@@ -685,7 +685,7 @@ impl Rooms {
             .push(event_id);
     }
 
-    fn rewrite_count(&self, room_id: &str) -> u64 {
+    pub(super) fn rewrite_count(&self, room_id: &str) -> u64 {
         self.rewrites
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -695,7 +695,7 @@ impl Rooms {
 
     /// The events of `room_id` redacted since the count was `seen`; `None`
     /// if that can no longer be told.
-    fn rewrites_since(&self, room_id: &str, seen: u64) -> Option<Vec<String>> {
+    pub(super) fn rewrites_since(&self, room_id: &str, seen: u64) -> Option<Vec<String>> {
         self.rewrites
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -723,6 +723,10 @@ impl Rooms {
             .entry(room_id.to_owned())
             .or_default()
             .drop_all();
+        self.thread_tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_room(room_id);
         self.purged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -1066,6 +1066,31 @@ pub(crate) struct KnownRooms<'a> {
     pub departed: &'a [String],
 }
 
+impl<'a> KnownRooms<'a> {
+    /// The joined and the departed among them that had an event in
+    /// `(since, until]`. Asked for all of them together: each on its own is
+    /// a scan for every room the asker is in, on every sync.
+    fn touched(
+        self,
+        state: &AppState,
+        since: u64,
+        until: u64,
+    ) -> Result<(Vec<&'a String>, Vec<&'a String>), MatrixError> {
+        let all = self.joined.iter().chain(self.departed);
+        let touched = state
+            .rooms
+            .changed_rooms(all.map(String::as_str), since, until)
+            .map_err(room_error)?;
+        let of = |rooms: &'a [String]| {
+            rooms
+                .iter()
+                .filter(|room_id| touched.contains(*room_id))
+                .collect()
+        };
+        Ok((of(self.joined), of(self.departed)))
+    }
+}
+
 /// The device-list updates in `(since, until]` for `identity`, as Synapse
 /// computes them (#904).
 ///
@@ -1098,7 +1123,7 @@ pub(crate) struct KnownRooms<'a> {
 /// left: someone who joined it after that is none of their business.
 ///
 /// `known` is the asker's rooms when the caller has already read them:
-/// classic `/sync` has, and reading the membership index again cost a row
+/// both kinds of sync have, and reading the membership index again cost a row
 /// per room on every sync (`sync_cost.rs`).
 pub(crate) fn device_list_updates(
     state: &AppState,
@@ -1118,7 +1143,12 @@ pub(crate) fn device_list_updates(
             departed: &read.1,
         }
     };
-    let mine: std::collections::HashSet<&str> = known.joined.iter().map(String::as_str).collect();
+    // Built when somebody's rooms are compared with the asker's, which a
+    // window where nobody's devices or rooms changed never does.
+    let mine = std::cell::LazyCell::new(|| {
+        let joined = known.joined.iter().map(String::as_str);
+        joined.collect::<std::collections::HashSet<&str>>()
+    });
     let in_room =
         |membership: Option<&str>| matches!(membership, Some("join" | "invite" | "knock"));
     let mut changed = std::collections::BTreeSet::new();
@@ -1128,7 +1158,9 @@ pub(crate) fn device_list_updates(
     // membership scan for each of them below.
     let mut sharing = std::collections::HashSet::new();
 
-    for &room_id in &mine {
+    // Only a room with an event in the window can have a member who moved.
+    let (joined, departed) = known.touched(state, since, until)?;
+    for room_id in joined {
         let moves = state
             .rooms
             .membership_moves(room_id, since, until)
@@ -1153,7 +1185,7 @@ pub(crate) fn device_list_updates(
             }
         }
     }
-    for room_id in known.departed {
+    for room_id in departed {
         let moves = state
             .rooms
             .membership_moves(room_id, since, until)

@@ -858,6 +858,8 @@ pub(crate) async fn room_state(
     let reads = state.reads.of(&origin);
     reads
         .answer(move || {
+            // Settled again: the wait for a turn can be long.
+            origin_may_read_room(&state, &room_id, &origin)?;
             let (pdus, auth_chain) = state
                 .rooms
                 .federation_state(&room_id, &query.event_id)
@@ -893,6 +895,8 @@ pub(crate) async fn room_state_ids(
     let reads = state.reads.of(&origin);
     reads
         .answer(move || {
+            // Settled again: the wait for a turn can be long.
+            origin_may_read_room(&state, &room_id, &origin)?;
             let (pdus, auth_chain) = state
                 .rooms
                 .federation_state(&room_id, &query.event_id)

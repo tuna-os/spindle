@@ -239,8 +239,8 @@ impl FjallStore {
         self.scanned.load(Ordering::Relaxed)
     }
 
-    /// Prefix scans opened since this store was opened, those that found
-    /// nothing included.
+    /// Scans opened since this store was opened, of a prefix or of a range
+    /// in one, those that found nothing included.
     #[must_use]
     pub fn scans(&self) -> u64 {
         self.scans.load(Ordering::Relaxed)
@@ -1141,6 +1141,7 @@ impl ReadView for FjallStore {
     }
 
     fn scan_from(&self, prefix: &[u8], start: &[u8]) -> Result<Vec<Record>, StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut out = Vec::new();
         for pair in self.partition.range(start.to_vec()..) {
             let (key, value) = pair.into_inner()?;
@@ -1162,6 +1163,7 @@ impl ReadView for FjallStore {
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<Record>, StoreError> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
         let mut out = Vec::new();
         for pair in self.partition.range(start.to_vec()..end.to_vec()) {
             let (key, value) = pair.into_inner()?;

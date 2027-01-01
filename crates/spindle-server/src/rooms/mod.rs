@@ -15,7 +15,7 @@
 //! room is loaded once and kept, which is the shape SPEC §15's per-room executor
 //! takes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -123,8 +123,8 @@ enum ServerWitness {
     Nobody([u8; 32]),
 }
 
-/// A room's joined user IDs, with the state root they were read from.
-type MemberIds = ([u8; 32], Arc<Roster>);
+/// A room's roster, with the state it was read from.
+type MemberIds = (StateSnapshot, Arc<Roster>);
 
 /// Who is in a room and who is asked in, read once per state root.
 ///
@@ -145,13 +145,71 @@ pub struct Roster {
     /// order is Synapse's (its room summary sorts by stream ordering), so a
     /// client names an unnamed room alike on both servers.
     pub heroes: Vec<Hero>,
+    /// Where each of `joined`, in the same order, has its member event in
+    /// the room's log, and each of `invited`. What [`Rooms::advance_roster`]
+    /// needs to find the heroes again without reading every member.
+    joined_at: Arc<Vec<i64>>,
+    invited_at: Arc<Vec<i64>>,
 }
+
+/// `ids`, sorted, and the log position of each, after `moved`: for a user
+/// whose member event changed, their new position, or `None` for one who is
+/// not in this list now. The IDs are shared, not copied, when nobody came or
+/// went.
+fn move_members(
+    ids: &Arc<Vec<String>>,
+    at: &[i64],
+    moved: &BTreeMap<&str, Option<i64>>,
+) -> (Arc<Vec<String>>, Arc<Vec<i64>>) {
+    let place = |user: &str| ids.binary_search_by(|held| held.as_str().cmp(user));
+    if moved
+        .iter()
+        .all(|(user, li)| place(user).is_ok() == li.is_some())
+    {
+        let mut at = at.to_vec();
+        for (user, li) in moved {
+            if let (Ok(index), Some(li)) = (place(user), li) {
+                at[index] = *li;
+            }
+        }
+        return (Arc::clone(ids), Arc::new(at));
+    }
+    let mut out = (
+        Vec::with_capacity(ids.len() + moved.len()),
+        Vec::with_capacity(ids.len() + moved.len()),
+    );
+    let mut push = |user: &str, li: i64| {
+        out.0.push(user.to_owned());
+        out.1.push(li);
+    };
+    let mut moved = moved.iter().peekable();
+    for (user, li) in ids.iter().zip(at) {
+        while let Some((newcomer, place)) = moved.next_if(|(other, _)| **other < user.as_str()) {
+            if let Some(place) = place {
+                push(newcomer, *place);
+            }
+        }
+        match moved.next_if(|(other, _)| **other == user.as_str()) {
+            Some((_, Some(place))) => push(user, *place),
+            Some((_, None)) => {}
+            None => push(user, *li),
+        }
+    }
+    for (newcomer, place) in moved {
+        if let Some(place) = place {
+            push(newcomer, *place);
+        }
+    }
+    (Arc::new(out.0), Arc::new(out.1))
+}
+
+/// How many heroes a [`Roster`] holds.
+const HEROES: usize = 6;
 
 /// Keep `hero` among `candidates` if it is one of the six members whose
 /// member events came first: the [`Roster::heroes`] of one membership.
 /// Built only when it is kept, so a large room renders six profiles.
-fn keep_earliest(candidates: &mut Vec<(i64, Hero)>, li: i64, hero: impl FnOnce() -> Hero) {
-    const HEROES: usize = 6;
+fn keep_earliest<T>(candidates: &mut Vec<(i64, T)>, li: i64, hero: impl FnOnce() -> T) {
     if candidates.len() < HEROES {
         candidates.push((li, hero()));
         return;
@@ -174,6 +232,18 @@ pub struct Hero {
     pub displayname: Option<String>,
     pub avatar_url: Option<String>,
 }
+
+impl Hero {
+    /// `user_id` as their member event `event` shows them.
+    fn of(user_id: &str, event: &Value) -> Self {
+        Self {
+            user_id: user_id.to_owned(),
+            displayname: event["content"]["displayname"].as_str().map(str::to_owned),
+            avatar_url: event["content"]["avatar_url"].as_str().map(str::to_owned),
+        }
+    }
+}
+
 /// Remote domains to fan out to, and the state root they were read from.
 type Destinations = ([u8; 32], Arc<Vec<String>>);
 
@@ -197,6 +267,7 @@ mod server_visibility;
 mod state_delta;
 pub(crate) mod sticky;
 mod synapse_positions;
+mod threads;
 mod unread;
 
 pub use admin::AdminTimelineEntry;
@@ -267,6 +338,9 @@ pub struct Rooms {
     /// The redactions each tally in [`Self::highlights`] has yet to take in.
     /// Taken on its own, briefly.
     rewrites: Mutex<HashMap<String, Rewrites>>,
+    /// What was read of the replies of each long thread. Checked against
+    /// [`Self::rewrites`], which is taken inside it; held briefly.
+    thread_tallies: Mutex<threads::ThreadTallies>,
     /// Head-event timestamp per room, kept warm on append.
     ///
     /// The sliding-sync room list sorts by recency, so every request reads
@@ -477,12 +551,12 @@ pub struct SyncResult {
 /// A user's rooms by their membership in each, from one scan of the
 /// membership index.
 #[derive(Default)]
-struct Memberships {
-    joined: Vec<String>,
-    invited: Vec<String>,
+pub(crate) struct Memberships {
+    pub(crate) joined: Vec<String>,
+    pub(crate) invited: Vec<String>,
     knocked: Vec<String>,
     /// Left or banned from: the rooms of the `leave` section.
-    departed: Vec<String>,
+    pub(crate) departed: Vec<String>,
 }
 
 impl SyncResult {
@@ -802,6 +876,7 @@ impl Rooms {
             purged: Mutex::new(HashSet::new()),
             highlights: Mutex::new(HashMap::new()),
             rewrites: Mutex::new(HashMap::new()),
+            thread_tallies: Mutex::new(threads::ThreadTallies::default()),
             last_activity: Mutex::new(HashMap::new()),
             departures: Mutex::new(HashMap::new()),
             bump_stamps: Mutex::new(HashMap::new()),
@@ -2838,7 +2913,7 @@ impl Rooms {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(room_id)
-            .filter(|(built_from, _)| *built_from == root)
+            .filter(|(built_from, _)| *built_from.root().as_bytes() == root)
             .map(|(_, roster)| Arc::clone(roster)))
     }
 
@@ -2903,10 +2978,128 @@ impl Rooms {
         let number = 1 + turn
             .started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Root and members again, under one lock, so the roster is cached
-        // against the state it was built from even if the state moved since.
-        let (root, members) = self.with_room_read(room_id, |_, log| {
-            let root = log.current_state().map(|state| *state.root().as_bytes());
+        let held = self
+            .member_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(room_id)
+            .cloned();
+        let built = match held {
+            Some((state, roster)) => self.advance_roster(room_id, &state, &roster)?,
+            None => self.read_roster(room_id)?,
+        };
+        let Some((state, roster)) = built else {
+            return Ok(Arc::new(Roster::default()));
+        };
+        let roster = Arc::new(roster);
+        self.member_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(room_id.to_owned(), (state, Arc::clone(&roster)));
+        *last = Some((number, Arc::clone(&roster)));
+        Ok(roster)
+    }
+
+    /// The roster of the room as it is now, from `held`, the one of its
+    /// earlier state `was`. `None` is a room with no state.
+    ///
+    /// Reads the member events that differ between the two states and those
+    /// of the heroes, and no others. Every state event makes the held roster
+    /// stale, and reading every member again for each made one join, or one
+    /// change of name, in a large room cost what the whole room did.
+    fn advance_roster(
+        &self,
+        room_id: &str,
+        was: &StateSnapshot,
+        held: &Roster,
+    ) -> Result<Option<(StateSnapshot, Roster)>, RoomError> {
+        let member = |user_id: &str| StateKey::new("m.room.member", user_id);
+        let Some((state, changed)) = self.with_room_read(room_id, |_, log| {
+            let Some(state) = log.current_state() else {
+                return Ok(None);
+            };
+            let mut changed: BTreeMap<String, Option<(String, i64)>> = BTreeMap::new();
+            let placed = |event_id: &str| {
+                let li = log
+                    .get(&EventId::new(event_id))
+                    .map_or(i64::MAX, |entry| entry.li.get());
+                (event_id.to_owned(), li)
+            };
+            for (key, _, now) in was.diff(state) {
+                if key.event_type().as_str() == "m.room.member" {
+                    changed.insert(key.state_key().to_owned(), now.map(placed));
+                }
+            }
+            // An event the log did not hold may have reached it since.
+            for (ids, at) in [
+                (&held.joined, &held.joined_at),
+                (&held.invited, &held.invited_at),
+            ] {
+                for (user_id, _) in ids.iter().zip(at.iter()).filter(|(_, li)| **li == i64::MAX) {
+                    if !changed.contains_key(user_id)
+                        && let Some(event_id) = state.get(&member(user_id))
+                    {
+                        changed.insert(user_id.clone(), Some(placed(event_id)));
+                    }
+                }
+            }
+            Ok(Some((state.clone(), changed)))
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut joined: BTreeMap<&str, Option<i64>> = BTreeMap::new();
+        let mut invited: BTreeMap<&str, Option<i64>> = BTreeMap::new();
+        for (user_id, now) in &changed {
+            let (mut joined_at, mut invited_at) = (None, None);
+            if let Some((event_id, li)) = now {
+                let event = self.read_event(room_id, &EventId::new(event_id.as_str()))?;
+                match event["content"]["membership"].as_str() {
+                    Some(JOIN_STR) => joined_at = Some(*li),
+                    Some(INVITE_STR) => invited_at = Some(*li),
+                    _ => {}
+                }
+            }
+            joined.insert(user_id, joined_at);
+            invited.insert(user_id, invited_at);
+        }
+        let (joined, joined_at) = move_members(&held.joined, &held.joined_at, &joined);
+        let (invited, invited_at) = move_members(&held.invited, &held.invited_at, &invited);
+        let mut heroes = Vec::new();
+        for (ids, at) in [(&joined, &joined_at), (&invited, &invited_at)] {
+            let mut first: Vec<(i64, &String)> = Vec::new();
+            for (user_id, li) in ids.iter().zip(at.iter()) {
+                keep_earliest(&mut first, *li, || user_id);
+            }
+            first.sort_unstable_by_key(|(li, _)| *li);
+            for (_, user_id) in first {
+                if heroes.len() < HEROES
+                    && let Some(event_id) = state.get(&member(user_id))
+                {
+                    let event = self.read_event(room_id, &EventId::new(event_id))?;
+                    heroes.push(Hero::of(user_id, &event));
+                }
+            }
+        }
+        Ok(Some((
+            state,
+            Roster {
+                joined,
+                invited,
+                heroes,
+                joined_at,
+                invited_at,
+            },
+        )))
+    }
+
+    /// The roster of the room as it is now, from every member's event.
+    /// `None` is a room with no state.
+    fn read_roster(&self, room_id: &str) -> Result<Option<(StateSnapshot, Roster)>, RoomError> {
+        // State and members under one lock, so the roster is cached against
+        // the state it was built from even if the state moved since.
+        let (state, members) = self.with_room_read(room_id, |_, log| {
+            let state = log.current_state().cloned();
             let members = current_state(log)
                 .into_iter()
                 .filter(|(key, _)| key.event_type().as_str() == "m.room.member")
@@ -2919,13 +3112,13 @@ impl Rooms {
                     (key.state_key().to_owned(), event_id, li)
                 })
                 .collect::<Vec<_>>();
-            Ok((root, members))
+            Ok((state, members))
         })?;
-        let Some(root) = root else {
-            return Ok(Arc::new(Roster::default()));
+        let Some(state) = state else {
+            return Ok(None);
         };
-        let mut joined = Vec::new();
-        let mut invited = Vec::new();
+        let (mut joined, mut joined_at) = (Vec::new(), Vec::new());
+        let (mut invited, mut invited_at) = (Vec::new(), Vec::new());
         let mut invited_heroes = Vec::new();
         let mut heroes = Vec::new();
         for (user_id, event_id, li) in members {
@@ -2933,19 +3126,17 @@ impl Rooms {
             // established above, and `event` re-proves it under the room
             // lock once per member.
             let event = self.read_event(room_id, &EventId::new(event_id.as_str()))?;
-            let hero = || Hero {
-                user_id: user_id.clone(),
-                displayname: event["content"]["displayname"].as_str().map(str::to_owned),
-                avatar_url: event["content"]["avatar_url"].as_str().map(str::to_owned),
-            };
+            let hero = || Hero::of(&user_id, &event);
             match event["content"]["membership"].as_str() {
                 Some(JOIN_STR) => {
                     keep_earliest(&mut heroes, li, hero);
                     joined.push(user_id);
+                    joined_at.push(li);
                 }
                 Some(INVITE_STR) => {
                     keep_earliest(&mut invited_heroes, li, hero);
                     invited.push(user_id);
+                    invited_at.push(li);
                 }
                 _ => {}
             }
@@ -2957,18 +3148,17 @@ impl Rooms {
             .chain(invited_heroes)
             .map(|(_, hero)| hero)
             .collect();
-        heroes.truncate(6);
-        let roster = Arc::new(Roster {
-            joined: Arc::new(joined),
-            invited: Arc::new(invited),
-            heroes,
-        });
-        self.member_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(room_id.to_owned(), (root, Arc::clone(&roster)));
-        *last = Some((number, Arc::clone(&roster)));
-        Ok(roster)
+        heroes.truncate(HEROES);
+        Ok(Some((
+            state,
+            Roster {
+                joined: Arc::new(joined),
+                invited: Arc::new(invited),
+                heroes,
+                joined_at: Arc::new(joined_at),
+                invited_at: Arc::new(invited_at),
+            },
+        )))
     }
 
     /// Whether the rules would let `sender` set this state event now. The
@@ -3157,6 +3347,12 @@ impl Rooms {
     ///
     /// Returns [`RoomError`] if the room or the event is unknown.
     pub fn event(&self, room_id: &str, event_id: &str) -> Result<Value, RoomError> {
+        let raw = self.served_body(room_id, event_id)?;
+        Ok(stamp(serde_json::from_slice(&raw)?, event_id))
+    }
+
+    /// The stored body of an event that clients may be served, unparsed.
+    fn served_body(&self, room_id: &str, event_id: &str) -> Result<Vec<u8>, RoomError> {
         // The room has to exist before its events can be looked up, or an
         // unknown room would answer "no such event" and a client could not
         // tell the two apart.
@@ -3179,11 +3375,8 @@ impl Rooms {
             }
             Ok(())
         })?;
-        let mut event = self.read_event(room_id, &EventId::new(event_id))?;
-        if let Some(object) = event.as_object_mut() {
-            object.insert("event_id".to_owned(), Value::String(event_id.to_owned()));
-        }
-        Ok(event)
+        spindle_store::ReadView::get(self.store.as_ref(), &event_body_key(room_id, event_id))?
+            .ok_or_else(|| RoomError::MissingBody(event_id.to_owned()))
     }
 
     /// One event as a federation peer must see it: the stored PDU, exactly
@@ -3394,7 +3587,7 @@ impl Rooms {
             if rel_type.is_some_and(|wanted| stored_type != wanted) {
                 continue;
             }
-            let event = self.event(room_id, &event_id)?;
+            let event = self.event(room_id, event_id)?;
 
             // Redacted: `m.relates_to` is gone from content, so this is no
             // longer a relation to anything.
@@ -3418,120 +3611,6 @@ impl Rooms {
             next,
             first,
         })
-    }
-
-    /// A room's thread roots, most recently active first.
-    ///
-    /// The ordering the spec asks for is by *latest activity in the thread*,
-    /// not by when the root was sent, so the sort key is the highest `li`
-    /// among a root's live `m.thread` children. That key is free here: the
-    /// relation index is keyed by room and ends in `li`, so one prefix scan
-    /// over the room hands back every relation already in log order and the
-    /// last row for a target is that thread's latest reply. No `latest_event`
-    /// column has to be maintained, and nothing can drift out of step with
-    /// the events themselves.
-    ///
-    /// **The root comes out of the child's `content`, not out of the key.**
-    /// Both name the same event, but reading it from content makes redaction
-    /// handle itself: redaction strips `m.relates_to`, so a redacted reply
-    /// stops counting toward the thread it was in — the same rule
-    /// [`Rooms::relations`] and [`Rooms::bundle_relations`] apply, and the
-    /// reason all three agree about what a thread contains.
-    ///
-    /// `participated` is the spec's definition and Synapse's: the viewer sent
-    /// a reply in the thread, **or** sent the root itself. Applied here rather
-    /// than by the caller so that the filter and the
-    /// `current_user_participated` flag the bundle carries cannot disagree.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RoomError`] if the room is unknown or the index cannot be
-    /// read.
-    pub fn threads(
-        &self,
-        room_id: &str,
-        viewer: &str,
-        participated_only: bool,
-        from: Option<i64>,
-        limit: usize,
-    ) -> Result<(Vec<Value>, Option<i64>), RoomError> {
-        // The room has to exist, for the reason `relations` gives: an unknown
-        // room must not answer "no threads".
-        self.with_room_read(room_id, |_, _| Ok(()))?;
-
-        let prefix =
-            spindle_core::keys::room_prefix(spindle_core::keys::Keyspace::Relation, room_id);
-        let rows = spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?;
-        let erased = self.erased_users()?;
-
-        // root event id -> (latest reply's li, viewer replied in it)
-        let mut roots: HashMap<String, (i64, bool)> = HashMap::new();
-        for (key, value) in rows {
-            let Some(li) = spindle_core::keys::li_from_key(&key) else {
-                continue;
-            };
-            let Some((rel_type, event_id)) = decode_relation(&value) else {
-                continue;
-            };
-            // Filtered off the index value before the body is read, so a room
-            // full of reactions costs one comparison each rather than a load.
-            if rel_type != "m.thread" {
-                continue;
-            }
-            let reply = match self.event(room_id, &event_id) {
-                Ok(reply) => reply,
-                // A purged reply cannot say what it replied to. Skipped, not
-                // an error -- the thread's other replies still describe it.
-                Err(RoomError::MissingBody(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            let reply = match &erased {
-                Some(erased) => self.prune_erased_with(erased, viewer, room_id, reply)?,
-                None => reply,
-            };
-            let Some((_, root)) = relates_to(&reply["content"]) else {
-                continue;
-            };
-            let replied = reply["sender"].as_str() == Some(viewer);
-            let entry = roots.entry(root).or_insert((li, false));
-            entry.0 = entry.0.max(li);
-            entry.1 |= replied;
-        }
-
-        // Descending by latest reply. No tie-break is needed and none would
-        // ever fire: an `li` names one event, so two threads cannot share a
-        // latest reply.
-        let mut ordered: Vec<(i64, String, bool)> = roots
-            .into_iter()
-            .map(|(root, (li, replied))| (li, root, replied))
-            .collect();
-        ordered.sort_unstable_by(|left, right| right.0.cmp(&left.0));
-
-        let mut out = Vec::new();
-        let mut next = None;
-        for (li, root, replied) in ordered {
-            // Mirrors `relations`, reflected: that scan runs forward and
-            // resumes above the token, this one runs backward and resumes
-            // below it.
-            if from.is_some_and(|from| li >= from) {
-                continue;
-            }
-            let event = match self.event(room_id, &root) {
-                Ok(event) => event,
-                // A thread whose root has been purged has nothing to list.
-                Err(RoomError::MissingBody(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            if participated_only && !replied && event["sender"].as_str() != Some(viewer) {
-                continue;
-            }
-            if out.len() == limit {
-                next = Some(li + 1);
-                break;
-            }
-            out.push(event);
-        }
-        Ok((out, next))
     }
 
     /// The events around one event, and the room's state as it stood there.
@@ -4906,11 +4985,22 @@ impl Rooms {
         self.checkpoint_stream_position(position)?;
         // One scan of the membership index for every section, not one each.
         let memberships = self.memberships(user_id)?;
-        let invited = self.invited_since(user_id, memberships.invited, since, position)?;
+        // And one look at the stream for which of them to ask at all.
+        let moved = match since {
+            None => None,
+            Some(since) => self.moved_rooms(
+                since,
+                position,
+                memberships.joined.len() + memberships.invited.len() + memberships.departed.len(),
+            )?,
+        };
+        let moved = moved.as_ref();
+        let invited = self.invited_since(user_id, memberships.invited, since, position, moved)?;
 
         // The range each room is asked about. `None` on an initial sync,
         // which reads tails instead and has no range to walk.
         let range = since.map(|since| (since, position));
+        let resynced = range.is_some_and(|(since, until)| self.any_resynced_between(since, until));
 
         let mut rooms = Vec::new();
         for room_id in &memberships.joined {
@@ -4927,6 +5017,9 @@ impl Rooms {
                         self.member_tail(room_id, user_id, timeline_limit)?;
                     (events, limited, prev_batch, true, Vec::new())
                 }
+                // Nothing happened here, as in nearly all of them, and it is
+                // not owed afresh: what `incremental_window` would find.
+                Some(_) if quiet(moved, room_id) && !resynced => continue,
                 Some((since, until)) => {
                     self.incremental_window(room_id, user_id, since, until, timeline_limit)?
                 }
@@ -4968,7 +5061,7 @@ impl Rooms {
             });
         }
 
-        let mut left = self.left_rooms(user_id, memberships.departed, range)?;
+        let mut left = self.left_rooms(user_id, memberships.departed, range, moved)?;
         // The timeline only: Synapse's `filter_events_for_client` sees the
         // timeline, never the state block, and pruning state would serve a
         // later joiner an erased user's `m.room.encryption` as `{}`.
@@ -5053,6 +5146,7 @@ impl Rooms {
         invited: Vec<String>,
         since: Option<u64>,
         until: u64,
+        moved: Option<&HashSet<String>>,
     ) -> Result<Vec<String>, RoomError> {
         let Some(since) = since else {
             return Ok(invited);
@@ -5066,6 +5160,9 @@ impl Rooms {
                 {
                     changed.push(room_id);
                 }
+                continue;
+            }
+            if quiet(moved, &room_id) {
                 continue;
             }
             let Some(membership_li) = self.membership_li(&room_id, user_id)? else {
@@ -5118,9 +5215,13 @@ impl Rooms {
         user_id: &str,
         departed: Vec<String>,
         range: Option<(u64, u64)>,
+        moved: Option<&HashSet<String>>,
     ) -> Result<Vec<SyncRoom>, RoomError> {
         let mut out = Vec::new();
         for room_id in departed {
+            if range.is_some() && quiet(moved, &room_id) {
+                continue;
+            }
             // An incremental sync says nothing about a room the user left
             // long ago, for the same reason it says nothing about a joined
             // room where nothing happened -- and asks that first, as a scan
@@ -5685,6 +5786,58 @@ impl Rooms {
         Ok(out)
     }
 
+    /// The rooms, anybody's, that had an event in `(since, until]`, for a
+    /// caller about to ask [`Self::room_slice`] about `asking` of its own:
+    /// the ones not named here have nothing in the range. `None` when that
+    /// is not worth finding out, or cannot be: then every room is asked.
+    ///
+    /// A waiting sync is a few positions behind the stream, and its user can
+    /// be in thousands of rooms. Asking each room what it did in the range
+    /// is a scan per room, on every wake, to hear "nothing" from all but
+    /// one or two. The stream says it in as many rows as it has positions in
+    /// the range -- and no more: it is other people's traffic, so a range
+    /// with more positions than the scans would cost is not read. That is
+    /// what keeps a client that comes back after a week in a quiet room from
+    /// paying for the week of everybody else.
+    ///
+    /// A room's row and the stream's are written in one batch, and `until`
+    /// is a position the watermark has passed, so a room with a row in the
+    /// range is always named. The other way round does not matter: a room
+    /// named for a row a purge left behind is asked, and has nothing.
+    fn moved_rooms(
+        &self,
+        since: u64,
+        until: u64,
+        asking: usize,
+    ) -> Result<Option<HashSet<String>>, RoomError> {
+        let positions = usize::try_from(until.saturating_sub(since)).unwrap_or(usize::MAX);
+        if positions == 0 {
+            return Ok(Some(HashSet::new()));
+        }
+        if asking < MIN_ROOMS_TO_ASK_THE_STREAM
+            || positions > asking.saturating_mul(STREAM_ROWS_PER_ROOM_SCAN)
+        {
+            return Ok(None);
+        }
+        // Bounded, because the range can end long before the stream does.
+        let rows = self.store.page_from(
+            &spindle_core::keys::stream_prefix(),
+            &spindle_core::keys::stream(since + 1),
+            positions,
+        )?;
+        let mut rooms = HashSet::new();
+        for (key, raw) in rows {
+            if spindle_core::keys::stream_from_key(&key).is_none_or(|id| id > until) {
+                break;
+            }
+            let Some(record) = StreamRecord::decode(&raw) else {
+                return Ok(None);
+            };
+            rooms.insert(record.room_id);
+        }
+        Ok(Some(rooms))
+    }
+
     /// Every `(li, stream id)` pair this room has in the reverse stream
     /// index, in stream order: where each of its events sits in the
     /// server-wide order. `/notifications` orders across rooms by it.
@@ -5937,12 +6090,11 @@ impl Rooms {
     ///   listed — a client that needs them pages `/relations`.
     /// - `m.thread`: count and the latest event, whole, plus whether the
     ///   asking user has participated — which is why this takes `viewer`.
+    ///   Made by [`Self::thread_summary`].
     ///
     /// "Participated" is the spec's definition, which the `/threads`
     /// endpoint states outright and this aggregate only implies: the viewer
-    /// sent an event in the thread, **or** sent the thread root itself. The
-    /// root's sender costs a read the replies do not, so it is only consulted
-    /// when the replies have not already settled the question.
+    /// sent an event in the thread, **or** sent the thread root itself.
     ///
     /// A redacted relation stops relating here for the same reason it does in
     /// `/relations`: `m.relates_to` lives in content and redaction strips it,
@@ -5981,21 +6133,28 @@ impl Rooms {
 
         let mut latest_edit: Option<Value> = None;
         let mut annotations: Vec<(String, String, u64)> = Vec::new();
-        let mut thread_count: u64 = 0;
-        let mut thread_latest: Option<Value> = None;
-        let mut viewer_in_thread = false;
+        let mut replies: Vec<(i64, String)> = Vec::new();
 
         for (key, value) in rows {
-            if !spindle_core::keys::li_from_key(&key).is_some_and(|li| scope.admits(li)) {
+            let Some(li) = spindle_core::keys::li_from_key(&key) else {
                 continue;
-            }
+            };
             let Some((rel_type, event_id)) = decode_relation(&value) else {
                 continue;
             };
+            // Replies are remembered for every reader at once, so what this
+            // one may see of them is settled in the summary.
+            if rel_type == "m.thread" {
+                replies.push((li, event_id.to_owned()));
+                continue;
+            }
+            if !scope.admits(li) {
+                continue;
+            }
             // A purged child cannot contribute to an aggregate — its
             // content is gone, so counting or previewing it would invent
             // what was deleted. Skipped, not an error.
-            let event = match self.event(room_id, &event_id) {
+            let event = match self.event(room_id, event_id) {
                 Ok(event) => event,
                 Err(RoomError::MissingBody(_)) => continue,
                 Err(error) => return Err(error),
@@ -6009,18 +6168,9 @@ impl Rooms {
             if relates_to(&event["content"]).is_none() {
                 continue;
             }
-            match rel_type.as_str() {
+            match rel_type {
                 "m.replace" => latest_edit = Some(event),
                 "m.annotation" => count_annotation(&mut annotations, &event),
-                // The spec leaves ignored users out of a thread's summary.
-                "m.thread" if ignored.hides(&event) => {}
-                "m.thread" => {
-                    thread_count += 1;
-                    if event["sender"].as_str() == Some(viewer) {
-                        viewer_in_thread = true;
-                    }
-                    thread_latest = Some(event);
-                }
                 _ => {}
             }
         }
@@ -6041,28 +6191,16 @@ impl Rooms {
                 serde_json::json!({ "chunk": chunk }),
             );
         }
-        if let Some(latest) = thread_latest {
-            // Starting a thread is participating in it. Checked last and only
-            // when no reply has already answered it, so the common case pays
-            // nothing: a thread the viewer is in is settled by the replies.
-            if !viewer_in_thread {
-                viewer_in_thread = match self.event(room_id, target) {
-                    Ok(root) => root["sender"].as_str() == Some(viewer),
-                    // A root whose body is gone cannot name its sender. Not
-                    // participating is the answer that shows the viewer less,
-                    // which is the right way to be wrong here.
-                    Err(RoomError::MissingBody(_)) => false,
-                    Err(error) => return Err(error),
-                };
+        if !replies.is_empty() {
+            let reader = threads::ThreadReader {
+                viewer,
+                scope: &scope,
+                ignored: &ignored,
+                erased: erased.as_deref(),
+            };
+            if let Some(thread) = self.thread_summary(room_id, target, &replies, &reader)? {
+                bundle.insert("m.thread".to_owned(), thread);
             }
-            bundle.insert(
-                "m.thread".to_owned(),
-                serde_json::json!({
-                    "count": thread_count,
-                    "latest_event": latest,
-                    "current_user_participated": viewer_in_thread,
-                }),
-            );
         }
         Ok((!bundle.is_empty()).then_some(Value::Object(bundle)))
     }
@@ -6135,6 +6273,38 @@ impl Rooms {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(room_id.to_owned())
             .or_insert(activity))
+    }
+
+    /// [`Self::last_activity`] of each of `rooms`, in their order.
+    ///
+    /// The cached keys are taken many to a lock. One lock for each room put
+    /// the waiting sliding syncs of a user in thousands of rooms in a queue
+    /// for it, with every append, each time one event woke them all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoomError`] as [`Self::last_activity`] does.
+    pub fn last_activities(&self, rooms: &[String]) -> Result<Vec<i64>, RoomError> {
+        let mut out = Vec::with_capacity(rooms.len());
+        // Let go of in between, so that no append waits for a whole account.
+        for some in rooms.chunks(256) {
+            let cached: Vec<Option<i64>> = {
+                let cache = self
+                    .last_activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                some.iter()
+                    .map(|room_id| cache.get(room_id).copied())
+                    .collect()
+            };
+            for (room_id, cached) in some.iter().zip(cached) {
+                out.push(match cached {
+                    Some(activity) => activity,
+                    None => self.last_activity(room_id)?,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Refresh the cached sort key and bump stamp for an event appended at
@@ -6399,9 +6569,13 @@ impl Rooms {
         since: u64,
         until: u64,
     ) -> Result<HashSet<String>, RoomError> {
+        let rooms: Vec<&str> = rooms.into_iter().collect();
+        let moved = self.moved_rooms(since, until, rooms.len())?;
         let mut changed = HashSet::new();
         for room_id in rooms {
-            if !self.room_slice(room_id, since, until)?.is_empty() {
+            if !quiet(moved.as_ref(), room_id)
+                && !self.room_slice(room_id, since, until)?.is_empty()
+            {
                 changed.insert(room_id.to_owned());
             }
         }
@@ -6508,8 +6682,12 @@ impl Rooms {
         since: u64,
         until: u64,
     ) -> Result<bool, RoomError> {
+        let rooms: Vec<&str> = rooms.into_iter().collect();
+        let moved = self.moved_rooms(since, until, rooms.len())?;
         for room_id in rooms {
-            if !self.room_slice(room_id, since, until)?.is_empty() {
+            if !quiet(moved.as_ref(), room_id)
+                && !self.room_slice(room_id, since, until)?.is_empty()
+            {
                 return Ok(true);
             }
         }
@@ -6668,23 +6846,32 @@ impl Rooms {
     /// Every room `user_id` has a membership in, split by that membership,
     /// from one scan of their index: what [`Self::membership_rooms`] reads
     /// once per kind.
-    fn memberships(&self, user_id: &str) -> Result<Memberships, RoomError> {
+    pub(crate) fn memberships(&self, user_id: &str) -> Result<Memberships, RoomError> {
         let prefix =
             spindle_core::keys::user_prefix(spindle_core::keys::Keyspace::Membership, user_id);
         let mut out = Memberships::default();
-        for (key, membership) in spindle_store::ReadView::scan_prefix(self.store.as_ref(), &prefix)?
-        {
-            let bucket = match membership.as_slice() {
-                JOIN => &mut out.joined,
-                INVITE => &mut out.invited,
-                KNOCK => &mut out.knocked,
-                LEAVE | BAN => &mut out.departed,
-                _ => continue,
-            };
-            if let Some(room_id) = spindle_core::keys::room_from_user_room(user_id, &key) {
-                bucket.push(room_id);
-            }
-        }
+        // Visited and not collected: this is the one read a waiting sync
+        // makes for every room its user is in, on every wake.
+        spindle_store::ReadView::visit_prefix(
+            self.store.as_ref(),
+            &prefix,
+            &mut |key, membership| {
+                let bucket = match membership {
+                    JOIN => &mut out.joined,
+                    INVITE => &mut out.invited,
+                    KNOCK => &mut out.knocked,
+                    LEAVE | BAN => &mut out.departed,
+                    _ => return Ok(()),
+                };
+                if let Some(room_id) = key
+                    .strip_prefix(prefix.as_slice())
+                    .and_then(|room_id| std::str::from_utf8(room_id).ok())
+                {
+                    bucket.push(room_id.to_owned());
+                }
+                Ok(())
+            },
+        )?;
         for rooms in [
             &mut out.joined,
             &mut out.invited,
@@ -7359,7 +7546,16 @@ impl Rooms {
         clear(&self.participants, room_id);
         clear(&self.room_versions, room_id);
         clear(&self.auth_graphs, room_id);
-        clear(&self.rewrites, room_id);
+        {
+            // Together, so that no summary checks a tally from before
+            // against the empty list and misses a redaction.
+            let mut tallies = self
+                .thread_tallies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            clear(&self.rewrites, room_id);
+            tallies.forget_room(room_id);
+        }
         self.highlights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7387,6 +7583,11 @@ impl Rooms {
             || has(&self.room_versions, room_id)
             || has(&self.auth_graphs, room_id)
             || has(&self.rewrites, room_id)
+            || self
+                .thread_tallies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .holds(room_id)
             || self
                 .highlights
                 .lock()
@@ -9584,10 +9785,10 @@ fn count_annotation(annotations: &mut Vec<(String, String, u64)>, event: &Value)
 }
 
 /// Read back the `(rel_type, event_id)` a relation row stores.
-fn decode_relation(value: &[u8]) -> Option<(String, String)> {
+fn decode_relation(value: &[u8]) -> Option<(&str, &str)> {
     let len = usize::from(u16::from_be_bytes(value.get(..2)?.try_into().ok()?));
-    let rel_type = String::from_utf8(value.get(2..2 + len)?.to_vec()).ok()?;
-    let event_id = String::from_utf8(value.get(2 + len..)?.to_vec()).ok()?;
+    let rel_type = std::str::from_utf8(value.get(2..2 + len)?).ok()?;
+    let event_id = std::str::from_utf8(value.get(2 + len..)?).ok()?;
     Some((rel_type, event_id))
 }
 
@@ -10130,6 +10331,21 @@ impl std::fmt::Display for RoomError {
 }
 
 impl std::error::Error for RoomError {}
+
+/// What one room's scan of a stream range costs, in rows of the stream: how
+/// many positions [`Rooms::moved_rooms`] may read for each room it spares.
+/// Starting a scan takes longer than reading eight rows that follow on.
+const STREAM_ROWS_PER_ROOM_SCAN: usize = 8;
+
+/// Fewer rooms than this are asked one by one: there is next to nothing to
+/// spare, and the stream would be one question more.
+const MIN_ROOMS_TO_ASK_THE_STREAM: usize = 4;
+
+/// Whether `moved`, from [`Rooms::moved_rooms`], says that `room_id` had no
+/// event in the range. An unknown answer is no.
+fn quiet(moved: Option<&HashSet<String>>, room_id: &str) -> bool {
+    moved.is_some_and(|moved| !moved.contains(room_id))
+}
 
 /// What the global stream stores at each id: which room, and where in it.
 ///
@@ -10709,6 +10925,47 @@ mod stream_index_tests {
         });
         assert_eq!(during, before, "a sync was shown part of the room");
         assert!(rooms.stream_position() > before + 2);
+    }
+
+    /// Every room with something in a range is among those the stream names
+    /// for it, whatever the range, and a range too wide to be worth reading
+    /// is answered with "ask them all" and not with a part of it.
+    #[test]
+    fn the_stream_names_every_room_that_moved() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(FjallStore::open(dir.path()).unwrap());
+        let rooms = super::Rooms::new(std::sync::Arc::clone(&store), "example.org");
+        let key = signing_key();
+        let ids: Vec<String> = (0..4).map(|_| create_public(&rooms, &key)).collect();
+        let start = rooms.stream_position();
+        for turn in [0, 2, 2, 1, 0, 3] {
+            // A position that is nobody's event, as a receipt takes one.
+            drop(rooms.reserve_stream_id());
+            rooms
+                .send(
+                    &ids[turn],
+                    "@alice:example.org",
+                    &key,
+                    "m.room.message",
+                    &serde_json::json!({ "body": "x" }),
+                )
+                .unwrap();
+        }
+        let end = rooms.stream_position();
+        for since in start..=end {
+            for until in since..=end {
+                let moved = rooms.moved_rooms(since, until, 1_000).unwrap().unwrap();
+                let asked: std::collections::HashSet<String> = ids
+                    .iter()
+                    .filter(|id| !rooms.room_slice(id, since, until).unwrap().is_empty())
+                    .cloned()
+                    .collect();
+                assert_eq!(moved, asked, "({since}, {until}]");
+            }
+        }
+        let wide = super::MIN_ROOMS_TO_ASK_THE_STREAM;
+        assert!(end > wide as u64 * super::STREAM_ROWS_PER_ROOM_SCAN as u64);
+        assert!(rooms.moved_rooms(0, end, wide).unwrap().is_none());
     }
 
     /// A position covers a join only once the index a sync reads its rooms
@@ -12034,6 +12291,135 @@ mod hero_order_tests {
             kept.iter()
                 .all(|(li, hero)| hero.user_id == format!("@{li}:x"))
         );
+    }
+}
+
+/// A roster carried over from the room's last state has to be the one a
+/// reading of every member gives.
+#[cfg(test)]
+mod roster_advance_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use serde_json::{Map, Value};
+    use spindle_store::FjallStore;
+    use tempfile::TempDir;
+
+    use super::{Rooms, move_members};
+    use crate::signing::ServerKey;
+
+    const OWNER: &str = "@owner:example.org";
+
+    #[test]
+    fn members_moved_in_a_sorted_list_keep_it_sorted() {
+        let ids = |list: &[&str]| Arc::new(list.iter().map(ToString::to_string).collect());
+        let held = ids(&["b", "d", "f"]);
+        let at = [2, 4, 6];
+
+        // Someone in place, and somebody absent who stays so.
+        let moved = BTreeMap::from([("d", Some(40)), ("x", None)]);
+        let (same, places) = move_members(&held, &at, &moved);
+        assert!(Arc::ptr_eq(&same, &held), "nobody came or went");
+        assert_eq!(*places, [2, 40, 6]);
+
+        // First, middle and last come; one goes; one moves; one is no news.
+        let moved = BTreeMap::from([
+            ("a", Some(1)),
+            ("b", None),
+            ("c", Some(3)),
+            ("d", Some(40)),
+            ("e", None),
+            ("g", Some(7)),
+        ]);
+        let (now, places) = move_members(&held, &at, &moved);
+        assert_eq!(now, ids(&["a", "c", "d", "f", "g"]));
+        assert_eq!(*places, [1, 3, 40, 6, 7]);
+    }
+
+    /// Joins, invites, leaves, bans, names and state that is nobody's, each
+    /// followed by both ways to the roster.
+    #[test]
+    fn a_carried_roster_is_the_one_every_member_gives() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+        let key = ServerKey::load_or_create(store.as_ref()).unwrap();
+        let rooms = Rooms::new(Arc::clone(&store), "example.org");
+        let room = rooms
+            .create(
+                OWNER,
+                key.pair(),
+                None,
+                None,
+                Some("public_chat"),
+                &[],
+                &[],
+                Some("11"),
+                None,
+                None,
+                &Map::new(),
+            )
+            .unwrap();
+        let check = |step: &str| {
+            let carried = rooms.roster(&room).unwrap();
+            let (_, read) = rooms.read_roster(&room).unwrap().unwrap();
+            assert_eq!(carried.joined, read.joined, "{step}");
+            assert_eq!(carried.invited, read.invited, "{step}");
+            assert_eq!(carried.heroes, read.heroes, "{step}");
+            assert_eq!(carried.joined_at, read.joined_at, "{step}");
+            assert_eq!(carried.invited_at, read.invited_at, "{step}");
+        };
+        let set = |by: &str, whom: &str, membership: &str| {
+            rooms
+                .set_membership(&room, by, whom, membership, None, key.pair())
+                .unwrap();
+            check(&format!("{membership} {whom} by {by}"));
+        };
+        check("new");
+        // Not in the order of their names, which is the order of the lists.
+        let users: Vec<String> = [7, 2, 9, 4, 1, 8, 3, 6, 5]
+            .iter()
+            .map(|index| format!("@m{index}:example.org"))
+            .collect();
+        for user in &users[..3] {
+            set(OWNER, user, "invite");
+        }
+        for user in &users {
+            set(user, user, "join");
+        }
+        // A hero goes, and the seventh to come takes the place.
+        set(&users[0], &users[0], "leave");
+        set(OWNER, &users[1], "ban");
+        set(&users[0], &users[0], "join");
+        set(OWNER, "@late:example.org", "invite");
+        for round in 0..3 {
+            let named: Value = serde_json::json!({
+                "membership": "join",
+                "displayname": format!("name {round}"),
+            });
+            rooms
+                .set_state(
+                    &room,
+                    &users[2],
+                    key.pair(),
+                    "m.room.member",
+                    &users[2],
+                    &named,
+                )
+                .unwrap();
+            check("a new name");
+            let topic = serde_json::json!({ "topic": format!("{round}") });
+            rooms
+                .set_state(&room, OWNER, key.pair(), "m.room.topic", "", &topic)
+                .unwrap();
+            check("a topic");
+        }
+        // Several changes between two askings.
+        for user in &users[3..] {
+            rooms
+                .set_membership(&room, user, user, "leave", None, key.pair())
+                .unwrap();
+        }
+        check("many at once");
     }
 }
 

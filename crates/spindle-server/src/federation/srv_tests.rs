@@ -10,7 +10,7 @@ use hickory_resolver::proto::rr::{
 };
 use rand::SeedableRng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use super::*;
 
@@ -607,4 +607,83 @@ async fn explicit_delegations_skip_srv_and_destination_pools_are_bounded() {
         cache.values().map(|(d, _)| d.pool_size()).sum::<usize>(),
         128
     );
+}
+
+/// A listener that drops every connection attempt, as a host that is down
+/// does: its queue of connections is full, and nothing takes one from it.
+async fn black_hole() -> (u16, Vec<Box<dyn std::any::Any>>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut held: Vec<Box<dyn std::any::Any>> = vec![Box::new(listener)];
+    while let Ok(stream) =
+        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(address)).await
+    {
+        held.push(Box::new(stream.unwrap()));
+    }
+    (address.port(), held)
+}
+
+/// A target that is down used to take the whole request's timeout, so the
+/// service's other targets were never tried.
+#[tokio::test]
+async fn a_target_that_never_connects_leaves_time_for_the_next() {
+    let (dead, _held) = black_hole().await;
+    let (live, task) = http().await;
+    let dns = dns(vec![
+        (
+            "_matrix-fed._tcp.original.test.",
+            srv(1, 0, dead, "node.test."),
+        ),
+        (
+            "_matrix-fed._tcp.original.test.",
+            srv(2, 0, live, "node.test."),
+        ),
+        ("node.test.", ipv4()),
+    ])
+    .await;
+    let allowed = [Cidr::parse("127.0.0.0/8").unwrap()];
+    let (destination, _) = resolve(&dns.resolver, "original.test", &allowed, true)
+        .await
+        .unwrap();
+    let response = destination
+        .unwrap()
+        .request(reqwest::Method::GET, "/_matrix/federation/v1/version")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("the second target answers");
+    assert!(response.status().is_success());
+    assert!(
+        task.await
+            .unwrap()
+            .starts_with("GET /_matrix/federation/v1/version")
+    );
+}
+
+/// The limit is on making the connection. A peer that took the request and
+/// works on it for longer, as for a large `send_join`, is waited for.
+#[tokio::test]
+async fn a_connected_peer_may_think_for_longer_than_a_connection_may_take() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        headers(&mut stream).await;
+        tokio::time::sleep(super::super::CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+    });
+    let allowed = [Cidr::parse("127.0.0.0/8").unwrap()];
+    let client = super::super::client_builder(&allowed).build().unwrap();
+    let response = Destination::fixed(url, None, client)
+        .request(reqwest::Method::GET, "/")
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .expect("a slow answer is still an answer");
+    assert!(response.status().is_success());
 }
