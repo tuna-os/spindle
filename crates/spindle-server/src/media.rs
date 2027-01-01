@@ -693,10 +693,7 @@ impl Media {
         let cache_id = Self::remote_id(server_name, media_id);
         // Read before the write: the first read scans the records, and a scan
         // after the write would already count the item being added.
-        let held = self.remote_held()?;
-        let prior = self
-            .record(&cache_id)?
-            .map_or(0, |record| u64::try_from(record.size).unwrap_or(u64::MAX));
+        self.remote_held()?;
         let hash = blake3::hash(bytes).to_hex().to_string();
         self.blobs.put(&hash, bytes).await?;
         // Object stores label what they hold `application/octet-stream`
@@ -718,20 +715,26 @@ impl Media {
             quarantined_by: None,
             protected_by: None,
         };
+        // After the bytes are written, which can take a while: a delete or a
+        // purge meanwhile takes its own part off the total, and may have
+        // removed what this replaces.
+        let prior = self
+            .record(&cache_id)?
+            .map_or(0, |record| u64::try_from(record.size).unwrap_or(u64::MAX));
         Store::put(
             self.store.as_ref(),
             &keys::media(&cache_id),
             &serde_json::to_vec(&record)?,
         )?;
-        self.set_remote_held(held.saturating_sub(prior).saturating_add(size));
-        self.evict_remote(&cache_id).await
-    }
-
-    fn set_remote_held(&self, held: u64) {
-        *self
+        if let Some(held) = self
             .remote_bytes
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(held);
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            *held = held.saturating_sub(prior).saturating_add(size);
+        }
+        self.evict_remote(&cache_id).await
     }
 
     /// Bytes of remote media held, scanning the records the first time.
@@ -2142,6 +2145,25 @@ mod tests {
         assert_eq!(media.bytes(&local).await.unwrap().1, b"0000000001");
         cache(&media, "later", b"later00000").await;
         assert_eq!(media.bytes(&local).await.unwrap().1, b"0000000001");
+    }
+
+    /// A purge while an item's bytes are being stored counts too. Lost, the
+    /// total stayed too high until the next start, and the cache was held
+    /// that much below its cap.
+    #[tokio::test]
+    async fn a_purge_during_a_fetch_is_not_lost_from_the_total() {
+        let (_dir, bucket, media) = SlowBucket::media(1_000).await;
+        for id in ["a", "b", "c"] {
+            cache(&media, id, id.repeat(100).as_bytes()).await;
+        }
+        let caching = bucket
+            .cache_until(&media, axum::http::Method::PUT, "new", b"new0000000")
+            .await;
+        assert_eq!(media.purge_remote(u64::MAX).await.unwrap().len(), 3);
+        bucket.release.notify_one();
+        caching.await.unwrap();
+        assert_eq!(media.records().unwrap().len(), 1);
+        assert_eq!(media.remote_held().unwrap(), 10);
     }
 
     /// Uploads, fetches, deletes and quarantines in a fixed random order,
