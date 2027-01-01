@@ -21,6 +21,7 @@ use serde_json::Value;
 use spindle_core::{EventId, EventInput, LogEntry, Pdu, RoomLog, StateKey};
 use spindle_store::RoomStore;
 
+use super::json::Array;
 use super::{
     Before, FanOut, INVITE_STR, IdentifiedEvent, JOIN_STR, PersistInput, RoomError, Rooms,
     auth_events_for, event_body_key, version_in,
@@ -1213,17 +1214,106 @@ impl Rooms {
         room_id: &str,
         event_id: &str,
     ) -> Result<(Vec<IdentifiedEvent>, Vec<IdentifiedEvent>), RoomError> {
-        let before = self.state_before_event(room_id, event_id)?;
-        let pdus = self.state_pairs_of(room_id, &before)?;
+        let mut pdus = Vec::new();
+        let mut auth_chain = Vec::new();
+        self.each_of_state(room_id, event_id, |part, id, body| {
+            let event = serde_json::from_slice(body)?;
+            match part {
+                StatePart::State => pdus.push((id.to_owned(), event)),
+                StatePart::AuthChain => auth_chain.push((id.to_owned(), event)),
+            }
+            Ok(())
+        })?;
+        Ok((pdus, auth_chain))
+    }
 
+    /// The answer to a peer's `/state`: [`Self::federation_state`], written
+    /// out with no more than one event held at a time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::federation_state`].
+    pub fn federation_state_json(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<String, RoomError> {
+        // The state goes straight into the answer: it is the large one.
+        let mut pdus = Array::after(r#"{"pdus":"#);
+        let mut auth_chain = Array::after(r#","auth_chain":"#);
+        self.each_of_state(room_id, event_id, |part, _, body| {
+            let event: &serde_json::value::RawValue = serde_json::from_slice(body)?;
+            match part {
+                StatePart::State => pdus.push(&event),
+                StatePart::AuthChain => auth_chain.push(&event),
+            }
+        })?;
+        pdus.before(&auth_chain.before("}")?)
+    }
+
+    /// The IDs of [`Self::federation_state`]'s events, for `/state_ids`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::federation_state`].
+    pub fn federation_state_ids(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>), RoomError> {
+        let (mut pdus, mut auth_chain) = (Vec::new(), Vec::new());
+        self.each_of_state(room_id, event_id, |part, id, _| {
+            match part {
+                StatePart::State => pdus.push(id.to_owned()),
+                StatePart::AuthChain => auth_chain.push(id.to_owned()),
+            }
+            Ok(())
+        })?;
+        Ok((pdus, auth_chain))
+    }
+
+    /// Every event of the state before `event_id`, then every event of its
+    /// auth chain: the ID and the stored body of each.
+    ///
+    /// Read and let go one at a time. Of a body, the walk wants the auth
+    /// events it cites and nothing else, so it parses nothing else.
+    fn each_of_state(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        mut visit: impl FnMut(StatePart, &str, &[u8]) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
+        let before = self.state_before_event(room_id, event_id)?;
+        let mut ids = Vec::with_capacity(before.len());
+        before.for_each(|_, id| ids.push(id.to_owned()));
         // The auth chain is every event the state transitively cites: a
         // walk over stored bodies, deduplicated, no network.
-        let frontier: Vec<String> = pdus
-            .iter()
-            .flat_map(|(_, event)| cited_auth_events(event))
-            .collect();
-        let auth_chain = self.auth_chain_from(room_id, frontier);
-        Ok((pdus, auth_chain))
+        let mut frontier = Vec::new();
+        let mut queued = std::collections::HashSet::new();
+        for id in ids {
+            let body = self.stored_body(room_id, &id)?;
+            visit(StatePart::State, &id, &body)?;
+            for cited in cited_in(&body)? {
+                if queued.insert(cited.clone()) {
+                    frontier.push(cited);
+                }
+            }
+        }
+        while let Some(id) = frontier.pop() {
+            let Ok(body) = self.stored_body(room_id, &id) else {
+                continue;
+            };
+            let Ok(cited) = cited_in(&body) else {
+                continue;
+            };
+            visit(StatePart::AuthChain, &id, &body)?;
+            for cited in cited {
+                if queued.insert(cited.clone()) {
+                    frontier.push(cited);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The `send_join` answer for a joiner that asked `omit_members`
@@ -2199,6 +2289,25 @@ fn order_state_dag(events: Vec<(String, Value)>) -> Vec<(String, Value)> {
         .sort_by_key(|(id, event)| (event["origin_server_ts"].as_u64().unwrap_or(0), id.clone()));
     ordered.extend(timeline);
     ordered
+}
+
+/// Which half of [`Rooms::federation_state`] an event is in.
+#[derive(Clone, Copy)]
+enum StatePart {
+    State,
+    AuthChain,
+}
+
+/// [`cited_auth_events`] of a stored body, which is checked to be JSON and
+/// otherwise left alone.
+fn cited_in(body: &[u8]) -> Result<Vec<String>, RoomError> {
+    #[derive(serde::Deserialize)]
+    struct Cites {
+        #[serde(default)]
+        auth_events: Value,
+    }
+    let Cites { auth_events } = serde_json::from_slice(body)?;
+    Ok(super::edge_ids(&auth_events))
 }
 
 /// The event ids an event's `auth_events` names.

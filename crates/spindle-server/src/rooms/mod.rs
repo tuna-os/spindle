@@ -257,6 +257,7 @@ mod federation;
 mod gaps;
 #[cfg(feature = "hub-mode")]
 mod hub;
+mod json;
 mod one_sync;
 mod partial;
 mod policy;
@@ -2206,9 +2207,10 @@ impl Rooms {
     /// the client neither.
     ///
     /// Decided on the key before the body is read, as [`Self::state_where`]
-    /// does and for the same reason. The snapshot is rebuilt from its
-    /// content address rather than taken from the resident window, because
-    /// a sync window may begin further back than that window keeps.
+    /// does and for the same reason. The snapshot is the one the log holds
+    /// for its newest entries, which a sync window nearly always begins
+    /// among, and is rebuilt from its content address where it does not:
+    /// that reads every node of it, about one for each member.
     fn state_before(
         &self,
         room_id: &str,
@@ -2216,11 +2218,11 @@ impl Rooms {
         timeline: &[Value],
         want: impl Fn(&StateKey) -> bool,
     ) -> Result<Vec<Value>, RoomError> {
-        let (root, current) = self.with_room_read(room_id, |_, log| {
+        let (before, current) = self.with_room_read(room_id, |_, log| {
             Ok((
                 log.entry_at_or_before(li.saturating_sub(1))
                     .filter(|entry| entry.li.get() < li)
-                    .map(|entry| entry.state_root),
+                    .map(|entry| (entry.state_root, held_state(log, &entry))),
                 log.current_state().cloned(),
             ))
         })?;
@@ -2244,7 +2246,7 @@ impl Rooms {
                 .filter_map(|(_, _, theirs)| theirs.map(str::to_owned))
                 .collect()
         };
-        let Some(root) = root else {
+        let Some((root, held)) = before else {
             let empty = spindle_core::StateSnapshot::new(spindle_store::ReadView::key_table(
                 self.store.as_ref(),
             ));
@@ -2255,23 +2257,10 @@ impl Rooms {
             }
             return Ok(events);
         };
-        let mut load = |address: &spindle_core::StateRoot| {
-            spindle_store::ReadView::get(
-                self.store.as_ref(),
-                &spindle_core::keys::content_addressed(
-                    spindle_core::keys::Keyspace::StateNode,
-                    address.as_bytes(),
-                ),
-            )
-            .ok()
-            .flatten()
+        let snapshot = match held {
+            Some(held) => held,
+            None => self.snapshot_at(root)?,
         };
-        let snapshot = spindle_core::StateSnapshot::rehydrate(
-            root,
-            &mut load,
-            spindle_store::ReadView::key_table(self.store.as_ref()),
-        )
-        .map_err(|error| RoomError::Build(format!("cannot rebuild state: {error:?}")))?;
         let mut ids = Vec::new();
         snapshot.for_each(|key, event_id| {
             if want(key) {
@@ -2304,8 +2293,25 @@ impl Rooms {
         room_id: &str,
         want: impl Fn(&StateKey) -> bool,
     ) -> Result<Vec<Value>, RoomError> {
+        let mut events = Vec::new();
+        self.each_state_where(room_id, want, |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    /// [`Self::state_where`], an event at a time. A parsed member event
+    /// takes some ten times the room of its JSON, so a caller that writes
+    /// the events out must not hold all of a large room's at once: see
+    /// [`json::Array`].
+    fn each_state_where(
+        &self,
+        room_id: &str,
+        want: impl Fn(&StateKey) -> bool,
+        mut visit: impl FnMut(Value) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
         let ids = self.with_room_read(room_id, |_, log| Ok(current_state(log)))?;
-        let mut events = Vec::with_capacity(ids.len());
         for (key, event_id) in ids {
             if !want(&key) {
                 continue;
@@ -2317,9 +2323,9 @@ impl Rooms {
             if let Some(object) = event.as_object_mut() {
                 object.insert("event_id".to_owned(), Value::String(event_id));
             }
-            events.push(event);
+            visit(event)?;
         }
-        Ok(events)
+        Ok(())
     }
 
     /// The full room state as one serialized JSON array, served from the
@@ -2346,7 +2352,9 @@ impl Rooms {
         {
             return Ok(Arc::clone(body));
         }
-        let rendered = Arc::new(Value::Array(self.state(room_id)?).to_string());
+        let mut events = json::Array::new();
+        self.each_state_where(room_id, |_| true, |event| events.push(&event))?;
+        let rendered = Arc::new(events.finish()?);
         self.state_render
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3897,27 +3905,6 @@ impl Rooms {
             ),
         )?;
         Ok(())
-    }
-
-    /// Like [`Self::state_at`], but keeping each event's ID beside it —
-    /// federation answers want both, and the ID is known before the body
-    /// is read.
-    fn state_pairs_of(
-        &self,
-        room_id: &str,
-        snapshot: &spindle_core::StateSnapshot,
-    ) -> Result<Vec<IdentifiedEvent>, RoomError> {
-        let mut ids = Vec::with_capacity(snapshot.len());
-        snapshot.for_each(|_, event_id| ids.push(event_id.to_owned()));
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            // Federation state must carry the signed PDU. A client event
-            // adds event_id; hashing it at the joining server changes the
-            // reference hash and breaks later auth-event lookups.
-            let event = self.pdu(room_id, &id)?;
-            out.push((id, event));
-        }
-        Ok(out)
     }
 
     /// The room's state at a past point, rebuilt from its content address.
@@ -5614,28 +5601,39 @@ impl Rooms {
     /// [`Self::state_as_of`], keeping the keys `want` admits: decided on the
     /// key, before the body is read, as [`Self::state_where`] does.
     ///
-    /// When the state at `li` is the room's state now -- which a client's
-    /// newest sync token almost always names -- the snapshot in memory is
-    /// that state, and walking it saves a store read for every node of the
-    /// persisted one.
+    /// The state at `li` is nearly always one the log still holds -- a
+    /// client asks at its newest sync token -- and walking that saves a
+    /// store read for every node of the persisted one.
     fn state_as_of_where(
         &self,
         room_id: &str,
         li: i64,
         want: impl Fn(&StateKey) -> bool,
     ) -> Result<Vec<Value>, RoomError> {
+        let mut events = Vec::new();
+        self.each_state_as_of_where(room_id, li, want, |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    /// [`Self::state_as_of_where`], an event at a time, as
+    /// [`Self::each_state_where`] is.
+    fn each_state_as_of_where(
+        &self,
+        room_id: &str,
+        li: i64,
+        want: impl Fn(&StateKey) -> bool,
+        mut visit: impl FnMut(Value) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
         let found = self.with_room_read(room_id, |_, log| {
-            Ok(log.entry_at_or_before(li).map(|entry| {
-                let root = entry.state_root;
-                let held = log
-                    .current_state()
-                    .filter(|current| current.root() == root)
-                    .cloned();
-                (root, held)
-            }))
+            Ok(log
+                .entry_at_or_before(li)
+                .map(|entry| (entry.state_root, held_state(log, &entry))))
         })?;
         let Some((root, held)) = found else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let snapshot = match held {
             Some(current) => current,
@@ -5647,7 +5645,8 @@ impl Rooms {
                 ids.push(event_id.to_owned());
             }
         });
-        ids.iter().map(|id| self.event(room_id, id)).collect()
+        ids.iter()
+            .try_for_each(|id| visit(self.event(room_id, id)?))
     }
 
     /// One state event's content as it stood at position `li`, the
@@ -9478,12 +9477,15 @@ impl Rooms {
     }
 
     fn read_event(&self, room_id: &str, event_id: &EventId) -> Result<Value, RoomError> {
-        let raw = spindle_store::ReadView::get(
-            self.store.as_ref(),
-            &event_body_key(room_id, event_id.as_str()),
-        )?
-        .ok_or_else(|| RoomError::MissingBody(event_id.as_str().to_owned()))?;
+        let raw = self.stored_body(room_id, event_id.as_str())?;
         Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// The body of a stored event, unparsed: the PDU as it was signed, for
+    /// whatever asks, where [`Self::served_body`] is for clients.
+    fn stored_body(&self, room_id: &str, event_id: &str) -> Result<Vec<u8>, RoomError> {
+        spindle_store::ReadView::get(self.store.as_ref(), &event_body_key(room_id, event_id))?
+            .ok_or_else(|| RoomError::MissingBody(event_id.to_owned()))
     }
 
     /// The `sender` of a stored event, as [`Self::read_event`] followed by
@@ -9923,6 +9925,15 @@ fn bounded(bound: Option<i64>) -> ReadScope {
 fn current_state_id(log: &RoomLog, wanted: &StateKey) -> Option<String> {
     log.current_state()
         .and_then(|state| state.get(wanted).map(str::to_owned))
+}
+
+/// The state after `entry`, if the log has it in memory: as the state after
+/// one of its newest entries, or as the room's state now.
+fn held_state(log: &RoomLog, entry: &LogEntry) -> Option<StateSnapshot> {
+    log.state_after(entry.li)
+        .or_else(|| log.current_state())
+        .filter(|held| held.root() == entry.state_root)
+        .cloned()
 }
 
 /// The room's current state, as `(key, event_id)` pairs.
