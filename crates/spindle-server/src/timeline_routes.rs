@@ -438,14 +438,14 @@ async fn room_threads(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<ThreadsQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reader = state
+    // Refuses at once. The read settles it again in its turn.
+    state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
-    let scope = reader.into_scope();
     let reads = state.reads.clone();
     reads
-        .answer(move || threads_page(&state, &identity, &room_id, scope, &query))
+        .answer(move || threads_page(&state, &identity, &room_id, &query))
         .await
 }
 
@@ -454,13 +454,15 @@ fn threads_page(
     state: &AppState,
     identity: &crate::accounts::Identity,
     room_id: &str,
-    scope: crate::rooms::ReadScope,
     query: &ThreadsQuery,
 ) -> Result<Value, MatrixError> {
     // `threads` already takes the viewer, which is what made this one look
     // guarded. It is not: the viewer decides the `participated` filter, and
     // the only access check underneath is that the room exists.
-    let reader = state.rooms.reader_with(&identity.user_id, room_id, scope);
+    let reader = state
+        .rooms
+        .reader(&identity.user_id, room_id)
+        .map_err(room_error)?;
     let participated_only = participated_only(query.include.as_deref())?;
     // The same `t`-tagged token the rest of the room's pagination uses: this
     // is a position in the same linear index. A Synapse `/threads`
@@ -557,14 +559,14 @@ async fn room_context(
     axum::extract::Path((room_id, event_id)): axum::extract::Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<ContextQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reader = state
+    // Refuses at once. The read settles it again in its turn.
+    state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
-    let scope = reader.into_scope();
     let reads = state.reads.clone();
     reads
-        .answer(move || context_answer(&state, &identity, &room_id, scope, &event_id, &query))
+        .answer(move || context_answer(&state, &identity, &room_id, &event_id, &query))
         .await
 }
 
@@ -573,7 +575,6 @@ fn context_answer(
     state: &AppState,
     identity: &crate::accounts::Identity,
     room_id: &str,
-    scope: crate::rooms::ReadScope,
     event_id: &str,
     query: &ContextQuery,
 ) -> Result<Value, MatrixError> {
@@ -582,7 +583,8 @@ fn context_answer(
 
     let mut context = state
         .rooms
-        .reader_with(&identity.user_id, room_id, scope)
+        .reader(&identity.user_id, room_id)
+        .map_err(room_error)?
         .context_with(event_id, before, after, lazy_members)
         .map_err(room_error)?;
     // The event itself was asked for by name, so it is answered whoever
@@ -935,14 +937,14 @@ async fn room_initial_sync(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<InitialSyncQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reader = state
+    // Refuses at once. The read settles it again in its turn.
+    state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
-    let scope = reader.into_scope();
     let reads = state.reads.clone();
     reads
-        .answer(move || initial_sync_answer(&state, &identity, &room_id, scope, &query))
+        .answer(move || initial_sync_answer(&state, &identity, &room_id, &query))
         .await
 }
 
@@ -951,10 +953,12 @@ fn initial_sync_answer(
     state: &AppState,
     identity: &crate::accounts::Identity,
     room_id: &str,
-    scope: crate::rooms::ReadScope,
     query: &InitialSyncQuery,
 ) -> Result<Value, MatrixError> {
-    let reader = state.rooms.reader_with(&identity.user_id, room_id, scope);
+    let reader = state
+        .rooms
+        .reader(&identity.user_id, room_id)
+        .map_err(room_error)?;
     let (mut events, earlier) = reader
         .page(
             crate::rooms::Page {
@@ -1098,14 +1102,14 @@ async fn room_messages(
     axum::extract::Path(room_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<MessagesQuery>,
 ) -> Result<axum::response::Response, MatrixError> {
-    let reader = state
+    // Refuses at once. The read settles it again in its turn.
+    state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
-    let scope = reader.into_scope();
     let reads = state.reads.clone();
     reads
-        .answer(move || messages_page(&state, &identity, &room_id, scope, query))
+        .answer(move || messages_page(&state, &identity, &room_id, query))
         .await
 }
 
@@ -1114,10 +1118,12 @@ fn messages_page(
     state: &AppState,
     identity: &crate::accounts::Identity,
     room_id: &str,
-    scope: crate::rooms::ReadScope,
     query: MessagesQuery,
 ) -> Result<Value, MatrixError> {
-    let reader = state.rooms.reader_with(&identity.user_id, room_id, scope);
+    let reader = state
+        .rooms
+        .reader(&identity.user_id, room_id)
+        .map_err(room_error)?;
     // The spec requires `dir`; a request without one is still read as
     // backward, which is what every caller that left it out meant.
     let direction = page_direction(query.dir.as_deref())?;

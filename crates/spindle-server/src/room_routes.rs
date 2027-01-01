@@ -1635,11 +1635,11 @@ async fn room_members(
             )
         })?
         .position();
-    let reader = state
+    // Refuses at once. The read settles it again in its turn.
+    state
         .rooms
         .reader(&identity.user_id, &room_id)
         .map_err(room_error)?;
-    let scope = reader.into_scope();
     // A partial-state room (MSC3706) knows few of its members until its
     // resync lands, and an E2EE client encrypts for the roster it is given:
     // the roster waits, as Synapse's does (`rooms::partial`).
@@ -1647,7 +1647,10 @@ async fn room_members(
     let reads = state.reads.clone();
     reads
         .answer(move || {
-            let reader = state.rooms.reader_with(&identity.user_id, &room_id, scope);
+            let reader = state
+                .rooms
+                .reader(&identity.user_id, &room_id)
+                .map_err(room_error)?;
             let events = match at {
                 Some(position) => reader.members_at(position),
                 None => reader.members(),
@@ -1697,6 +1700,8 @@ async fn room_joined_members(
     let reads = state.reads.clone();
     reads
         .answer(move || {
+            // Settled again: the wait for a turn can be long.
+            may_read_room(&state, &identity.user_id, &room_id)?;
             let members = state.rooms.joined_members(&room_id).map_err(room_error)?;
             Ok(json!({ "joined": members }))
         })
