@@ -785,6 +785,8 @@ text = "A request with no account adds to it."
 "rooms/partial.rs PartialRooms.resynced" = { none = "one-per" }
 "rooms/partial.rs PartialRooms.rooms" = { none = "in-flight" }
 "rooms/partial.rs PartialRooms.unfailed" = { none = "in-flight" }
+"rooms/threads.rs ThreadTallies.dropped" = { caps = ["DROPS_KEPT"], untested = true, shared_by = "all", at_cap = "evict", accepted = "The names of the rooms dropped last. Past the cap a tally that was being made is not kept, and the next ask reads again." }
+"rooms/threads.rs ThreadTallies.rooms" = { caps = ["REPLIES_KEPT"], untested = true, shared_by = "all", at_cap = "evict", accepted = "A cache of the replies of long threads. At the cap it is emptied, and the next ask for a thread reads it again." }
 "shared_secret_registration.rs RegistrationNonces.live" = { caps = ["MAX_NONCES"], test = "outstanding_nonces_are_capped", shared_by = "all", at_cap = "refuse", per_writer = "NONCE_PER_SOURCE" }
 "sliding.rs Connections.stored" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_stores_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
 "sliding.rs Table.connections" = { caps = ["CONNECTIONS_PER_DEVICE"], test = "a_device_holds_a_bounded_number_of_connections", shared_by = "device", at_cap = "evict" }
