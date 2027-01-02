@@ -395,6 +395,60 @@ async fn state_at_an_event_is_the_state_before_it_with_its_auth_chain() {
     );
 }
 
+/// A peer judges the state by its auth chain, so the chain is every event
+/// that the state cites and every event that those cite, once each, the
+/// ones that have since been replaced among them, and nothing else.
+#[tokio::test]
+async fn the_auth_chain_is_all_that_the_state_cites_and_nothing_else() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let room = harness.shared_room(&alice, &peer).await;
+    // Bob's join cites power levels that are then no longer in the state.
+    let levels = format!("/_matrix/client/v3/rooms/{room}/state/m.room.power_levels");
+    let (_, mut power) = harness.send("GET", &levels, &alice, &json!({})).await;
+    power["users_default"] = json!(1);
+    let (status, body) = harness.send("PUT", &levels, &alice, &power).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let topic = format!("/_matrix/client/v3/rooms/{room}/state/m.room.topic");
+    let (_, body) = harness
+        .send("PUT", &topic, &alice, &json!({ "topic": "t" }))
+        .await;
+    let head = body["event_id"].as_str().unwrap();
+
+    let of = |endpoint: &str| format!("/_matrix/federation/v1/{endpoint}/{room}?event_id={head}");
+    let (_, ids) = harness.federation_get(&peer, &of("state_ids")).await;
+    let (_, bodies) = harness.federation_get(&peer, &of("state")).await;
+    let events = |ids_key: &str, bodies_key: &str| -> Vec<(String, Value)> {
+        let ids = ids[ids_key].as_array().unwrap();
+        let bodies = bodies[bodies_key].as_array().unwrap();
+        assert_eq!(ids.len(), bodies.len());
+        let named = ids.iter().map(|id| id.as_str().unwrap().to_owned());
+        named.zip(bodies.iter().cloned()).collect()
+    };
+    let state = events("pdu_ids", "pdus");
+    let chain = events("auth_chain_ids", "auth_chain");
+    for (id, event) in state.iter().chain(&chain) {
+        let stored = harness.state.rooms.pdu(&room, id).unwrap();
+        assert_eq!(*event, stored, "the signed event itself");
+    }
+    let cited: std::collections::BTreeSet<&str> = state
+        .iter()
+        .chain(&chain)
+        .flat_map(|(_, event)| event["auth_events"].as_array().unwrap())
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    let mut named: Vec<&str> = chain.iter().map(|(id, _)| id.as_str()).collect();
+    named.sort_unstable();
+    assert_eq!(named, cited.into_iter().collect::<Vec<_>>());
+    assert!(
+        named
+            .iter()
+            .any(|id| state.iter().all(|(stored, _)| stored != id)),
+        "the replaced power levels are in the chain"
+    );
+}
+
 #[tokio::test]
 async fn a_stranger_server_gets_403_from_every_room_read() {
     let member = Peer::start().await;
