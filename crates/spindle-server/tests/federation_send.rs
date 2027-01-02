@@ -1669,3 +1669,204 @@ fn probes_from_a_task(app: axum::Router) -> std::sync::mpsc::Receiver<(&'static 
     });
     answered
 }
+
+/// One long poll of `token` from `since`, until it is answered.
+fn poll(
+    harness: &Harness,
+    token: &str,
+    since: &str,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let request = Request::builder()
+        .uri(format!(
+            "/_matrix/client/v3/sync?timeout=60000&since={since}"
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let app = harness.app.clone();
+    tokio::spawn(async move {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    })
+}
+
+/// Until `count` polls are asleep.
+async fn asleep(harness: &Harness, count: u64) {
+    for _ in 0..2_000 {
+        if harness.metrics.sync_subscribers() == count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the polls did not go to sleep");
+}
+
+async fn next_batch(harness: &Harness, token: &str) -> String {
+    let (_, body) = harness
+        .send(
+            "GET",
+            "/_matrix/client/v3/sync?timeout=0",
+            token,
+            &json!({}),
+        )
+        .await;
+    body["next_batch"].as_str().unwrap().to_owned()
+}
+
+/// Transactions come from every server in every room a large part of the
+/// day. One with nothing in it for a waiting user, or with nothing in it at
+/// all, leaves their sync asleep.
+#[tokio::test]
+async fn a_transaction_with_no_news_for_a_user_does_not_run_their_sync() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let carol = harness.register("carol").await;
+    let (room, head) = harness.room_with_invite(&alice, &peer.user()).await;
+    let join = join_event(&harness.store, &peer, &room, &head);
+    harness.deliver(&peer, "wake-join", vec![join]).await;
+    let mut head = harness.head_event(&room, &alice).await;
+
+    let since = next_batch(&harness, &carol).await;
+    let waiting = poll(&harness, &carol, &since);
+    asleep(&harness, 1).await;
+    let passes = || {
+        harness
+            .metrics
+            .sync_phases(spindle_server::metrics::SyncPhase::SyncRead)
+    };
+    let before = passes();
+    for round in 0..5 {
+        let typing = json!({
+            "edu_type": "m.typing",
+            "content": { "room_id": room, "user_id": peer.user(), "typing": round % 2 == 0 },
+        });
+        let message = message_event(&harness.store, &peer, &room, &head, "not for carol");
+        for (kind, pdus, edus) in [
+            ("empty", vec![], vec![]),
+            ("typing", vec![], vec![typing]),
+            ("message", vec![message], vec![]),
+        ] {
+            let (status, _) = harness
+                .deliver_with_edus(&peer, &format!("wake-{kind}-{round}"), pdus, edus)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            // Time for a woken poll to do what it does and sleep again.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        head = harness.head_event(&room, &alice).await;
+    }
+    let ran = passes() - before;
+    assert_eq!(ran, 0, "15 transactions ran {ran} passes over her rooms");
+    waiting.abort();
+}
+
+/// The other half: whatever a transaction can bring somebody wakes them for
+/// itself.
+#[tokio::test]
+async fn every_kind_of_news_in_a_transaction_ends_a_wait() {
+    let peer = Peer::start().await;
+    let harness = Harness::new();
+    let alice = harness.register("alice").await;
+    let (_, whoami) = harness
+        .send(
+            "GET",
+            "/_matrix/client/v3/account/whoami",
+            &alice,
+            &json!({}),
+        )
+        .await;
+    let device = whoami["device_id"].as_str().unwrap();
+    let (room, head) = harness.room_with_invite(&alice, &peer.user()).await;
+    let join = join_event(&harness.store, &peer, &room, &head);
+    harness.deliver(&peer, "news-join", vec![join]).await;
+    let head = harness.head_event(&room, &alice).await;
+    let bob = peer.user();
+    let message = message_event(&harness.store, &peer, &room, &head, "the-message");
+    let edu = |kind: &str, content: Value| json!({ "edu_type": kind, "content": content });
+    for (marker, pdus, edus) in [
+        ("the-message", vec![message], vec![]),
+        (
+            "m.typing",
+            vec![],
+            vec![edu(
+                "m.typing",
+                json!({ "room_id": room, "user_id": bob, "typing": true }),
+            )],
+        ),
+        (
+            "m.read",
+            vec![],
+            vec![edu(
+                "m.receipt",
+                json!({ &room: { "m.read": { &bob: {
+                    "event_ids": [head], "data": { "ts": 1 },
+                } } } }),
+            )],
+        ),
+        (
+            "org.direct",
+            vec![],
+            vec![edu(
+                "m.direct_to_device",
+                json!({
+                    "sender": bob, "type": "org.direct", "message_id": "1",
+                    "messages": { "@alice:example.org": { device: { "a": 1 } } },
+                }),
+            )],
+        ),
+        (
+            "m.presence",
+            vec![],
+            vec![edu(
+                "m.presence",
+                json!({ "push": [{
+                    "user_id": bob, "presence": "online", "last_active_ago": 1,
+                }] }),
+            )],
+        ),
+        (
+            "device_lists\":{\"changed\":[\"@bob",
+            vec![],
+            vec![edu(
+                "m.device_list_update",
+                json!({
+                    "user_id": bob, "device_id": "D", "stream_id": 1, "prev_id": [],
+                    "keys": {
+                        "user_id": bob, "device_id": "D", "algorithms": [], "keys": {},
+                    },
+                }),
+            )],
+        ),
+        (
+            "device_lists\":{\"changed\":[\"@bob",
+            vec![],
+            vec![edu(
+                "m.signing_key_update",
+                json!({ "user_id": bob, "master_key": {
+                    "user_id": bob, "usage": ["master"], "keys": {},
+                } }),
+            )],
+        ),
+    ] {
+        let since = next_batch(&harness, &alice).await;
+        let waiting = poll(&harness, &alice, &since);
+        asleep(&harness, 1).await;
+        let kind = edus.first().map_or("pdu", |edu: &Value| {
+            edu["edu_type"].as_str().unwrap_or_default()
+        });
+        let (status, answer) = harness
+            .deliver_with_edus(&peer, &format!("news-{kind}"), pdus, edus.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, told) = tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("a poll slept through {kind}: {answer}"))
+            .unwrap();
+        assert!(told.to_string().contains(marker), "{kind}: {told}");
+    }
+}

@@ -771,7 +771,11 @@ pub(crate) async fn send_transaction(
     {
         tracing::warn!(%origin, %error, "sweeping the transaction replay table failed");
     }
-    state.rooms.wake_sync_waiters();
+    // No wake here. Whatever the transaction held that a sync can tell its
+    // user of has woken them as it was stored, and most of it only those
+    // it is for: an event its room, a receipt or a typing notice likewise.
+    // One more for everybody ran every waiting sync for every transaction
+    // of every peer, the empty ones included.
     Ok(Json(response))
 }
 
