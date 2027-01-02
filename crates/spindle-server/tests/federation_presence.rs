@@ -570,3 +570,69 @@ async fn presence_switched_off_sends_and_applies_nothing() {
     );
     assert_eq!(harness.metrics.edu_sent_count(EduType::Presence), 0);
 }
+
+/// A server in large rooms has thousands of remote users online, and each is
+/// online until half an hour has passed with no word of them. The sweep that
+/// runs every second reads nothing for that, also after a restart.
+///
+/// Outside a runtime, so that no background loop reads the store too.
+#[test]
+fn a_sweep_reads_no_remote_user_before_their_time() {
+    const USERS: usize = 200;
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let open = || {
+        let config = spindle_server::Config::parse("[server]\nname = \"example.org\"\n").unwrap();
+        spindle_server::app_with_state(config, Arc::clone(&store), Arc::new(Metrics::new()))
+            .unwrap()
+            .1
+    };
+    let state = open();
+    let room = state
+        .rooms
+        .create(
+            "@alice:example.org",
+            state.key.pair(),
+            None,
+            None,
+            Some("public_chat"),
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            &serde_json::Map::new(),
+        )
+        .unwrap();
+    let mut push = Vec::new();
+    for index in 0..USERS {
+        let user = format!("@user{index}:remote.example");
+        state
+            .rooms
+            .set_membership(&room, &user, &user, "join", None, state.key.pair())
+            .unwrap();
+        push.push(json!({ "user_id": user, "presence": "online", "last_active_ago": 1 }));
+    }
+    let peers = spindle_server::presence::Peers::of(&state);
+    let applied = state
+        .presence
+        .apply_edu(peers, "remote.example", &json!({ "push": push }));
+    assert_eq!(applied, spindle_server::metrics::EduResult::Accepted);
+
+    drop(state);
+    for state in [open(), open()] {
+        let peers = spindle_server::presence::Peers::of(&state);
+        let before = store.reads();
+        assert_eq!(state.presence.sweep(peers, now_millis()), 0);
+        let reads = store.reads() - before;
+        assert_eq!(reads, 0, "a sweep with nothing to do read {reads} rows");
+    }
+
+    let state = open();
+    let peers = spindle_server::presence::Peers::of(&state);
+    let later = now_millis() + spindle_server::presence::FEDERATION_TIMEOUT_MS + 1_000;
+    assert_eq!(state.presence.sweep(peers, later), USERS);
+    let gone = state.presence.get("@user7:remote.example").unwrap();
+    assert_eq!(gone.state, spindle_server::presence::State::Offline);
+    assert_eq!(state.presence.sweep(peers, later), 0);
+}

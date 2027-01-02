@@ -38,7 +38,7 @@
 //! wrong by however long it has been since. The row keeps the instant; the
 //! answer is derived when it is asked for.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -289,10 +289,11 @@ pub struct Presence {
     /// In memory only: a restart forgets who was syncing, and the clients
     /// that still are say so again within a long-poll.
     syncing: Mutex<HashMap<String, SyncMark>>,
-    /// Everyone whose stored state is not offline: what the sweeper reads,
-    /// so a pass costs the users who are around rather than every user who
-    /// ever set a presence.
-    live: Mutex<HashSet<String>>,
+    /// Everyone whose stored state is not offline, with their row's
+    /// `updated_ms`: what the sweeper goes by, so a pass reads no row of a
+    /// user nobody set a presence for, nor of a remote user whose server
+    /// was heard from lately.
+    live: Mutex<HashMap<String, u64>>,
 }
 
 impl Presence {
@@ -313,25 +314,29 @@ impl Presence {
             state: &'a str,
             #[allow(dead_code, reason = "named so a truncated row still fails to decode")]
             at_ms: u64,
+            #[serde(default)]
+            updated_ms: u64,
         }
-        let mut live = HashSet::new();
+        let mut live = HashMap::new();
         if enabled {
-            let read = ReadView::visit_prefix(
-                store.as_ref(),
-                &keys::presence_prefix(),
-                &mut |key, value| {
-                    let state = serde_json::from_slice::<Seeded<'_>>(value)
-                        .map_or(State::Offline, |row| {
-                            State::parse(row.state).unwrap_or(State::Offline)
-                        });
-                    if state != State::Offline
-                        && let Some(user) = keys::presence_user_ref(key)
-                    {
-                        live.insert(user.to_owned());
-                    }
-                    Ok(())
-                },
-            );
+            let read =
+                ReadView::visit_prefix(
+                    store.as_ref(),
+                    &keys::presence_prefix(),
+                    &mut |key, value| {
+                        let (state, updated_ms) = serde_json::from_slice::<Seeded<'_>>(value)
+                            .map_or((State::Offline, 0), |row| {
+                                let state = State::parse(row.state).unwrap_or(State::Offline);
+                                (state, row.updated_ms)
+                            });
+                        if state != State::Offline
+                            && let Some(user) = keys::presence_user_ref(key)
+                        {
+                            live.insert(user.to_owned(), updated_ms);
+                        }
+                        Ok(())
+                    },
+                );
             if let Err(error) = read {
                 tracing::warn!("presence rows not read at start: {error}");
             }
@@ -485,7 +490,7 @@ impl Presence {
             let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             users
                 .into_iter()
-                .filter(|user| live.contains(user))
+                .filter(|user| live.contains_key(user))
                 .collect()
         };
         let now = now_ms();
@@ -596,12 +601,17 @@ impl Presence {
     /// syncing, a peer gone quiet, a ping due. Returns how many users'
     /// presence visibly changed.
     pub fn sweep(&self, peers: Peers<'_>, now: u64) -> usize {
+        // Remote users go by what is in memory: all the clock does to
+        // one is the timeout, and a server in large rooms has thousands of
+        // them online, whose rows would be read every second of the half
+        // hour for which there is nothing to do.
         let users: Vec<String> = self
             .live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .cloned()
+            .filter(|(user_id, updated_ms)| self.is_local(user_id) || unheard_of(**updated_ms, now))
+            .map(|(user_id, _)| user_id.clone())
             .collect();
         let mut changed = 0;
         for user_id in users {
@@ -690,7 +700,7 @@ impl Presence {
             if row.state() == State::Offline {
                 live.remove(user_id);
             } else {
-                live.insert(user_id.to_owned());
+                live.insert(user_id.to_owned(), row.updated_ms);
             }
             (row, visible, federate)
         };
@@ -752,6 +762,11 @@ impl Drop for SyncGuard {
     }
 }
 
+/// Whether a remote user last heard about at `updated_ms` has timed out.
+fn unheard_of(updated_ms: u64, now: u64) -> bool {
+    now.saturating_sub(updated_ms) > FEDERATION_TIMEOUT_MS
+}
+
 /// What the clock does to a row: the state it should now be in, if any.
 fn timed_out(row: &Row, local: bool, sync: SyncMark, now: u64) -> Option<State> {
     let state = row.state();
@@ -759,8 +774,7 @@ fn timed_out(row: &Row, local: bool, sync: SyncMark, now: u64) -> Option<State> 
         return None;
     }
     if !local {
-        return (now.saturating_sub(row.updated_ms) > FEDERATION_TIMEOUT_MS)
-            .then_some(State::Offline);
+        return unheard_of(row.updated_ms, now).then_some(State::Offline);
     }
     // Activity counts as much as a sync does: a user who set themselves
     // online through the API a moment ago is not offline for not syncing.

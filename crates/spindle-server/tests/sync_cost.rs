@@ -26,6 +26,7 @@ struct Harness {
     _dir: TempDir,
     app: axum::Router,
     store: Arc<FjallStore>,
+    rooms: Arc<spindle_server::rooms::Rooms>,
 }
 
 impl Harness {
@@ -36,11 +37,17 @@ impl Harness {
             "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n",
         )
         .unwrap();
-        let app = spindle_server::app(config, Arc::clone(&store)).unwrap();
+        let (app, state) = spindle_server::app_with_state(
+            config,
+            Arc::clone(&store),
+            Arc::new(spindle_server::metrics::Metrics::new()),
+        )
+        .unwrap();
         Self {
             _dir: dir,
             app,
             store,
+            rooms: state.rooms,
         }
     }
 
@@ -587,6 +594,48 @@ async fn a_sync_asks_only_the_rooms_where_something_happened() {
             measured[1]
         );
     }
+}
+
+/// Nor does it when one message took a thousand positions of the stream.
+///
+/// A message is queued for each other server in its room, and each takes a
+/// position. The range a sync reads is then a thousand positions long with
+/// one event in it, and its length alone made it look like a day's traffic:
+/// every room was asked again, after each message a local user sent to a
+/// large federated room.
+#[tokio::test]
+async fn a_message_to_many_servers_does_not_make_a_sync_ask_every_room() {
+    let mut measured = Vec::new();
+    for rooms in [8_usize, 40] {
+        let harness = Harness::new();
+        let alice = harness.register("alice").await;
+        let bob = harness.register("bob").await;
+        let mut room = String::new();
+        for _ in 0..rooms {
+            room = harness.room(&alice).await;
+        }
+        harness.invite_and_join(&room, &alice, &bob).await;
+        harness.say(&room, &bob, "before", "before").await;
+        let mut since = None;
+        for _ in 0..2 {
+            since = Some(next(&harness.either(&alice, None, since.as_deref()).await));
+        }
+        harness.say(&room, &bob, "the news", "news").await;
+        for _server in 0..1_000 {
+            drop(harness.rooms.reserve_stream_id());
+        }
+
+        let before = harness.store.scans();
+        let body = harness.either(&alice, None, since.as_deref()).await;
+        measured.push(harness.store.scans() - before);
+        assert!(body.to_string().contains("the news"), "{body}");
+    }
+    assert!(
+        measured[1] <= measured[0] + 8,
+        "a sync with one message made {} scans for a user in 8 rooms and {} for one in 40",
+        measured[0],
+        measured[1]
+    );
 }
 
 /// The token an answer of either endpoint carries.

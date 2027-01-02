@@ -391,7 +391,14 @@ impl RoomReader<'_> {
                 .as_str()
                 .to_owned()),
             Some(bound) => {
-                Ok(Value::Array(self.rooms.state_as_of(&self.room_id, bound)?).to_string())
+                let mut events = super::json::Array::new();
+                self.rooms.each_state_as_of_where(
+                    &self.room_id,
+                    bound,
+                    |_| true,
+                    |event| events.push(&event),
+                )?;
+                events.finish()
             }
         }
     }
@@ -441,7 +448,12 @@ impl RoomReader<'_> {
     /// Returns [`RoomError`] if the room is unknown or its state cannot be
     /// read.
     pub fn members(&self) -> Result<Vec<Value>, RoomError> {
-        self.members_bounded(self.scope.bound())
+        let mut events = Vec::new();
+        self.each_member(None, |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
     }
 
     /// The room's `m.room.member` events as they stood when sync token
@@ -461,20 +473,59 @@ impl RoomReader<'_> {
     /// Returns [`RoomError`] if the room is unknown or its state cannot be
     /// read.
     pub fn members_at(&self, position: u64) -> Result<Vec<Value>, RoomError> {
-        let Some(at) = self.rooms.li_at_stream(&self.room_id, position)? else {
-            // Nothing of the room's had entered the stream by that token:
-            // it had no members the client could have been told about.
-            return Ok(Vec::new());
-        };
-        let bound = self.scope.bound().map_or(at, |bound| bound.min(at));
-        self.members_bounded(Some(bound))
+        let mut events = Vec::new();
+        self.each_member(Some(position), |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
     }
 
-    fn members_bounded(&self, bound: Option<i64>) -> Result<Vec<Value>, RoomError> {
+    /// The answer to `GET /members`: a `chunk` of [`Self::members`], or of
+    /// [`Self::members_at`] when `at` names a position, less the events
+    /// `keep` turns away. One event is held at a time, not the whole roster.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::members`].
+    pub fn members_json(
+        &self,
+        at: Option<u64>,
+        keep: impl Fn(&Value) -> bool,
+    ) -> Result<String, RoomError> {
+        let mut members = super::json::Array::after(r#"{"chunk":"#);
+        self.each_member(at, |event| {
+            if keep(&event) {
+                members.push(&event)?;
+            }
+            Ok(())
+        })?;
+        members.before("}")
+    }
+
+    fn each_member(
+        &self,
+        at: Option<u64>,
+        visit: impl FnMut(Value) -> Result<(), RoomError>,
+    ) -> Result<(), RoomError> {
         let member = |key: &StateKey| key.event_type().as_str() == "m.room.member";
+        let bound = match at {
+            None => self.scope.bound(),
+            Some(position) => {
+                let Some(at) = self.rooms.li_at_stream(&self.room_id, position)? else {
+                    // Nothing of the room's had entered the stream by that
+                    // token: it had no members the client could have been
+                    // told about.
+                    return Ok(());
+                };
+                Some(self.scope.bound().map_or(at, |bound| bound.min(at)))
+            }
+        };
         match bound {
-            None => self.rooms.state_where(&self.room_id, member),
-            Some(bound) => self.rooms.state_as_of_where(&self.room_id, bound, member),
+            None => self.rooms.each_state_where(&self.room_id, member, visit),
+            Some(bound) => self
+                .rooms
+                .each_state_as_of_where(&self.room_id, bound, member, visit),
         }
     }
 

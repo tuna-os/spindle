@@ -771,7 +771,11 @@ pub(crate) async fn send_transaction(
     {
         tracing::warn!(%origin, %error, "sweeping the transaction replay table failed");
     }
-    state.rooms.wake_sync_waiters();
+    // No wake here. Whatever the transaction held that a sync can tell its
+    // user of has woken them as it was stored, and most of it only those
+    // it is for: an event its room, a receipt or a typing notice likewise.
+    // One more for everybody ran every waiting sync for every transaction
+    // of every peer, the empty ones included.
     Ok(Json(response))
 }
 
@@ -856,23 +860,17 @@ pub(crate) async fn room_state(
     let origin = federation_room_origin(&state, &headers, "GET", &uri, None, &room_id).await?;
     refuse_partial_state(&state, &room_id)?;
     let reads = state.reads.of(&origin);
-    reads
-        .answer(move || {
+    let body = reads
+        .run(move || {
             // Settled again: the wait for a turn can be long.
             origin_may_read_room(&state, &room_id, &origin)?;
-            let (pdus, auth_chain) = state
+            state
                 .rooms
-                .federation_state(&room_id, &query.event_id)
-                .map_err(room_error)?;
-            let bodies = |events: Vec<crate::rooms::IdentifiedEvent>| -> Vec<Value> {
-                events.into_iter().map(|(_, event)| event).collect()
-            };
-            Ok(json!({
-                "pdus": bodies(pdus),
-                "auth_chain": bodies(auth_chain),
-            }))
+                .federation_state_json(&room_id, &query.event_id)
+                .map_err(room_error)
         })
-        .await
+        .await?;
+    Ok(crate::blocking::json_answer(body))
 }
 
 /// `GET /_matrix/federation/v1/state_ids/{roomId}?event_id=`
@@ -899,15 +897,9 @@ pub(crate) async fn room_state_ids(
             origin_may_read_room(&state, &room_id, &origin)?;
             let (pdus, auth_chain) = state
                 .rooms
-                .federation_state(&room_id, &query.event_id)
+                .federation_state_ids(&room_id, &query.event_id)
                 .map_err(room_error)?;
-            let ids = |events: Vec<crate::rooms::IdentifiedEvent>| -> Vec<String> {
-                events.into_iter().map(|(id, _)| id).collect()
-            };
-            Ok(json!({
-                "pdu_ids": ids(pdus),
-                "auth_chain_ids": ids(auth_chain),
-            }))
+            Ok(json!({ "pdu_ids": pdus, "auth_chain_ids": auth_chain }))
         })
         .await
 }

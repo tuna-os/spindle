@@ -1697,30 +1697,24 @@ async fn room_members(
     // the roster waits, as Synapse's does (`rooms::partial`).
     state.rooms.await_full_state(&room_id).await;
     let reads = state.reads.of(&identity.user_id);
-    reads
-        .answer(move || {
-            let reader = state
+    let body = reads
+        .run(move || {
+            state
                 .rooms
                 .reader(&identity.user_id, &room_id)
-                .map_err(room_error)?;
-            let events = match at {
-                Some(position) => reader.members_at(position),
-                None => reader.members(),
-            }
-            .map_err(room_error)?;
-            let chunk: Vec<Value> = events
-                .into_iter()
-                .filter(|event| {
-                    member_matches(
-                        event,
-                        query.membership.as_deref(),
-                        query.not_membership.as_deref(),
-                    )
+                .and_then(|reader| {
+                    reader.members_json(at, |event| {
+                        member_matches(
+                            event,
+                            query.membership.as_deref(),
+                            query.not_membership.as_deref(),
+                        )
+                    })
                 })
-                .collect();
-            Ok(json!({ "chunk": chunk }))
+                .map_err(room_error)
         })
-        .await
+        .await?;
+    Ok(crate::blocking::json_answer(body))
 }
 
 /// Whether `/members` lists this member event: its membership is the one
