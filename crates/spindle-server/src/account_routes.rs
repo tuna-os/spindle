@@ -1270,20 +1270,7 @@ async fn deactivate_account(
         return Ok((StatusCode::UNAUTHORIZED, challenge));
     }
 
-    let rooms = state.rooms.joined(&identity.user_id).unwrap_or_default();
-    for room_id in rooms {
-        let _ = state
-            .rooms
-            .set_membership_checked(
-                &room_id,
-                &identity.user_id,
-                &identity.user_id,
-                "leave",
-                Some("account deactivated"),
-                state.key.pair(),
-            )
-            .await;
-    }
+    crate::account::leave_every_room(&state, &identity.user_id).await?;
 
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     accounts

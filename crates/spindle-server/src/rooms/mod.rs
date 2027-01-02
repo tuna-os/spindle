@@ -264,6 +264,7 @@ mod gaps;
 mod hub;
 mod json;
 mod one_sync;
+pub(crate) use one_sync::WRITES_A_SYNC;
 mod partial;
 mod policy;
 mod read;

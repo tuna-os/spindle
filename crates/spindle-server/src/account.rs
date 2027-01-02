@@ -918,6 +918,37 @@ struct DeactivateForm {
     erase: Option<String>,
 }
 
+/// Take a deactivated user out of every room. A room that refuses is left
+/// as it is: the account goes all the same.
+///
+/// The rooms share their disk syncs, rather than wait for one each.
+pub(crate) async fn leave_every_room(state: &AppState, user_id: &str) -> Result<(), MatrixError> {
+    let rooms = state.rooms.joined(user_id).unwrap_or_default();
+    for rooms in rooms.chunks(crate::rooms::WRITES_A_SYNC) {
+        let leaving = async {
+            for room_id in rooms {
+                let _ = state
+                    .rooms
+                    .set_membership_checked(
+                        room_id,
+                        user_id,
+                        user_id,
+                        "leave",
+                        Some("account deactivated"),
+                        state.key.pair(),
+                    )
+                    .await;
+            }
+        };
+        state
+            .rooms
+            .share_sync(Box::pin(leaving))
+            .await
+            .map_err(crate::routes::room_error)?;
+    }
+    Ok(())
+}
+
 /// `POST /account/deactivate` — what `POST /account/deactivate` in the
 /// client API does: leave every room, then the shared deactivation
 /// (devices, sessions, the flag, the optional erasure), and every
@@ -964,19 +995,7 @@ async fn deactivate(
     let localpart = session.localpart.clone();
     let accounts = Accounts::new(state.store.as_ref(), &state.config.server.name);
     let user_id = accounts.user_id(&localpart);
-    for room_id in state.rooms.joined(&user_id).unwrap_or_default() {
-        let _ = state
-            .rooms
-            .set_membership_checked(
-                &room_id,
-                &user_id,
-                &user_id,
-                "leave",
-                Some("account deactivated"),
-                state.key.pair(),
-            )
-            .await;
-    }
+    leave_every_room(&state, &user_id).await?;
     crate::mas::deactivate_user(
         &state,
         &localpart,

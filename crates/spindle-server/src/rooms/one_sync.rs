@@ -39,6 +39,11 @@ use super::{RoomError, Rooms};
 /// events that are slow each, where the sync is not what costs.
 const LONGEST_HELD: Duration = Duration::from_secs(1);
 
+/// How many room writes of one request share a sync: as many as a
+/// federation transaction holds. A request that writes to more rooms than
+/// that syncs in between, which also lets its worker do something else.
+pub(crate) const WRITES_A_SYNC: usize = 50;
+
 tokio::task_local! {
     /// Set while [`Rooms::share_sync`] polls its work.
     static HELD: Held;

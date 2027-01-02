@@ -219,16 +219,27 @@ async fn create_room(
         .map_err(room_error)?;
     // Invites after the room stands, refused invites failing the create the
     // way the spec asks (the room still exists; the error names why).
-    for target in &request.invite {
-        invite_user(
-            &state,
-            &identity.user_id,
-            &room_id,
-            target,
-            None,
-            request.is_direct,
-        )
-        .await?;
+    // They share their disk syncs, rather than wait for one each.
+    for targets in request.invite.chunks(crate::rooms::WRITES_A_SYNC) {
+        let inviting = async {
+            for target in targets {
+                invite_user(
+                    &state,
+                    &identity.user_id,
+                    &room_id,
+                    target,
+                    None,
+                    request.is_direct,
+                )
+                .await?;
+            }
+            Ok::<_, MatrixError>(())
+        };
+        state
+            .rooms
+            .share_sync(Box::pin(inviting))
+            .await
+            .map_err(room_error)??;
     }
     if request.visibility.as_deref() == Some("public") {
         // The creator is joined by construction, so `may_advertise` would pass;
