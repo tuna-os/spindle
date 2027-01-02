@@ -5802,11 +5802,17 @@ impl Rooms {
     /// A waiting sync is a few positions behind the stream, and its user can
     /// be in thousands of rooms. Asking each room what it did in the range
     /// is a scan per room, on every wake, to hear "nothing" from all but
-    /// one or two. The stream says it in as many rows as it has positions in
+    /// one or two. The stream says it in as many rows as it has events in
     /// the range -- and no more: it is other people's traffic, so a range
-    /// with more positions than the scans would cost is not read. That is
-    /// what keeps a client that comes back after a week in a quiet room from
-    /// paying for the week of everybody else.
+    /// with more events than the scans would cost is not read to its end.
+    /// That is what keeps a client that comes back after a week in a quiet
+    /// room from paying for the week of everybody else.
+    ///
+    /// How many events a range holds is known once it is read. It can be
+    /// far fewer than its positions: a message to a room with a thousand
+    /// other servers takes one for each server it is queued for. So a long
+    /// range is tried, for as many rows as there are rooms to spare, which
+    /// is a small part of what asking them costs.
     ///
     /// A room's row and the stream's are written in one batch, and `until`
     /// is a position the watermark has passed, so a room with a row in the
@@ -5822,20 +5828,25 @@ impl Rooms {
         if positions == 0 {
             return Ok(Some(HashSet::new()));
         }
-        if asking < MIN_ROOMS_TO_ASK_THE_STREAM
-            || positions > asking.saturating_mul(STREAM_ROWS_PER_ROOM_SCAN)
-        {
+        if asking < MIN_ROOMS_TO_ASK_THE_STREAM {
             return Ok(None);
         }
         // Bounded, because the range can end long before the stream does.
+        let most = if positions > asking.saturating_mul(STREAM_ROWS_PER_ROOM_SCAN) {
+            asking
+        } else {
+            positions
+        };
         let rows = self.store.page_from(
             &spindle_core::keys::stream_prefix(),
             &spindle_core::keys::stream(since + 1),
-            positions,
+            most,
         )?;
+        let mut ended = most == positions || rows.len() < most;
         let mut rooms = HashSet::new();
         for (key, raw) in rows {
             if spindle_core::keys::stream_from_key(&key).is_none_or(|id| id > until) {
+                ended = true;
                 break;
             }
             let Some(record) = StreamRecord::decode(&raw) else {
@@ -5843,7 +5854,7 @@ impl Rooms {
             };
             rooms.insert(record.room_id);
         }
-        Ok(Some(rooms))
+        Ok(ended.then_some(rooms))
     }
 
     /// Every `(li, stream id)` pair this room has in the reverse stream
@@ -10368,7 +10379,7 @@ impl std::fmt::Display for RoomError {
 impl std::error::Error for RoomError {}
 
 /// What one room's scan of a stream range costs, in rows of the stream: how
-/// many positions [`Rooms::moved_rooms`] may read for each room it spares.
+/// many [`Rooms::moved_rooms`] may read for each room it spares.
 /// Starting a scan takes longer than reading eight rows that follow on.
 const STREAM_ROWS_PER_ROOM_SCAN: usize = 8;
 
