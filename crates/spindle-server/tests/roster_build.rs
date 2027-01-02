@@ -244,3 +244,69 @@ async fn one_change_does_not_read_every_member() {
         );
     }
 }
+
+/// Somebody's new name, and somebody gone, in a large room: every client in
+/// the room syncs for each, and none of them has to look at the members.
+/// The server is a new one each time, which holds no roster yet, so that
+/// whoever asks for one pays for it in reads.
+///
+/// Push is off, because its loop reads the same events in the background.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_who_moves_does_not_cost_each_sync_the_roster() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let open = || {
+        let config = spindle_server::Config::parse(
+            "[server]\nname = \"example.org\"\n\n[ratelimit]\nenabled = false\n\
+[push]\nenabled = false\n",
+        )
+        .unwrap();
+        spindle_server::app_with_state(config, Arc::clone(&store), Arc::new(Metrics::new()))
+            .unwrap()
+    };
+    let (app, state) = open();
+    let owner = register(&app, "owner").await;
+    let guest = register(&app, "guest").await;
+    let public = json!({ "preset": "public_chat" });
+    let path = "/_matrix/client/v3/createRoom";
+    let created = call(&app, "POST", path, &owner, public).await;
+    let room = created["room_id"].as_str().unwrap().to_owned();
+    for index in 1..MEMBERS * 8 {
+        let user = format!("@member{index}:example.org");
+        state
+            .rooms
+            .set_membership(&room, &user, &user, "join", None, state.key.pair())
+            .unwrap();
+    }
+    let at = format!("/_matrix/client/v3/rooms/{room}");
+    call(&app, "POST", &format!("{at}/join"), &guest, json!({})).await;
+
+    for (method, path, body, left) in [
+        (
+            "PUT",
+            "state/m.room.member/@guest:example.org",
+            json!({ "membership": "join", "displayname": "G" }),
+            json!([]),
+        ),
+        ("POST", "leave", json!({}), json!(["@guest:example.org"])),
+    ] {
+        let sync = "/_matrix/client/v3/sync?timeout=0";
+        let first = call(&app, "GET", sync, &owner, json!({})).await;
+        let since = first["next_batch"].as_str().unwrap();
+        call(&app, method, &format!("{at}/{path}"), &guest, body).await;
+
+        let (app, state) = open();
+        state.rooms.warm(&room).unwrap();
+        let before = store.reads();
+        let sync = format!("{sync}&since={since}");
+        let body = call(&app, "GET", &sync, &owner, json!({})).await;
+        let reads = store.reads() - before;
+        assert_eq!(body["device_lists"]["left"], left, "{path}: {body}");
+        assert_eq!(body["device_lists"]["changed"], json!([]), "{path}: {body}");
+        assert!(
+            reads < MEMBERS as u64 * 4,
+            "{path}: one sync read {reads} rows in a room of {} members",
+            MEMBERS * 8
+        );
+    }
+}

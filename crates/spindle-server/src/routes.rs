@@ -1153,10 +1153,6 @@ pub(crate) fn device_list_updates(
         |membership: Option<&str>| matches!(membership, Some("join" | "invite" | "knock"));
     let mut changed = std::collections::BTreeSet::new();
     let mut gone = std::collections::BTreeSet::new();
-    // Users sure to share a room with the asker: those joined to or
-    // invited to a room of theirs that this looked at anyway. Spares a
-    // membership scan for each of them below.
-    let mut sharing = std::collections::HashSet::new();
 
     // Only a room with an event in the window can have a member who moved.
     let (joined, departed) = known.touched(state, since, until)?;
@@ -1165,17 +1161,15 @@ pub(crate) fn device_list_updates(
             .rooms
             .membership_moves(room_id, since, until)
             .map_err(room_error)?;
-        if moves.is_empty() {
-            continue;
-        }
-        let roster = state.rooms.roster(room_id).map_err(room_error)?;
-        sharing.extend(roster.joined.iter().chain(roster.invited.iter()).cloned());
         for change in moves {
             let (before, after) = (change.before.as_deref(), change.after.as_deref());
             if change.user_id == me {
                 // The asker joined in the window: everyone in the room may
-                // be new to them.
+                // be new to them. Nobody else's move is a reason to look at
+                // the members: a large room has one every few minutes, and
+                // every client in it syncs for each.
                 if before != Some("join") && after == Some("join") {
+                    let roster = state.rooms.roster(room_id).map_err(room_error)?;
                     changed.extend(roster.joined.iter().filter(|user| *user != me).cloned());
                 }
             } else if in_room(after) && !in_room(before) {
@@ -1213,15 +1207,19 @@ pub(crate) fn device_list_updates(
     }
 
     let shares = |user_id: &str| -> Result<bool, MatrixError> {
-        if sharing.contains(user_id) {
-            return Ok(true);
-        }
-        let joined = state.rooms.joined(user_id).map_err(room_error)?;
-        let invited = state.rooms.invited(user_id).map_err(room_error)?;
-        Ok(joined
+        let is_mine = |room_id: &String| mine.contains(room_id.as_str());
+        Ok(state
+            .rooms
+            .joined(user_id)
+            .map_err(room_error)?
             .iter()
-            .chain(invited.iter())
-            .any(|room_id| mine.contains(room_id.as_str())))
+            .any(is_mine)
+            || state
+                .rooms
+                .invited(user_id)
+                .map_err(room_error)?
+                .iter()
+                .any(is_mine))
     };
     for user_id in state
         .devices
