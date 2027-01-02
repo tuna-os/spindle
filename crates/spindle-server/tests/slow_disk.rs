@@ -103,12 +103,38 @@ fn eventually(done: impl Fn() -> bool) -> bool {
     done()
 }
 
+/// A new room, with someone from another server in it if `federated`.
+async fn room(app: &axum::Router, token: &str, federated: bool) -> String {
+    let mut initial_state = Vec::new();
+    if federated {
+        initial_state.push(json!({
+            "type": "m.room.member",
+            "state_key": "@bob:elsewhere.example",
+            "content": { "membership": "invite" },
+        }));
+    }
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/_matrix/client/v3/createRoom".to_owned(),
+        Some(token.to_owned()),
+        json!({ "initial_state": initial_state }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    created["room_id"].as_str().unwrap().to_owned()
+}
+
 /// [`WRITERS`] messages sent at once while one sync is stuck, to a room
 /// each or all to one. On two workers, which is what two cores give:
 /// every message still reaches the journal, a request that writes nothing
 /// is still answered, and once the disk is back one more sync covers all
 /// the messages that were waiting for it.
-async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64) {
+///
+/// With `federated`, each room has a member on another server, so each
+/// message is also queued for that server: a second batch.
+async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64, federated: bool) {
+    let batches = if federated { 2 * WRITERS } else { WRITERS };
     let dir = TempDir::new().unwrap();
     let store = Arc::new(FjallStore::open(dir.path()).unwrap());
     let disk = Arc::new(Disk::default());
@@ -137,16 +163,7 @@ async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64) {
     let token = registered["access_token"].as_str().unwrap().to_owned();
     let mut room_ids = Vec::new();
     for _ in 0..rooms {
-        let (status, created) = call(
-            app.clone(),
-            "POST",
-            "/_matrix/client/v3/createRoom".to_owned(),
-            Some(token.clone()),
-            json!({}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{created}");
-        room_ids.push(created["room_id"].as_str().unwrap().to_owned());
+        room_ids.push(room(&app, &token, federated).await);
     }
 
     let journalled = store.journalled();
@@ -168,10 +185,10 @@ async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64) {
         })
         .collect();
 
-    let all_in = eventually(|| store.journalled() - journalled >= WRITERS);
+    let all_in = eventually(|| store.journalled() - journalled >= batches);
     assert!(
         all_in,
-        "{} of {WRITERS} messages reached the journal while a sync was stuck",
+        "{} of {batches} batches reached the journal while a sync was stuck",
         store.journalled() - journalled
     );
     // One leads the stuck sync and the rest are parked for the next. Waited
@@ -187,18 +204,24 @@ async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64) {
         "no message may be acknowledged before it is synced"
     );
 
-    let versions = tokio::spawn(call(
-        app.clone(),
-        "GET",
+    let first = &room_ids[0];
+    for read in [
         "/_matrix/client/versions".to_owned(),
-        None,
-        Value::Null,
-    ));
-    assert!(
-        eventually(|| versions.is_finished()),
-        "a request that writes nothing must not wait for the disk"
-    );
-    assert_eq!(versions.await.unwrap().0, StatusCode::OK);
+        format!("/_matrix/client/v3/rooms/{first}/messages?dir=b&limit=5"),
+    ] {
+        let answer = tokio::spawn(call(
+            app.clone(),
+            "GET",
+            read.clone(),
+            Some(token.clone()),
+            Value::Null,
+        ));
+        assert!(
+            eventually(|| answer.is_finished()),
+            "{read} writes nothing, so it must not wait for the disk"
+        );
+        assert_eq!(answer.await.unwrap().0, StatusCode::OK);
+    }
 
     drop(stopped);
     for send in sends {
@@ -215,10 +238,43 @@ async fn a_stuck_sync_holds_up_only_who_needs_it(rooms: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stuck_sync_holds_up_no_other_room() {
-    a_stuck_sync_holds_up_only_who_needs_it(WRITERS).await;
+    a_stuck_sync_holds_up_only_who_needs_it(WRITERS, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stuck_sync_holds_up_nobody_else_in_the_room() {
-    a_stuck_sync_holds_up_only_who_needs_it(1).await;
+    a_stuck_sync_holds_up_only_who_needs_it(1, false).await;
+}
+
+/// The same room with a member on another server. Queuing a message for
+/// that server used to sync the disk with the room locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_sync_holds_up_nobody_else_in_a_federated_room() {
+    a_stuck_sync_holds_up_only_who_needs_it(1, true).await;
+}
+
+/// A new room is on disk before its creator is told of it, as a message is.
+#[tokio::test]
+async fn a_room_is_synced_before_its_creator_is_told() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+    let rooms = spindle_server::rooms::Rooms::new(Arc::clone(&store), "example.org");
+    let key = spindle_server::signing::ServerKey::load_or_create(store.as_ref()).unwrap();
+    let barriers = store.barriers();
+    rooms
+        .create(
+            "@alice:example.org",
+            key.pair(),
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            &serde_json::Map::new(),
+        )
+        .unwrap();
+    assert_eq!(store.barriers() - barriers, 1);
 }

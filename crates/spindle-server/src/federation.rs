@@ -3657,10 +3657,17 @@ pub async fn drain_outbox(
             };
             // The registry is not something the store's close waits on,
             // so holding it across a send is as harmless as the request.
-            (
-                plan_transactions(&store, &federation, &outbox, &backoff, &slots),
-                Arc::clone(&federation.metrics),
-            )
+            let mut transactions =
+                plan_transactions(&store, &federation, &outbox, &backoff, &slots);
+            // After the rows are read and not before: one queued in between
+            // would be sent without a sync.
+            if transactions.iter().any(|planned| !planned.keys.is_empty())
+                && let Err(error) = outbox.sync_queued(&store)
+            {
+                tracing::warn!("queued events are not sent, as they cannot be synced: {error}");
+                transactions.retain(|planned| planned.keys.is_empty());
+            }
+            (transactions, Arc::clone(&federation.metrics))
         };
         for transaction in transactions {
             let name = transaction.destination.clone();
@@ -4917,6 +4924,9 @@ mod outbox_wake_tests {
         index
             .enqueue(&store, &metrics, &[("a.example", 1)], b"{}")
             .unwrap();
+        index
+            .sync_with(|_| store.sync(spindle_store::Durability::Group))
+            .unwrap();
         let start = tokio::time::Instant::now();
         assert!(
             next_pass(&index, &edu_wake, poll, &mut in_flight)
@@ -4929,7 +4939,11 @@ mod outbox_wake_tests {
         let start = tokio::time::Instant::now();
         let (finished, queued) =
             tokio::join!(next_pass(&index, &edu_wake, poll, &mut in_flight), async {
-                index.enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+                index
+                    .enqueue(&store, &metrics, &[("a.example", 2)], b"{}")
+                    .and_then(|()| {
+                        index.sync_with(|_| store.sync(spindle_store::Durability::Group))
+                    })
             });
         queued.unwrap();
         assert!(finished.is_none());

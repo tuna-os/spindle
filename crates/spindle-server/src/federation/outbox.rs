@@ -108,14 +108,29 @@ struct State {
     cursors: [Option<String>; 2],
     /// When a scan last read the whole outbox; `None` until one has.
     scanned: Option<Instant>,
+    /// Enqueues that have begun and may not have put their rows yet.
+    putting: u64,
+    /// Enqueues that have put their rows.
+    put: u64,
+    /// How many of those a sync that has ended covers. Counted, and not one
+    /// flag that whoever starts a sync takes: a row is not safe while that
+    /// sync runs, nor after it failed, and everyone else has to see that.
+    synced: u64,
+}
+
+impl State {
+    /// Whether rows that can be read might not be on disk.
+    fn unsynced(&self) -> bool {
+        self.putting > 0 || self.put > self.synced
+    }
 }
 
 /// See the module documentation.
 pub struct OutboxIndex {
     state: Mutex<State>,
     cap: usize,
-    /// Signalled by each enqueue, so the delivery loop need not wait for
-    /// its poll to find the rows.
+    /// Signalled once queued rows are on disk, so the delivery loop need not
+    /// wait for its poll to find them.
     wake: Notify,
 }
 
@@ -399,11 +414,15 @@ impl OutboxIndex {
     /// rows go, down to a tenth under the bound so that the cost of finding
     /// them is paid once for many enqueues.
     ///
+    /// Neither syncs nor wakes the delivery loop: the caller owes a
+    /// [`Self::sync_with`]. An event is queued under its room's lock, and a
+    /// sync in here held everyone in the room, readers too, for as long as
+    /// the disk took, so no two messages to a room could share one.
+    ///
     /// # Errors
     ///
     /// Returns the store's error if the rows cannot be written, and the
-    /// counts are undone; or if they cannot be made durable, and the counts
-    /// stay, as the rows do.
+    /// counts are undone.
     pub fn enqueue(
         &self,
         store: &FjallStore,
@@ -427,14 +446,57 @@ impl OutboxIndex {
             }
             return Err(error);
         }
-        Store::sync(store, Durability::Group)?;
+        // The journal keeps its order over a crash, so the new rows are
+        // never lost with the old ones already gone.
         for (destination, excess) in excess {
             self.shed(store, metrics, destination, excess);
         }
-        // `notify_one` and not `notify_waiters`: it keeps a permit when the
-        // loop is not waiting.
-        self.wake.notify_one();
         Ok(())
+    }
+
+    /// Run `sync`, which makes what was journalled before it durable, and
+    /// wake the delivery loop if that included queued rows. `sync` is told
+    /// whether there are any that no finished sync covers, whoever put them
+    /// and even if another sync is running for them: it may fail.
+    ///
+    /// What it covers is read before it starts: rows put during it wake the
+    /// loop after a sync of their own.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `sync` does.
+    pub fn sync_with<E>(&self, sync: impl FnOnce(bool) -> Result<(), E>) -> Result<(), E> {
+        let (put, queued) = {
+            let state = self.lock();
+            (state.put, state.put > state.synced)
+        };
+        sync(queued)?;
+        if queued {
+            {
+                let mut state = self.lock();
+                state.synced = state.synced.max(put);
+            }
+            // `notify_one` and not `notify_waiters`: it keeps a permit when
+            // the loop is not waiting.
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Whether rows that can be read might not be on disk.
+    pub(crate) fn unsynced(&self) -> bool {
+        self.lock().unsynced()
+    }
+
+    /// For the delivery loop, between reading rows and sending them: return
+    /// once what it read is on disk. The loop also runs on its poll and after
+    /// each delivery, so it finds rows before their writer has synced them,
+    /// and a peer must not be sent an event this server could still lose.
+    pub(super) fn sync_queued(&self, store: &FjallStore) -> Result<(), StoreError> {
+        if !self.unsynced() {
+            return Ok(());
+        }
+        self.sync_with(|_| Store::sync(store, Durability::Group))
     }
 
     /// Count the rows about to be put and list their destinations. Returns
@@ -442,6 +504,7 @@ impl OutboxIndex {
     fn announce<'a>(&self, queued: &[(&'a str, u64)]) -> Vec<(&'a str, usize)> {
         let mut state = self.lock();
         let state = &mut *state;
+        state.putting += 1;
         let mut excess = Vec::new();
         for (destination, seq) in queued {
             match state.first.get_mut(*destination) {
@@ -469,6 +532,8 @@ impl OutboxIndex {
     /// be.
     fn written(&self, queued: &[(&str, u64)]) {
         let mut state = self.lock();
+        state.putting -= 1;
+        state.put += 1;
         for (destination, _) in queued {
             if let Some(queue) = state.queues.get_mut(*destination) {
                 queue.writing = queue.writing.saturating_sub(1);
@@ -592,6 +657,111 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Whether the delivery loop has been woken, taking the wake.
+    fn woken(index: &OutboxIndex) -> bool {
+        let mut waits = std::pin::pin!(index.enqueued());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        waits.as_mut().poll(&mut context).is_ready()
+    }
+
+    /// The caller syncs, without the room locked, and only then is the
+    /// delivery loop woken. A row put while that sync ran may not be covered
+    /// by it, so it must not ride its wake: it gets a sync of its own.
+    #[test]
+    fn a_queued_row_wakes_the_loop_after_a_sync_that_covers_it() {
+        let (_directory, store) = store();
+        let metrics = Metrics::default();
+        let index = OutboxIndex::load(&store);
+        let queue = |seq| {
+            index
+                .enqueue(&store, &metrics, &[("peer", seq)], b"{}")
+                .unwrap();
+        };
+        let barriers = store.barriers();
+
+        queue(1);
+        assert_eq!(store.barriers(), barriers, "queuing leaves the sync");
+        assert!(!woken(&index), "and wakes nobody before it");
+
+        let mut told = Vec::new();
+        for during in [true, false, false] {
+            index
+                .sync_with(|queued| {
+                    told.push(queued);
+                    assert!(!woken(&index), "not before the sync is over");
+                    if during {
+                        queue(2);
+                    }
+                    store.sync(Durability::Group)
+                })
+                .unwrap();
+            assert_eq!(woken(&index), *told.last().unwrap());
+        }
+        assert_eq!(told, [true, true, false]);
+
+        queue(3);
+        let failed = index.sync_with(|_| Err(StoreError::Backend("disk".to_owned())));
+        assert!(failed.is_err() && !woken(&index), "nor after a failed one");
+        let barriers = store.barriers();
+        index.sync_queued(&store).unwrap();
+        assert_eq!(
+            store.barriers() - barriers,
+            1,
+            "a failed sync leaves the row to be synced"
+        );
+    }
+
+    /// Who finds a sync already running for the rows still has to wait for
+    /// one. Under `relaxed` a message is answered without a sync unless it
+    /// is told that rows are queued, so being told "no" here would answer it
+    /// before the row it queued is on disk.
+    #[test]
+    fn a_row_is_unsynced_until_its_sync_has_ended() {
+        let (_directory, store) = store();
+        let index = OutboxIndex::load(&store);
+        index
+            .enqueue(&store, &Metrics::default(), &[("peer", 1)], b"{}")
+            .unwrap();
+        index
+            .sync_with(|_| {
+                let barriers = store.barriers();
+                index.sync_queued(&store)?;
+                assert_eq!(store.barriers() - barriers, 1, "the loop waits");
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        index
+            .enqueue(&store, &Metrics::default(), &[("peer", 2)], b"{}")
+            .unwrap();
+        let mut told = None;
+        index
+            .sync_with(|_| {
+                index.sync_with(|queued| {
+                    told = Some(queued);
+                    store.sync(Durability::Group)
+                })
+            })
+            .unwrap();
+        assert_eq!(told, Some(true), "and so does another writer");
+    }
+
+    /// The loop also runs on its poll, and may find a row before its writer
+    /// has synced it.
+    #[test]
+    fn the_loop_syncs_what_nobody_has_before_it_sends() {
+        let (_directory, store) = store();
+        let index = OutboxIndex::load(&store);
+        index
+            .enqueue(&store, &Metrics::default(), &[("peer", 1)], b"{}")
+            .unwrap();
+        let barriers = store.barriers();
+        index.sync_queued(&store).unwrap();
+        assert_eq!(store.barriers() - barriers, 1);
+        index.sync_queued(&store).unwrap();
+        assert_eq!(store.barriers() - barriers, 1, "once");
     }
 
     #[test]

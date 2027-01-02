@@ -944,6 +944,52 @@ async fn a_live_peer_is_not_kept_waiting_behind_dead_servers() {
     );
 }
 
+/// An event is not sent to a peer while the sync that makes it durable is
+/// still running: a power cut then would leave the peer with an event, and a
+/// place in the room's history, that this server has lost. The loop runs on
+/// its poll all the while and finds the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_is_sent_nothing_that_is_not_on_disk() {
+    let stub = Stub::start().await;
+    let harness = Arc::new(Harness::new());
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    harness.store.before_each_sync({
+        let stopped = Arc::clone(&stopped);
+        move || {
+            while stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    });
+    let alice = harness.register("alice").await;
+    let room = harness.room_with_remote_invite(&alice, &stub.user()).await;
+    assert!(stub.wait_for(|stub| !stub.delivered().is_empty()).await);
+
+    let arrived = |stub: &Stub| {
+        stub.pdus()
+            .iter()
+            .any(|pdu| pdu["content"]["body"] == json!("not yet"))
+    };
+    let journalled = harness.store.journalled();
+    stopped.store(true, Ordering::SeqCst);
+    // A task of its own: it blocks in the sync.
+    let sending = tokio::spawn({
+        let harness = Arc::clone(&harness);
+        async move { harness.say(&room, &alice, "not yet", "t").await }
+    });
+    // The event, then its row in the queue.
+    while harness.store.journalled() < journalled + 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Ten times the loop's poll.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let early = arrived(&stub);
+    stopped.store(false, Ordering::SeqCst);
+    sending.await.unwrap();
+    assert!(!early, "sent while its sync was stuck");
+    assert!(stub.wait_for(arrived).await, "and sent once it is on disk");
+}
+
 fn sign_value(entity: &str, pair: &Ed25519KeyPair, value: &mut Value) {
     let ruma::CanonicalJsonValue::Object(mut object) =
         ruma::CanonicalJsonValue::try_from(value.clone()).unwrap()

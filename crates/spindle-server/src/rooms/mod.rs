@@ -1718,7 +1718,10 @@ impl Rooms {
             .insert(room_id.clone(), self.slot(Arc::new(RwLock::new(log))));
         drop(birth);
         self.enforce_resident_budget();
-        Ok(room_id)
+        // The events above were appended without `with_room`, which is what
+        // syncs every other append: nobody is told of a room before it is
+        // on disk, and an invite queued for another server waits for this.
+        self.sync_or_hold().map(|()| room_id)
     }
 
     /// Append a message event to a room the sender is in.
@@ -3321,6 +3324,7 @@ impl Rooms {
     /// Returns [`RoomError`] if the index cannot be read or the outbox
     /// written.
     pub fn push_sticky_to(&self, room_id: &str, destination: &str) -> Result<(), RoomError> {
+        let mut queued = false;
         for (event_id, event, _) in self.sticky_events(room_id, None)? {
             let local = event["sender"]
                 .as_str()
@@ -3337,6 +3341,10 @@ impl Rooms {
                 &[(destination, seq)],
                 &crate::federation::outbox::reference(room_id, &event_id),
             )?;
+            queued = true;
+        }
+        if queued {
+            self.sync_now()?;
         }
         Ok(())
     }
