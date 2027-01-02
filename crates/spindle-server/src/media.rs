@@ -231,7 +231,21 @@ pub struct Media {
     /// Serialises remote caching, so two fetches cannot each see room that
     /// only one of them can have. Held across blob writes, hence async.
     remote_write: tokio::sync::Mutex<()>,
+    /// Uploads recorded since the start. An eviction that goes on past the
+    /// cap stops when this moves: see [`Media::evict_remote`].
+    uploads: AtomicU64,
 }
+
+/// How many items one pass over the records evicts from a full cache, if the
+/// cap does not ask for more. The next fetches find the room they left, so
+/// this is also how many fetches share the cost of a pass. Each item is a
+/// dozen deletes that one fetch waits for, requests on S3, which is why it
+/// is not hundreds.
+const EVICTION_BATCH: usize = 16;
+
+/// The part of the cap, as a divisor, that a batch may leave free. Without
+/// it, a batch of large files would empty a good part of the cache.
+const EVICTION_SLACK: u64 = 16;
 
 /// Most image decodes in flight at once.
 const DECODE_CONCURRENCY: usize = 4;
@@ -277,6 +291,7 @@ impl Media {
             remote_cache_cap: None,
             remote_bytes: Mutex::new(None),
             remote_write: tokio::sync::Mutex::new(()),
+            uploads: AtomicU64::new(0),
         }
     }
 
@@ -424,6 +439,7 @@ impl Media {
             &keys::media(media_id),
             &serde_json::to_vec(record)?,
         )?;
+        self.uploads.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -677,10 +693,7 @@ impl Media {
         let cache_id = Self::remote_id(server_name, media_id);
         // Read before the write: the first read scans the records, and a scan
         // after the write would already count the item being added.
-        let held = self.remote_held()?;
-        let prior = self
-            .record(&cache_id)?
-            .map_or(0, |record| u64::try_from(record.size).unwrap_or(u64::MAX));
+        self.remote_held()?;
         let hash = blake3::hash(bytes).to_hex().to_string();
         self.blobs.put(&hash, bytes).await?;
         // Object stores label what they hold `application/octet-stream`
@@ -702,20 +715,26 @@ impl Media {
             quarantined_by: None,
             protected_by: None,
         };
+        // After the bytes are written, which can take a while: a delete or a
+        // purge meanwhile takes its own part off the total, and may have
+        // removed what this replaces.
+        let prior = self
+            .record(&cache_id)?
+            .map_or(0, |record| u64::try_from(record.size).unwrap_or(u64::MAX));
         Store::put(
             self.store.as_ref(),
             &keys::media(&cache_id),
             &serde_json::to_vec(&record)?,
         )?;
-        self.set_remote_held(held.saturating_sub(prior).saturating_add(size));
-        self.evict_remote(&cache_id).await
-    }
-
-    fn set_remote_held(&self, held: u64) {
-        *self
+        if let Some(held) = self
             .remote_bytes
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(held);
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            *held = held.saturating_sub(prior).saturating_add(size);
+        }
+        self.evict_remote(&cache_id).await
     }
 
     /// Bytes of remote media held, scanning the records the first time.
@@ -742,6 +761,11 @@ impl Media {
     ///
     /// Oldest by when the bytes arrived, so a purge by age elsewhere and
     /// this cap remove from the same end and cannot disagree about order.
+    ///
+    /// Finding the oldest reads every media record, this server's own
+    /// uploads included, and a full cache evicts for every item it takes in.
+    /// So it then goes on to a few more, [`EVICTION_BATCH`] in all, and the
+    /// next fetches have room without looking.
     async fn evict_remote(&self, keep: &str) -> Result<(), MediaError> {
         let Some(cap) = self.remote_cache_cap else {
             return Ok(());
@@ -749,6 +773,9 @@ impl Media {
         if self.remote_held()? <= cap {
             return Ok(());
         }
+        // Before the records are read, so an upload they may not show moves
+        // it.
+        let uploads = self.uploads.load(Ordering::Acquire);
         let records = self.records()?;
         // Counted from the same pass that lists the cache: asking the
         // store again for every eviction, whether another record shares
@@ -756,20 +783,29 @@ impl Media {
         let mut counts = Self::hash_counts(&records);
         let mut cached: Vec<_> = records
             .into_iter()
-            // A quarantined item is evidence, so the cap spares it as the
-            // age purge does, and may be left over the cap by it.
-            .filter(|(id, record)| {
-                id.contains('/') && id != keep && record.quarantined_by.is_none()
-            })
+            // A quarantined item is evidence and a protected one was kept
+            // on purpose, so the cap spares both as the age purge does, and
+            // may be left over the cap by them.
+            .filter(|(id, record)| id.contains('/') && id != keep && !record.held())
             .collect();
-        cached.sort_by_key(|(id, record)| (record.created_ts.unwrap_or(0), id.clone()));
-        for (id, record) in cached {
-            if self.remote_held()? <= cap {
-                break;
+        cached.sort_by_cached_key(|(id, record)| (record.created_ts.unwrap_or(0), id.clone()));
+        let floor = cap - cap / EVICTION_SLACK;
+        for (evicted, (id, record)) in cached.into_iter().enumerate() {
+            let held = self.remote_held()?;
+            if held <= cap {
+                // From here on it is only to spare later fetches the pass.
+                // An upload since may be of the very bytes that are next,
+                // and the counts do not know of it: then it is not worth it.
+                let size = u64::try_from(record.size).unwrap_or(u64::MAX);
+                if evicted >= EVICTION_BATCH
+                    || held.saturating_sub(size) < floor
+                    || self.uploads.load(Ordering::Acquire) != uploads
+                {
+                    break;
+                }
             }
             // The delete takes the bytes off the running total itself.
-            self.delete_counted(&id, &record, &mut counts, false)
-                .await?;
+            self.delete_counted(&id, &record, &mut counts, true).await?;
         }
         Ok(())
     }
@@ -1866,6 +1902,350 @@ mod tests {
         let (record, bytes) = media.bytes(&local).await.unwrap();
         assert_eq!(bytes, b"shared bytes");
         assert!(media.blobs.get(&record.hash).await.unwrap().is_some());
+    }
+
+    async fn cache(media: &Media, id: &str, bytes: &[u8]) {
+        media
+            .put_remote("remote.example", id, bytes, "text/plain", None)
+            .await
+            .unwrap();
+    }
+
+    async fn upload(media: &Media, bytes: &[u8]) -> String {
+        media
+            .put(bytes, "text/plain", None, "@a:example.org", Quota::Exempt)
+            .await
+            .unwrap()
+    }
+
+    /// A full cache evicts for every item it takes in, and that must not
+    /// read every media record, this server's own uploads included, each
+    /// time.
+    #[tokio::test]
+    async fn a_full_remote_cache_does_not_read_every_record_for_each_new_item() {
+        const LOCAL: usize = 300;
+        const CACHED: usize = 500;
+        const PASSES: usize = 20;
+        const FETCHED: usize = PASSES * EVICTION_BATCH;
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(10 * CACHED as u64));
+        let mut local = Vec::new();
+        for index in 0..LOCAL {
+            local.push(upload(&media, format!("local {index}").as_bytes()).await);
+        }
+        for index in 0..CACHED {
+            cache(
+                &media,
+                &format!("old{index}"),
+                format!("{index:010}").as_bytes(),
+            )
+            .await;
+        }
+
+        let scanned = media.store.scanned();
+        for index in 0..FETCHED {
+            cache(
+                &media,
+                &format!("new{index}"),
+                format!("new{index:07}").as_bytes(),
+            )
+            .await;
+            let held = media.remote_held().unwrap();
+            assert!(held <= 10 * CACHED as u64, "the cap holds");
+            let least = CACHED - EVICTION_BATCH;
+            assert!(held > 10 * least as u64, "{held} bytes: too many evicted");
+        }
+        let scanned = media.store.scanned() - scanned;
+
+        for id in &local {
+            assert!(media.bytes(id).await.is_ok(), "no local upload is evicted");
+        }
+        assert!(
+            scanned <= (PASSES * (LOCAL + CACHED + 1)) as u64,
+            "{FETCHED} fetches into a full cache scanned {scanned} media rows"
+        );
+    }
+
+    /// What is evicted beyond the cap is only to save a pass, so it must not
+    /// empty a cache of a few large files.
+    #[tokio::test]
+    async fn a_batch_of_evictions_leaves_the_cache_nearly_full() {
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(3_200));
+        for index in 0..60_usize {
+            cache(
+                &media,
+                &format!("i{index}"),
+                &[u8::try_from(index).unwrap(); 90],
+            )
+            .await;
+            let held = media.remote_held().unwrap();
+            assert!(held <= 3_200);
+            assert!(index < 35 || held >= 3_000, "{held} bytes left");
+        }
+    }
+
+    /// One large item pushes out many small ones, and that is one pass over
+    /// the records however many they are and whatever bytes they share.
+    #[tokio::test]
+    async fn evicting_many_copies_for_one_item_reads_the_records_once() {
+        const COPIES: usize = 200;
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(10 * COPIES as u64));
+        for index in 0..COPIES + 2 {
+            cache(&media, &format!("i{index}"), b"0000000000").await;
+        }
+        let scanned = media.store.scanned();
+        cache(&media, "large", &[1; 10 * COPIES - 100]).await;
+        let scanned = media.store.scanned() - scanned;
+        assert!(media.records().unwrap().len() <= 11);
+        assert!(
+            scanned <= (COPIES + 2) as u64,
+            "one fetch scanned {scanned} media rows"
+        );
+    }
+
+    /// A protected item outlives the cap, whether it was protected before
+    /// the cache was full or after.
+    #[tokio::test]
+    async fn the_remote_cap_never_evicts_protected_media() {
+        let (_dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(50));
+        let protect = |id: &str| {
+            let id = format!("remote.example/{id}");
+            assert!(
+                media
+                    .set_protected(&id, Some("@admin:example.org"))
+                    .unwrap()
+            );
+        };
+        for index in 0..10 {
+            cache(
+                &media,
+                &format!("i{index}"),
+                format!("{index:010}").as_bytes(),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            match index {
+                0 => protect("i0"),
+                5 => protect("i3"),
+                _ => {}
+            }
+        }
+        for id in ["i0", "i3"] {
+            let id = format!("remote.example/{id}");
+            assert!(media.bytes(&id).await.is_ok(), "{id} is kept");
+        }
+        assert_eq!(media.records().unwrap().len(), 5, "and the cap holds");
+    }
+
+    /// An S3 backend that can hold up one request, to put something between
+    /// two steps of an eviction or a fetch. A local disk never waits.
+    #[derive(Default)]
+    struct SlowBucket {
+        objects: Mutex<HashMap<String, axum::body::Bytes>>,
+        /// The method whose next request waits, if one is to.
+        hold: Mutex<Option<axum::http::Method>>,
+        arrived: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl SlowBucket {
+        async fn media(cap: u64) -> (tempfile::TempDir, Arc<Self>, Arc<Media>) {
+            let bucket = Arc::new(Self::default());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let serving = Arc::clone(&bucket);
+            let router = axum::Router::new().fallback(
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let bucket = Arc::clone(&serving);
+                    async move { bucket.answer(&method, uri.path(), body).await }
+                },
+            );
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FjallStore::open(dir.path()).unwrap());
+            let client = crate::s3::S3Client::new(endpoint, "b", "r", "k", "s");
+            let media = Media::new(store, crate::blobs::Blobs::S3(client), "example.org")
+                .with_remote_cache_cap(Some(cap));
+            (dir, bucket, Arc::new(media))
+        }
+
+        async fn answer(
+            &self,
+            method: &axum::http::Method,
+            path: &str,
+            body: axum::body::Bytes,
+        ) -> (axum::http::StatusCode, axum::body::Bytes) {
+            let held = self
+                .hold
+                .lock()
+                .unwrap()
+                .take_if(|held| held == method)
+                .is_some();
+            if held {
+                self.arrived.notify_one();
+                self.release.notified().await;
+            }
+            let mut objects = self.objects.lock().unwrap();
+            let found = match method.as_str() {
+                "PUT" => objects
+                    .insert(path.to_owned(), body)
+                    .or_else(|| Some(axum::body::Bytes::new())),
+                "DELETE" => objects.remove(path),
+                _ => objects.get(path).cloned(),
+            };
+            match found {
+                Some(bytes) => (axum::http::StatusCode::OK, bytes),
+                None => (axum::http::StatusCode::NOT_FOUND, axum::body::Bytes::new()),
+            }
+        }
+
+        /// Cache `bytes` as `id` and stop at the first request of `method`.
+        async fn cache_until(
+            &self,
+            media: &Arc<Media>,
+            method: axum::http::Method,
+            id: &'static str,
+            bytes: &'static [u8],
+        ) -> tokio::task::JoinHandle<()> {
+            *self.hold.lock().unwrap() = Some(method);
+            let media = Arc::clone(media);
+            let caching = tokio::spawn(async move { cache(&media, id, bytes).await });
+            self.arrived.notified().await;
+            caching
+        }
+    }
+
+    /// The counts of a pass know nothing of an upload made after it. One
+    /// made while a batch is under way can be of the bytes that are next,
+    /// and those must stay.
+    #[tokio::test]
+    async fn an_upload_during_a_batch_of_evictions_keeps_its_bytes() {
+        let (_dir, bucket, media) = SlowBucket::media(320).await;
+        for index in 0..32 {
+            cache(
+                &media,
+                &format!("i{index}"),
+                format!("{index:010}").as_bytes(),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // i0 has to go, and i1 and i2 would for the sake of later fetches.
+        let caching = bucket
+            .cache_until(&media, axum::http::Method::DELETE, "new", b"new0000000")
+            .await;
+        let local = upload(&media, b"0000000001").await;
+        bucket.release.notify_one();
+        caching.await.unwrap();
+
+        assert!(media.record("remote.example/i0").unwrap().is_none());
+        assert_eq!(media.bytes(&local).await.unwrap().1, b"0000000001");
+        cache(&media, "later", b"later00000").await;
+        assert_eq!(media.bytes(&local).await.unwrap().1, b"0000000001");
+    }
+
+    /// A purge while an item's bytes are being stored counts too. Lost, the
+    /// total stayed too high until the next start, and the cache was held
+    /// that much below its cap.
+    #[tokio::test]
+    async fn a_purge_during_a_fetch_is_not_lost_from_the_total() {
+        let (_dir, bucket, media) = SlowBucket::media(1_000).await;
+        for id in ["a", "b", "c"] {
+            cache(&media, id, id.repeat(100).as_bytes()).await;
+        }
+        let caching = bucket
+            .cache_until(&media, axum::http::Method::PUT, "new", b"new0000000")
+            .await;
+        assert_eq!(media.purge_remote(u64::MAX).await.unwrap().len(), 3);
+        bucket.release.notify_one();
+        caching.await.unwrap();
+        assert_eq!(media.records().unwrap().len(), 1);
+        assert_eq!(media.remote_held().unwrap(), 10);
+    }
+
+    /// Uploads, fetches, deletes and quarantines in a fixed random order,
+    /// over so few different contents that most blobs are shared. After each
+    /// step the cap holds, the oldest went first, every record still has its
+    /// bytes and no bytes are left without a record.
+    #[tokio::test]
+    async fn eviction_keeps_records_and_bytes_in_step_in_any_order() {
+        const CAP: u64 = 120;
+        let (dir, media) = scratch();
+        let media = media.with_remote_cache_cap(Some(CAP));
+        let mut local: Vec<String> = Vec::new();
+        let mut seed = 0x9e37_79b9_u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for step in 0..3_000_u64 {
+            let bytes = format!("{:010}", random(20));
+            let id = format!("i{}", random(60));
+            let cached = Media::remote_id("remote.example", &id);
+            match random(12) {
+                0 => local.push(upload(&media, bytes.as_bytes()).await),
+                1 if !local.is_empty() => {
+                    let index = usize::try_from(random(local.len() as u64)).unwrap();
+                    assert!(media.delete(&local.swap_remove(index)).await.unwrap());
+                }
+                2 => {
+                    media.delete_many(&[cached]).await.unwrap();
+                }
+                3 if step % 5 == 0 => {
+                    media
+                        .set_quarantine(&cached, Some("@a:example.org"))
+                        .unwrap();
+                }
+                4 | 5 => {
+                    media.set_quarantine(&cached, None).unwrap();
+                }
+                6 if step % 7 == 0 => {
+                    media
+                        .purge_remote(now_millis().saturating_sub(2))
+                        .await
+                        .unwrap();
+                }
+                // As the routes do: what is cached is not fetched.
+                _ if media.record(&cached).unwrap().is_none() => {
+                    cache(&media, &id, bytes.as_bytes()).await;
+                    let remote: Vec<_> = media
+                        .records()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|(id, _)| id.contains('/'))
+                        .collect();
+                    let held: u64 = remote.iter().map(|(_, record)| record.size as u64).sum();
+                    assert_eq!(media.remote_held().unwrap(), held, "step {step}");
+                    let spared = remote
+                        .iter()
+                        .all(|(id, record)| *id == cached || record.held());
+                    assert!(held <= CAP || spared, "step {step}: {held} bytes cached");
+                }
+                _ => {}
+            }
+            let records = media.records().unwrap();
+            for id in &local {
+                assert!(records.iter().any(|(held, _)| held == id), "step {step}");
+            }
+            let wanted: std::collections::BTreeSet<_> =
+                records.into_iter().map(|(_, record)| record.hash).collect();
+            assert_eq!(blob_names(&dir.path().join("media")), wanted, "step {step}");
+        }
+    }
+
+    fn blob_names(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                names.extend(blob_names(&entry.path()));
+            } else {
+                names.insert(entry.file_name().into_string().unwrap());
+            }
+        }
+        names
     }
 
     #[test]
